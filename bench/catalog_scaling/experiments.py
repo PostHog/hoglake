@@ -72,16 +72,25 @@ def expire_and_clean(lake: Lake) -> dict:
         )
         r.raise_for_status()
         time.sleep(2)
-        # expire in batches until nothing is left, then drain the removal queue
-        while True:
-            n = lake.execute("SELECT * FROM hoglake_expire('lake')").fetchall()
-            res = httpx.post(f"{HOGLAKE_API}/v1/catalogs/{lake.catalog}/maintenance/expire", timeout=600).json()
-            if not res.get("expired_snapshots") and not res.get("snapshots_expired"):
+        # expire in batches until a sweep expires nothing, then drain the
+        # removal queue until a drain settles nothing (CleanupResult.removed)
+        expired = 0
+        for _ in range(10_000):
+            res = httpx.post(f"{HOGLAKE_API}/v1/catalogs/{lake.catalog}/maintenance/expire", timeout=600)
+            res.raise_for_status()
+            n = res.json()["snapshots_expired"]
+            expired += n
+            if n == 0:
                 break
-        for _ in range(200):
-            res = httpx.post(f"{HOGLAKE_API}/v1/catalogs/{lake.catalog}/maintenance/cleanup", timeout=600).json()
-            if not res.get("removed") and not res.get("claimed"):
+        removed = 0
+        for _ in range(10_000):
+            res = httpx.post(f"{HOGLAKE_API}/v1/catalogs/{lake.catalog}/maintenance/cleanup", timeout=600)
+            res.raise_for_status()
+            n = res.json()["removed"]
+            removed += n
+            if n == 0:
                 break
+        return {"expire_cleanup_s": round(time.perf_counter() - t, 1), "snapshots_expired": expired, "queue_rows_removed": removed}
     return {"expire_cleanup_s": round(time.perf_counter() - t, 1)}
 
 
@@ -145,9 +154,18 @@ def maintenance(engine: str, out: Path, catalog: str, *, minutes: float = 3.0, s
     maint_log = []
 
     def maintain():
+        # One compact+expire+cleanup cycle every 10 s on both engines (same
+        # cadence; a cycle that runs long starts the next one immediately).
         m = Lake(engine, catalog).connect()
         t0 = time.monotonic()
+        cycle = 0
         while not stop.is_set():
+            due = t0 + cycle * 10.0
+            if due > time.monotonic():
+                stop.wait(due - time.monotonic())
+                if stop.is_set():
+                    break
+            cycle += 1
             for name, sql in (
                 [("compact", "CALL ducklake_merge_adjacent_files('lake')"),
                  ("expire", "CALL ducklake_expire_snapshots('lake', older_than => now() - INTERVAL 1 MINUTE)"),

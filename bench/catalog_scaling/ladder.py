@@ -104,7 +104,7 @@ def catalog_rows(engine: str, catalog: str) -> dict:
             out[name] = pg(engine, f'SELECT count(*) FROM "{catalog}".{name}')[0][0] if exists else None
         return out
     names = ["hog_table", "hog_column", "hog_table_stats", "hog_data_file", "hog_file_column_stats", "hog_snapshot"]
-    cid = pg(engine, f"SELECT catalog_id FROM hog_catalog WHERE name = '{catalog.replace('_', '-')}'")
+    cid = pg(engine, f"SELECT catalog_id FROM hog_catalog WHERE name = '{catalog}'")
     if not cid:
         return {name: None for name in names}
     return {name: pg(engine, f"SELECT count(*) FROM {name} WHERE catalog_id = {cid[0][0]}")[0][0] for name in names}
