@@ -102,7 +102,20 @@ def connect_first_query(engine: str, catalog: str, table: str, *, runs: int = 10
             continue
         import json
 
-        row = json.loads(proc.stdout.strip().splitlines()[-1])
+        # the result is the last line that parses as a JSON object; any
+        # other output (a stray progress or warning line) is recorded
+        row = None
+        for line in reversed(proc.stdout.strip().splitlines()):
+            try:
+                candidate = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(candidate, dict) and "total_s" in candidate:
+                row = candidate
+                break
+        if row is None:
+            errors.append(f"unparsed output: {proc.stdout[-200:]!r} stderr: {proc.stderr[-200:]!r}")
+            continue
         attach.append(row["attach_s"])
         first.append(row["first_query_s"])
         total.append(row["total_s"])
