@@ -1,0 +1,74 @@
+{
+  "protocol": "catalog-scaling-v1",
+  "frozen_before_first_measurement": true,
+  "purpose": "User-facing cost of catalog size: the same DuckDB engine against a DuckLake catalog or a Hoglake catalog, with nothing else varied.",
+  "engines": {
+    "ducklake-release": {
+      "duckdb": "v2.0.1",
+      "extension": "ducklake 08089b16dc (the build DuckDB v2.0.1 installs from its repository)",
+      "catalog_format": "1.1"
+    },
+    "ducklake-main": {
+      "duckdb": "v2.0.1",
+      "extension": "ducklake c482d5166e (upstream main, built locally against DuckDB v2.0.1)",
+      "catalog_format": "2.0-dev1 (main's default for a new catalog)"
+    },
+    "hoglake": {
+      "duckdb": "v2.0.1",
+      "extension": "hoglake duckdb-client at worktree commit 1761c3b4 (origin/main ea138068 + DuckDB 2.0.1 port)",
+      "server": "hoglake-server built from ea138068, PostgreSQL backend"
+    }
+  },
+  "settings_held_equal": {
+    "postgres": "18.1, one dedicated container per engine, identical flags (docker-compose.yml)",
+    "object_store": "one MinIO, separate prefixes",
+    "duckdb_threads": 4,
+    "duckdb_memory_limit": "4GB",
+    "data_inlining": "DuckLake default (on). Reported, not disabled: it is what a user gets."
+  },
+  "ducklake_retry_settings": {
+    "default": "extension defaults",
+    "tuned": {"ducklake_max_retry_count": 100, "ducklake_retry_wait_ms": 20, "ducklake_retry_backoff": 1.05},
+    "rule": "Success/fail checks are reported for both; the headline uses default."
+  },
+  "table_shape": {
+    "columns": 77,
+    "rows_per_table": 100,
+    "why_77": "Production DuckLake catalog: 4.55M columns over 59,004 tables."
+  },
+  "catalog_growth": {
+    "method": "Each step creates, appends to and drops tables through the engine's own DuckDB extension, in the ratio live:dropped = 1:1, then appends to the live ones once more.",
+    "ratio_rationale": "The production report-table pattern (create/drop replace). Experiment 3 varies the dropped count separately.",
+    "snapshot": "pg_dump of the engine's catalog database at every rung, plus the MinIO prefix listing."
+  },
+  "ladder": {
+    "rungs_total_tables": [1000, 2000, 4000, 8000, 16000, 32000],
+    "probes_at_each_rung": [
+      "commit_latency: 40 warm-up then 60 measured sequential single-row appends to one fixed live table",
+      "connect_first_query: 10 fresh processes, each ATTACH then SELECT count(*) from one fixed table",
+      "model_publish_under_writes: 3 minutes, writer commits once per second, one CTAS model every 15 seconds"
+    ]
+  },
+  "stop_rules": {
+    "evaluated": "after every rung, per engine, before the next rung is built",
+    "settled": "Commit p50 has risen across at least 3 rungs, the newest rung is within 25% of a log-log fit of the earlier rungs, and Hoglake's commit p50 is within 1.5x of its 1K value. Then stop that DuckLake engine.",
+    "failed": "Two consecutive rungs where model_publish_under_writes publishes fewer than half its scheduled models, or default-retry writes return errors. Then stop that DuckLake engine.",
+    "budget": "Stop when the projected build time of the next rung exceeds 2 hours (linear extrapolation of the last two rungs' per-table build time), or cumulative local machine time exceeds 8 hours.",
+    "hoglake": "Hoglake continues to the largest rung reached by any DuckLake engine and at least 16K, budget permitting.",
+    "not_settled_if_hoglake_drifts": "If Hoglake's commit p50 exceeds 1.5x its 1K value, the settled rule cannot fire; the ladder continues to map it.",
+    "decision_record": "Each decision and its inputs are written to decisions.jsonl beside the results."
+  },
+  "experiments": {
+    "1_commit_latency": "Ladder probe above.",
+    "2_model_publish_under_writes": "Ladder probe above at every rung; plus a write-rate sweep (0.25, 1, 4 commits/s) at 1K, the last DuckLake rung and the rung between.",
+    "3_dropped_table_growth": "1K live tables fixed; add dropped tables 0 -> 32K in steps; probe commit latency after each; then expire snapshots and clean up, probe again.",
+    "5_writes_during_maintenance": "At the last common rung: writer commits once per second for 3 minutes while compaction, expiry and cleanup run; writer commit p50/p99 against an idle baseline.",
+    "6_writer_memory": "One long-lived DuckDB writer appends once per second while a second process creates and drops tables; RSS sampled every 5s for 30 minutes.",
+    "connect_first_query": "Ladder probe above."
+  },
+  "repetitions": "Local phase: one ladder pass per engine; each probe is many samples. AWS phase: three passes in randomized engine order.",
+  "reported_quantities": {
+    "headline": ["commit latency (p50, p95)", "first-query latency", "models published while writes continue (count of scheduled)", "write errors (count)", "writer RSS"],
+    "explanatory": ["catalog rows read per commit (pg_stat_statements)", "Postgres busy time", "rollbacks/conflicts from the Postgres error log"]
+  }
+}

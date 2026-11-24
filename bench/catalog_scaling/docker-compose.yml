@@ -1,0 +1,129 @@
+# Local stack for the catalog-scaling benchmark.
+#
+# Each engine gets its own Postgres with identical settings (DuckLake
+# release, DuckLake main, Hoglake), so no catalog shares a buffer cache,
+# connection pool or WAL with another.
+# Both use the same MinIO for data files. The Hoglake server is built
+# from this worktree (pinned to the commit recorded in the run manifest).
+#
+#   docker compose -f bench/catalog_scaling/docker-compose.yml up -d --build
+#
+# Ports are offset from the dev stack so both can run side by side.
+name: catalog-scaling
+
+x-postgres: &postgres
+  image: postgres:18.1
+  shm_size: 1g
+  command:
+    - postgres
+    - -c
+    - shared_buffers=1GB
+    - -c
+    - work_mem=64MB
+    - -c
+    - maintenance_work_mem=256MB
+    - -c
+    - effective_cache_size=3GB
+    - -c
+    - max_connections=200
+    - -c
+    - shared_preload_libraries=pg_stat_statements
+    - -c
+    - pg_stat_statements.track=all
+    - -c
+    - log_min_duration_statement=-1
+    - -c
+    - log_min_error_statement=error
+    - -c
+    - synchronous_commit=on
+  healthcheck:
+    test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U bench"]
+    interval: 2s
+    timeout: 2s
+    retries: 30
+
+services:
+  pg-ducklake:
+    <<: *postgres
+    environment:
+      POSTGRES_DB: ducklake
+      POSTGRES_USER: bench
+      POSTGRES_PASSWORD: bench
+    ports:
+      - "5541:5432"
+    volumes:
+      - pg-ducklake:/var/lib/postgresql
+
+  pg-ducklake-main:
+    <<: *postgres
+    environment:
+      POSTGRES_DB: ducklake
+      POSTGRES_USER: bench
+      POSTGRES_PASSWORD: bench
+    ports:
+      - "5544:5432"
+    volumes:
+      - pg-ducklake-main:/var/lib/postgresql
+
+  pg-hoglake:
+    <<: *postgres
+    environment:
+      POSTGRES_DB: hoglake
+      POSTGRES_USER: bench
+      POSTGRES_PASSWORD: bench
+    ports:
+      - "5542:5432"
+    volumes:
+      - pg-hoglake:/var/lib/postgresql
+
+  minio:
+    image: docker.io/pgsty/silo:RELEASE.2026-09-16T00-00-00Z@sha256:635197cb9f36d01bee221d34d1c7d7960f6a95c48b0b6c01d99cd13bdae51a46
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: bench
+      MINIO_ROOT_PASSWORD: bench-secret
+    ports:
+      - "9100:9000"
+      - "9101:9001"
+    volumes:
+      - minio-data:/data
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 2s
+      timeout: 2s
+      retries: 15
+
+  hoglake:
+    build:
+      context: .
+      dockerfile: server.Dockerfile
+    image: hoglake-server:catalog-scaling
+    depends_on:
+      pg-hoglake:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    environment:
+      HOGLAKE_INSTANCE_NAME: catalog-scaling
+      HOGLAKE_JDBC_URL: jdbc:postgresql://pg-hoglake:5432/hoglake
+      HOGLAKE_DB_USER: bench
+      HOGLAKE_DB_PASSWORD: bench
+      HOGLAKE_S3_ENDPOINT: http://minio:9000
+      HOGLAKE_S3_ACCESS_KEY: bench
+      HOGLAKE_S3_SECRET_KEY: bench-secret
+      # Background loops keep the server's own defaults (compaction and
+      # retirement off, expiry hourly, cleanup half-hourly) unless a
+      # scenario overrides one; DuckLake runs no background work at all,
+      # so the maintenance scenario triggers both engines explicitly.
+      HOGLAKE_COMPACTION_INTERVAL_MS: ${HOGLAKE_COMPACTION_INTERVAL_MS:-0}
+      HOGLAKE_RETIREMENT_INTERVAL_MS: ${HOGLAKE_RETIREMENT_INTERVAL_MS:-0}
+      HOGLAKE_EXPIRY_INTERVAL_MS: ${HOGLAKE_EXPIRY_INTERVAL_MS:-3600000}
+      HOGLAKE_CLEANUP_INTERVAL_MS: ${HOGLAKE_CLEANUP_INTERVAL_MS:-1800000}
+    ports:
+      - "8180:8080"
+
+volumes:
+  pg-ducklake:
+  pg-ducklake-main:
+  pg-hoglake:
+  minio-data:
