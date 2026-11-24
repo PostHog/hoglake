@@ -44,6 +44,7 @@ public:
 	void RequireLocal(const char *what) const;
 
 public:
+	const ColumnList &GetColumns() const override;
 	unique_ptr<BaseStatistics> GetStatistics(ClientContext &context, column_t column_id) override;
 	TableFunction GetScanFunction(ClientContext &context, unique_ptr<FunctionData> &bind_data) override;
 	TableStorageInfo GetStorageInfo(ClientContext &context) override;
@@ -53,6 +54,8 @@ public:
 	                           ClientContext &context) override;
 
 private:
+	//! DuckDB 2.0 moved the column list out of TableCatalogEntry
+	ColumnList columns;
 	HoglakeTableInfo table_info;
 	HoglakeTravel read_travel;
 	bool writes_refused = false;

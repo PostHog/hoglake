@@ -535,7 +535,7 @@ static HoglakePartitionField ParsePartitionExpression(const HoglakeTableInfo &wi
 			auto &col_ref = args[1].GetExpression().Cast<ColumnRefExpression>();
 			field.source_field_id = FindFieldId(wire, col_ref.GetColumnName().GetIdentifierName());
 			field.transform = "bucket";
-			auto bucket_count = BigIntValue::Get(n.GetValue().DefaultCastAs(LogicalType::BIGINT));
+			auto bucket_count = BigIntValue::Get(n.GetLiteral().ToValue().DefaultCastAs(LogicalType::BIGINT));
 			if (bucket_count < 1 || bucket_count > 2147483647) {
 				throw BinderException("hoglake: bucket count must be in [1, 2^31), got %lld", bucket_count);
 			}
@@ -679,7 +679,10 @@ void HoglakeSchemaEntry::Alter(CatalogTransaction transaction, AlterInfo &info) 
 	}
 	case AlterTableType::ALTER_COLUMN_TYPE: {
 		auto &change = alter_table.Cast<ChangeColumnTypeInfo>();
-		auto typed_column = change.column_name.GetIdentifierName();
+		if (change.column_path.size() != 1) {
+			throw NotImplementedException("hoglake: changing the type of a nested field is not supported");
+		}
+		auto typed_column = change.column_path[0].GetIdentifierName();
 		if (change.expression && !IsSimpleCast(*change.expression, typed_column)) {
 			// promote_column is metadata-only: a USING expression would
 			// be silently dropped, leaving every row untransformed

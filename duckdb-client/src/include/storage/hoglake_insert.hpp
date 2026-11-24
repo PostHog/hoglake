@@ -9,6 +9,7 @@
 #pragma once
 
 #include "duckdb/execution/physical_operator.hpp"
+#include "duckdb/execution/physical_plan_generator.hpp"
 #include "duckdb/planner/parsed_data/bound_create_table_info.hpp"
 #include "common/hoglake_wire.hpp"
 

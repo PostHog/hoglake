@@ -73,11 +73,17 @@ those merge), and written partitions are identity-transform only.
 ## Build
 
 ```bash
-scripts/fetch-deps.sh                       # pinned duckdb + extension-ci-tools (gitignored)
+scripts/fetch-deps.sh                       # DuckDB v2.0.1 + extension-ci-tools (gitignored)
 VCPKG_OVERLAY_TRIPLETS=$PWD/vcpkg-triplets \
 VCPKG_TOOLCHAIN_PATH=~/.vcpkg/scripts/buildsystems/vcpkg.cmake \
 BUILD_EXTENSION_TEST_DEPS=full make release GEN=ninja
 ```
+
+The extension is stamped with DuckDB `v2.0.1` (`DUCKDB_TAG` in
+`fetch-deps.sh`, passed as `OVERRIDE_GIT_DESCRIBE`), so a released
+DuckDB v2.0.1 loads `build/release/extension/hoglake/hoglake.duckdb_extension`
+with `allow_unsigned_extensions`. Without the stamp DuckDB's build uses
+the commit hash, and a release refuses the file.
 
 `BUILD_EXTENSION_TEST_DEPS=full` builds httpfs (the s3 filesystem the
 integration tests need) and sets `USE_MERGED_VCPKG_MANIFEST=1`. Build

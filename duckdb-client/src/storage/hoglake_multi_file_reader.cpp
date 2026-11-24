@@ -27,7 +27,7 @@ unique_ptr<MultiFileReader> HoglakeMultiFileReader::Copy() const {
 	return make_uniq<HoglakeMultiFileReader>(read_info);
 }
 
-unique_ptr<MultiFileReader> HoglakeMultiFileReader::CreateInstance(const TableFunction &table_function) {
+unique_ptr<MultiFileReader> HoglakeMultiFileReader::CreateInstance(const BoundTableFunction &table_function) {
 	auto &function_info = table_function.function_info->Cast<HoglakeFunctionInfo>();
 	return make_uniq<HoglakeMultiFileReader>(function_info);
 }
@@ -48,7 +48,7 @@ bool HoglakeMultiFileReader::Bind(MultiFileOptions &options, MultiFileList &file
 	for (auto &col : columns) {
 		MultiFileColumnDefinition column(col.name, HoglakeTypes::ToDuckDBType(col));
 		// columns added after a file was written read as NULL from it
-		column.default_expression = make_uniq<ConstantExpression>(Value(column.type));
+		column.default_expression = ConstantExpression::FromValue(Value(column.type));
 		column.identifier = Value::INTEGER(NumericCast<int32_t>(col.field_id));
 		bind_data.schema.push_back(std::move(column));
 	}
