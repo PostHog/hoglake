@@ -62,7 +62,16 @@ def expire_and_clean(lake: Lake) -> dict:
     """Each engine's documented way to retire dropped history right now."""
     t = time.perf_counter()
     if lake.is_ducklake:
-        lake.execute("CALL ducklake_expire_snapshots('lake', older_than => now())")
+        # One call over all history drops every superseded inlined-data
+        # table in a single Postgres transaction and runs out of lock slots
+        # (max_locks_per_transaction) past a few thousand dropped tables.
+        # Expire in slices of 64 snapshot versions instead; the error from
+        # the single call is recorded by the caller.
+        versions = [r[0] for r in lake.execute(
+            "SELECT snapshot_id FROM ducklake_snapshots('lake') ORDER BY 1").fetchall()][:-1]
+        for i in range(0, len(versions), 64):
+            ids = ", ".join(str(v) for v in versions[i:i + 64])
+            lake.execute(f"CALL ducklake_expire_snapshots('lake', versions => [{ids}])")
         lake.execute("CALL ducklake_cleanup_old_files('lake', cleanup_all => true)")
     else:
         r = httpx.patch(
@@ -94,8 +103,13 @@ def expire_and_clean(lake: Lake) -> dict:
     return {"expire_cleanup_s": round(time.perf_counter() - t, 1)}
 
 
-def dropped(engine: str, out: Path, steps: list[int]) -> None:
+def dropped(engine: str, out: Path, steps: list[int], resume_catalog: str | None = None) -> None:
     path = out / f"{engine}.dropped.jsonl"
+    if resume_catalog:
+        # the accumulate phase already ran for this catalog: only expire
+        lake = Lake(engine, resume_catalog).connect()
+        catalog, made = resume_catalog, steps[-1]
+        return _expire_phase(engine, path, lake, catalog, made)
     catalog = f"dropped_{uuid.uuid4().hex[:8]}"
     lake = Lake(engine, catalog).connect(create=True)
     lake.execute(f"CREATE TABLE {lake.rel('hot')} ({probes.column_ddl()})")
@@ -112,7 +126,19 @@ def dropped(engine: str, out: Path, steps: list[int]) -> None:
                             "dropped_tables": step, "build_s": round(build_s, 1),
                             "catalog_rows": catalog_rows(engine, catalog), "commit_latency": c})
         print(f"{engine} dropped={step}: commit p50 {c['p50_ms']}ms", flush=True)
+    return _expire_phase(engine, path, lake, catalog, made)
+
+
+def _expire_phase(engine: str, path: Path, lake: Lake, catalog: str, made: int) -> None:
+    try:
+        lake.execute("CALL ducklake_expire_snapshots('lake', older_than => now())") if lake.is_ducklake else None
+        single_call_error = None
+    except Exception as exc:  # noqa: BLE001 -- the failure is the measurement
+        single_call_error = str(exc).splitlines()[0][:300]
+        lake.close()
+        lake = Lake(engine, catalog).connect()
     info = expire_and_clean(lake)
+    info["single_call_expire_error"] = single_call_error
     lake.close()
     lake = Lake(engine, catalog).connect()
     pg_activity_reset(engine)
@@ -284,6 +310,7 @@ def main() -> None:
     d.add_argument("--engine", required=True)
     d.add_argument("--out", required=True, type=Path)
     d.add_argument("--steps", default="0,4000,8000,16000,32000")
+    d.add_argument("--resume-catalog", default=None)
     m = sub.add_parser("maintenance")
     m.add_argument("--engine", required=True)
     m.add_argument("--out", required=True, type=Path)
@@ -297,7 +324,7 @@ def main() -> None:
     os.chdir(HERE)
     args.out.mkdir(parents=True, exist_ok=True)
     if args.cmd == "dropped":
-        dropped(args.engine, args.out.resolve(), [int(s) for s in args.steps.split(",")])
+        dropped(args.engine, args.out.resolve(), [int(s) for s in args.steps.split(",")], args.resume_catalog)
     elif args.cmd == "maintenance":
         maintenance(args.engine, args.out.resolve(), args.catalog, minutes=args.minutes)
     else:
