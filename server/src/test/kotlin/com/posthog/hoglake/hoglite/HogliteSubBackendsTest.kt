@@ -173,8 +173,20 @@ class HogliteSubBackendsTest {
 
     @Test
     fun `upload prefixes cannot escape the catalog root`() {
-        assertThatThrownBy { store.uploads.claim("cat", upload, owner, "s3://bucket/other", "data") }
-            .isInstanceOf(HoglakeException.Validation::class.java)
+        for (badPrefix in listOf(
+            "s3://bucket/other",
+            "s3://bucket/cat/../victim",
+            "s3://bucket/cat/%2e%2e/victim",
+            "s3://bucket/cat/%2E%2E/victim",
+            "s3://bucket/cat/sub%2fvictim",
+            "s3://bucket/cat/sub%2Fvictim",
+            "s3://bucket/cat/sub\\victim",
+            "s3://bucket/cat/sub with space",
+        )) {
+            assertThatThrownBy { store.uploads.claim("cat", upload, owner, badPrefix, "data") }
+                .describedAs(badPrefix)
+                .isInstanceOf(HoglakeException.Validation::class.java)
+        }
         assertThat(statements).isEmpty()
     }
 

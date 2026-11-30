@@ -54,7 +54,7 @@ class CompactionStoragePolicyTest {
                         if (brokenPlan && table == "a") throw failure
                         val files =
                             (1L..2L).map {
-                                CompactionCandidate(it, "s3://bucket/in$it", 1, 1, null, it, false, null, 1)
+                                CompactionCandidate(it, "s3://bucket/cat/in$it", 1, 1, null, it, false, null, 1)
                             }
                         return CandidateFetch(
                             context,
