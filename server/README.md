@@ -2556,7 +2556,18 @@ exist only where they were created before the rule (or while the flag
 below is off); the exact spelling of either always reaches it, and
 listings show both. A scoped caller on a namespace-gated route is
 answered 404 for an ambiguous namespace, as for a missing one, so it
-learns nothing about names outside its grant.
+learns nothing about names outside its grant. The same holds in a write
+that names its namespaces in the body, on an upload claim, and for a
+served-namespace or stream reader; the refusal is counted once as
+`not_entitled` in the auth refusal series. A caller that is not scoped,
+the read-only operator included, gets the 422.
+
+A refusal for a name that resolved to nothing echoes the request, since
+there is no stored spelling to quote: `table '<namespace as asked>.<table
+as asked>' in catalog '<catalog>' at snapshot N`, and a commit's
+`unknown table` names the table as asked. An idempotent commit replayed
+in another spelling is a different payload: 422 `idempotency_key reused
+with a different request`.
 
 **Responses carry the stored spelling**, in `name` and `namespace`,
 whatever the request spelled. Clients build object paths
@@ -2564,7 +2575,22 @@ whatever the request spelled. Clients build object paths
 bytes on S3, and on an object-prefix table or in a contained namespace
 the commit checks registered paths against the stored names, so a file
 under the request's spelling is refused with the existing
-object-prefix or containment error and nothing is registered.
+object-prefix or containment error and nothing is registered. An atomic
+creation's initial files are held to the stored namespace the same way.
+A scoped upload claim under `data/<segment>/` is admitted only when
+`<segment>` is the stored name of the caller's namespace, byte for
+byte; another spelling of it is 403, because S3 keys are case-sensitive
+and the claim is under no namespace's prefix.
+
+A commit that names one table in two spellings commits to one table
+(two `file_ends` for it are refused as `file_ends names <table> more
+than once`). Metric labels and typed refusal fields that carry a table
+name now carry the stored one, on both stores:
+`hoglake_blind_partitioned_appends_total{catalog,namespace,table}` and
+its WARN, `ddl_since_read_snapshot`'s `tables`, `table_recreated`'s
+`table`, and the dropped-table refusal. An `ambiguous_name` refusal of a
+commit is counted as `validation` in `hoglake_commits_total` (a
+PostgreSQL-only series, #677) and audited as `ambiguous_name`.
 
 **The capability** `case-insensitive-names-v1` is in every catalog's
 `capabilities`. It gates no write; a client reads it to tell a server
@@ -2582,9 +2608,43 @@ were. What the fold adds is staged behind
 refusal on a deployed writer's path is:
 
 - off: the request is accepted, counted, and logged at WARN once per
-  kind and resolved parent per pod, quoting the refusal it will get;
-- on: a namespace, table or view is 409 `already_exists`, a column is
-  422 `validation`, each naming the stored spelling that holds the name.
+  catalog, kind and resolved parent id per pod (at most 512 such keys,
+  then one WARN saying so; the counter keeps counting), quoting the refusal it will
+  get: `colliding <kind> name accepted in catalog '<catalog>':
+  <refusal>. This request is refused once HOGLAKE_REFUSE_COLLIDING_NAMES
+  is on`;
+- on: the refusal, in the words an exact duplicate has always had, naming
+  the stored spelling that holds the name (against a legacy pair, the
+  exact spelling first, then the first by bytes):
+  `namespace '<s>' already exists` and `table '<s>' already exists in
+  namespace '<ns>'` / `view '<s>' already exists in namespace '<ns>'`
+  are 409 `already_exists`; `column '<s>'[ of struct '<parent>'] already
+  exists` is 422 `validation`.
+
+An exact duplicate of the same kind is refused whatever the flag says
+and is not counted. A table and a view with the SAME spelling are a new
+collision, not an exact duplicate, so they are staged like the rest
+(kind `table_view`).
+
+**Atomic table creation** (`/table-creations`) treats its target two
+ways. A plain creation is taking the name, so only the exact spelling is
+an existing target (`rejected`/`target_exists`); a fold-equal table or
+view is its own collision, staged as above (with the flag on, the
+receipt is `rejected`/`target_exists` and names no relation), and it
+never answers `ambiguous_name`. A replacement names what the caller
+read, so its target resolves by fold at prepare and again at publish,
+and it stores the spelling it was asked for: replacing `Events` as
+`events` retires `Events` and creates `events`. A namespace or target
+that turned ambiguous after prepare is a durable `rejected` with
+`namespace_changed` or `target_changed`. Column collisions in the
+definition are counted at prepare and again at publish.
+
+**Containment marks fold.** Marking a namespace contained is refused
+when another namespace holds, or a dropped one once held, a fold-equal
+name ("namespace name '<n>' is held by another live namespace or has
+belonged to another, dropped namespace in this catalog; ..."). A known
+gap between the stores: Hoglite refuses for any other namespace with a
+fold-equal name, PostgreSQL only for one that has held a table or view.
 
 Either way it is counted in
 **`hoglake_colliding_names_total{catalog,kind}`**, where `kind` is what
@@ -2595,7 +2655,29 @@ resolve by fold whatever the flag says.
 
 The lookups are served by three partial indexes on the folded name of
 live namespaces, table versions and views (V38), not unique, because a
-database may already hold fold-equal pairs.
+database may already hold fold-equal pairs. V38 builds them with a plain
+`CREATE INDEX IF NOT EXISTS` inside the migration's 5 s `lock_timeout`
+window; the plan tests are `V38FoldedNameIndexMigrationIntegrationTest`
+and `CommitNameResolutionPlanIntegrationTest`.
+
+**Hoglite tenants created before this release have no `NOCASE`
+indexes.** A new tenant gets three at bootstrap
+(`HogliteSchema.NAME_NOCASE_INDEXES`); there is no tenant upgrade, so an
+existing tenant scans its namespace's live names on every lookup that
+is not an exact probe. Measured on a live hoglited, one table lookup,
+p50 including the round trip: 0.7 to 1.6 ms with the index at any size,
+1.6 ms without it among 5,000 live tables, 10.9 ms (p95 18.5 ms) among
+50,000. The design's
+[Hoglite section](../docs/identifier-case.md#hoglite) has the table.
+A Hoglite read session's scoped reads are resolved by hoglited, which
+matches names exactly until its own scoped queries fold.
+
+**Mount hosts during a rolling deploy.** A remote schema's alias rewrite
+accepts any fold-equal answer from the host. An OLD replica that reads
+from an upgraded host gets 502 `mount_host_invalid_response` when the
+mount's name for the schema differs from the host's stored spelling
+only by case (before the host upgraded, that request was a 404). It
+clears when the replica upgrades.
 
 **Rollout**, per environment:
 
@@ -2609,13 +2691,24 @@ database may already hold fold-equal pairs.
    versions of the first two, run per tenant.
 2. **Upgrade writers first.** truffle must build write paths, and the
    names in its commits, from the table response before the server
-   resolves case, or its first `INSERT` into a table it could not address
-   before lands under the lowercased prefix (refused where a prefix is
-   enforced, misplaced where none is). pyhoglake takes stored names from
-   responses from the release with this changeset on.
+   resolves case (PostHog/truffle#245), or its first `INSERT` into a
+   table it could not address before lands under the lowercased prefix
+   (refused where a prefix is enforced, misplaced where none is). The
+   DuckDB extension must build the write path of a namespace its
+   listing does not show from the server's answer (#762) in every build
+   that writes. The id-less binding by fold-equal name (#763) needs no
+   flag and can ship first.
 3. **Deploy and watch the counter.** A request that would create a
    colliding name is still accepted. Find the writer behind each series
    of `hoglake_colliding_names_total` from the WARN, and have it stop.
+   pyhoglake takes stored names from responses from this release on.
+   The counter counts ATTEMPTS, not names: a request that rolls back and
+   is retried counts again, an atomic creation counts its column
+   collisions at prepare and at publish, one request can count under two
+   kinds (a table fold-equal to both a table and a view is a `table` and
+   a `table_view`), and a guarded replacement of one member of a legacy
+   pair counts on every replacement, so a pair still being replaced
+   keeps the counter above zero until one of it is renamed or dropped.
 4. **Refuse.** Set `HOGLAKE_REFUSE_COLLIDING_NAMES=true` once the counter
    has stayed at zero. Pairs from before stay addressable by their exact
    spelling; their owners rename one of each (an `ambiguous_name` in

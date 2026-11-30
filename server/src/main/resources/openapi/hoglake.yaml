@@ -108,11 +108,12 @@ info:
       under another spelling is refused.
     - Among live siblings no two names may be fold-equal: namespaces of
       a catalog, tables and views of a namespace (ONE scope: a table
-      and a view cannot share a name), columns of one parent. Creating
-      or renaming into such a name is 409 `already_exists` (namespace,
-      table, view) or 422 `validation` (column), naming the stored
-      spelling; a rename that changes only the case of the object
-      itself is allowed. The `_hog` column prefix is reserved in any
+      and a view cannot share a name, even spelled the same), columns of
+      one parent. Creating such a name, or renaming a table or column
+      into one, is 409 `already_exists` (namespace, table, view) or 422
+      `validation` (column), naming the stored spelling; a rename that
+      changes only the case of the object itself is allowed. (There is
+      no namespace or view rename.) The `_hog` column prefix is reserved in any
       case. These refusals are staged: until the server sets
       `HOGLAKE_REFUSE_COLLIDING_NAMES` such a request is accepted and
       counted. A name that is an exact duplicate is refused regardless.
@@ -120,6 +121,17 @@ info:
       (`Events` beside `EVENTS`). The exact spelling of either always
       resolves to it. Any other spelling is 422 `ambiguous_name`, whose
       `detail` names both. Listings show both.
+    - A scoped caller is never told a name is ambiguous: for its
+      namespace on a namespace-gated route, in a write body or on an
+      upload claim it gets the 404 a missing namespace gets. An upload
+      claim's `data/<segment>/` must spell the stored namespace name
+      byte for byte; another spelling of the caller's own namespace is
+      403.
+    - Atomic table creation (`/table-creations`) never answers
+      `ambiguous_name`. A plain creation's existing target is the exact
+      spelling only (`target_exists`); a fold-equal table or view is a
+      staged collision. A replacement resolves its target by fold and
+      stores the spelling it was asked for.
 servers:
   - url: /v1
 security:
@@ -4301,7 +4313,8 @@ components:
             The machine-readable code; switch on it, never on `detail`.
             `ambiguous_name` (422) is a lookup that two stored names
             answer and neither is spelled as requested (see Identifier
-            case): spell one of the names in `detail` exactly.
+            case): spell one of the names in `detail` exactly. A scoped
+            caller gets 404 in its place.
         detail: { type: string }
         tables:
           type: array
@@ -4497,6 +4510,12 @@ components:
                  definition_invalid]
           description: >
             Why a `rejected` receipt cannot be published.
+            `target_exists`: a plain creation's name is taken, by the
+            exact spelling or, once `HOGLAKE_REFUSE_COLLIDING_NAMES` is on,
+            by a fold-equal table or view (see Identifier case); the
+            receipt does not name the relation. `target_changed` /
+            `namespace_changed` include a target or namespace that has
+            become ambiguous since prepare.
             `definition_invalid` means the definition was legal when it
             was PREPARED and is not any more — a rule tightened between
             prepare and publish. The receipt is terminal: prepare a new
