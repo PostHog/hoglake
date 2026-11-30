@@ -2714,7 +2714,12 @@ clears when the replica upgrades.
    pair counts on every replacement, so a pair still being replaced
    keeps the counter above zero until one of it is renamed or dropped.
 4. **Refuse.** Set `HOGLAKE_REFUSE_COLLIDING_NAMES=true` once the counter
-   has stayed at zero. Pairs from before stay addressable by their exact
+   has stayed at zero and no replica that takes writes runs a build
+   from before this release. Such a build has no check and does not
+   read the flag: on the compose stack it answered 201 to a table that
+   a replica with the flag on had just refused with 409, which made a
+   new pair. The same holds for a rollback to such a build while the
+   flag is on. Pairs from before stay addressable by their exact
    spelling; their owners rename one of each (an `ambiguous_name` in
    client logs is the reminder).
 5. **Database enforcement** is a later migration that makes the folded

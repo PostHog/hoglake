@@ -812,7 +812,11 @@ quiet (AGENT.md, Scale doctrine).
    that is still being replaced keeps the counter above zero until one
    of the pair is renamed or dropped.
 4. **Refuse.** Set the flag per environment once the counter has stayed
-   at zero, then make `true` the default in a later release. From here
+   at zero and every replica that takes writes runs a build with the
+   check. An older build does not read the flag and still accepts a
+   colliding name: on the compose stack it answered 201 to a table that
+   a replica with the flag on had just refused with 409. Then make
+   `true` the default in a later release. From here
    the uniqueness rule holds for everything new.
 5. **Other clients.** The DuckDB extension may drop its listing round
    trip. (pyhoglake was planned here and moved to step 3.)
