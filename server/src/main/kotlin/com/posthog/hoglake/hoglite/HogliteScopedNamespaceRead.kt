@@ -42,7 +42,7 @@ internal sealed interface ScopedReadOutcome<out T> {
 internal data class ScopedTableResult(
     val namespaceId: Long,
     val tableId: Long,
-    val containment: NamespaceContainmentDto,
+    val containment: NamespaceContainmentDto?,
     val table: TableDto,
 )
 
@@ -370,13 +370,22 @@ internal object HogliteScopedNamespaceRead {
         val name = root["name"]
         if (!name.isTextual || name.textValue() != namespace) throw unavailable()
         val mark = root["containment"]
-        if (!mark.hasExactly("field", "value") || !mark["field"].isTextual || mark["field"].textValue().isEmpty()) {
-            throw unavailable()
-        }
+        val containment =
+            if (mark.isNull) {
+                null
+            } else {
+                if (!mark.hasExactly("field", "value") ||
+                    !mark["field"].isTextual ||
+                    mark["field"].textValue().isEmpty()
+                ) {
+                    throw unavailable()
+                }
+                NamespaceContainmentDto(mark["field"].textValue(), mark["value"].positiveLong(::unavailable))
+            }
         return NamespaceDto(
             name = name.textValue(),
             namespaceId = root["namespace_id"].positiveLong(::unavailable),
-            containment = NamespaceContainmentDto(mark["field"].textValue(), mark["value"].positiveLong(::unavailable)),
+            containment = containment,
         )
     }
 
@@ -413,12 +422,16 @@ internal object HogliteScopedNamespaceRead {
         val returnedNamespace = root["namespace"]
         if (!returnedNamespace.isTextual || returnedNamespace.textValue() != namespace) throw tableUnavailable()
         val mark = root["containment"]
-        if (!mark.hasExactly("field", "value")) throw tableUnavailable()
         val containment =
-            NamespaceContainmentDto(
-                field = mark["field"].nonEmptyText(::tableUnavailable),
-                value = mark["value"].positiveLong(::tableUnavailable),
-            )
+            if (mark.isNull) {
+                null
+            } else {
+                if (!mark.hasExactly("field", "value")) throw tableUnavailable()
+                NamespaceContainmentDto(
+                    field = mark["field"].nonEmptyText(::tableUnavailable),
+                    value = mark["value"].positiveLong(::tableUnavailable),
+                )
+            }
         val tableId = root["table_id"].positiveLong(::tableUnavailable)
         val tableUuid = root["table_uuid"].canonicalUuid(::tableUnavailable)
         val returnedName = root["name"]

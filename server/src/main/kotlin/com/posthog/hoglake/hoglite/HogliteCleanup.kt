@@ -5,11 +5,13 @@ import com.posthog.hoglake.model.CleanupResult
 import com.posthog.hoglake.model.HoglakeException
 import com.posthog.hoglake.model.MaintenanceTask
 import com.posthog.hoglake.model.MaintenanceTrigger
+import com.posthog.hoglake.model.pathStaysUnder
 import com.posthog.hoglake.observability.Audit
 import com.posthog.hoglake.observability.Metrics
 import com.posthog.hoglake.persistence.PartialResult
 import com.posthog.hoglake.service.CleanupBackend
 import com.posthog.hoglake.service.CleanupService
+import com.posthog.hoglake.service.Identifiers
 import com.posthog.hoglake.service.RemovalStore
 import io.github.oshai.kotlinlogging.KotlinLogging
 import java.time.Instant
@@ -35,7 +37,14 @@ internal class HogliteCleanup(
     private val subBatchSize: Int,
     private val stagingSubBatch: Int,
     private val workerIdPrefix: String,
+    private val dataPathTemplate: String? = store.dataPathTemplate,
 ) : CleanupBackend {
+    init {
+        require(dataPathTemplate == null || HogliteHydrator.isDataPathTemplate(dataPathTemplate)) {
+            "data path template '$dataPathTemplate' must be an s3:// URI containing ${HogliteHydrator.CATALOG}"
+        }
+    }
+
     /** The production wiring, from [Config] — CleanupService's rule. */
     constructor(cfg: Config, store: HogliteCatalogStore, removalStore: RemovalStore) : this(
         store = store,
@@ -50,6 +59,7 @@ internal class HogliteCleanup(
         subBatchSize = cfg.cleanupSubBatchSize,
         stagingSubBatch = STAGING_SUB_BATCH,
         workerIdPrefix = CleanupService.defaultWorkerIdPrefix(),
+        dataPathTemplate = cfg.hogliteDataPathTemplate.ifEmpty { null } ?: store.dataPathTemplate,
     )
 
     private val log = KotlinLogging.logger {}
@@ -90,8 +100,22 @@ internal class HogliteCleanup(
             throw HoglakeException.Validation("batch size must be positive (got $batchSize)")
         }
         val m = store.meta(catalog)
+        val expectedDataPath =
+            if (dataPathTemplate != null) {
+                HogliteHydrator.placement(dataPathTemplate, catalog).also { placed ->
+                    if (m.dataPath.trimEnd('/') != placed) {
+                        throw IllegalStateException(
+                            "cleanup skipped: data_path '${Identifiers.cap(m.dataPath)}' is not the catalog's " +
+                                "placement '$placed' under HOGLAKE_HOGLITE_DATA_PATH_TEMPLATE",
+                        )
+                    }
+                }
+            } else {
+                m.dataPath
+            }
+        val dataPathPrefix = expectedDataPath.trimEnd('/') + "/"
         val worker = "$workerIdPrefix:${UUID.randomUUID()}"
-        val objects = removalStore.forCatalog(catalog, m.dataPath)
+        val objects = removalStore.forCatalog(catalog, expectedDataPath)
         val handled = mutableSetOf<Long>()
         var total = Tally()
         // ONE BUDGET PER ARM — CleanupService.drainWorker's rule.
@@ -117,7 +141,15 @@ internal class HogliteCleanup(
                     releaseClaims(catalog, worker, again.map { it.removalId })
                 }
                 if (fresh.isNotEmpty()) {
-                    total += drainSubBatch(catalog, worker, fresh, probeEachPath = staging, objects = objects)
+                    total +=
+                        drainSubBatch(
+                            catalog,
+                            worker,
+                            fresh,
+                            probeEachPath = staging,
+                            objects = objects,
+                            dataPathPrefix = dataPathPrefix,
+                        )
                 }
             }
             if (!progressed) break
@@ -269,16 +301,23 @@ internal class HogliteCleanup(
         sub: List<Entry>,
         probeEachPath: Boolean,
         objects: RemovalStore,
+        dataPathPrefix: String,
     ): Tally {
         val referenced = referencedPaths(catalog, sub.map { it.path })
         val violations = mutableListOf<Entry>()
+        val outsidePrefix = mutableListOf<Entry>()
         val survivors = mutableListOf<Entry>()
         for (entry in sub) {
-            if (entry.path in referenced) violations += entry else survivors += entry
+            when {
+                !pathStaysUnder(entry.path, dataPathPrefix) -> outsidePrefix += entry
+                entry.path in referenced -> violations += entry
+                else -> survivors += entry
+            }
         }
 
         val drainedByOutcome = mapOf("deleted" to mutableListOf<Long>(), "absent" to mutableListOf())
         val failed = mutableListOf<Entry>()
+        failed += outsidePrefix
         val removedPaths = LinkedHashSet<String>()
 
         if (probeEachPath) {
@@ -434,6 +473,19 @@ internal class HogliteCleanup(
         }
         val bumpedFailed = bumpAttempts(catalog, worker, failed.map { it.removalId })
         settledElsewhere += failed.size - bumpedFailed.size
+        for (entry in outsidePrefix.filter { bumpedFailed.contains(it.removalId) }) {
+            log.error {
+                "cleanup: path '${entry.path}' (removal_id ${entry.removalId}) is outside catalog " +
+                    "'$catalog' data_path '$dataPathPrefix' — refusing to delete"
+            }
+            events +=
+                PathEvent(
+                    "cleanup_violation",
+                    entry.path,
+                    "invariant_violation",
+                    "removal_id=${entry.removalId} outside catalog data_path; not deleted",
+                )
+        }
         tally =
             tally.copy(
                 removed = removed,
