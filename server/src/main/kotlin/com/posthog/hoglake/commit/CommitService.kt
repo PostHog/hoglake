@@ -22,6 +22,8 @@ import com.posthog.hoglake.observability.Audit
 import com.posthog.hoglake.observability.Metrics
 import com.posthog.hoglake.persistence.CommitLockPath
 import com.posthog.hoglake.persistence.Locks
+import com.posthog.hoglake.service.Identifiers
+import com.posthog.hoglake.service.NameResolution
 import com.posthog.hoglake.storedPayloadObjectMapper
 import io.github.oshai.kotlinlogging.KotlinLogging
 import org.jdbi.v3.core.Handle
@@ -324,18 +326,40 @@ class CommitService(
                 .findOne().orElseThrow { HoglakeException.NotFound("commit receipt '$operation'") }
         }
 
-    /** Register initial files in a caller-owned DDL snapshot, under the catalog lock. */
+    /**
+     * Register initial files in a caller-owned DDL snapshot, under the catalog lock.
+     *
+     * [requestedNamespace] and [requestedTable] are the caller's spelling
+     * and decide nothing: the paths are checked against the STORED names,
+     * read here by [tableId] (one probe of `hog_table_version_live`), so a
+     * creation requested as `team_5` in a namespace stored as `Team_5` is
+     * held to `data/Team_5/` as a commit is.
+     */
     internal fun registerInitialFiles(
         h: Handle,
         catalogId: Long,
         dataPath: String,
-        namespace: String,
-        table: String,
+        requestedNamespace: String,
+        requestedTable: String,
         tableId: Long,
         snapshotId: Long,
         files: List<FileRegistration>,
         uploadOwner: UUID? = null,
     ) {
+        val (namespace, table) =
+            h.createQuery(
+                """
+                SELECT ns.name, tv.name
+                  FROM hog_table_version tv
+                  JOIN hog_namespace ns ON ns.catalog_id = tv.catalog_id AND ns.namespace_id = tv.namespace_id
+                 WHERE tv.catalog_id = :catalogId AND tv.table_id = :tableId AND tv.end_snapshot IS NULL
+                """,
+            ).bind("catalogId", catalogId).bind("tableId", tableId)
+                .map { rs, _ -> rs.getString(1) to rs.getString(2) }
+                .one()
+        check(Identifiers.foldEquals(namespace, requestedNamespace) && Identifiers.foldEquals(table, requestedTable)) {
+            "table_id=$tableId is '$namespace.$table', not the '$requestedNamespace.$requestedTable' it was created as"
+        }
         val request = CommitRequest(appends = listOf(TableAppend(namespace, table, files)))
         validatePathsUnderDataPath(dataPath, request)
         // Containment (V33). Its own statement: table creation does not run
@@ -475,6 +499,18 @@ class CommitService(
         val endSnapshot: Long?,
     )
 
+    /**
+     * A requested (namespace, table) resolved by fold: the STORED names,
+     * the table id, and the read's rows for that table alone (one per live
+     * spec).
+     */
+    private class Resolution(
+        val namespace: String,
+        val table: String,
+        val tableId: Long,
+        val rows: List<CommitTail.ResolvedTable>,
+    )
+
     private data class ResolvedDeletes(
         val namespace: String,
         val table: String,
@@ -599,7 +635,7 @@ class CommitService(
                         mergedDeletes.values.flatMap { files ->
                             files.filter { it.dataFilePath == null }.map { it.dataFileId }
                         }.distinct(),
-                    containmentNames = containmentNames(dataPath, tableKeys.map { it.namespace }, registeredPaths),
+                    containmentNames = containmentNames(dataPath, emptyList(), registeredPaths),
                     hiveFields = registeredHeads.map { it.field },
                     hiveValues = registeredHeads.map { it.value },
                 ),
@@ -639,83 +675,140 @@ class CommitService(
             )
         }
 
+        // 2b. Resolution, by fold (docs/identifier-case.md, "Resolution"):
+        // the namespace first, among its live fold-equal siblings, then the
+        // table among that namespace's live fold-equal tables, both by
+        // NameResolution, so an exact spelling wins over a legacy pair and
+        // two candidates with neither exact are `ambiguous_name`. Everything
+        // after this keys on the resolved table id and speaks the STORED
+        // names: the path checks, the containment map, every refusal, the
+        // metric labels. The request's spelling is only ever a lookup key.
+        //
         // The read's rows for one table: one per live spec, and a spec is
-        // only read for an appended table. Two live incarnations of one
-        // name is a broken invariant (the unique live-name indexes), and is
-        // reported as the per-table lookup's `findOne` reported it.
-        fun resolveGuarded(key: Pair<String, String>): List<CommitTail.ResolvedTable> {
-            val (namespace, table) = key
-            val rows =
-                read.tables[ordOf.getValue(key)]
-                    // The miss path, and only the miss path, asks WHY:
-                    // a name that never existed is still the 422 it was,
-                    // while a name whose table was dropped is a typed
-                    // 409 naming the drop snapshot. Before #193 a drop
-                    // also end-snapshotted the files, so a writer that
-                    // kept committing into a dropped table got
-                    // "unknown table" and had no way to tell a typo
-                    // from a table pulled out from under it. Now that
-                    // the table row is the ONLY thing that says a
-                    // dropped table's rows are unreachable, the refusal
-                    // says so too.
-                    ?: throw droppedTableRefusal(h, catalogId, namespace, table)
-            check(rows.distinctBy { it.tableId }.size == 1) {
-                "more than one live table resolves '$namespace.$table' in catalog_id=$catalogId"
-            }
-            val live = rows.first()
-            for (expected in expectedUuids[key].orEmpty()) {
-                // The atomic incarnation guard: the name resolved, but to a
-                // different incarnation than the writer planned against —
-                // a drop+recreate happened. NOT retryable (the expected
-                // incarnation is gone and its history does not carry
-                // over), never a silent write into the wrong table.
-                if (expected != live.tableUuid) {
-                    throw HoglakeException.TableRecreated(
-                        "table '$namespace.$table' is uuid ${live.tableUuid}, " +
-                            "expected $expected: the table was recreated; re-prepare against the " +
-                            "current incarnation, replaying this request cannot succeed",
-                        table = "$namespace.$table",
-                        expectedTableUuid = expected,
-                        currentTableUuid = live.tableUuid,
-                    )
+        // only read for an appended table. Two live incarnations under one
+        // exact name is a broken invariant (the unique live-name index), and
+        // is reported as the per-table lookup's `findOne` reported it.
+        val resolutions = HashMap<Pair<String, String>, Resolution>()
+
+        fun resolveGuarded(key: Pair<String, String>): Resolution =
+            resolutions.getOrPut(key) {
+                val (namespace, table) = key
+                val ord = ordOf.getValue(key)
+                val ns =
+                    NameResolution.resolve("namespace", namespace, read.namespaces[ord].orEmpty()) { it.name }
+                        // The miss path, and only the miss path, asks WHY:
+                        // a name that never existed is still the 422 it was,
+                        // while a name whose table was dropped is a typed
+                        // 409 naming the drop snapshot. Before #193 a drop
+                        // also end-snapshotted the files, so a writer that
+                        // kept committing into a dropped table got
+                        // "unknown table" and had no way to tell a typo
+                        // from a table pulled out from under it. Now that
+                        // the table row is the ONLY thing that says a
+                        // dropped table's rows are unreachable, the refusal
+                        // says so too.
+                        ?: throw droppedTableRefusal(h, catalogId, null, namespace, table)
+                val candidates = read.tables[ord].orEmpty().filter { it.namespaceId == ns.namespaceId }
+                check(candidates.filter { it.name == table }.distinctBy { it.tableId }.size <= 1) {
+                    "more than one live table resolves '${ns.name}.$table' in catalog_id=$catalogId"
                 }
+                val live =
+                    NameResolution.resolve(
+                        "table",
+                        table,
+                        candidates.distinctBy { it.tableId },
+                        NameResolution.inNamespace(ns.name),
+                    ) { it.name }
+                        ?: throw droppedTableRefusal(h, catalogId, ns, namespace, table)
+                val qualified = "${ns.name}.${live.name}"
+                for (expected in expectedUuids[key].orEmpty()) {
+                    // The atomic incarnation guard: the name resolved, but to a
+                    // different incarnation than the writer planned against —
+                    // a drop+recreate happened. NOT retryable (the expected
+                    // incarnation is gone and its history does not carry
+                    // over), never a silent write into the wrong table.
+                    if (expected != live.tableUuid) {
+                        throw HoglakeException.TableRecreated(
+                            "table '$qualified' is uuid ${live.tableUuid}, " +
+                                "expected $expected: the table was recreated; re-prepare against the " +
+                                "current incarnation, replaying this request cannot succeed",
+                            table = qualified,
+                            expectedTableUuid = expected,
+                            currentTableUuid = live.tableUuid,
+                        )
+                    }
+                }
+                Resolution(ns.name, live.name, live.tableId, candidates.filter { it.tableId == live.tableId })
             }
-            return rows
-        }
+
+        // ONE TABLE, ONE ENTRY. The merge above is by the request's
+        // spelling, and two spellings of one name now reach one table
+        // (`events` and `Events`, when only `Events` exists). They are
+        // merged again here by the RESOLVED id, exactly as two entries in
+        // one spelling always were: files concatenated in request order,
+        // the table's place that of its first occurrence. Left apart, the
+        // two appends would take row ids from the same next_row_id and the
+        // guarded allocator UPDATE would refuse the second (a 500), and an
+        // append and a delete in two spellings would each read the table
+        // as if the other were not in the commit. Not by fold: the two
+        // members of a legacy pair are two tables, and each exact spelling
+        // reaches its own.
         // hog_table_stats.next_row_id of each appended table, as read; null = no stats row.
         val nextRowIds = HashMap<Long, Long?>()
-        val resolvedAppends =
-            mergedAppends.map { (key, files) ->
-                val (namespace, table) = key
-                val rows = resolveGuarded(key)
-                val live = rows.first()
-                nextRowIds[live.tableId] = live.nextRowId
-                val layout = layoutOf(live)?.let { ResolvedLayout(it, live.prefixKeyIndexes?.singleOrNull()) }
-                ResolvedAppend(namespace, table, live.tableId, files, liveSpec(rows), layout)
+        val appendsById = LinkedHashMap<Long, ResolvedAppend>()
+        for ((key, files) in mergedAppends) {
+            val resolved = resolveGuarded(key)
+            val prior = appendsById[resolved.tableId]
+            if (prior != null) {
+                appendsById[resolved.tableId] = prior.copy(files = prior.files + files)
+                continue
             }
-        val appendByName = resolvedAppends.associateBy { it.namespace to it.table }
-        val resolvedDeletes =
-            mergedDeletes.map { (key, files) ->
-                val (namespace, table) = key
-                val appended = appendByName[key]
-                if (appended != null) {
-                    ResolvedDeletes(namespace, table, appended.tableId, files, appended.layout?.layout)
-                } else {
-                    val live = resolveGuarded(key).first()
-                    ResolvedDeletes(namespace, table, live.tableId, files, layoutOf(live))
-                }
+            val live = resolved.rows.first()
+            nextRowIds[live.tableId] = live.nextRowId
+            val layout = layoutOf(live)?.let { ResolvedLayout(it, live.prefixKeyIndexes?.singleOrNull()) }
+            appendsById[resolved.tableId] =
+                ResolvedAppend(resolved.namespace, resolved.table, live.tableId, files, liveSpec(resolved.rows), layout)
+        }
+        val resolvedAppends = appendsById.values.toList()
+        val deletesById = LinkedHashMap<Long, ResolvedDeletes>()
+        for ((key, files) in mergedDeletes) {
+            val resolved = resolveGuarded(key)
+            val prior = deletesById[resolved.tableId]
+            if (prior != null) {
+                deletesById[resolved.tableId] = prior.copy(files = prior.files + files)
+                continue
             }
+            val layout = appendsById[resolved.tableId]?.layout?.layout ?: layoutOf(resolved.rows.first())
+            deletesById[resolved.tableId] =
+                ResolvedDeletes(resolved.namespace, resolved.table, resolved.tableId, files, layout)
+        }
+        val resolvedDeletes = deletesById.values.toList()
 
         // Ends resolve after the appends and deletes, in request order. The
         // incarnation guard ran in resolveGuarded, so a recreated table is
-        // the 409 before anything below looks at it.
-        val resolvedEnds =
-            mergedEnds.map { (key, end) ->
-                val rows = resolveGuarded(key)
-                val live = rows.first()
-                check(rows.size == 1) { "more than one live partition spec for table_id=${live.tableId}" }
-                ResolvedEnds(end, live.tableId, live.specId, live.fieldCount)
+        // the 409 before anything below looks at it. Each end carries the
+        // stored names from here on, so its refusals name the table as
+        // stored; and one table ended twice through two spellings is the
+        // duplicate FileEnds.validate refuses in one spelling.
+        val endsById = LinkedHashMap<Long, ResolvedEnds>()
+        for ((key, end) in mergedEnds) {
+            val resolved = resolveGuarded(key)
+            if (resolved.tableId in endsById) {
+                throw HoglakeException.Validation(
+                    "file_ends names ${resolved.namespace}.${resolved.table} more than once",
+                )
             }
+            val live = resolved.rows.first()
+            check(resolved.rows.size == 1) { "more than one live partition spec for table_id=${live.tableId}" }
+            endsById[resolved.tableId] =
+                ResolvedEnds(
+                    end.copy(namespace = resolved.namespace, table = resolved.table),
+                    live.tableId,
+                    live.specId,
+                    live.fieldCount,
+                )
+        }
+        val resolvedEnds = endsById.values.toList()
 
         // The second thing read_snapshot is REQUIRED for, and the reason
         // is the trust boundary on partition values (invariant 12): they
@@ -843,7 +936,15 @@ class CommitService(
             resolvedEnds.forEach { names[it.tableId] = "${it.end.namespace}.${it.end.table}" }
             val tuple =
                 resolvedEnds.filter { it.end.partitions != null && tupleConflicts(h, catalogId, readSnapshot, it) }
-            checkConflicts(readSnapshot, read.conflicts + tuple.map { CommitTail.Conflict(it.tableId, false) }, names)
+            // Only the tables the request resolved to: the read also took the
+            // change rows of a legacy pair's other member, which this commit
+            // does not touch.
+            val chosen = resolutions.values.mapTo(HashSet()) { it.tableId }
+            checkConflicts(
+                readSnapshot,
+                read.conflicts.filter { it.objectId in chosen } + tuple.map { CommitTail.Conflict(it.tableId, false) },
+                names,
+            )
         }
 
         // 4. Structural validation. Nothing is written unless all of it
@@ -1776,51 +1877,58 @@ class CommitService(
      * [HoglakeException.Validation] otherwise.
      *
      * "Belonged to a dropped table" is asked precisely: a version row
-     * under this (namespace, name) whose `end_snapshot` is exactly its
+     * under this name, compared by fold as every lookup is, in the
+     * RESOLVED namespace [ns], whose `end_snapshot` is exactly its
      * table's `dropped_snapshot` — the row `TableRepo.markDropped`
      * closed. A rename closes a version row too, and a table renamed
      * away is NOT a dropped table under the old name; matching the drop
      * snapshot is what separates the two. The newest such incarnation
      * wins, because a name can have been dropped and recreated and
      * dropped again, and the last drop is the one a writer is racing.
+     * The refusal names it as it was STORED; a name that never resolved
+     * has no stored spelling and is named as requested. A namespace that
+     * did not resolve ([ns] null) holds no table, dropped or not, as the
+     * exact join's `NOT ns.dropped` had it.
      *
      * Runs on the failing path only; a successful commit never issues
-     * it.
+     * it. Its access path is `hog_table_version_namespace`, the
+     * namespace's version rows, as it was by exact name: no index covers
+     * an ended row's name.
      */
     private fun droppedTableRefusal(
         h: Handle,
         catalogId: Long,
+        ns: CommitTail.NamespaceCandidate?,
         namespace: String,
         table: String,
     ): HoglakeException {
-        val droppedAt =
-            h.createQuery(
-                """
-            SELECT t.dropped_snapshot
-              FROM hog_table_version tv
-              JOIN hog_namespace ns
-                ON ns.catalog_id = tv.catalog_id AND ns.namespace_id = tv.namespace_id
-              JOIN hog_table t
-                ON t.catalog_id = tv.catalog_id AND t.table_id = tv.table_id
-             WHERE tv.catalog_id = :catalogId
-               AND tv.name = :table
-               AND ns.name = :namespace
-               AND NOT ns.dropped
-               AND t.dropped_snapshot IS NOT NULL
-               AND tv.end_snapshot = t.dropped_snapshot
-             ORDER BY t.dropped_snapshot DESC
-             LIMIT 1
-            """,
-            )
-                .bind("catalogId", catalogId)
-                .bind("namespace", namespace)
-                .bind("table", table)
-                .mapTo(Long::class.javaObjectType)
-                .findOne()
-                .orElse(null)
-                ?: return HoglakeException.Validation("unknown table $namespace.$table")
+        val dropped =
+            ns?.let {
+                h.createQuery(
+                    """
+                    SELECT t.dropped_snapshot, tv.name
+                      FROM hog_table_version tv
+                      JOIN hog_table t
+                        ON t.catalog_id = tv.catalog_id AND t.table_id = tv.table_id
+                     WHERE tv.catalog_id = :catalogId
+                       AND tv.namespace_id = :namespaceId
+                       AND lower(tv.name COLLATE "C") = lower(CAST(:table AS text) COLLATE "C")
+                       AND t.dropped_snapshot IS NOT NULL
+                       AND tv.end_snapshot = t.dropped_snapshot
+                     ORDER BY t.dropped_snapshot DESC
+                     LIMIT 1
+                    """,
+                )
+                    .bind("catalogId", catalogId)
+                    .bind("namespaceId", it.namespaceId)
+                    .bind("table", table)
+                    .map { rs, _ -> rs.getLong(1) to rs.getString(2) }
+                    .findOne()
+                    .orElse(null)
+            } ?: return HoglakeException.Validation("unknown table $namespace.$table")
+        val (droppedAt, stored) = dropped
         return HoglakeException.TableDropped(
-            "table '$namespace.$table' was dropped in snapshot $droppedAt; its files are " +
+            "table '${ns!!.name}.$stored' was dropped in snapshot $droppedAt; its files are " +
                 "no longer part of the catalog and are being retired",
         )
     }
