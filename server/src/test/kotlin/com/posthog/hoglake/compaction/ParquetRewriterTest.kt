@@ -962,6 +962,209 @@ class ParquetRewriterTest {
         assertThat(rows.single().id).isEqualTo(7L)
     }
 
+    // ---- id-less binding by fold-equal name (docs/identifier-case.md) -----
+
+    /** An id-less input of `id` plus string fields named [names], one row each from [values]. */
+    private fun idlessInput(
+        fileName: String,
+        names: List<String>,
+        values: List<String?>,
+    ): Path {
+        var b = Types.buildMessage().addField(Types.required(PrimitiveTypeName.INT64).named("id"))
+        for (n in names) {
+            b = b.addField(Types.optional(PrimitiveTypeName.BINARY).`as`(LogicalTypeAnnotation.stringType()).named(n))
+        }
+        return writeCustom(
+            fileName,
+            b.named("t"),
+            listOf({ g ->
+                g.add("id", 1L)
+                names.zip(values).forEach { (n, v) -> v?.let { g.add(n, it) } }
+            }),
+        )
+    }
+
+    /** Each top-level string column of the output, by field id: its value in the single row. */
+    private fun singleRowStrings(path: Path): Map<Int, String?> =
+        ParquetFileReader.open(LocalInputFile(path)).use { reader ->
+            val schema = reader.footer.fileMetaData.schema
+            val pages = reader.readNextRowGroup()
+            val g = ColumnIOFactory().getColumnIO(schema).getRecordReader(pages, GroupRecordConverter(schema)).read()
+            val strings =
+                schema.fields.indices.filter {
+                    schema.fields[it].isPrimitive &&
+                        schema.fields[it].asPrimitiveType().primitiveTypeName == PrimitiveTypeName.BINARY
+                }
+            strings.associate { i ->
+                schema.fields[i].id.intValue() to if (g.getFieldRepetitionCount(i) == 0) null else g.getString(i, 0)
+            }
+        }
+
+    @Test
+    fun `an id-less input column spelled in another case keeps its values`() {
+        // Catalog `name`/`score` (Trino lowercased them) over a footer
+        // that says `Name`/`SCORE`. Exact-only binding null-filled both
+        // and then end-snapshotted the input that held the values.
+        val schema =
+            Types.buildMessage()
+                .addField(Types.required(PrimitiveTypeName.INT64).named("id"))
+                .addField(
+                    Types.optional(PrimitiveTypeName.BINARY).`as`(LogicalTypeAnnotation.stringType()).named("Name"),
+                )
+                .addField(Types.optional(PrimitiveTypeName.DOUBLE).named("SCORE"))
+                .named("t")
+        val f =
+            writeCustom(
+                "fold.parquet",
+                schema,
+                listOf(
+                    { g ->
+                        g.add("id", 1L)
+                        g.add("Name", "ada")
+                        g.add("SCORE", 1.5)
+                    },
+                    { g ->
+                        g.add("id", 2L)
+                        g.add("SCORE", 2.5)
+                    },
+                ),
+            )
+        val out = tmp.resolve("fold-out.parquet")
+        rewriteToLocal(listOf(localInput(f, 0)), liveColumns, emptyList(), out)
+        val (_, rows) = readOutput(out)
+        assertThat(rows.map { Triple(it.id, it.name, it.score) })
+            .containsExactly(Triple(1L, "ada", 1.5), Triple(2L, null, 2.5))
+    }
+
+    @Test
+    fun `a struct field spelled in another case keeps its values inside an id-less struct`() {
+        val live =
+            listOf(
+                Column(1, 0, ColumnDef("id", ColType.LONG, nullable = false)),
+                Column(
+                    2,
+                    1,
+                    ColumnDef("props", ColType.STRUCT, children = listOf(ColumnDef("plan", ColType.STRING))),
+                    children = listOf(Column(3, 0, ColumnDef("plan", ColType.STRING))),
+                ),
+            )
+        val schema =
+            Types.buildMessage()
+                .addField(Types.required(PrimitiveTypeName.INT64).named("id"))
+                .addField(
+                    Types.optionalGroup()
+                        .addField(
+                            Types.optional(
+                                PrimitiveTypeName.BINARY,
+                            ).`as`(LogicalTypeAnnotation.stringType()).named("PLAN"),
+                        )
+                        .named("Props"),
+                )
+                .named("t")
+        val f =
+            writeCustom(
+                "fold-struct.parquet",
+                schema,
+                listOf({ g ->
+                    g.add("id", 1L)
+                    g.addGroup("Props").append("PLAN", "pro")
+                }),
+            )
+        val out = tmp.resolve("fold-struct-out.parquet")
+        rewriteToLocal(listOf(localInput(f, 0)), live, emptyList(), out)
+        ParquetFileReader.open(LocalInputFile(out)).use { reader ->
+            val s = reader.footer.fileMetaData.schema
+            val g =
+                ColumnIOFactory().getColumnIO(
+                    s,
+                ).getRecordReader(reader.readNextRowGroup(), GroupRecordConverter(s)).read()
+            assertThat(g.getGroup("props", 0).getString("plan", 0)).isEqualTo("pro")
+        }
+    }
+
+    @Test
+    fun `an exact id-less name outranks a fold-equal one`() {
+        val f = idlessInput("fold-exact.parquet", listOf("Name", "name"), listOf("folded", "exact"))
+        val out = tmp.resolve("fold-exact-out.parquet")
+        rewriteToLocal(listOf(localInput(f, 0)), liveColumns, emptyList(), out)
+        assertThat(singleRowStrings(out)[2]).isEqualTo("exact")
+    }
+
+    @Test
+    fun `two id-less fields fold-equal to one column refuse the input rather than null-fill it`() {
+        val f = idlessInput("fold-two-fields.parquet", listOf("Name", "NAME"), listOf("a", "b"))
+        assertThatThrownBy {
+            rewriteToLocal(
+                listOf(localInput(f, 0)),
+                liveColumns,
+                emptyList(),
+                tmp.resolve("fold-two-fields-out.parquet"),
+            )
+        }.isInstanceOf(UnconvertibleSchemaException::class.java)
+            .hasMessageContaining("'name'")
+            .hasMessageContaining("ambiguous")
+        assertThat(tmp.resolve("fold-two-fields-out.parquet")).doesNotExist()
+    }
+
+    @Test
+    fun `two live columns fold-equal to one id-less field refuse the input rather than null-fill it`() {
+        val twin = liveColumns + Column(4, 3, ColumnDef("NAME", ColType.STRING))
+        val f = idlessInput("fold-two-cols.parquet", listOf("Name"), listOf("a"))
+        assertThatThrownBy {
+            rewriteToLocal(listOf(localInput(f, 0)), twin, emptyList(), tmp.resolve("fold-two-cols-out.parquet"))
+        }.isInstanceOf(UnconvertibleSchemaException::class.java)
+            .hasMessageContaining("ambiguous")
+    }
+
+    @Test
+    fun `an ambiguous fold match inside a struct refuses the input`() {
+        val live =
+            listOf(
+                Column(1, 0, ColumnDef("id", ColType.LONG, nullable = false)),
+                Column(
+                    2,
+                    1,
+                    ColumnDef("props", ColType.STRUCT, children = listOf(ColumnDef("plan", ColType.STRING))),
+                    children = listOf(Column(3, 0, ColumnDef("plan", ColType.STRING))),
+                ),
+            )
+
+        fun str(n: String) = Types.optional(PrimitiveTypeName.BINARY).`as`(LogicalTypeAnnotation.stringType()).named(n)
+        val schema =
+            Types.buildMessage()
+                .addField(Types.required(PrimitiveTypeName.INT64).named("id"))
+                .addField(Types.optionalGroup().addField(str("Plan")).addField(str("PLAN")).named("props"))
+                .named("t")
+        val f =
+            writeCustom(
+                "fold-struct-two.parquet",
+                schema,
+                listOf({ g ->
+                    g.add("id", 1L)
+                    g.addGroup("props").append("Plan", "a")
+                }),
+            )
+        assertThatThrownBy {
+            rewriteToLocal(listOf(localInput(f, 0)), live, emptyList(), tmp.resolve("fold-struct-two-out.parquet"))
+        }.isInstanceOf(UnconvertibleSchemaException::class.java)
+            .hasMessageContaining("'plan'")
+            .hasMessageContaining("ambiguous")
+    }
+
+    @Test
+    fun `a field its exact-named column claims is no fold candidate for that column's case twin`() {
+        // Live `name` and `NAME`, file `NAME` only: the values are NAME's
+        // and `name` is absent from this file, so it null-fills like any
+        // column added after the file was written.
+        val twin = liveColumns + Column(4, 3, ColumnDef("NAME", ColType.STRING))
+        val f = idlessInput("fold-claimed.parquet", listOf("NAME"), listOf("theirs"))
+        val out = tmp.resolve("fold-claimed-out.parquet")
+        rewriteToLocal(listOf(localInput(f, 0)), twin, emptyList(), out)
+        val values = singleRowStrings(out)
+        assertThat(values[4]).isEqualTo("theirs")
+        assertThat(values[2]).isNull()
+    }
+
     @Test
     fun `re-compacting an explicit-row-id input keeps its ids, never positional`() {
         val a = writeInput("r-a.parquet", listOf(TestRow(1, "a", 1.0), TestRow(2, "b", 2.0)))

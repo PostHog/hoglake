@@ -2052,7 +2052,9 @@ object ParquetRewriter {
      * Per live column (output order): where its value comes from in
      * [schema] and how it is up-cast, or null when the input predates
      * the column (null-fill). Matching is by parquet field id, with a
-     * live-NAME fallback for id-less input columns. Unmatched input
+     * live-NAME fallback for id-less input columns — exact, then the one
+     * fold-equal name, and an ambiguous fold match refuses the input
+     * ([FooterStats.bindIndex], [planChildren]). Unmatched input
      * columns (dropped field ids, unknown id-less names) simply do not
      * appear in any plan — their data drops with the rewrite, exactly
      * like every reader already treats them.
@@ -2155,6 +2157,13 @@ object ParquetRewriter {
      * differently about the same file: a file with ids on its wrappers
      * and none on its leaves produced zero stats on the read side and a
      * complete copy on the write side.
+     *
+     * An [FooterStats.AMBIGUOUS] binding — an id-less column whose only
+     * candidates are two or more fold-equal names — refuses the input. It
+     * must not null-fill like an absent column: the values are in the
+     * file, the rule cannot say whose they are, and a null-filled output
+     * would end-snapshot the input that holds them. The reader records no
+     * stats for the same column, so the two surfaces agree.
      */
     private fun planChildren(
         srcFields: List<Type>,
@@ -2162,15 +2171,20 @@ object ParquetRewriter {
         useFieldIds: Boolean,
         inputPath: String,
         variants: VariantPolicy,
-    ): List<Step?> =
-        liveColumns.map { column ->
-            val srcIndex =
-                FooterStats
-                    .bindIndex(srcFields, column.fieldId, column.def.name, useFieldIds)
-                    .takeIf { it >= 0 }
-                    ?: return@map null
+    ): List<Step?> {
+        val names = liveColumns.map { it.def.name }
+        return liveColumns.map { column ->
+            val srcIndex = FooterStats.bindIndex(srcFields, column.fieldId, column.def.name, useFieldIds, names)
+            if (srcIndex == FooterStats.AMBIGUOUS) {
+                throw UnconvertibleSchemaException(
+                    "column '${column.def.name}' (field ${column.fieldId}) cannot be bound in $inputPath: " +
+                        FooterStats.ambiguity(srcFields, column.def.name, names),
+                )
+            }
+            if (srcIndex < 0) return@map null
             planNode(srcFields[srcIndex], srcIndex, column, useFieldIds, inputPath, variants)
         }
+    }
 
     /**
      * The step for one SYNTHETIC child — a list's element, a map's key
@@ -2253,6 +2267,10 @@ object ParquetRewriter {
      * the top-level reason: a struct's members ARE independently
      * evolvable columns (add_column with a `parent`), so one the input
      * predates is the same situation one level down.
+     *
+     * "Unmatched" means absent. A column whose id-less name binding is
+     * ambiguous is not absent, and refuses the input at either level
+     * ([planChildren]).
      */
 
     private fun planNode(

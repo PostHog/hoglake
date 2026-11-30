@@ -182,6 +182,138 @@ class FooterStatsTest {
         }
     }
 
+    // ---- id-less binding by fold-equal name (docs/identifier-case.md) -----
+    //
+    // Trino creates a table with lowercased columns over a source whose
+    // footers keep the source's spelling: catalog `userid` over a file
+    // field `UserId`. truffle reads that column (id, exact name, then
+    // ignoring case); the hydrator has to bound it too.
+
+    @Test
+    fun `an id-less field spelled in another case binds to its column`() {
+        val f = leaf("UserId", PrimitiveType.PrimitiveTypeName.INT64)
+        val m = meta(schema(f), 10, listOf(chunk(f, 10, stats(f, le(3L), le(8L), nulls = 2))))
+        val out = agg(m, CatalogColumn(1, "userid", ColType.LONG, null))
+        assertThat(out).containsOnlyKeys(1L)
+        with(out[1L]!!) {
+            assertThat(valueCount).isEqualTo(10)
+            assertThat(nullCount).isEqualTo(2)
+            assertThat(lowerBound).isEqualTo(le(3L))
+            assertThat(upperBound).isEqualTo(le(8L))
+        }
+    }
+
+    @Test
+    fun `a struct field spelled in another case binds inside an id-less struct spelled in another case`() {
+        val plan = leaf("PLAN", PrimitiveType.PrimitiveTypeName.INT64)
+        val props = Types.optionalGroup().addField(plan).named("Props")
+        val m = meta(schema(props), 10, listOf(nestedChunk(plan, "Props", 10, stats(plan, le(4L), le(6L)))))
+        val struct =
+            CatalogColumn(
+                1,
+                "props",
+                ColType.STRUCT,
+                null,
+                children = listOf(CatalogColumn(2, "plan", ColType.LONG, null)),
+            )
+        val out = agg(m, struct)
+        assertThat(out).containsOnlyKeys(2L)
+        assertThat(out[2L]!!.lowerBound).isEqualTo(le(4L))
+        assertThat(out[2L]!!.upperBound).isEqualTo(le(6L))
+    }
+
+    @Test
+    fun `an exact name outranks a fold-equal one`() {
+        // Fold-first, the bounds would be the UserId field's 100..200.
+        val folded = leaf("UserId", PrimitiveType.PrimitiveTypeName.INT64)
+        val exact = leaf("userid", PrimitiveType.PrimitiveTypeName.INT64)
+        val m =
+            meta(
+                schema(folded, exact),
+                10,
+                listOf(
+                    chunk(folded, 10, stats(folded, le(100L), le(200L))),
+                    chunk(exact, 10, stats(exact, le(1L), le(2L))),
+                ),
+            )
+        val out = agg(m, CatalogColumn(1, "userid", ColType.LONG, null))
+        assertThat(out[1L]!!.lowerBound).isEqualTo(le(1L))
+        assertThat(out[1L]!!.upperBound).isEqualTo(le(2L))
+    }
+
+    @Test
+    fun `two id-less fields fold-equal to one column bind neither, and the column gets no stats`() {
+        val a = leaf("UserId", PrimitiveType.PrimitiveTypeName.INT64)
+        val b = leaf("USERID", PrimitiveType.PrimitiveTypeName.INT64)
+        val other = leaf("x", PrimitiveType.PrimitiveTypeName.INT64)
+        val m =
+            meta(
+                schema(a, b, other),
+                10,
+                listOf(
+                    chunk(a, 10, stats(a, le(1L), le(2L))),
+                    chunk(b, 10, stats(b, le(3L), le(4L))),
+                    chunk(other, 10, stats(other, le(5L), le(6L))),
+                ),
+            )
+        lateinit var out: Map<Long, FooterStats.ColumnAgg>
+        val warnings =
+            warningsDuring {
+                out = agg(m, CatalogColumn(1, "userid", ColType.LONG, null), CatalogColumn(2, "x", ColType.LONG, null))
+            }
+        // The column beside it is untouched: the ambiguity is the column's, not the file's.
+        assertThat(out).containsOnlyKeys(2L)
+        assertThat(warnings).anySatisfy { assertThat(it).contains("column userid (field 1)").contains("ambiguous") }
+    }
+
+    @Test
+    fun `two live columns fold-equal to one id-less field bind neither`() {
+        // A legacy case-only pair in the catalog, and a file spelling
+        // the name a third way: no rule says which column it is.
+        val f = leaf("UserId", PrimitiveType.PrimitiveTypeName.INT64)
+        val m = meta(schema(f), 10, listOf(chunk(f, 10, stats(f, le(1L), le(2L)))))
+        val out =
+            agg(
+                m,
+                CatalogColumn(1, "userid", ColType.LONG, null),
+                CatalogColumn(2, "USERID", ColType.LONG, null),
+            )
+        assertThat(out).isEmpty()
+    }
+
+    @Test
+    fun `a field its exact-named column claims is no fold candidate for that column's case twin`() {
+        // Catalog `userid` and `UserId`, file `UserId` only: the field is
+        // UserId's, and userid is simply absent from this file.
+        val f = leaf("UserId", PrimitiveType.PrimitiveTypeName.INT64)
+        val m = meta(schema(f), 10, listOf(chunk(f, 10, stats(f, le(1L), le(2L)))))
+        val out =
+            agg(
+                m,
+                CatalogColumn(1, "userid", ColType.LONG, null),
+                CatalogColumn(2, "UserId", ColType.LONG, null),
+            )
+        assertThat(out).containsOnlyKeys(2L)
+    }
+
+    @Test
+    fun `the fold is ASCII only, so a Kelvin sign is not a k`() {
+        // U+212A lowercases to `k` under Kotlin's lowercase(); the
+        // identifier fold leaves it alone.
+        val f = leaf("\u212Aey", PrimitiveType.PrimitiveTypeName.INT64)
+        val m = meta(schema(f), 10, listOf(chunk(f, 10, stats(f, le(1L), le(2L)))))
+        assertThat(agg(m, CatalogColumn(1, "key", ColType.LONG, null))).isEmpty()
+    }
+
+    @Test
+    fun `an id-bearing field never answers to a fold-equal name`() {
+        // The file binds by id; its id-bearing `UserId` carries some
+        // other column's id and must not be taken for `userid`.
+        val f = leaf("UserId", PrimitiveType.PrimitiveTypeName.INT64, fieldId = 9)
+        val m = meta(schema(f), 10, listOf(chunk(f, 10, stats(f, le(1L), le(2L)))))
+        assertThat(agg(m, CatalogColumn(1, "userid", ColType.LONG, null))).isEmpty()
+    }
+
     @Test
     fun `catalog columns absent from the file get no stats row`() {
         val a = leaf("a", PrimitiveType.PrimitiveTypeName.INT64)

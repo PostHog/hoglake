@@ -6,6 +6,7 @@ import com.posthog.hoglake.model.ColumnStats
 import com.posthog.hoglake.model.StatsSanity
 import com.posthog.hoglake.model.maxUnsignedParquetWidth
 import com.posthog.hoglake.observability.Metrics
+import com.posthog.hoglake.service.Identifiers
 import com.posthog.hoglake.stats.IcebergSingleValue
 import io.github.oshai.kotlinlogging.KotlinLogging
 import org.apache.parquet.column.statistics.Statistics
@@ -231,7 +232,7 @@ object FooterStats {
      * Leaves alone was wrong, and wrong in the direction that loses
      * data quietly. A file with ids on its container WRAPPERS and none
      * on its leaves answered false here, which sent it down the
-     * name-binding path — where [findField]'s fallback requires
+     * name-binding path — where [bindIndex]'s fallback requires
      * `id == null` and the wrapper HAS one, so nothing matched and the
      * whole subtree produced ZERO stats. Meanwhile the rewriter, which
      * had no file-level gate at all, bound the same file happily and
@@ -304,19 +305,62 @@ object FooterStats {
      * rewriter both call it. Unifying them behind the PREDICATE alone
      * was what made both of them wrong in the same way, which is
      * precisely what an agreement check cannot see.
+     *
+     * **Then the one id-less field whose name is fold-equal**
+     * ([Identifiers.foldEquals], ASCII case only), which is truffle's
+     * third step (`HoglakeParquetFields.bind`) and
+     * docs/identifier-case.md §Ingestion and file registration. Trino
+     * creates a table with lowercased columns over a source whose footers
+     * keep the source's spelling — catalog `userid`, file `UserId` — and
+     * exact-only binding left that column with no stats here and wrote it
+     * as nulls in compaction while truffle read its values.
+     *
+     * A fold match is a guess unless it is the only one, so it binds
+     * nothing ([AMBIGUOUS]) when either side has a second candidate:
+     *  - two id-less fields fold-equal to the column (`UserId`, `USERID`
+     *    for `userid`);
+     *  - another of [siblingNames] fold-equal to the field — a legacy
+     *    case-only pair of columns and a file spelling the name a third
+     *    way.
+     * A field spelled exactly as one of [siblingNames] belongs to that
+     * column, so it is no fold candidate for any other: with columns
+     * `userid` and `UserId` and a file holding only `UserId`, `userid` is
+     * absent from the file, not ambiguous.
+     *
+     * [siblingNames] are the catalog names of every column under the same
+     * parent as this one, itself included — the second kind of ambiguity
+     * is across columns, which one column's name cannot see.
      */
     fun bindIndex(
         fields: List<Type>,
         fieldId: Long,
         name: String,
         useFieldIds: Boolean,
+        siblingNames: Collection<String>,
     ): Int {
         if (useFieldIds) {
             val byId = fields.indexOfFirst { it.id?.intValue()?.toLong() == fieldId }
             if (byId >= 0) return byId
         }
-        return fields.indexOfFirst { it.id == null && it.name == name }
+        val exact = fields.indexOfFirst { it.id == null && it.name == name }
+        if (exact >= 0) return exact
+        var folded = -1
+        for ((i, field) in fields.withIndex()) {
+            if (field.id != null || !Identifiers.foldEquals(field.name, name) || field.name in siblingNames) continue
+            if (folded >= 0) return AMBIGUOUS
+            folded = i
+        }
+        if (folded >= 0 && siblingNames.any { it != name && Identifiers.foldEquals(it, name) }) return AMBIGUOUS
+        return folded
     }
+
+    /**
+     * [bindIndex]'s answer when a column's only candidates are fold-equal
+     * names and there is more than one of them. Not "absent": the reader
+     * records no stats, and the rewriter refuses the input rather than
+     * null-filling the column.
+     */
+    const val AMBIGUOUS = -2
 
     private fun anyBindingNodeWithoutId(fields: List<Type>): Boolean =
         fields.any { field ->
@@ -434,8 +478,14 @@ object FooterStats {
         }
 
         val matched = LinkedHashMap<Long, Pair<CatalogColumn, Leaf>>()
+        val names = columns.map { it.name }
         for (col in columns) {
-            val field = findField(schema.fields, col, useFieldIds)
+            val index = bindIndex(schema.fields, col.fieldId, col.name, useFieldIds, names)
+            if (index == AMBIGUOUS) {
+                warnAmbiguous(col, schema.fields, names, emptyList(), filePath)
+                continue
+            }
+            val field = schema.fields.getOrNull(index)
             if (field == null) {
                 // WARN, not debug, when a CONTAINER goes unmatched: an
                 // absent scalar is ordinary (a column added after the
@@ -635,8 +685,14 @@ object FooterStats {
                     )
                     return
                 }
+                val names = col.children.map { it.name }
                 for (child in col.children) {
-                    val sub = findField(group.fields, child, useFieldIds)
+                    val index = bindIndex(group.fields, child.fieldId, child.name, useFieldIds, names)
+                    if (index == AMBIGUOUS) {
+                        warnAmbiguous(child, group.fields, names, path, filePath)
+                        continue
+                    }
+                    val sub = group.fields.getOrNull(index)
                     if (sub == null) {
                         // Same rule one level down: a missing scalar
                         // field is ordinary schema evolution, a missing
@@ -776,17 +832,38 @@ object FooterStats {
             annotation is LogicalTypeAnnotation.MapKeyValueTypeAnnotation
 
     /**
-     * The parquet field for [col] among [fields] — [bindIndex]'s search,
-     * ids before names. Per-node rather than per-file, because a nested
-     * file can carry ids on its leaves and none on a synthesized
-     * container group.
+     * The log line for a column [bindIndex] answered [AMBIGUOUS] for. WARN,
+     * because the column and everything under it go without stats, and
+     * the same file is one compaction refuses.
      */
-
-    private fun findField(
-        fields: List<Type>,
+    private fun warnAmbiguous(
         col: CatalogColumn,
-        useFieldIds: Boolean,
-    ): Type? = bindIndex(fields, col.fieldId, col.name, useFieldIds).takeIf { it >= 0 }?.let { fields[it] }
+        fields: List<Type>,
+        siblingNames: List<String>,
+        parentPath: List<String>,
+        filePath: String,
+    ) {
+        val where = if (parentPath.isEmpty()) "" else " under ${parentPath.joinToString(".")}"
+        log.warn {
+            "column ${col.name} (field ${col.fieldId})$where in $filePath: " +
+                "${ambiguity(fields, col.name, siblingNames)}; no stats for it or any field under it"
+        }
+    }
+
+    /**
+     * Why [name]'s fold match among [fields] is ambiguous, naming both
+     * sides, for the reader's warning and the rewriter's refusal.
+     */
+    fun ambiguity(
+        fields: List<Type>,
+        name: String,
+        siblingNames: Collection<String>,
+    ): String {
+        val files = fields.filter { it.id == null && Identifiers.foldEquals(it.name, name) }.map { it.name }
+        val columns = siblingNames.filter { Identifiers.foldEquals(it, name) }
+        return "the binding by name is ambiguous: id-less file fields $files and catalog columns $columns " +
+            "differ only by case, with no exact match, so neither binds"
+    }
 
     /**
      * Sibling names repeated at any level — the same question

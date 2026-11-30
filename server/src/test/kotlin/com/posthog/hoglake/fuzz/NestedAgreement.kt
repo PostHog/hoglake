@@ -82,7 +82,8 @@ object NestedAgreement {
         sink: (Finding) -> Unit,
     ) {
         val depth = e.int(1, NestedFuzz.maxDepth())
-        val defs = NestedFuzz.genDefs(e, e.int(1, 4), depth)
+        val generated = NestedFuzz.genDefs(e, e.int(1, 4), depth)
+        val defs = if (e.bool()) NestedFuzz.withLongerNames(generated) else generated
 
         // Oracle 0: a tree built to the documented rules must validate.
         try {
@@ -92,7 +93,8 @@ object NestedAgreement {
             return
         }
 
-        val live: List<Column> = assignFieldIds(defs, 1L)
+        val assigned: List<Column> = assignFieldIds(defs, 1L)
+        val live: List<Column> = if (e.int(0, 99) < 15) NestedFuzz.withCaseTwin(e, assigned) else assigned
         val catalog: List<CatalogColumn> = NestedFuzz.toCatalogColumns(live)
 
         val canonical = e.int(0, 9) < 3
@@ -138,6 +140,7 @@ object NestedAgreement {
         // ---- CORRECTNESS, not agreement ----------------------------------
         checkBindingGroundTruth(catalog, schema, emptyList(), sink)
         checkReaderReadTheBoundColumn(catalog, schema, footer, allAggs, sink)
+        checkAmbiguityRefusesTheRewrite(live, catalog, schema, src, sink)
 
         val catalogLeafIds = leafIds(catalog)
         val catalogNodeIds = allNodeIds(catalog)
@@ -157,8 +160,9 @@ object NestedAgreement {
         // Read back ONCE, not once per column: the input never changes
         // inside the loop, and re-opening it per column was the single
         // most expensive line in the campaign.
+        val inLeaves by lazy { NestedFuzz.leafStats(src).second }
         val inById by lazy {
-            NestedFuzz.leafStats(src).second
+            inLeaves
                 .filter { it.fieldId != null }
                 .groupBy { it.fieldId!! }
         }
@@ -281,6 +285,8 @@ object NestedAgreement {
                 sink(Finding("roundtrip-reader-throw", "outSchema=$outSchema", t))
             }
 
+            checkRewriteKeptTheBoundValues(col, schema, outLeaves, inLeaves, sink)
+
             val perCol =
                 try {
                     FooterStats.aggregate(footer, listOf(catalogOf(catalog, col.fieldId)!!), SRC_LABEL)
@@ -339,7 +345,12 @@ object NestedAgreement {
      * The binding rule, restated from the SPEC and deliberately not
      * shared with the subject: field ids across all candidates first,
      * then an exact name match among candidates that declare no id at
-     * all.
+     * all, then the one id-less candidate whose name equals the column's
+     * after lowering ASCII letters (docs/identifier-case.md §Ingestion
+     * and file registration). [AMBIGUOUS] when that last step has two
+     * candidates, or when another of [siblingNames] is fold-equal too;
+     * a field spelled exactly as a sibling column is that column's and
+     * no candidate.
      *
      * A second, independent statement of the rule is the whole point.
      * Every other oracle in this file asks whether the two surfaces
@@ -349,13 +360,15 @@ object NestedAgreement {
      * executions saw nothing while an id-less field that merely shared a
      * column's NAME outranked the field carrying its ID — the reader
      * bounding one column and compaction copying it into the slot of
-     * another.
+     * another. Its own ASCII lowering, too, rather than
+     * `Identifiers.fold`.
      */
     private fun expectedBindIndex(
         fields: List<Type>,
         fieldId: Long,
         name: String,
         useFieldIds: Boolean,
+        siblingNames: List<String>,
     ): Int {
         if (useFieldIds) {
             for ((i, f) in fields.withIndex()) {
@@ -365,8 +378,21 @@ object NestedAgreement {
         for ((i, f) in fields.withIndex()) {
             if (f.id == null && f.name == name) return i
         }
-        return -1
+        val key = asciiLower(name)
+        val candidates =
+            fields.indices.filter { i ->
+                fields[i].id == null && asciiLower(fields[i].name) == key && fields[i].name !in siblingNames
+            }
+        if (candidates.isEmpty()) return -1
+        if (candidates.size > 1) return AMBIGUOUS
+        if (siblingNames.count { asciiLower(it) == key } > 1) return AMBIGUOUS
+        return candidates.single()
     }
+
+    private const val AMBIGUOUS = -2
+
+    private fun asciiLower(s: String): String =
+        String(CharArray(s.length) { i -> if (s[i] in 'A'..'Z') (s[i].code + 32).toChar() else s[i] })
 
     /**
      * Every sibling group of the catalog forest, checked against the
@@ -387,9 +413,10 @@ object NestedAgreement {
             fields: List<Type>,
             where: List<String>,
         ) {
+            val names = cols.map { it.name }
             for (col in cols) {
-                val want = expectedBindIndex(fields, col.fieldId, col.name, useFieldIds)
-                val got = FooterStats.bindIndex(fields, col.fieldId, col.name, useFieldIds)
+                val want = expectedBindIndex(fields, col.fieldId, col.name, useFieldIds, names)
+                val got = FooterStats.bindIndex(fields, col.fieldId, col.name, useFieldIds, names)
                 if (got != want) {
                     sink(
                         Finding(
@@ -444,15 +471,20 @@ object NestedAgreement {
             fields: List<Type>,
             path: List<String>,
         ) {
+            val names = cols.map { it.name }
             for (col in cols) {
-                val want = expectedBindIndex(fields, col.fieldId, col.name, useFieldIds)
+                val want = expectedBindIndex(fields, col.fieldId, col.name, useFieldIds, names)
                 if (want < 0) {
-                    if (byId.containsKey(col.fieldId)) {
+                    // Nothing under an unbound column either: an ambiguous
+                    // struct's leaves are as unbound as the struct.
+                    val stray = leafIdsUnder(col).filter { byId.containsKey(it) }
+                    if (stray.isNotEmpty()) {
                         sink(
                             Finding(
                                 "stats-for-unbound-column",
-                                "column '${col.name}' (field ${col.fieldId}) binds to nothing, yet " +
-                                    "the reader produced a stats row for it; schema=$schema",
+                                "column '${col.name}' (field ${col.fieldId}) binds to nothing" +
+                                    "${if (want == AMBIGUOUS) " (ambiguous)" else ""}, yet the reader " +
+                                    "produced stats rows for $stray; schema=$schema",
                             ),
                         )
                     }
@@ -488,6 +520,131 @@ object NestedAgreement {
             }
         }
         walk(catalog, schema.fields, emptyList())
+    }
+
+    /**
+     * Ground truth for the rewriter's refusal: when the rule says some
+     * column of the whole live forest binds ambiguously — at the top level
+     * or inside a bound struct — a rewrite of the whole forest must refuse
+     * the input. Accepting it means the column was null-filled or given a
+     * guessed field's values, and the input that held the real ones would
+     * then be end-snapshotted.
+     *
+     * Run only when the rule finds an ambiguity, so the extra rewrite
+     * costs nothing on the iterations that have none.
+     */
+    private fun checkAmbiguityRefusesTheRewrite(
+        live: List<Column>,
+        catalog: List<CatalogColumn>,
+        schema: MessageType,
+        src: org.apache.parquet.io.InputFile,
+        sink: (Finding) -> Unit,
+    ) {
+        val useFieldIds = FooterStats.usesFieldIds(schema)
+
+        fun ambiguous(
+            cols: List<CatalogColumn>,
+            fields: List<Type>,
+        ): CatalogColumn? {
+            val names = cols.map { it.name }
+            for (col in cols) {
+                val i = expectedBindIndex(fields, col.fieldId, col.name, useFieldIds, names)
+                if (i == AMBIGUOUS) return col
+                if (i < 0 || col.type != ColType.STRUCT || fields[i].isPrimitive) continue
+                ambiguous(col.children, fields[i].asGroupType().fields)?.let { return it }
+            }
+            return null
+        }
+        val culprit = ambiguous(catalog, schema.fields) ?: return
+        val accepted =
+            try {
+                ParquetRewriter.rewrite(
+                    listOf(ParquetRewriter.Input(src, SRC_LABEL, 0L, null, false)),
+                    live,
+                    emptyList(),
+                    MemoryOutputFile(),
+                    ParquetRewriter.DEFAULT_MAX_NODES_PER_ROW,
+                    FUZZ_CODEC,
+                )
+                true
+            } catch (_: UnconvertibleSchemaException) {
+                false
+            } catch (_: InvalidDataException) {
+                false
+            } catch (t: Throwable) {
+                sink(Finding("rewriter-raw-throw", "whole-forest rewrite schema=$schema", t))
+                return
+            }
+        if (accepted) {
+            sink(
+                Finding(
+                    "ambiguous-binding-rewritten",
+                    "column '${culprit.name}' (field ${culprit.fieldId}) binds ambiguously by name, yet " +
+                        "the rewriter accepted the input instead of refusing it; schema=$schema",
+                ),
+            )
+        }
+    }
+
+    /**
+     * Ground truth for an accepted rewrite of [col]: every catalog leaf
+     * the rule binds through a chain of structs — by id, exact name or
+     * fold — holds as many non-null values in the output as the FOOTER
+     * says the field it binds to holds in the input.
+     *
+     * The counts come from the input's own chunk statistics at the path
+     * the rule picked, not from the reader, so a wrong shared rule cannot
+     * satisfy it; this is what saw compaction write a fold-bound column
+     * as nulls. The siblings are [col] alone, as in the rewrite under
+     * test.
+     */
+    private fun checkRewriteKeptTheBoundValues(
+        col: Column,
+        schema: MessageType,
+        outLeaves: List<NestedFuzz.LeafStat>,
+        inLeaves: List<NestedFuzz.LeafStat>,
+        sink: (Finding) -> Unit,
+    ) {
+        val useFieldIds = FooterStats.usesFieldIds(schema)
+        val wanted = HashMap<Long, List<String>>()
+
+        fun walk(
+            cols: List<Column>,
+            fields: List<Type>,
+            path: List<String>,
+        ) {
+            val names = cols.map { it.def.name }
+            for (c in cols) {
+                val i = expectedBindIndex(fields, c.fieldId, c.def.name, useFieldIds, names)
+                if (i < 0) continue
+                val field = fields[i]
+                when {
+                    !c.def.type.isNested && field.isPrimitive -> wanted[c.fieldId] = path + field.name
+                    c.def.type == ColType.STRUCT && !field.isPrimitive ->
+                        walk(c.children, field.asGroupType().fields, path + field.name)
+                }
+            }
+        }
+        walk(listOf(col), schema.fields, emptyList())
+        if (wanted.isEmpty()) return
+        val inByPath = inLeaves.associateBy { it.path }
+        val outById = outLeaves.filter { it.fieldId != null }.associateBy { it.fieldId!!.toLong() }
+        for ((fieldId, path) in wanted) {
+            val input = inByPath[path] ?: continue
+            val inNulls = input.nullCount ?: continue
+            val output = outById[fieldId]
+            val outNonNull = if (output == null) 0L else output.valueCount - (output.nullCount ?: continue)
+            val inNonNull = input.valueCount - inNulls
+            if (inNonNull != outNonNull) {
+                sink(
+                    Finding(
+                        "rewrite-lost-bound-values",
+                        "field $fieldId binds to '${path.joinToString(".")}' with $inNonNull non-null values, " +
+                            "but the rewrite wrote $outNonNull; live=$col schema=$schema",
+                    ),
+                )
+            }
+        }
     }
 
     /** The parquet time/timestamp unit a catalog type's own files carry. */
@@ -527,7 +684,8 @@ object NestedAgreement {
         schema: MessageType,
     ): Boolean {
         val useFieldIds = FooterStats.usesFieldIds(schema)
-        val index = FooterStats.bindIndex(schema.fields, col.fieldId, col.def.name, useFieldIds)
+        // The rewrite this gates is of [col] alone, so it is its own only sibling.
+        val index = FooterStats.bindIndex(schema.fields, col.fieldId, col.def.name, useFieldIds, listOf(col.def.name))
         if (index < 0) return false
         return deferred(col, schema.fields[index], useFieldIds)
     }
@@ -559,11 +717,13 @@ object NestedAgreement {
         val group = field.asGroupType()
         return when (col.def.type) {
             // Struct children bind by the ordinary rule, one level down.
-            ColType.STRUCT ->
+            ColType.STRUCT -> {
+                val names = col.children.map { it.def.name }
                 col.children.any { child ->
-                    val i = FooterStats.bindIndex(group.fields, child.fieldId, child.def.name, useFieldIds)
+                    val i = FooterStats.bindIndex(group.fields, child.fieldId, child.def.name, useFieldIds, names)
                     i >= 0 && deferred(child, group.fields[i], useFieldIds)
                 }
+            }
             // List and map children bind POSITIONALLY, through
             // parquet's synthetic repetition layer — which is what the
             // rewriter's planSynthetic does, and what a name/id lookup
