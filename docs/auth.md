@@ -40,7 +40,7 @@ one issuer among possible issuers.
 | mode | behaviour | when |
 | --- | --- | --- |
 | `off` (default) | no verification; every request is accepted and the caller-supplied `author` is trusted | local development, CI, a single-tenant install on a trusted network |
-| `warn` | tokens are verified and decisions are computed and counted, but nothing is refused, except a verified scoped token, which is filtered as in `enforce` | measuring before a cutover: watch `hoglake_auth_requests_total{outcome="missing"}` reach zero per client class |
+| `warn` | verifies tokens and counts decisions. Enforces restrictions on verified scoped tokens. Requires a verified operator token for [protected team namespace creation](auth-tenancy.md#62d-operator-only-team-namespaces). | measuring before a cutover: watch `hoglake_auth_requests_total{outcome="missing"}` reach zero per client class |
 | `enforce` | deny by default; a route without a verified, sufficient token gets 401 or 403 | production |
 | `local` | `enforce`, with the server's own signing key as the issuer; see [Local issuer](#local-issuer) | a standalone install that wants real authentication and no extra service |
 
@@ -282,17 +282,24 @@ Reserved mounts and reserved namespaces keep the ordinary verifier on ordinary r
 The one exception is a remote schema's four relayed routes, described in "Read sessions on a remote schema".
 Ordinary tokens keep the ordinary verifier on all ordinary routes.
 
-#### Local-only read routes
+#### Local-only routes
 
-A dedicated client reads local objects through three local-only GET routes:
+A dedicated client accesses local objects through local-only routes under `/v1/local-only`:
 
-- `/v1/local-only/catalogs/{catalog}/namespaces/{namespace}`
-- `/v1/local-only/catalogs/{catalog}/namespaces/{namespace}/tables/{table}`
-- `/v1/local-only/catalogs/{catalog}/namespaces/{namespace}/tables/{table}/scan`
+- `GET /v1/local-only/catalogs/{catalog}/namespaces` (optional `?after=<name>`)
+- `POST /v1/local-only/catalogs/{catalog}/namespaces` (writable session only)
+- `GET /v1/local-only/catalogs/{catalog}/namespaces/{namespace}`
+- `DELETE /v1/local-only/catalogs/{catalog}/namespaces/{namespace}` (writable session only)
+- `GET /v1/local-only/catalogs/{catalog}/namespaces/{namespace}/tables` (optional `?after=<name>`)
+- `POST /v1/local-only/catalogs/{catalog}/namespaces/{namespace}/tables` (writable session only)
+- `GET /v1/local-only/catalogs/{catalog}/namespaces/{namespace}/tables/{table}`
+- `DELETE /v1/local-only/catalogs/{catalog}/namespaces/{namespace}/tables/{table}` (writable session only)
+- `GET /v1/local-only/catalogs/{catalog}/namespaces/{namespace}/tables/{table}/scan`
+- `POST /v1/local-only/catalogs/{catalog}/namespaces/{namespace}/tables/{table}/commit` (writable session only; every committed data file and deletion vector URI is verified against the session's primary-catalog write grant before forwarding)
 
-Each route takes the same query and gives the same body as the ordinary route without the prefix.
-A request on these routes always uses the dedicated read verifier.
-It reads only from the configured Hoglite owner named in the signed JWT.
+List routes return paginated objects (`{"namespaces": [...], "next_after": "..."}` and `{"namespace_id": ..., "namespace": ..., "tables": [...], "next_after": "..."}`), with reserved namespaces filtered out before responding.
+Drop routes accept optional identity-fencing queries (`?namespace_id=` on namespace drop and `?table_uuid=` on table drop).
+A request on these routes always uses the dedicated verifier and forwards directly to the configured Hoglite owner named in the signed JWT (requiring a Hoglite owner build that implements the companion typed list and mutation routes).
 It never reaches a remote schema relay, a mount, or a legacy store.
 The server never redirects or rewrites it to an ordinary route.
 
@@ -300,7 +307,7 @@ The routes answer as follows:
 
 - A listener without `HOGLAKE_READ_SESSION_PROFILE` answers `501`. So does the public listener, with or without the profile, and `HOGLAKE_AUTH_MODE=off`.
 - Another path under `/v1/local-only` answers `422`.
-- Another method on a valid route answers `405` with `Allow: GET`.
+- A disallowed method on a valid route answers `405` with the route's `Allow` header.
 - A missing or refused token answers `401`.
 - A verified session that names an unentitled catalog, a reserved mount, or a reserved namespace (including a remote schema) answers `404`. The server does not call the owner.
 - An eligible local namespace, table, or scan answers as the owner answers. An absent object is `404`.
@@ -325,20 +332,37 @@ Scan GET requires canonical `snapshot` and `table_uuid` query parameters.
 Hoglake checks every returned data file and deletion vector path against verified primary-catalog storage grants.
 It refuses any out-of-grant or malformed path with a redacted `403`.
 
-The initial read scope covers one primary catalog with a Hoglite placement.
-It requires one explicit team with read permission.
+The read scope covers one primary catalog with a Hoglite placement.
+It requires between 1 and 200 explicit positive-integer teams in `prd.team_id` with a uniform scope (`"read"` for read-only sessions, `"write"` for writable sessions; wildcards and empty maps are refused).
 The token carries generation `1`, a session identifier, and a finite session deadline.
 Require `nbf <= iat < exp <= aws.expires_at <= session_deadline`.
 Clock skew does not extend AWS expiry.
 
-Each storage grant binds the catalog, target, bucket, region, and `s3:GetObject`.
+Each storage grant binds the catalog, target, bucket, region, and its allowed S3 actions.
 It carries either a literal `object_key` or a slash-terminated `prefix`.
 The verifier rejects overlaps and repeated grants.
-The manifest grant names one literal object for the routed tenant.
+The manifest grant names one literal object for the routed tenant and allows only `s3:GetObject`.
 Its key ends with `/<shard>/t/<routed-tenant>/manifest`, without an extension.
 The shard is the two-digit lowercase hexadecimal result of FNV-1a 32-bit modulo 256 on the full routed tenant.
-Two configured remote targets bind the read-only `team` family.
+Two configured remote targets bind the read-only `team` family and allow only `s3:GetObject`.
 The verifier does not retain or log the AWS credentials.
+
+#### Writable local sessions
+
+A dedicated session (`purpose: "user-session"`) is either **read-only** or **writable**.
+The verifier enforces strict coupling across `cat`, `prd`, and primary-catalog storage grants so half-writable tokens are always refused (`invalid_token`):
+
+- **Read-only session:** `cat.<primary_catalog>` is `["read"]`, every entry in `prd.team_id` is `"read"`, and every primary-catalog storage grant allows only `["s3:GetObject"]`.
+- **Writable session:** `cat.<primary_catalog>` is `["read", "write"]` (sorted), every entry in `prd.team_id` is `"write"`, and every primary-catalog storage grant is a slash-terminated `prefix` whose `actions` are exactly `["s3:AbortMultipartUpload", "s3:GetObject", "s3:ListMultipartUploadParts", "s3:PutObject"]` (sorted; never `s3:DeleteObject`, `s3:ListBucket`, or a literal `object_key`).
+  The issuer must derive the primary-catalog write prefixes from trusted catalog placement so both the signed write grants and the effective S3 session policy stay strictly within the data prefixes authorized for the session.
+  The effective S3 session policy must also enforce conditional create-only writes (`s3:if-none-match: "*"` for both `PutObject` and `CompleteMultipartUpload`, while allowing `CreateMultipartUpload` and `UploadPart`) so embedded credentials cannot overwrite existing snapshot objects.
+  Because writable sessions reuse the existing profile version and audiences, an issuer must enable writable-session minting only after all downstream verifiers (the Client, its backend owner, and any remote Host) accept the writable form.
+- **Always read-only:** `remote_schemas` stays `{"team": ["read"]}`, the manifest grant stays a literal `object_key` with `["s3:GetObject"]`, and all remote target grants (one or more per configured remote target, sorted and non-overlapping) stay `["s3:GetObject"]`.
+
+Both read-only and writable sessions are admitted on the local-only read routes and on the four relayed or served remote `GET` routes.
+On a remote `GET` route, a writable session's `prd.team_id.<team_id>: "write"` satisfies read-only authority for `team_<team_id>` and grants no write permission.
+Note: because the relay forwards the caller's original `Authorization` header unchanged, the Host must be in the same trust boundary as the Client for the session's embedded credentials.
+Local-only write routes (`POST` and `DELETE`) require a writable session and refuse a read-only session with `403`.
 
 The [signed read session vectors](../server/src/test/resources/oauth/read-session-vectors.json)
 give the expected verdict for each verifier.
@@ -380,6 +404,7 @@ It adds no claim and changes no claim.
 - Scan `GET` requires canonical `snapshot` and `table_uuid` query parameters for a read session, as the local scan does. The Host checks both against the table it resolves for the scan and answers `404` when either differs. A table that starts to shadow another of the same name between the table lookup and the scan is therefore refused, not read.
 - The Host checks every data file and deletion vector path of a scan answer against the grants of the two remote targets. It refuses an out-of-grant or malformed path with a redacted `403`, as the local scan does for the primary-catalog grants.
 - The scan query is exactly those two parameters. `include` and every other parameter is refused with `400`.
+- Namespace `GET` and the table list take no query for a read session. `snapshot`, `at_timestamp` and every other parameter is refused with `400`, before anything is read: a read session lists the current state only.
 - Table `GET` and the table list omit row totals for a read session, and table `GET` allows only an omitted `totals` or `totals=false`, as the local table route does. Totals are computed before any grant check, so they are not given to a caller whose files are checked.
 - A table list entry for a read session carries `name`, `table_uuid`, and `comment` and `earliest_snapshot_id` when set. It has none of the count and size fields.
 - The four answers carry `Cache-Control: no-store`. A Client sets the header again on the answer it relays to a read session.

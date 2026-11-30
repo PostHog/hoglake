@@ -190,7 +190,7 @@ class HogliteScopedNamespaceClientTest {
                 good.replace("\"name\":\"reports\"", "\"name\":\"other\""),
                 good.replace("\"name\":\"reports\"", "\"name\":42"),
                 good.replace("\"name\":\"reports\"", "\"name\":null"),
-                good.replace("\"containment\":{\"field\":\"account_id\",\"value\":42}", "\"containment\":null"),
+                good.replace("\"containment\":{\"field\":\"account_id\",\"value\":42}", "\"containment\":{}"),
                 good.replace("\"field\":\"account_id\",", ""),
                 good.replace("\"field\":\"account_id\"", "\"field\":42"),
                 good.replace("\"field\":\"account_id\"", "\"field\":null"),
@@ -214,6 +214,23 @@ class HogliteScopedNamespaceClientTest {
             repeat(bodies.size) { expectUnavailable(client) }
         }
         assertThat(next.get()).isEqualTo(bodies.size)
+    }
+
+    @Test
+    fun `uncontained org-scoped namespace decodes null containment`() {
+        val body =
+            validBody().replace(
+                "\"containment\":{\"field\":\"account_id\",\"value\":42}",
+                "\"containment\":null",
+            )
+        val server = serve { reply(it, body.toByteArray()) }
+        HogliteClient(url(server)).use { base ->
+            val dto = base.forRequest(TOKEN).readScopedNamespace("tenant", "catalog", "reports")
+            assertThat(dto).isNotNull
+            assertThat(dto!!.name).isEqualTo("reports")
+            assertThat(dto.namespaceId).isEqualTo(17L)
+            assertThat(dto.containment).isNull()
+        }
     }
 
     @Test
