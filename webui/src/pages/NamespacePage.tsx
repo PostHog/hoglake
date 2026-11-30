@@ -8,6 +8,7 @@ import { ErrorBox } from "../components/ErrorBox";
 import { SkeletonRows } from "../components/Skeleton";
 import { SnapshotId } from "../components/SnapshotId";
 import { RemoteBadge, RemoteLine } from "../components/badges";
+import { proxyAuthEnabled } from "../lib/auth";
 import { formatBytes, formatCount } from "../lib/format";
 import { columnNameError, identifierError } from "../lib/names";
 import { useSchemaKind } from "../lib/remote";
@@ -340,7 +341,7 @@ export function NamespacePage() {
           )}
         </table>
       )}
-      {kind.local && <CreateTableForm catalog={catalog} namespace={namespace} />}
+      {!proxyAuthEnabled() && kind.local && <CreateTableForm catalog={catalog} namespace={namespace} />}
     </section>
   );
 }

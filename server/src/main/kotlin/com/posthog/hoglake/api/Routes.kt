@@ -1495,8 +1495,8 @@ private suspend fun handleLocalOnlyNamespaceGet(
         }
     val caller = call.hoglakeAuth.callerOrNull
     val mark = result?.containment
-    if (result == null || mark == null || caller == null ||
-        !caller.mayUseContained(target.catalog, mark.field, mark.value, null, required)
+    if (result == null || caller == null ||
+        (mark != null && !caller.mayUseContained(target.catalog, mark.field, mark.value, null, required))
     ) {
         val refusal = HoglakeException.NotFound("namespace")
         recordScopedRefusal(call, refusal)

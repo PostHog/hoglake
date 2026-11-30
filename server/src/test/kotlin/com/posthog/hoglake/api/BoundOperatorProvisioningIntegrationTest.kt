@@ -53,12 +53,16 @@ class BoundOperatorProvisioningIntegrationTest {
         Files.deleteIfExists(keyFile)
     }
 
-    private fun withServer(block: (port: Int) -> Unit) {
+    private fun withServer(
+        mode: AuthMode = AuthMode.ENFORCE,
+        block: (port: Int) -> Unit,
+    ) {
         val cfg =
             Config(port = 0, hydratorIntervalMs = 0).copy(
-                authMode = AuthMode.ENFORCE.wire,
+                authMode = mode.wire,
                 authIssuer = TestTokens.ISSUER,
                 authJwksFile = keyFile.toString(),
+                authReadOnlyOperatorAudience = TestTokens.CONSOLE_AUDIENCE,
             )
         val app = App.build(cfg, db.jdbi)
         val server = embeddedServer(Netty, configure = { configureApiListener(cfg) }) { app.module(this) }
@@ -97,6 +101,32 @@ class BoundOperatorProvisioningIntegrationTest {
         )
 
     private fun exists(name: String) = catalogs.listCatalogs(setOf(name)).isNotEmpty()
+
+    @Test
+    fun `read-only operator lists and reads PostgreSQL catalogs but cannot create one in warn`() {
+        val readOnly = TestTokens.mint(pair, TestTokens.readOnlyOperatorClaims())
+        withServer(AuthMode.WARN) { port ->
+            fun get(path: String): HttpResponse<String> =
+                http.send(
+                    HttpRequest.newBuilder(URI.create("http://127.0.0.1:$port$path"))
+                        .header("Authorization", "Bearer $readOnly")
+                        .GET()
+                        .build(),
+                    HttpResponse.BodyHandlers.ofString(),
+                )
+            val listing = get("/v1/catalogs")
+            assertThat(listing.statusCode()).isEqualTo(200)
+            assertThat(listing.body()).contains(hidden)
+            val catalog = get("/v1/catalogs/$hidden")
+            assertThat(catalog.statusCode()).isEqualTo(200)
+            assertThat(catalog.body()).contains(hiddenPath)
+            assertThat(get("/v1/maintenance/status").statusCode()).isEqualTo(200)
+            val refused = create(port, readOnly, "read-only-create", "s3://bucket/read-only-create")
+            assertThat(refused.statusCode()).isEqualTo(403)
+            assertThat(refused.body()).contains("insufficient_scope")
+            assertThat(exists("read-only-create")).isFalse()
+        }
+    }
 
     @Test
     fun `an overlap with a catalog outside the binding does not name that catalog or its data_path`() =

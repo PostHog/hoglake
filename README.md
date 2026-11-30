@@ -110,7 +110,7 @@ changefeed and maintenance calls.
 
 ## Backends: PostgreSQL and Hoglite
 
-One server, one REST contract, two catalog stores behind it. A request's catalog decides which one serves it; clients never see the difference.
+One server, one REST contract, two catalog stores behind it. A request's catalog decides which one serves it; clients never see the difference, except for Hoglite's limits in the table below.
 
 | | PostgreSQL | Hoglite |
 |---|---|---|
@@ -120,6 +120,7 @@ One server, one REST contract, two catalog stores behind it. A request's catalog
 | Concurrency | Per-catalog advisory lock; many writers across catalogs | One writer per tenant, serialized by hoglite; no joins across tenants |
 | Integrity | Foreign keys with `ON DELETE CASCADE`, deferred namespace edges, CHECK-constrained vocabularies (`server/schema.sql`) | The same constraints, declared per tenant (`hoglite/HogliteSchema.kt`, whose KDoc has the mapping) and enforced by hoglite's `PRAGMA foreign_keys`, which the catalog bootstrap checks |
 | Maintenance | Background loops: compaction, expiry, cleanup, hydration, retirement | No background loops yet. Expiry, cleanup, compaction and the rehydrate requeue run on demand through `POST /v1/catalogs/{catalog}/maintenance/*`; retirement only through the backend seam |
+| Transaction size | No cap | Any hoglite transaction (a commit, creation publish or alter, or a read transaction) over 64 MiB (hoglited's `/tx` body cap) is refused with 422 `validation` before anything is sent, never split. A width-changing promote sends about 75–85 bytes per widened stats entry (one file × one promoted column, both bounds; more with long file ids), so the body cap tops out one alter around 800,000–850,000 entries; hoglited's write timeout may stop it sooner |
 | Scan limits | One cap: at most 1M column-statistics entries per scan (files x requested columns), and the file list is never refused | The same entry cap, plus caps that keep each scan inside hoglited's per-query limits (#686): a scan is refused with 422 past 1M files, 512 MiB of response or 64 MiB of requested statistics and split offsets, where PostgreSQL serves it (#685, open: paging or raising these caps). A single file's payload over 64 KiB is read outside its page, in batches, not refused, unless that one payload, escaped as a JSON string, exceeds hoglited's 64 MiB response cap: 422 `backend_result_too_large` |
 | Placement | The default backend (`HOGLAKE_DEFAULT_BACKEND=postgres`) | Named in `HOGLAKE_BACKENDS_FILE`. Never the default: a request reaches it only through the verified `rtg` claim in its token (backend and tenant) |
 | Token | Checked once, when the request starts | Forwarded and verified again by hoglite on every call. A maintenance run, catalog drop or upload sweep refuses up front (401 `token_expired`) a token with less than `HOGLAKE_HOGLITE_MIN_TOKEN_LIFETIME_SECONDS` (default 300) left; one that lapses midway anyway answers 503 `commit_outcome_unknown` ([docs/auth.md](docs/auth.md#backends-that-verify-the-token-themselves)) |
