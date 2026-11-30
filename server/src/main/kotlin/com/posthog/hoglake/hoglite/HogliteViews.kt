@@ -107,6 +107,7 @@ internal class HogliteViews(
         name: String,
     ): ViewInfo =
         store.catalogOperation(catalog) {
+            // liveNamespace reads the meta row too: the catalog 404 first, as on the Postgres path.
             val ns = store.liveNamespace(catalog, namespace)
             return viewRow(catalog, ns.namespaceId, namespace, name)
                 ?: throw HoglakeException.NotFound("view '$namespace.$name' in catalog '$catalog'")
@@ -120,17 +121,18 @@ internal class HogliteViews(
             val ns = store.liveNamespace(catalog, namespace)
             // Keyset pages under hoglited's row and byte caps (#686), on
             // the name, which views_live keeps unique among live views:
-            // each page seeks views_live, never scans every view. The
-            // listing reads the live views, not a snapshot, so a view
-            // created or dropped between two pages shows in the pages
-            // read after it.
-            return store.keysetPages(null, VIEW_PAGE_SIZE) { last ->
+            // each page seeks views_live, never scans every view. A page
+            // whose SQL passes the byte cap is read again at half the
+            // views. The listing reads the live views, not a snapshot, so
+            // a view created or dropped between two pages shows in the
+            // pages read after it.
+            return store.narrowingPages(VIEW_PAGE_SIZE) { last, size ->
                 store.queryCatalog(
                     catalog,
                     "SELECT id, view_uuid, name, dialect, sql_text FROM views INDEXED BY views_live " +
                         "WHERE namespace = ? AND namespace_id = ? AND dropped_snapshot IS NULL" +
                         (if (last == null) "" else " AND name > ?") +
-                        " ORDER BY name LIMIT $VIEW_PAGE_SIZE",
+                        " ORDER BY name LIMIT $size",
                     namespace,
                     ns.namespaceId,
                     *(last?.let { arrayOf(it[2]) } ?: emptyArray()),
@@ -216,7 +218,8 @@ internal class HogliteViews(
         /**
          * Views per page of [list]. A view's SQL has no length limit of
          * its own, so a page is small: the 64 MiB cap holds while a
-         * page's SQL averages under 640 KiB a view.
+         * page's SQL averages under 640 KiB a view, and a page past it
+         * is read again at half the views.
          */
         const val VIEW_PAGE_SIZE = 100
     }

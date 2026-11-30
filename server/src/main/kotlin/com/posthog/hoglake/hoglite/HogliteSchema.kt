@@ -25,7 +25,10 @@ import java.time.format.DateTimeFormatter
  *    truncate, expiry, and compaction are writers of a column that
  *    every read predicate already honors — not a schema migration.
  *  - Timestamps are fixed-width UTC text (millis), so lexical order IS
- *    chronological order in SQLite. [fmt]/[parse] are the only codec.
+ *    chronological order in SQLite. [fmt]/[parse] are the only codec;
+ *    [NOW_SQL] and [NOW_MINUS_SECONDS_SQL] are the same encoding of the
+ *    engine's clock, for the snapshot rows and the retention cutoff
+ *    they are compared with.
  *
  * All DDL is `IF NOT EXISTS` so the bootstrap transaction is
  * idempotent, and hoglite's (client, txid) dedup makes a replayed
@@ -164,6 +167,39 @@ internal object HogliteSchema {
     const val CREATION_NOW_SQL = "julianday('now')"
 
     /**
+     * [fmt]'s pattern as SQLite's `strftime` format: `%f` is `SS.SSS`, so
+     * the result is the 24-byte `yyyy-MM-ddTHH:mm:ss.SSSZ` that [fmt]
+     * writes and [parse] reads, byte for byte.
+     */
+    const val TS_FORMAT_SQL = "'%Y-%m-%dT%H:%M:%fZ'"
+
+    /**
+     * The engine's clock in the [fmt] encoding, as an SQL expression.
+     * Snapshot rows stamp their ts with it ([insertSnapshotRow],
+     * createCatalog's snapshot 0) so the time is read inside the tenant's
+     * serial transaction, from one clock, as Postgres's `clock_timestamp()`
+     * under the commit lock is; a pod's clock at transaction build is
+     * neither (#672). [now] stays the codec for the rows hoglake compares
+     * against its own clock (upload expiry, receipt retention, claims).
+     */
+    const val NOW_SQL = "strftime($TS_FORMAT_SQL, 'now')"
+
+    /**
+     * [NOW_SQL] a bound number of seconds ago (one `?`, an integer): the
+     * retention cutoff ExpiryService spells `now() - make_interval(secs =>
+     * :retention)`, on the clock that stamped the snapshots it is compared
+     * with ([HogliteExpiry]). A pod-clock cutoff against engine-clock rows
+     * expired early or late by the skew between the two. SQLite's modifier
+     * is text, so the bound seconds are spliced into `'-NNN seconds'`.
+     *
+     * NULL, not an error, when the seconds put the result outside SQLite's
+     * calendar (make_interval raises instead): a caller comparing against
+     * it reads the value back and refuses a NULL, or `ts >= NULL` matches
+     * no row and silently means "everything is stale".
+     */
+    const val NOW_MINUS_SECONDS_SQL = "strftime($TS_FORMAT_SQL, 'now', '-' || ? || ' seconds')"
+
+    /**
      * The data files a replacement ended, by its idempotency key: what a replay and
      * GET /commit/receipts answer with. A table of its own because tenants have no
      * migrations, so the column Postgres added to its receipts is not available;
@@ -221,6 +257,18 @@ internal object HogliteSchema {
             // First-release ordering indexes avoid a later tenant migration.
             "CREATE INDEX IF NOT EXISTS files_listing ON files(table_id, begin_snapshot, row_id_start, id)",
             "CREATE INDEX IF NOT EXISTS dvs_changes ON dvs(table_id, begin_snapshot, delete_file_id)",
+            // Paged reads (#686). Namespace rows are never purged, so the
+            // namespaces dropped after a pinned head are a seek, not a scan
+            // of every namespace ever created. storageUsage pages DVs by
+            // delete_file_id, and a containment mark's race arm seeks it:
+            // the allocator never reuses one, and SQLite reuses the rowid
+            // of a deleted last row. A later head-listing page rolls back
+            // only its own tables' ended files.
+            "CREATE INDEX IF NOT EXISTS namespaces_dropped ON namespaces(dropped_snapshot, name) " +
+                "WHERE dropped_snapshot IS NOT NULL",
+            "CREATE INDEX IF NOT EXISTS dvs_delete_file ON dvs(delete_file_id)",
+            "CREATE INDEX IF NOT EXISTS files_table_ended ON files(table_id, end_snapshot) " +
+                "WHERE end_snapshot IS NOT NULL",
         )
 
     /** At most one live deletion vector per data file. */
@@ -527,9 +575,12 @@ internal object HogliteSchema {
              * queue an object path here; the cleanup drain claims with a
              * lease, deletes the object, and settles with an outcome.
              * claimed_* is the cleanup worker's lease on the row.
+             * AUTOINCREMENT: the drained-ledger purge deletes rows, the
+             * newest included, and a containment mark's race arm reads
+             * only ids above its watermark, so an id is never reused.
              */
             """CREATE TABLE IF NOT EXISTS removals(
-                id INTEGER PRIMARY KEY,
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
                 path TEXT NOT NULL,
                 file_kind TEXT NOT NULL CHECK (file_kind IN ('data', 'delete')),
                 reason TEXT NOT NULL CHECK (reason IN ($REMOVAL_REASONS)),

@@ -95,28 +95,37 @@ internal class HoglitePartitions(
     }
 
     /**
-     * The live-manifest group read for one catalog, optionally one table,
-     * at the head it reads first. Under hoglited's 100k-row, 64 MiB and
-     * 5 s caps (#686) it reads the tables a keyset page at a time and
-     * their files a [HogliteCatalogStore.fileRanges] range at a time, all
-     * pinned at that head, so a commit between two reads neither counts
-     * a file twice nor drops one.
+     * [read] at the head it reads first, in one attempt of
+     * [HogliteCatalogStore.headRetried]: everything a report resolves
+     * (the table, its spec, its groups) comes from the same head, so an
+     * attempt that expiry outruns resolves them all again, never decodes
+     * one table's groups with another's spec.
      */
-    private fun groups(
+    private fun <T> atHead(
         catalog: String,
-        namespace: String?,
-        table: String?,
-    ): List<Group> =
+        read: (Long) -> T,
+    ): T =
         store.headRetried(true) {
             val head = store.meta(catalog).head
-            store.retainedRead(catalog, head) { groupsAt(catalog, namespace, table, head) }
+            store.retainedRead(catalog, head) { read(head) }
         }
 
+    /**
+     * The live-manifest groups of one catalog, optionally one table, at
+     * [at]. Under hoglited's 100k-row, 64 MiB and 5 s caps (#686) it
+     * reads the tables a keyset page at a time and their files a
+     * [HogliteCatalogStore.fileRanges] range at a time, all pinned at
+     * [at], so a commit between two reads neither counts a file twice
+     * nor drops one. [tooMany], when given, is thrown as soon as the
+     * groups pass [PartitionListingService.MAX_GROUPS], before the walk
+     * reads further.
+     */
     private fun groupsAt(
         catalog: String,
         namespace: String?,
         table: String?,
         at: Long,
+        tooMany: (() -> Throwable)? = null,
     ): List<Group> {
         val nsFilter = if (namespace != null) "AND v.namespace = ?" else ""
         val tFilter = if (table != null) "AND v.name = ?" else ""
@@ -186,6 +195,7 @@ internal class HoglitePartitions(
                         }
                     g.files += FileEntry(r[3].asLong(), r[4].asLong(), r[5].asLong())
                     g.dvCount += r[6].asLong()
+                    if (tooMany != null && byKey.size > PartitionListingService.MAX_GROUPS) throw tooMany()
                 }
             }
             page
@@ -231,15 +241,6 @@ internal class HoglitePartitions(
         }
     }
 
-    /** The live head spec per table (for stale-spec counting and the listing's summary). */
-    private fun headSpec(
-        catalog: String,
-        tableId: Long,
-    ): com.posthog.hoglake.model.PartitionSpec? {
-        val head = store.meta(catalog).head
-        return store.specAt(catalog, tableId, head)
-    }
-
     // ---- stats: the catalog-wide debt ranking -------------------------------
 
     override fun partitionStats(
@@ -260,9 +261,13 @@ internal class HoglitePartitions(
                 store.liveNamespace(catalog, namespace)
                 if (table != null) store.liveTable(catalog, namespace, table)
             }
-            val groups = groups(catalog, namespace, table)
+            val (groups, headSpecs) =
+                atHead(catalog) { head ->
+                    val groups = groupsAt(catalog, namespace, table, head)
+                    val tableIds = groups.map { it.tableId }.distinct()
+                    groups to tableIds.associateWith { store.specAt(catalog, it, head)?.specId }
+                }
             val names = fieldNames(catalog, groups.map { it.tableId }.distinct())
-            val headSpecs = groups.map { it.tableId }.distinct().associateWith { headSpec(catalog, it)?.specId }
             val debts =
                 groups.map { g ->
                     val fieldNames = g.specId?.let { names[g.tableId to it] } ?: emptyList()
@@ -321,28 +326,31 @@ internal class HoglitePartitions(
             val cappedLimit = limit.coerceAtMost(PartitionListingService.MAX_LIMIT)
             val descending = desc ?: sort.descendingByDefault
 
-            val headSpec =
-                run {
-                    val t = store.liveTable(catalog, namespace, table)
-                    headSpec(catalog, t.tableId)
+            // The 404 before the read, as on the Postgres path.
+            store.liveTable(catalog, namespace, table)
+            val (t, headSpec, groups) =
+                atHead(catalog) { head ->
+                    val ns = store.liveNamespace(catalog, namespace)
+                    val t = store.tableAt(catalog, ns.namespaceId, namespace, table, head)
+                    val headSpec = store.specAt(catalog, t.tableId, head)
+                    val arity = headSpec?.fields?.size ?: 0
+                    filters.firstOrNull { it.keyIndex < 0 || it.keyIndex >= arity }?.let {
+                        throw HoglakeException.Validation(
+                            "partition key_index ${it.keyIndex} is out of range for table " +
+                                "'$namespace.$table' ($arity partition keys)",
+                        )
+                    }
+                    val groups =
+                        groupsAt(catalog, namespace, table, head) {
+                            HoglakeException.Validation(
+                                "table '$namespace.$table' has more than ${PartitionListingService.MAX_GROUPS} " +
+                                    "partition groups; this listing decodes, sorts and pages them in memory and " +
+                                    "refuses above that. A 'filter' does not help (it is applied after the read). " +
+                                    "Use GET /v1/catalogs/{catalog}/stats/partitions for the catalog-wide ranking.",
+                            )
+                        }
+                    Triple(t, headSpec, groups)
                 }
-            val arity = headSpec?.fields?.size ?: 0
-            filters.firstOrNull { it.keyIndex < 0 || it.keyIndex >= arity }?.let {
-                throw HoglakeException.Validation(
-                    "partition key_index ${it.keyIndex} is out of range for table " +
-                        "'$namespace.$table' ($arity partition keys)",
-                )
-            }
-            val t = store.liveTable(catalog, namespace, table)
-            val groups = groups(catalog, namespace, table)
-            if (groups.size > PartitionListingService.MAX_GROUPS) {
-                throw HoglakeException.Validation(
-                    "table '$namespace.$table' has more than ${PartitionListingService.MAX_GROUPS} partition groups; " +
-                        "this listing decodes, sorts and pages them in memory and refuses above that. " +
-                        "A 'filter' does not help (it is applied after the read). Use " +
-                        "GET /v1/catalogs/{catalog}/stats/partitions for the catalog-wide ranking.",
-                )
-            }
             val names = fieldNames(catalog, listOf(t.tableId))
             // Field labels WITH transforms for decoding (PartitionFieldLabels'
             // Field carries transform + param; rebuild that here — the names

@@ -5,11 +5,15 @@ import com.posthog.hoglake.model.ColType
 import com.posthog.hoglake.model.ColumnDef
 import com.posthog.hoglake.model.CommitRequest
 import com.posthog.hoglake.model.FileRegistration
+import com.posthog.hoglake.model.HoglakeException
 import com.posthog.hoglake.model.PartitionFieldDef
+import com.posthog.hoglake.model.PartitionValues
 import com.posthog.hoglake.model.TableAppend
 import com.posthog.hoglake.model.TableInfo
 import com.posthog.hoglake.model.Transform
+import com.posthog.hoglake.service.PartitionListingService
 import org.assertj.core.api.Assertions.assertThat
+import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.junit.jupiter.api.AfterAll
 import org.junit.jupiter.api.BeforeAll
 import org.junit.jupiter.api.Tag
@@ -205,7 +209,7 @@ class HogliteHeadReadRaceIntegrationTest {
         // create, a drop, and a file that begins and ends (z5) land
         // between the pages.
         val hook =
-            proxy.hook({ m, _, b -> m == "POST" && "WITH ended AS MATERIALIZED" in b }) {
+            proxy.hook({ m, _, b -> m == "POST" && LATER_TABLE_PAGE in b }) {
                 append(c, "z1", "c.parquet", 7)
                 store.truncateTable(c, "ns", "z2", tables[1].tableUuid, "test", "race")
                 store.createTable(c, "ns", "z3", listOf(ColumnDef("id", ColType.LONG)), null, null)
@@ -229,7 +233,7 @@ class HogliteHeadReadRaceIntegrationTest {
     }
 
     @Test
-    fun `a later head listing page reads only the files ended since the first page`() {
+    fun `a later head listing page reads only its own tables' files ended since the first page`() {
         val (c, _) = setup("z1")
         fillers(c, HogliteCatalogStore.LISTING_PAGE_SIZE + 200)
         append(c, "z1", "a.parquet", 10)
@@ -237,19 +241,14 @@ class HogliteHeadReadRaceIntegrationTest {
 
         pstore.listTables(c, "ns", null, null)
 
-        // hoglited keeps no sqlite_stat1, so without INDEXED BY the planner
-        // scans every file of the catalog through files_table.
-        val page = store.json.readTree(proxy.requests.drop(from).single { "WITH ended AS MATERIALIZED" in it })
-        val plan =
-            store.catalogOperation(c) {
-                store.queryCatalog(
-                    c,
-                    "EXPLAIN QUERY PLAN ${page["sql"].asText()}",
-                    *page["args"].map { store.json.convertValue(it, Any::class.java) }.toTypedArray(),
-                ).rows.map { it.last().asString() }
-            }
-        assertThat(plan).anyMatch { it.startsWith("SEARCH files USING INDEX files_ended") }
-        assertThat(plan).noneMatch { it.startsWith("SCAN files") }
+        // A seek per table of the page: a truncate of another table never
+        // reaches this page, and files_table's begin_snapshot range (every
+        // file the table had) is never walked.
+        val plan = plans(c, from, LATER_TABLE_PAGE).single()
+        assertThat(plan).anyMatch {
+            it.startsWith("SEARCH f USING INDEX files_table_ended (table_id=? AND end_snapshot>?)")
+        }
+        assertThat(plan).noneMatch { "files_ended" in it || it.startsWith("SCAN f") }
     }
 
     @Test
@@ -271,6 +270,43 @@ class HogliteHeadReadRaceIntegrationTest {
         assertThat(hook.fired).isTrue()
         assertThat(listing).isEqualTo(store.listNamespaces(c, before, null))
         assertThat(listing.map { it.name }).containsOnlyOnce("n0005", "n1100").doesNotContain("zz")
+    }
+
+    @Test
+    fun `a pinned namespace listing walks the drops since its snapshot in drop order`() {
+        val (c, _) = setup()
+        fillers(c, HogliteCatalogStore.LISTING_PAGE_SIZE + 200)
+        val at = store.getCatalog(c).headSnapshotId
+        // n0002.. dropped at one snapshot and n0001 at a later one, so the
+        // walk's drop order is not name order.
+        store.createNamespace(c, "zz", null, null)
+        val later = store.getCatalog(c).headSnapshotId
+        store.catalogOperation(c) {
+            store.runTx(
+                c,
+                HogliteCatalogStore.freshTxid("test"),
+                null,
+                HogliteTx().apply {
+                    add("UPDATE namespaces SET dropped_snapshot = ? WHERE id > 1000001", later)
+                },
+            )
+        }
+        store.dropNamespace(c, "n0001", null, "test", "drop")
+        val from = proxy.requests.size
+
+        val listing = pstore.listNamespaces(c, at, null)
+
+        assertThat(listing.map { it.name })
+            .hasSize(HogliteCatalogStore.LISTING_PAGE_SIZE + 201)
+            .contains("ns", "n0001", "n1200")
+            .doesNotContain("zz")
+            .isSorted()
+        val pages = plans(c, from, DROPPED_NAMESPACE_PAGE)
+        assertThat(pages).hasSize(2).allSatisfy { plan ->
+            assertThat(plan).anyMatch { "namespaces USING INDEX namespaces_dropped" in it }
+            assertThat(plan).noneMatch { it.startsWith("SCAN") || "TEMP B-TREE" in it }
+        }
+        assertThat(pages[1]).anyMatch { "((dropped_snapshot,name)>(?,?))" in it }
     }
 
     @Test
@@ -363,7 +399,7 @@ class HogliteHeadReadRaceIntegrationTest {
         }
         var tablesHead = 0L
         val tables =
-            proxy.hook({ m, _, b -> m == "POST" && "WITH ended AS MATERIALIZED" in b }) {
+            proxy.hook({ m, _, b -> m == "POST" && LATER_TABLE_PAGE in b }) {
                 tablesHead = expireTo("b.parquet")
             }
 
@@ -456,6 +492,17 @@ class HogliteHeadReadRaceIntegrationTest {
                         tables[0].tableId,
                         at,
                     )
+                    // 3,000 removals: every third drained, the rest split
+                    // between the staging queue (i odd) and the other.
+                    add(
+                        "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < 3000) " +
+                            "INSERT INTO removals(path, file_kind, reason, queued_snapshot, queued_at, " +
+                            "drained_at, drained_outcome) SELECT 's3://hoglake-it/$c/r' || i, 'data', " +
+                            "CASE WHEN i % 2 = 1 THEN 'compaction_staging' ELSE 'snapshot_expiry' END, 0, ?, " +
+                            "CASE WHEN i % 3 = 0 THEN ? END, CASE WHEN i % 3 = 0 THEN 'deleted' END FROM n",
+                        HogliteSchema.now(),
+                        HogliteSchema.now(),
+                    )
                 },
             )
         }
@@ -470,18 +517,25 @@ class HogliteHeadReadRaceIntegrationTest {
             }
 
         assertThat(usage.trackedBytes).isEqualTo(2500L * 10 + 1200L * 3)
+        // 1,000 staging and 1,000 other removals undrained, read beside
+        // the files and DVs: 1,000 of each queue in the first range.
+        assertThat(usage.pendingDeleteFiles).isEqualTo(2000L)
         // 1,000, 1,000 and 500 files, with 1,000 and 200 DVs beside the
         // first two: three statements, where ranges of ids are 250.
-        assertThat(proxy.requests.drop(from).count { "FROM dvs WHERE rowid > ?" in it }).isEqualTo(3)
+        assertThat(proxy.requests.drop(from).count { "FROM dvs WHERE delete_file_id > ?" in it }).isEqualTo(3)
+        val reads = plans(c, from, "FROM dvs WHERE delete_file_id > ?").flatten()
+        assertThat(reads)
+            .anyMatch { "dvs USING COVERING INDEX dvs_delete_file" in it || "dvs USING INDEX dvs_delete_file" in it }
+            .anyMatch { "SEARCH removals USING INDEX removals_staging_queue (id>?)" in it }
+            .anyMatch { "SEARCH removals USING INDEX removals_bulk_queue (id>?)" in it }
+            .noneMatch { "TEMP B-TREE" in it || it.startsWith("SCAN removals") }
     }
 
     @Test
-    fun `partition values stop reading once every field has stopped counting`() {
-        val (c, _) = setup()
-        store.createTable(c, "ns", "p", listOf(ColumnDef("a", ColType.LONG), ColumnDef("b", ColType.LONG)))
-        val spec = listOf(PartitionFieldDef(1, Transform.IDENTITY), PartitionFieldDef(2, Transform.IDENTITY))
-        val table = store.alters.alterTable(c, "ns", "p", listOf(AlterOp.SetPartitionSpec(spec)))
-        // 2,500 files, each with its own value of both fields.
+    fun `storage usage counts a DV whose row reuses a rowid a range already read`() {
+        val (c, tables) = setup("z1")
+        val at = store.getCatalog(c).headSnapshotId
+        // 1,500 files with a DV each, rowids 1.. in delete_file_id order.
         store.catalogOperation(c) {
             store.runTx(
                 c,
@@ -489,40 +543,416 @@ class HogliteHeadReadRaceIntegrationTest {
                 null,
                 HogliteTx().apply {
                     add(
-                        "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < 2500) " +
+                        "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < 1500) " +
                             "INSERT INTO files(id, table_id, begin_snapshot, record_count, file_size_bytes, " +
-                            "row_id_start, stats_state, path, spec_id, partition_values_json) " +
-                            "SELECT 1000000 + i, ?, ?, 1, 10, i, 'pending', 's3://hoglake-it/$c/f' || i, ?, " +
-                            "json_array('a' || i, 'b' || i) FROM n",
-                        table.tableId,
-                        table.readSnapshotId,
-                        table.partitionSpec!!.specId,
+                            "row_id_start, stats_state, path) SELECT 1000000 + i, ?, ?, 1, 10, i, 'pending', " +
+                            "'s3://hoglake-it/$c/f' || i FROM n",
+                        tables[0].tableId,
+                        at,
+                    )
+                    add(
+                        "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < 1500) " +
+                            "INSERT INTO dvs(rowid, delete_file_id, data_file_id, table_id, path, delete_count, " +
+                            "file_size_bytes, begin_snapshot, epoch) SELECT i, 2000000 + i, 1000000 + i, ?, " +
+                            "'s3://hoglake-it/$c/dv' || i, 1, 3, ?, 1 FROM n",
+                        tables[0].tableId,
+                        at,
                     )
                 },
             )
         }
+        // Between the first range and the second, the DVs from rowid 501
+        // go (as expiry deletes them) and a commit adds one: SQLite gives
+        // it rowid 501, inside the first range, and delete_file_id
+        // 3000000, past it.
+        var ranges = 0
+        val hook =
+            proxy.hook({ m, _, b -> m == "POST" && "file_size_bytes AS b FROM dvs" in b && ++ranges == 2 }) {
+                store.catalogOperation(c) {
+                    store.runTx(
+                        c,
+                        HogliteCatalogStore.freshTxid("test"),
+                        null,
+                        HogliteTx().apply {
+                            add("DELETE FROM dvs WHERE rowid > 500")
+                            add(
+                                "INSERT INTO dvs(delete_file_id, data_file_id, table_id, path, delete_count, " +
+                                    "file_size_bytes, begin_snapshot, epoch) VALUES (3000000, 1001500, ?, " +
+                                    "'s3://hoglake-it/$c/dv-new', 1, 7, ?, 1)",
+                                tables[0].tableId,
+                                at,
+                            )
+                        },
+                    )
+                }
+            }
+        pstore.storageRangeSize = 1000
+
+        val usage =
+            try {
+                pstore.storageUsage(c)
+            } finally {
+                pstore.storageRangeSize = HogliteCatalogStore.STORAGE_RANGE_SIZE
+            }
+
+        assertThat(hook.fired).isTrue()
+        val reused =
+            store.catalogOperation(c) {
+                store.queryCatalog(c, "SELECT rowid FROM dvs WHERE delete_file_id = 3000000").firstRow()!![0].asLong()
+            }
+        assertThat(reused).isEqualTo(501L)
+        // Every file, the first range's 1,000 DVs, and the new one.
+        assertThat(usage.trackedBytes).isEqualTo(1500L * 10 + 1000L * 3 + 7)
+    }
+
+    /**
+     * Table [name] in `ns`, partitioned by identity on `a` and `b`, with
+     * [count] files written as rows at its spec's snapshot, file i's
+     * values [values] (SQL over `i`).
+     */
+    private fun partitioned(
+        c: String,
+        name: String,
+        count: Int,
+        values: String,
+    ): TableInfo {
+        store.createTable(c, "ns", name, listOf(ColumnDef("a", ColType.LONG), ColumnDef("b", ColType.LONG)))
+        val spec = listOf(PartitionFieldDef(1, Transform.IDENTITY), PartitionFieldDef(2, Transform.IDENTITY))
+        val table = store.alters.alterTable(c, "ns", name, listOf(AlterOp.SetPartitionSpec(spec)))
+        store.catalogOperation(c) {
+            for (from in 1..count step 5000) {
+                store.runTx(
+                    c,
+                    HogliteCatalogStore.freshTxid("test"),
+                    null,
+                    HogliteTx().apply {
+                        add(
+                            "WITH RECURSIVE n(i) AS (VALUES(?) UNION ALL SELECT i+1 FROM n WHERE i < ?) " +
+                                "INSERT INTO files(id, table_id, begin_snapshot, record_count, file_size_bytes, " +
+                                "row_id_start, stats_state, path, spec_id, partition_values_json) " +
+                                "SELECT 1000000 * ? + i, ?, ?, 1, 10, i, 'pending', " +
+                                "'s3://hoglake-it/$c/$name/f' || i, ?, $values FROM n",
+                            from,
+                            minOf(from + 4999, count),
+                            table.tableId,
+                            table.tableId,
+                            table.readSnapshotId,
+                            table.partitionSpec!!.specId,
+                        )
+                    },
+                )
+            }
+        }
+        return table
+    }
+
+    /** The single statement partitionValues replaced, per field: the values in order, one past the cap. */
+    private fun valuesOracle(
+        c: String,
+        table: TableInfo,
+    ): List<List<String?>> =
+        store.catalogOperation(c) {
+            (0..1).map { key ->
+                store.queryCatalog(
+                    c,
+                    "SELECT pv.value, COUNT(*) AS n FROM files f, json_each(f.partition_values_json) pv " +
+                        "WHERE f.table_id = ? AND f.end_snapshot IS NULL AND pv.key = ? " +
+                        "GROUP BY pv.value ORDER BY n DESC, pv.value LIMIT ?",
+                    table.tableId,
+                    key,
+                    PartitionValues.PARTITION_VALUES_CAP + 1,
+                ).rows.map { it[0] as String? }
+            }
+        }
+
+    @Test
+    fun `partition values rank every file's values when a field's values outgrow the held bytes`() {
+        val (c, _) = setup()
+        // 2,500 files: a's values are all distinct but for "zz", the
+        // greatest value and the most frequent, which only the last 600
+        // files hold; b has three values.
+        val table =
+            partitioned(
+                c,
+                "p",
+                2500,
+                "json_array(CASE WHEN i > 1900 THEN 'zz' ELSE printf('a%04d', i) END, 'b' || (i % 3))",
+            )
         val from = proxy.requests.size
         pstore.partitionRangeSize = 1000
-        pstore.partitionValuesCounted = 500
+        // About 200 of a's values held at once: about ten walks of a.
+        pstore.partitionValuesHeldBytes = 40_000
 
         val values =
             try {
                 pstore.partitionValues(c, "ns", "p", null, null)
             } finally {
                 pstore.partitionRangeSize = HogliteCatalogStore.PARTITION_RANGE_SIZE
-                pstore.partitionValuesCounted = HogliteCatalogStore.PARTITION_VALUES_COUNTED
+                pstore.partitionValuesHeldBytes = HogliteCatalogStore.PARTITION_VALUES_HELD_BYTES
             }
 
-        assertThat(values.fields.map { it.truncated }).containsExactly(true, true)
-        // The first range passes 500 values of both fields: one range end,
-        // one statement for both fields, and no range after it.
+        val expected = valuesOracle(c, table)
+        assertThat(expected[0].first()).isEqualTo("zz")
+        assertThat(values.fields.map { it.values }).containsExactly(
+            expected[0].take(PartitionValues.PARTITION_VALUES_CAP),
+            expected[1],
+        )
+        assertThat(values.fields.map { it.truncated }).containsExactly(true, false)
+        // Three ranges a walk, and more than one walk.
+        assertThat(proxy.requests.drop(from).count { "json_each" in it }).isGreaterThan(6)
+    }
+
+    @Test
+    fun `partition values that run past the request's deadline refuse before the next range`() {
+        val (c, _) = setup()
+        partitioned(c, "p", 2500, "json_array(printf('a%04d', i), 'b' || (i % 3))")
+        val from = proxy.requests.size
+        pstore.partitionRangeSize = 1000
+        // About ten walks of a, three ranges each.
+        pstore.partitionValuesHeldBytes = 40_000
+        // 500 ms for each of the two fields.
+        pstore.partitionValuesFieldDeadlineMs = 500
+        // The first range's counting outlasts the deadline.
+        val slow = proxy.hook({ _, _, b -> "json_each" in b }) { Thread.sleep(1_500) }
+
+        try {
+            assertThatThrownBy { pstore.partitionValues(c, "ns", "p", null, null) }
+                .isInstanceOf(HoglakeException.BackendQueryTimeout::class.java)
+                .hasMessageContaining("'ns.p' did not finish counting within 1000 ms (walk 1 of the manifest)")
+        } finally {
+            pstore.partitionRangeSize = HogliteCatalogStore.PARTITION_RANGE_SIZE
+            pstore.partitionValuesHeldBytes = HogliteCatalogStore.PARTITION_VALUES_HELD_BYTES
+            pstore.partitionValuesFieldDeadlineMs = HogliteCatalogStore.PARTITION_VALUES_FIELD_DEADLINE_MS
+        }
+
+        assertThat(slow.fired).isTrue()
+        // The slow range, and no range after it.
+        assertThat(proxy.requests.drop(from).count { "json_each" in it }).isEqualTo(1)
+    }
+
+    @Test
+    fun `partition values have the deadline of each partition field, as PostgreSQL's per-field aggregates do`() {
+        val (c, _) = setup()
+        partitioned(c, "p", 2500, "json_array(printf('a%04d', i), 'b' || (i % 3))")
+        pstore.partitionRangeSize = 1000
+        // 2 s for each of the two fields: 4 s for the request.
+        pstore.partitionValuesFieldDeadlineMs = 2_000
+        // The first range outlasts one field's deadline, not the request's.
+        val slow = proxy.hook({ _, _, b -> "json_each" in b }) { Thread.sleep(2_500) }
+
+        val values =
+            try {
+                pstore.partitionValues(c, "ns", "p", null, null)
+            } finally {
+                pstore.partitionRangeSize = HogliteCatalogStore.PARTITION_RANGE_SIZE
+                pstore.partitionValuesFieldDeadlineMs = HogliteCatalogStore.PARTITION_VALUES_FIELD_DEADLINE_MS
+            }
+
+        assertThat(slow.fired).isTrue()
+        assertThat(values.fields.map { it.values.size }).containsExactly(500, 3)
+        assertThat(values.fields.map { it.truncated }).containsExactly(true, false)
+    }
+
+    @Test
+    fun `a partition values range past the byte cap is read again at half the files`() {
+        val (c, _) = setup()
+        val table = partitioned(c, "p", 2400, "json_array('a' || (i % 7), NULL)")
+        val from = proxy.requests.size
+        pstore.partitionRangeSize = 1000
+        val refused =
+            proxy.refuse(
+                { _, _, b -> "json_each" in b },
+                413,
+                """{"code":"result_too_large","error":"injected"}""",
+            )
+
+        val values =
+            try {
+                pstore.partitionValues(c, "ns", "p", null, null)
+            } finally {
+                pstore.partitionRangeSize = HogliteCatalogStore.PARTITION_RANGE_SIZE
+            }
+
+        assertThat(refused.fired).isTrue()
+        assertThat(values.fields.map { it.values }).containsExactlyElementsOf(valuesOracle(c, table))
+        // The refused range's end at 1,000 files, then ends at 500 from the
+        // same start: four ranges of 500 and the last 400, after the
+        // refused one.
         val reads = proxy.requests.drop(from)
-        assertThat(reads.count { "INDEXED BY files_table" in it }).isEqualTo(1)
-        assertThat(reads.count { "json_each" in it }).isEqualTo(1)
+        assertThat(reads.filter { "INDEXED BY files_table" in it }.map { it.substringAfter("OFFSET ").take(3) })
+            .containsExactly("999", "499", "499", "499", "499", "499")
+        assertThat(reads.count { "json_each" in it }).isEqualTo(6)
+    }
+
+    @Test
+    fun `a view listing page past the byte cap is read again at half the views`() {
+        val (c, _) = setup()
+        val ns = store.getNamespace(c, "ns")
+        val head = store.getCatalog(c).headSnapshotId
+        val count = HogliteViews.VIEW_PAGE_SIZE + 20
+        store.catalogOperation(c) {
+            store.runTx(
+                c,
+                HogliteCatalogStore.freshTxid("test"),
+                null,
+                HogliteTx().apply {
+                    add(
+                        "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < ?) " +
+                            "INSERT INTO views(id, namespace_id, namespace, name, view_uuid, dialect, sql_text, " +
+                            "created_snapshot) SELECT 1000000 + i, ?, 'ns', printf('v%04d', i), " +
+                            "printf('00000000-0000-4000-8000-%012d', i), 'duckdb', 'SELECT ' || i, ? FROM n",
+                        count,
+                        ns.namespaceId,
+                        head,
+                    )
+                },
+            )
+        }
+        val from = proxy.requests.size
+        val refused =
+            proxy.refuse(
+                { _, _, b -> "FROM views INDEXED BY views_live" in b },
+                413,
+                """{"code":"result_too_large","error":"injected"}""",
+            )
+
+        val listed = pstore.views.list(c, "ns")
+
+        assertThat(refused.fired).isTrue()
+        assertThat(listed.map { it.name }).containsExactlyElementsOf((1..count).map { "v%04d".format(it) })
+        assertThat(listed.map { it.sql }).containsExactlyElementsOf((1..count).map { "SELECT $it" })
+        val limits =
+            proxy.requests.drop(from).filter { "FROM views INDEXED BY views_live" in it }
+                .map { it.substringAfter("LIMIT ").takeWhile(Char::isDigit) }
+        assertThat(limits).containsExactly("100", "50", "50", "50")
+    }
+
+    @Test
+    fun `an expiry floor that moves between head listing pages lists again from the new head`() {
+        // a0000 sorts before the fillers, onto the first page.
+        val (c, _) = setup("a0000")
+        fillers(c, HogliteCatalogStore.LISTING_PAGE_SIZE + 200)
+        append(c, "a0000", "a.parquet", 10)
+        append(c, "a0000", "b.parquet", 10)
+        val first = store.getCatalog(c).headSnapshotId
+        // A sweep that raises the floor to the first page's head, which
+        // keeps that head readable but deletes a0000's earlier changes.
+        val hook =
+            proxy.hook({ m, _, b -> m == "POST" && LATER_TABLE_PAGE in b }) {
+                store.catalogOperation(c) {
+                    store.runTx(
+                        c,
+                        HogliteCatalogStore.freshTxid("test"),
+                        null,
+                        HogliteTx().apply {
+                            add("UPDATE meta SET earliest_snapshot_id = ? WHERE id = 1", first)
+                            add("DELETE FROM changes WHERE snapshot_id < ?", first)
+                        },
+                    )
+                }
+            }
+        val from = proxy.requests.size
+
+        val listing = pstore.listTables(c, "ns", null, null)
+
+        assertThat(hook.fired).isTrue()
+        assertThat(listing).isEqualTo(store.listTables(c, "ns", first, null))
+        assertThat(listing.single { it.name == "a0000" }.snapshotCount).isEqualTo(1L)
+        // The later page of both attempts.
+        assertThat(proxy.requests.drop(from).count { LATER_TABLE_PAGE in it }).isEqualTo(2)
+    }
+
+    @Test
+    fun `a partition listing retried after a drop and recreate decodes the new table with its own spec`() {
+        val (c, _) = setup()
+        val old = partitioned(c, "p", 3, "json_array('a' || i, 'b' || i)")
+        // During the first attempt's file read: p is dropped, recreated
+        // with one partition field, given a file, and an expiry passes
+        // the first attempt's head.
+        val hook =
+            proxy.hook({ m, _, b -> m == "POST" && "r.partition_values_json" in b }) {
+                store.dropTable(c, "ns", "p", old.tableUuid, "test", "race")
+                store.createTable(c, "ns", "p", listOf(ColumnDef("k", ColType.LONG)), null, null)
+                val recreated =
+                    store.alters.alterTable(
+                        c,
+                        "ns",
+                        "p",
+                        listOf(AlterOp.SetPartitionSpec(listOf(PartitionFieldDef(1, Transform.IDENTITY)))),
+                    )
+                val head = store.getCatalog(c).headSnapshotId
+                store.catalogOperation(c) {
+                    store.runTx(
+                        c,
+                        HogliteCatalogStore.freshTxid("test"),
+                        null,
+                        HogliteTx().apply {
+                            add(
+                                "INSERT INTO files(id, table_id, begin_snapshot, record_count, file_size_bytes, " +
+                                    "row_id_start, stats_state, path, spec_id, partition_values_json) " +
+                                    "VALUES (5000000, ?, ?, 1, 10, 0, 'pending', 's3://hoglake-it/$c/p2/f', ?, " +
+                                    "json_array('7'))",
+                                recreated.tableId,
+                                head,
+                                recreated.partitionSpec!!.specId,
+                            )
+                            add("UPDATE meta SET earliest_snapshot_id = ? WHERE id = 1", head)
+                        },
+                    )
+                }
+            }
+
+        val listing =
+            pstore.partitions.listPartitions(
+                c,
+                "ns",
+                "p",
+                PartitionListingService.SortColumn.PARTITION,
+                null,
+                100,
+                0,
+                emptyList(),
+            )
+
+        assertThat(hook.fired).isTrue()
+        assertThat(listing.spec!!.fields.map { it.field }).containsExactly("k")
+        assertThat(listing.partitions.map { g -> g.values.map { it.field to it.raw } })
+            .containsExactly(listOf("k" to "7"))
+        assertThat(listing.staleSpecGroups).isZero()
+    }
+
+    @Test
+    fun `a partition listing stops reading once it passes the group limit`() {
+        val (c, _) = setup()
+        partitioned(c, "p", 80_000, "json_array('a' || i, NULL)")
+        val from = proxy.requests.size
+
+        assertThatThrownBy {
+            pstore.partitions.listPartitions(
+                c,
+                "ns",
+                "p",
+                PartitionListingService.SortColumn.PARTITION,
+                null,
+                100,
+                0,
+                emptyList(),
+            )
+        }.isInstanceOf(HoglakeException.Validation::class.java)
+            .hasMessageContaining("more than ${PartitionListingService.MAX_GROUPS} partition groups")
+        // Ranges of 10,000 files, each its own group: the 50,001st group is
+        // in the sixth range, and the last two are never read.
+        assertThat(proxy.requests.drop(from).count { "r.partition_values_json" in it }).isEqualTo(6)
     }
 
     private companion object {
         /** A request body's mark of a page of the live namespaces. */
         const val LIVE_NAMESPACE_PAGE = "FROM namespaces INDEXED BY namespaces_live"
+
+        /** A request body's mark of a page of the namespaces dropped after a snapshot. */
+        const val DROPPED_NAMESPACE_PAGE = "dropped_snapshot FROM namespaces WHERE dropped_snapshot"
+
+        /** A request body's mark of a head listing page after the first. */
+        const val LATER_TABLE_PAGE = "f.end_snapshot > ? AND +f.begin_snapshot <= ?"
     }
 }

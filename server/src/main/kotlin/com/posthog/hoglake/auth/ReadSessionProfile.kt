@@ -1,7 +1,12 @@
 package com.posthog.hoglake.auth
 
 import com.fasterxml.jackson.databind.JsonNode
+import com.posthog.hoglake.model.pathStaysUnder
+import com.posthog.hoglake.service.Identifiers
+import com.posthog.hoglake.service.ReservedNamespaces
 import com.posthog.hoglake.service.TeamNamespaces
+import com.posthog.hoglake.store.MountNames
+import io.ktor.http.HttpMethod
 import java.nio.ByteBuffer
 import java.nio.CharBuffer
 import java.nio.charset.CodingErrorAction
@@ -49,18 +54,22 @@ internal class ReadSessionProfile(
         text(claims, "jti")
         if (seconds(claims, "generation") != 1L) invalid()
         val primary = text(claims, "primary_catalog")
-        requireSingleRead(claims.get("cat"), primary)
+        val writable = parsePrimaryCatalogAccess(claims.get("cat"), primary)
         requireSingleRead(claims.get("remote_schemas"), TeamNamespaces.FAMILY)
         val predicates = claims.get("prd")
         val teams = predicates?.get("team_id")
-        if (predicates?.isObject != true || predicates.size() != 1 || teams?.isObject != true || teams.size() != 1) {
-            invalid()
-        }
-        val team = teams.properties().single()
-        if (!POSITIVE_INTEGER.matches(team.key) || team.key.toLongOrNull() == null ||
-            team.value.textValue() != "read"
+        if (predicates?.isObject != true || predicates.size() != 1 || teams?.isObject != true ||
+            teams.size() !in 1..MAX_TEAMS
         ) {
             invalid()
+        }
+        val expectedTeamScope = if (writable) "write" else "read"
+        for (team in teams.properties()) {
+            if (!POSITIVE_INTEGER.matches(team.key) || team.key.toLongOrNull() == null ||
+                team.value.textValue() != expectedTeamScope
+            ) {
+                invalid()
+            }
         }
 
         val issued = seconds(claims, "iat")
@@ -92,7 +101,7 @@ internal class ReadSessionProfile(
         ) {
             invalid()
         }
-        return validateGrants(claims.get("grants"), primary, backend, tenant, region)
+        return validateGrants(claims.get("grants"), primary, backend, tenant, region, writable)
     }
 
     private fun validateGrants(
@@ -101,6 +110,7 @@ internal class ReadSessionProfile(
         backend: String,
         tenant: String,
         region: String,
+        writable: Boolean,
     ): ReadSessionStorageGrants {
         val targets = remoteTargets + catalog + backend
         if (targets.size != 4 || grants?.isArray != true || grants.size() < targets.size) invalid()
@@ -119,14 +129,16 @@ internal class ReadSessionProfile(
             val key = text(grant, if (prefix) "prefix" else "object_key")
             val target = text(grant, "target")
             val actions = grant.get("actions")
+            val expectedActions = if (writable && target == catalog) WRITE_ACTIONS else READ_ACTIONS
             if (!BUCKET.matches(bucket) || ".." in bucket || key.length > 1024 ||
                 prefix != key.endsWith('/') ||
                 key.removeSuffix("/").split('/').any { it == "." || it == ".." || !SEGMENT.matches(it) } ||
                 target !in targets || text(grant, "catalog") != catalog || text(grant, "region") != region ||
-                actions?.isArray != true || actions.size() != 1 || actions[0].textValue() != "s3:GetObject"
+                !matchesActions(actions, expectedActions)
             ) {
                 invalid()
             }
+            if (writable && target == catalog && !prefix) invalid()
             if (target == backend && (prefix || !key.endsWith(manifestSuffix) || target in seen)) invalid()
             val overlaps = previousKey.endsWith('/') && key.startsWith(previousKey)
             if (bucket < previousBucket || (bucket == previousBucket && (key <= previousKey || overlaps))) {
@@ -138,7 +150,38 @@ internal class ReadSessionProfile(
             parsed.add(ReadSessionStorageGrant(catalog, target, bucket, region, key, prefix))
         }
         if (seen != targets) invalid()
-        return ReadSessionStorageGrants(region, parsed)
+        return ReadSessionStorageGrants(region, parsed, remoteTargets, writable)
+    }
+
+    /** Return true when [map] grants read+write on [key], false for read-only, or throw on any other shape. */
+    private fun parsePrimaryCatalogAccess(
+        map: JsonNode?,
+        key: String,
+    ): Boolean {
+        val scopes = map?.get(key)
+        if (map?.isObject != true || map.size() != 1 || scopes?.isArray != true) invalid()
+        return when (scopes.size()) {
+            1 -> {
+                if (scopes[0].textValue() != "read") invalid()
+                false
+            }
+            2 -> {
+                if (scopes[0].textValue() != "read" || scopes[1].textValue() != "write") invalid()
+                true
+            }
+            else -> invalid()
+        }
+    }
+
+    private fun matchesActions(
+        actions: JsonNode?,
+        expected: List<String>,
+    ): Boolean {
+        if (actions?.isArray != true || actions.size() != expected.size) return false
+        for (i in expected.indices) {
+            if (actions[i].textValue() != expected[i]) return false
+        }
+        return true
     }
 
     private fun requireSingleRead(
@@ -169,12 +212,212 @@ internal class ReadSessionProfile(
 
     companion object {
         val AUDIENCES = setOf("trino-session", "hoglake-session", "hoglite-session")
+        val READ_ACTIONS = listOf("s3:GetObject")
+        val WRITE_ACTIONS =
+            listOf(
+                "s3:AbortMultipartUpload",
+                "s3:GetObject",
+                "s3:ListMultipartUploadParts",
+                "s3:PutObject",
+            )
+        const val LOCAL_ONLY_PREFIX = "/v1/local-only"
+        const val LOCAL_ONLY_MARKER = "X-Hoglake-Local-Only"
+        const val LOCAL_ONLY_MARKER_VALUE = "true"
+        internal const val NAMESPACES_PATTERN = "/v1/catalogs/{catalog}/namespaces"
+        internal const val NAMESPACE_PATTERN = "/v1/catalogs/{catalog}/namespaces/{namespace}"
+        internal const val TABLES_PATTERN = "/v1/catalogs/{catalog}/namespaces/{namespace}/tables"
+        internal const val TABLE_PATTERN = "/v1/catalogs/{catalog}/namespaces/{namespace}/tables/{table}"
+        internal const val SCAN_PATTERN = "/v1/catalogs/{catalog}/namespaces/{namespace}/tables/{table}/scan"
+        internal const val COMMIT_PATTERN = "/v1/catalogs/{catalog}/namespaces/{namespace}/tables/{table}/commit"
+        val LOCAL_ONLY_PATTERNS =
+            setOf(
+                NAMESPACES_PATTERN,
+                NAMESPACE_PATTERN,
+                TABLES_PATTERN,
+                TABLE_PATTERN,
+                SCAN_PATTERN,
+                COMMIT_PATTERN,
+            )
+        val LOCAL_ONLY_ALLOWED_METHODS: Map<String, Set<HttpMethod>> =
+            mapOf(
+                NAMESPACES_PATTERN to setOf(HttpMethod.Get, HttpMethod.Post),
+                NAMESPACE_PATTERN to setOf(HttpMethod.Get, HttpMethod.Delete),
+                TABLES_PATTERN to setOf(HttpMethod.Get, HttpMethod.Post),
+                TABLE_PATTERN to setOf(HttpMethod.Get, HttpMethod.Delete),
+                SCAN_PATTERN to setOf(HttpMethod.Get),
+                COMMIT_PATTERN to setOf(HttpMethod.Post),
+            )
+
+        /** The four routes a remote schema relays (docs/auth-tenancy.md §6.5c). */
+        private val RELAY_PATTERNS = setOf(NAMESPACE_PATTERN, TABLES_PATTERN, TABLE_PATTERN, SCAN_PATTERN)
+        internal const val MAX_TEAMS = 200
+        private const val MAX_PROFILE_LENGTH = 256
         private const val S3_PREFIX = "s3://"
         private const val MAX_KEY_LENGTH = 1024
+        private val CATALOG_NAME_REGEX = Regex(Identifiers.CATALOG_NAME_PATTERN)
+        private val IDENTIFIER_REGEX = Regex(Identifiers.PATTERN)
         private val POSITIVE_INTEGER = Regex("[1-9][0-9]*")
         private val ROUTED_TENANT = Regex("[A-Za-z0-9][A-Za-z0-9._-]{0,125}_[1-9][0-9]*")
         internal val BUCKET = Regex("[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]")
         internal val SEGMENT = Regex("[A-Za-z0-9_.=-]+")
+
+        /** Parse HOGLAKE_READ_SESSION_PROFILE and HOGLAKE_READ_SESSION_REMOTE_TARGETS. */
+        internal fun fromEnv(
+            profile: String,
+            remoteTargetsCsv: String,
+        ): ReadSessionProfile? {
+            if (profile.isBlank() && remoteTargetsCsv.isBlank()) return null
+            require(profile.isNotBlank() && remoteTargetsCsv.isNotBlank()) {
+                "HOGLAKE_READ_SESSION_PROFILE and HOGLAKE_READ_SESSION_REMOTE_TARGETS must both be set"
+            }
+            require(profile.trim() == profile && profile.length <= MAX_PROFILE_LENGTH && profile != SessionProfile.ID) {
+                "HOGLAKE_READ_SESSION_PROFILE is invalid"
+            }
+            val rawTargets = remoteTargetsCsv.split(',')
+            require(
+                rawTargets.size == 2 &&
+                    rawTargets.all { it.isNotBlank() && it.trim() == it } &&
+                    rawTargets[0] != rawTargets[1],
+            ) {
+                "HOGLAKE_READ_SESSION_REMOTE_TARGETS requires two distinct non-blank targets"
+            }
+            return ReadSessionProfile(profile, rawTargets.toSet())
+        }
+
+        /** Return true when [path] is under [LOCAL_ONLY_PREFIX]. */
+        fun isLocalOnlyPath(path: String): Boolean = path == LOCAL_ONLY_PREFIX || path.startsWith("$LOCAL_ONLY_PREFIX/")
+
+        /** Return the ordinary path that a local-only [path] names, or null. */
+        fun canonicalLocalOnlyPath(path: String): String? =
+            if (path.startsWith("$LOCAL_ONLY_PREFIX/catalogs/")) "/v1" + path.removePrefix(LOCAL_ONLY_PREFIX) else null
+
+        /** Return true when [method] is a local-only metadata mutation. */
+        internal fun isLocalOnlyMutation(method: HttpMethod): Boolean =
+            method == HttpMethod.Post || method == HttpMethod.Delete
+
+        /**
+         * Match a local-only request path to its canonical route pattern and path segments.
+         * Returns null if the path does not match any local-only route shape.
+         */
+        internal fun matchLocalOnlyRoute(canonicalPath: String): LocalOnlyPathMatch? {
+            val parts = canonicalPath.split('/')
+            val validPrefix =
+                parts.size >= 5 &&
+                    parts[0] == "" &&
+                    parts[1] == "v1" &&
+                    parts[2] == "catalogs" &&
+                    parts[4] == "namespaces"
+            if (!validPrefix) return null
+            val catalog = parts[3]
+            return when (parts.size) {
+                5 -> LocalOnlyPathMatch(NAMESPACES_PATTERN, catalog, null, null)
+                6 -> LocalOnlyPathMatch(NAMESPACE_PATTERN, catalog, parts[5], null)
+                7 -> if (parts[6] == "tables") LocalOnlyPathMatch(TABLES_PATTERN, catalog, parts[5], null) else null
+                8 ->
+                    if (parts[6] == "tables") {
+                        LocalOnlyPathMatch(TABLE_PATTERN, catalog, parts[5], parts[7])
+                    } else {
+                        null
+                    }
+                9 ->
+                    when {
+                        parts[6] == "tables" && parts[8] == "scan" ->
+                            LocalOnlyPathMatch(SCAN_PATTERN, catalog, parts[5], parts[7])
+                        parts[6] == "tables" && parts[8] == "commit" ->
+                            LocalOnlyPathMatch(COMMIT_PATTERN, catalog, parts[5], parts[7])
+                        else -> null
+                    }
+                else -> null
+            }
+        }
+
+        internal fun matchesNamespace(
+            method: HttpMethod,
+            route: RouteMatch?,
+        ): Boolean = method == HttpMethod.Get && route?.pattern == NAMESPACE_PATTERN
+
+        internal fun matchesTable(
+            method: HttpMethod,
+            route: RouteMatch?,
+        ): Boolean = method == HttpMethod.Get && route?.pattern == TABLE_PATTERN
+
+        internal fun matchesScan(
+            method: HttpMethod,
+            route: RouteMatch?,
+        ): Boolean = method == HttpMethod.Get && route?.pattern == SCAN_PATTERN
+
+        internal fun isCanonicalRoute(
+            catalog: String,
+            namespace: String?,
+            table: String? = null,
+        ): Boolean =
+            CATALOG_NAME_REGEX.matches(catalog) &&
+                (namespace == null || IDENTIFIER_REGEX.matches(namespace)) &&
+                (table == null || IDENTIFIER_REGEX.matches(table))
+
+        internal fun isEligibleRoute(
+            method: HttpMethod,
+            route: RouteMatch?,
+            reservedNamespaces: ReservedNamespaces,
+        ): Boolean {
+            if (!matchesNamespace(method, route) && !matchesTable(method, route) && !matchesScan(method, route)) {
+                return false
+            }
+            val catalog = route?.catalog ?: return false
+            val namespace = route.namespace ?: return false
+            val table = if (route.pattern == NAMESPACE_PATTERN) null else route.table ?: return false
+            if (MountNames.isReserved(catalog) || reservedNamespaces.isReserved(namespace)) return false
+            return isCanonicalRoute(catalog, namespace, table)
+        }
+
+        /**
+         * A relayed `GET` route whose namespace a remote schema covers
+         * ([relays]), in a catalog that is not a mount. A read session is
+         * verified here so that it can be relayed, and for nothing else: the
+         * store selector hands it the remote schema or a 404.
+         */
+        internal fun isRelayRoute(
+            method: HttpMethod,
+            route: RouteMatch?,
+            relays: (String) -> Boolean,
+        ): Boolean {
+            if (method != HttpMethod.Get || route?.pattern !in RELAY_PATTERNS) return false
+            val catalog = route?.catalog ?: return false
+            val namespace = route.namespace ?: return false
+            return !MountNames.isReserved(catalog) && CATALOG_NAME_REGEX.matches(catalog) && relays(namespace)
+        }
+
+        /**
+         * A relayed `GET` route of a served namespace ([serves]), as a Host
+         * receives it. A read session is verified here so that the served
+         * rule can admit it, and for nothing else.
+         */
+        internal fun isServedRoute(
+            method: HttpMethod,
+            route: RouteMatch?,
+            serves: (String) -> Boolean,
+        ): Boolean {
+            if (method != HttpMethod.Get || route?.pattern !in RELAY_PATTERNS) return false
+            val catalog = route?.catalog ?: return false
+            val namespace = route.namespace ?: return false
+            return !MountNames.isReserved(catalog) && CATALOG_NAME_REGEX.matches(catalog) && serves(namespace)
+        }
+
+        /** Return true when the unverified JWT carries any dedicated read-session audience. */
+        internal fun hasDedicatedAudience(token: String): Boolean {
+            if (token.length > 65_536 || token.indexOf('.') !in 1..10_923) return false
+            val aud =
+                try {
+                    Jwt.parse(token).claims.get("aud")
+                } catch (_: JwtViolation) {
+                    return false
+                } ?: return false
+            return when {
+                aud.isTextual -> aud.asText() in AUDIENCES
+                aud.isArray -> aud.any { it.isTextual && it.asText() in AUDIENCES }
+                else -> false
+            }
+        }
 
         internal fun parseS3ObjectUri(path: String): Pair<String, String>? {
             if (!path.startsWith(S3_PREFIX)) return null
@@ -184,9 +427,8 @@ internal class ReadSessionProfile(
             val bucket = remainder.substring(0, slash)
             val key = remainder.substring(slash + 1)
             if (!BUCKET.matches(bucket) || ".." in bucket) return null
-            if (key.isEmpty() || key.endsWith('/') || key.any(Char::isISOControl)) return null
+            if (!pathStaysUnder(path, "$S3_PREFIX$bucket/")) return null
             if (strictUtf8ByteLength(key, MAX_KEY_LENGTH) == null) return null
-            if (key.split('/').any { it.isEmpty() || it == "." || it == ".." }) return null
             return bucket to key
         }
 
@@ -224,11 +466,19 @@ internal data class ReadSessionStorageGrant(
     override fun toString(): String = "ReadSessionStorageGrant(redacted)"
 }
 
-/** Verified storage grants from a dedicated read session without AWS credentials. */
+/** Verified storage grants from a dedicated session without AWS credentials. */
 internal class ReadSessionStorageGrants(
     val region: String,
     private val grants: List<ReadSessionStorageGrant>,
+    private val remoteTargets: Set<String> = emptySet(),
+    val writable: Boolean = false,
 ) {
+    /** Return true when a signed grant of one of the configured remote targets allows the S3 object URI. */
+    fun allowsRemoteTargetObject(path: String): Boolean {
+        val (bucket, key) = ReadSessionProfile.parseS3ObjectUri(path) ?: return false
+        return grants.any { it.target in remoteTargets && it.region == region && it.covers(bucket, key) }
+    }
+
     /** Return true when a signed primary-catalog grant allows the S3 object URI. */
     fun allowsPrimaryCatalogObject(
         catalog: String,
@@ -240,5 +490,38 @@ internal class ReadSessionStorageGrants(
         }
     }
 
+    /** Return true when this session is writable and a signed primary-catalog grant allows the S3 object URI. */
+    fun allowsPrimaryCatalogWrite(
+        catalog: String,
+        path: String,
+    ): Boolean = writable && allowsPrimaryCatalogObject(catalog, path)
+
     override fun toString(): String = "ReadSessionStorageGrants(redacted)"
 }
+
+/** Listener configuration for dedicated read-session JWT verification. */
+internal data class ReadSessionConfig(
+    val profile: ReadSessionProfile,
+    val reservedNamespaces: ReservedNamespaces,
+    /** Whether a namespace name is a remote schema of this server: such a route relays a read session. */
+    val relays: (String) -> Boolean = { false },
+    /** Whether a namespace name is one this server serves as a Host: such a route admits a read session. */
+    val serves: (String) -> Boolean = { false },
+    /** The public listener: only [serves] selects the verifier. No local read, no relay, no local-only route. */
+    val servedOnly: Boolean = false,
+)
+
+/** Parsed local-only route shape before method and entitlement checks. */
+internal data class LocalOnlyPathMatch(
+    val pattern: String,
+    val catalog: String,
+    val namespace: String?,
+    val table: String?,
+)
+
+/** Verified route target for a dedicated session call. */
+internal data class ReadSessionTarget(
+    val catalog: String,
+    val namespace: String? = null,
+    val table: String? = null,
+)
