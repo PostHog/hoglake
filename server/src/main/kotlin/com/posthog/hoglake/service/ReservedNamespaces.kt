@@ -60,10 +60,7 @@ class ReservedNamespaces(
     companion object {
         val NONE = ReservedNamespaces(emptyList())
 
-        /** [name] with ASCII `A`-`Z` lowered and nothing else changed: how a reserved name is compared. */
-        internal fun fold(name: String): String =
-            buildString(name.length) {
-                for (c in name) append(if (c in 'A'..'Z') c + ('a' - 'A') else c)
-            }
+        /** How a reserved name is compared: [Identifiers.fold], the fold every identifier uses. */
+        internal fun fold(name: String): String = Identifiers.fold(name)
     }
 }

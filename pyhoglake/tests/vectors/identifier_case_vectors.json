@@ -1,0 +1,471 @@
+{
+  "format": "hoglake-identifier-case-vectors",
+  "version": 1,
+  "description": "Shared vectors for identifier case (docs/identifier-case.md). hoglake compares namespace, table, view and column names after folding ASCII A-Z to a-z and nothing else, and stores them as written. fold_cases: a name and its fold. pair_cases: two names and whether they are fold-equal. resolution_cases: the names visible among one set of siblings, a requested name, and what a lookup answers: found (resolves names the stored spelling), not_found, or ambiguous (several fold-equal, none spelled as requested). Every implementation of the fold is held to this file: Identifiers.fold (server), pyhoglake.identifiers.fold, and any client that compares names. A Unicode lowercase is wrong here: it maps U+212A to k and U+017F to s. The names outside the identifier pattern are here because a lookup folds a name before anything validates it.",
+  "fold_cases": [
+    {
+      "name": "events",
+      "folded": "events"
+    },
+    {
+      "name": "Events",
+      "folded": "events"
+    },
+    {
+      "name": "EVENTS",
+      "folded": "events"
+    },
+    {
+      "name": "eVeNtS",
+      "folded": "events"
+    },
+    {
+      "name": "_Hog_Row_ID",
+      "folded": "_hog_row_id"
+    },
+    {
+      "name": "_HOG_ROW_ID",
+      "folded": "_hog_row_id"
+    },
+    {
+      "name": "Team_5",
+      "folded": "team_5"
+    },
+    {
+      "name": "TEAM_007",
+      "folded": "team_007"
+    },
+    {
+      "name": "a-B_c9",
+      "folded": "a-b_c9"
+    },
+    {
+      "name": "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+      "folded": "abcdefghijklmnopqrstuvwxyz"
+    },
+    {
+      "name": "abcdefghijklmnopqrstuvwxyz0123456789_-",
+      "folded": "abcdefghijklmnopqrstuvwxyz0123456789_-"
+    },
+    {
+      "name": "",
+      "folded": ""
+    },
+    {
+      "name": "I",
+      "folded": "i"
+    },
+    {
+      "name": "K",
+      "folded": "k"
+    },
+    {
+      "name": "@[`{",
+      "folded": "@[`{"
+    },
+    {
+      "name": "@",
+      "folded": "@"
+    },
+    {
+      "name": "[",
+      "folded": "["
+    },
+    {
+      "name": "\\]^_",
+      "folded": "\\]^_"
+    },
+    {
+      "name": "\u212a",
+      "folded": "\u212a"
+    },
+    {
+      "name": "\u0130",
+      "folded": "\u0130"
+    },
+    {
+      "name": "\u0131",
+      "folded": "\u0131"
+    },
+    {
+      "name": "\u017f",
+      "folded": "\u017f"
+    },
+    {
+      "name": "\u00c9",
+      "folded": "\u00c9"
+    },
+    {
+      "name": "\u00e9",
+      "folded": "\u00e9"
+    },
+    {
+      "name": "\u03a3",
+      "folded": "\u03a3"
+    },
+    {
+      "name": "\u00df",
+      "folded": "\u00df"
+    },
+    {
+      "name": "\uff21",
+      "folded": "\uff21"
+    },
+    {
+      "name": "\u01c4",
+      "folded": "\u01c4"
+    },
+    {
+      "name": "A\u212aZ",
+      "folded": "a\u212az"
+    },
+    {
+      "name": "\ud83d\ude00A",
+      "folded": "\ud83d\ude00a"
+    },
+    {
+      "name": "TEAM_\u0130",
+      "folded": "team_\u0130"
+    }
+  ],
+  "pair_cases": [
+    {
+      "a": "events",
+      "b": "events",
+      "fold_equal": true
+    },
+    {
+      "a": "Events",
+      "b": "events",
+      "fold_equal": true
+    },
+    {
+      "a": "EVENTS",
+      "b": "eVeNtS",
+      "fold_equal": true
+    },
+    {
+      "a": "A",
+      "b": "a",
+      "fold_equal": true
+    },
+    {
+      "a": "Z",
+      "b": "z",
+      "fold_equal": true
+    },
+    {
+      "a": "_HOG_ROW_ID",
+      "b": "_hog_row_id",
+      "fold_equal": true
+    },
+    {
+      "a": "team_5",
+      "b": "TEAM_5",
+      "fold_equal": true
+    },
+    {
+      "a": "K",
+      "b": "k",
+      "fold_equal": true
+    },
+    {
+      "a": "I",
+      "b": "i",
+      "fold_equal": true
+    },
+    {
+      "a": "",
+      "b": "",
+      "fold_equal": true
+    },
+    {
+      "a": "events",
+      "b": "event",
+      "fold_equal": false
+    },
+    {
+      "a": "events",
+      "b": "events_",
+      "fold_equal": false
+    },
+    {
+      "a": "Events",
+      "b": "Event5",
+      "fold_equal": false
+    },
+    {
+      "a": "a_b",
+      "b": "a-b",
+      "fold_equal": false
+    },
+    {
+      "a": "team_5",
+      "b": "team_05",
+      "fold_equal": false
+    },
+    {
+      "a": "A",
+      "b": "",
+      "fold_equal": false
+    },
+    {
+      "a": "abc",
+      "b": "abd",
+      "fold_equal": false
+    },
+    {
+      "a": "0",
+      "b": "O",
+      "fold_equal": false
+    },
+    {
+      "a": "@",
+      "b": "`",
+      "fold_equal": false
+    },
+    {
+      "a": "[",
+      "b": "{",
+      "fold_equal": false
+    },
+    {
+      "a": "^",
+      "b": "~",
+      "fold_equal": false
+    },
+    {
+      "a": "_",
+      "b": "\u007f",
+      "fold_equal": false
+    },
+    {
+      "a": "\u212a",
+      "b": "k",
+      "fold_equal": false
+    },
+    {
+      "a": "\u212a",
+      "b": "K",
+      "fold_equal": false
+    },
+    {
+      "a": "\u0130",
+      "b": "i",
+      "fold_equal": false
+    },
+    {
+      "a": "\u0130",
+      "b": "I",
+      "fold_equal": false
+    },
+    {
+      "a": "\u0131",
+      "b": "i",
+      "fold_equal": false
+    },
+    {
+      "a": "\u0131",
+      "b": "I",
+      "fold_equal": false
+    },
+    {
+      "a": "\u017f",
+      "b": "s",
+      "fold_equal": false
+    },
+    {
+      "a": "\u017f",
+      "b": "S",
+      "fold_equal": false
+    },
+    {
+      "a": "\u00c9",
+      "b": "\u00e9",
+      "fold_equal": false
+    },
+    {
+      "a": "\u03a3",
+      "b": "\u03c3",
+      "fold_equal": false
+    },
+    {
+      "a": "\u00df",
+      "b": "ss",
+      "fold_equal": false
+    },
+    {
+      "a": "\uff21",
+      "b": "a",
+      "fold_equal": false
+    },
+    {
+      "a": "\uff21",
+      "b": "A",
+      "fold_equal": false
+    },
+    {
+      "a": "\u212a",
+      "b": "\u212a",
+      "fold_equal": true
+    },
+    {
+      "a": "X\u00c9",
+      "b": "x\u00c9",
+      "fold_equal": true
+    },
+    {
+      "a": "X\u00c9",
+      "b": "x\u00e9",
+      "fold_equal": false
+    }
+  ],
+  "resolution_cases": [
+    {
+      "requested": "events",
+      "visible": [],
+      "outcome": "not_found"
+    },
+    {
+      "requested": "events",
+      "visible": [
+        "orders"
+      ],
+      "outcome": "not_found"
+    },
+    {
+      "requested": "events_",
+      "visible": [
+        "Events"
+      ],
+      "outcome": "not_found"
+    },
+    {
+      "requested": "events",
+      "visible": [
+        "events"
+      ],
+      "outcome": "found",
+      "resolves": "events"
+    },
+    {
+      "requested": "events",
+      "visible": [
+        "Events"
+      ],
+      "outcome": "found",
+      "resolves": "Events"
+    },
+    {
+      "requested": "EVENTS",
+      "visible": [
+        "orders",
+        "events"
+      ],
+      "outcome": "found",
+      "resolves": "events"
+    },
+    {
+      "requested": "Events",
+      "visible": [
+        "Events",
+        "events"
+      ],
+      "outcome": "found",
+      "resolves": "Events"
+    },
+    {
+      "requested": "events",
+      "visible": [
+        "Events",
+        "events"
+      ],
+      "outcome": "found",
+      "resolves": "events"
+    },
+    {
+      "requested": "events",
+      "visible": [
+        "events",
+        "Events"
+      ],
+      "outcome": "found",
+      "resolves": "events"
+    },
+    {
+      "requested": "EVENTS",
+      "visible": [
+        "Events",
+        "events"
+      ],
+      "outcome": "ambiguous"
+    },
+    {
+      "requested": "events",
+      "visible": [
+        "Events",
+        "EVENTS"
+      ],
+      "outcome": "ambiguous"
+    },
+    {
+      "requested": "events",
+      "visible": [
+        "EVENTS",
+        "Events",
+        "events"
+      ],
+      "outcome": "found",
+      "resolves": "events"
+    },
+    {
+      "requested": "eVENTS",
+      "visible": [
+        "EVENTS",
+        "Events",
+        "events"
+      ],
+      "outcome": "ambiguous"
+    },
+    {
+      "requested": "a-b",
+      "visible": [
+        "a_b",
+        "A-B"
+      ],
+      "outcome": "found",
+      "resolves": "A-B"
+    },
+    {
+      "requested": "k",
+      "visible": [
+        "\u212a"
+      ],
+      "outcome": "not_found"
+    },
+    {
+      "requested": "\u212a",
+      "visible": [
+        "K",
+        "k"
+      ],
+      "outcome": "not_found"
+    },
+    {
+      "requested": "team_i",
+      "visible": [
+        "TEAM_\u0130"
+      ],
+      "outcome": "not_found"
+    },
+    {
+      "requested": "TEAM_I",
+      "visible": [
+        "team_i",
+        "team_\u0131"
+      ],
+      "outcome": "found",
+      "resolves": "team_i"
+    }
+  ]
+}
