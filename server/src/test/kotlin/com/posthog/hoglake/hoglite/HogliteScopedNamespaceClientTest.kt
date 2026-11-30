@@ -1,9 +1,11 @@
 package com.posthog.hoglake.hoglite
 
 import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
+import com.posthog.hoglake.api.errorBody
 import com.posthog.hoglake.model.HoglakeException
 import com.sun.net.httpserver.HttpExchange
 import com.sun.net.httpserver.HttpServer
+import io.ktor.http.HttpStatusCode
 import org.assertj.core.api.Assertions.assertThat
 import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.assertj.core.api.Assertions.catchThrowable
@@ -244,6 +246,49 @@ class HogliteScopedNamespaceClientTest {
         }
     }
 
+    /**
+     * The local-only list and mutation routes forward to the owner, and
+     * the owner's 401 there maps as on the typed reads: a re-mint only for
+     * an expired token, a delayed retry only for one issued ahead, never
+     * the outage's fixed 503 (#681).
+     */
+    @Test
+    fun `an unauthorized refusal on every forwarded metadata route is the caller's authority answer`() {
+        val wall = System.currentTimeMillis() / 1000
+        HogliteRawAnswer(401, HogliteRawAnswer.httpDate(wall), """{"code":"unauthorized"}""").use { hoglite ->
+            HogliteClient(hoglite.url, retryBudgetMs = 50, sleeper = { error("unexpected retry") }).use { base ->
+                for ((token, expected) in listOf(
+                    tokenExpiring(wall - 1) to (HttpStatusCode.Unauthorized to "token_expired"),
+                    tokenIssuedAt(wall + 600) to (HttpStatusCode.ServiceUnavailable to "backend_unavailable"),
+                    tokenExpiring(wall + 3600) to (HttpStatusCode.Forbidden to "backend_refused_authority"),
+                )) {
+                    val client = base.forRequest(token)
+                    val forwards =
+                        listOf(
+                            Triple("GET", "/namespaces", null),
+                            Triple("POST", "/namespaces", """{"name":"reports"}""".toByteArray()),
+                            Triple("DELETE", "/namespaces/reports/tables/metrics", null),
+                        )
+                    for ((method, subpath, body) in forwards) {
+                        val failure =
+                            catchThrowable {
+                                client.forwardScopedMetadata(method, "tenant_1", "lake", subpath, null, body)
+                            }
+                        assertThat(failure).describedAs("$method $subpath").isInstanceOf(HoglakeException::class.java)
+                        val (status, error) = errorBody(failure as HoglakeException)
+                        assertThat(status to error.error).describedAs("$method $subpath").isEqualTo(expected)
+                        if (expected.first == HttpStatusCode.ServiceUnavailable) {
+                            // The wait installErrorMapping sends as Retry-After.
+                            val wait = failure as HoglakeException.BackendTokenNotYetValid
+                            assertThat(wait.retryAfterSeconds).isBetween(1L, 540L)
+                        }
+                    }
+                }
+            }
+            assertThat(hoglite.calls.get()).isEqualTo(9)
+        }
+    }
+
     @Test
     fun `success requires exactly the fixed DTO fields and types`() {
         val good = validBody()
@@ -263,7 +308,7 @@ class HogliteScopedNamespaceClientTest {
                 good.replace("\"name\":\"reports\"", "\"name\":\"other\""),
                 good.replace("\"name\":\"reports\"", "\"name\":42"),
                 good.replace("\"name\":\"reports\"", "\"name\":null"),
-                good.replace("\"containment\":{\"field\":\"account_id\",\"value\":42}", "\"containment\":null"),
+                good.replace("\"containment\":{\"field\":\"account_id\",\"value\":42}", "\"containment\":{}"),
                 good.replace("\"field\":\"account_id\",", ""),
                 good.replace("\"field\":\"account_id\"", "\"field\":42"),
                 good.replace("\"field\":\"account_id\"", "\"field\":null"),
@@ -287,6 +332,23 @@ class HogliteScopedNamespaceClientTest {
             repeat(bodies.size) { expectUnavailable(client) }
         }
         assertThat(next.get()).isEqualTo(bodies.size)
+    }
+
+    @Test
+    fun `uncontained org-scoped namespace decodes null containment`() {
+        val body =
+            validBody().replace(
+                "\"containment\":{\"field\":\"account_id\",\"value\":42}",
+                "\"containment\":null",
+            )
+        val server = serve { reply(it, body.toByteArray()) }
+        HogliteClient(url(server)).use { base ->
+            val dto = base.forRequest(TOKEN).readScopedNamespace("tenant", "catalog", "reports")
+            assertThat(dto).isNotNull
+            assertThat(dto!!.name).isEqualTo("reports")
+            assertThat(dto.namespaceId).isEqualTo(17L)
+            assertThat(dto.containment).isNull()
+        }
     }
 
     @Test

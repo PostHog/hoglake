@@ -36,7 +36,8 @@ info:
     Invalid shapes, unknown routing keys, and multiple catalogs return 401
     `invalid_token`. Hoglite listings include only the routed catalog.
 
-    Hoglite supports catalog options, manual expiry, manual cleanup, and manual requeue.
+    Hoglite supports catalog options, manual expiry, manual cleanup, and manual requeue,
+    which also hydrates pending files.
     Retirement runs before expiry; there is no public retirement trigger.
     Other maintenance operations and publications return 501 `not_supported_on_backend`.
     Engine result limits return 422 `backend_result_too_large`; query deadlines
@@ -208,7 +209,9 @@ paths:
         "422":
           description: >-
             Validation failure (bad name, blank data_path, or a reserved
-            name: a canonical lowercase UUID followed by `-events`)
+            name: a canonical lowercase UUID followed by `-events`). On a
+            hoglite backend with HOGLAKE_HOGLITE_DATA_PATH_TEMPLATE set, a
+            data_path other than the template with the catalog's name.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/ApiError" }
@@ -397,9 +400,11 @@ paths:
               schema: { $ref: "#/components/schemas/Namespace" }
         "403":
           description: >-
-            A non-operator creating a `containment` mark, or a namespace named
-            `team_<digits>` (any case, any leading zeros) in a catalog listed in
-            `HOGLAKE_OPERATOR_TEAM_NAMESPACE_CATALOGS`. Error `forbidden`.
+            A caller without operator access cannot set a `containment` mark.
+            With auth enabled, creating `team_<digits>` in a catalog listed in
+            `HOGLAKE_OPERATOR_TEAM_NAMESPACE_CATALOGS` requires a verified operator token.
+            The name matches in any case, with or without leading zeros.
+            Error `forbidden`.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/ApiError" }
@@ -1000,6 +1005,49 @@ paths:
               schema: { $ref: "#/components/schemas/ApiError" }
         "503": { $ref: "#/components/responses/BackendUnavailable" }
 
+  /local-only/catalogs/{catalog}/namespaces:
+    get:
+      operationId: listLocalOnlyNamespaces
+      summary: Dedicated session only. List local namespaces owned by the session's team.
+      parameters:
+        - { $ref: "#/components/parameters/catalog" }
+        - in: query
+          name: after
+          required: false
+          schema: { type: string }
+      responses:
+        "200":
+          description: Paginated team-owned local namespaces
+          headers:
+            X-Hoglake-Local-Only: { $ref: "#/components/headers/LocalOnlyMarker" }
+        "400": { $ref: "#/components/responses/LocalOnlyBadRequest" }
+        "401": { $ref: "#/components/responses/LocalOnlyUnauthenticated" }
+        "403": { $ref: "#/components/responses/LocalOnlyForbidden" }
+        "404": { $ref: "#/components/responses/LocalOnlyNotFound" }
+        "405": { $ref: "#/components/responses/LocalOnlyMethodNotAllowed" }
+        "422": { $ref: "#/components/responses/LocalOnlyInvalidRoute" }
+        "501": { $ref: "#/components/responses/LocalOnlyNotConfigured" }
+        "503": { $ref: "#/components/responses/BackendUnavailable" }
+    post:
+      operationId: createLocalOnlyNamespace
+      summary: Writable dedicated session only. Create a non-reserved team-owned local namespace.
+      parameters:
+        - { $ref: "#/components/parameters/catalog" }
+      responses:
+        "201":
+          description: Created namespace
+          headers:
+            X-Hoglake-Local-Only: { $ref: "#/components/headers/LocalOnlyMarker" }
+        "400": { $ref: "#/components/responses/LocalOnlyBadRequest" }
+        "401": { $ref: "#/components/responses/LocalOnlyUnauthenticated" }
+        "403": { $ref: "#/components/responses/LocalOnlyForbidden" }
+        "404": { $ref: "#/components/responses/LocalOnlyNotFound" }
+        "405": { $ref: "#/components/responses/LocalOnlyMethodNotAllowed" }
+        "409": { description: Namespace already exists }
+        "422": { $ref: "#/components/responses/LocalOnlyInvalidRoute" }
+        "501": { $ref: "#/components/responses/LocalOnlyNotConfigured" }
+        "503": { $ref: "#/components/responses/BackendUnavailable" }
+
   /local-only/catalogs/{catalog}/namespaces/{namespace}:
     get:
       operationId: getLocalOnlyNamespace
@@ -1034,6 +1082,75 @@ paths:
         "422": { $ref: "#/components/responses/LocalOnlyInvalidRoute" }
         "501": { $ref: "#/components/responses/LocalOnlyNotConfigured" }
         "503": { $ref: "#/components/responses/BackendUnavailable" }
+    delete:
+      operationId: dropLocalOnlyNamespace
+      summary: Writable dedicated session only. Drop an empty team-owned local namespace.
+      parameters:
+        - { $ref: "#/components/parameters/catalog" }
+        - { $ref: "#/components/parameters/namespace" }
+        - in: query
+          name: namespace_id
+          required: false
+          schema: { type: integer, format: int64, minimum: 1 }
+      responses:
+        "200":
+          description: Dropped namespace snapshot
+          headers:
+            X-Hoglake-Local-Only: { $ref: "#/components/headers/LocalOnlyMarker" }
+        "400": { $ref: "#/components/responses/LocalOnlyBadRequest" }
+        "401": { $ref: "#/components/responses/LocalOnlyUnauthenticated" }
+        "403": { $ref: "#/components/responses/LocalOnlyForbidden" }
+        "404": { $ref: "#/components/responses/LocalOnlyNotFound" }
+        "405": { $ref: "#/components/responses/LocalOnlyMethodNotAllowed" }
+        "409": { description: Namespace non-empty or identity mismatch }
+        "422": { $ref: "#/components/responses/LocalOnlyInvalidRoute" }
+        "501": { $ref: "#/components/responses/LocalOnlyNotConfigured" }
+        "503": { $ref: "#/components/responses/BackendUnavailable" }
+
+  /local-only/catalogs/{catalog}/namespaces/{namespace}/tables:
+    get:
+      operationId: listLocalOnlyTables
+      summary: Dedicated session only. List live tables in a team-owned local namespace.
+      parameters:
+        - { $ref: "#/components/parameters/catalog" }
+        - { $ref: "#/components/parameters/namespace" }
+        - in: query
+          name: after
+          required: false
+          schema: { type: string }
+      responses:
+        "200":
+          description: Paginated live tables
+          headers:
+            X-Hoglake-Local-Only: { $ref: "#/components/headers/LocalOnlyMarker" }
+        "400": { $ref: "#/components/responses/LocalOnlyBadRequest" }
+        "401": { $ref: "#/components/responses/LocalOnlyUnauthenticated" }
+        "403": { $ref: "#/components/responses/LocalOnlyForbidden" }
+        "404": { $ref: "#/components/responses/LocalOnlyNotFound" }
+        "405": { $ref: "#/components/responses/LocalOnlyMethodNotAllowed" }
+        "422": { $ref: "#/components/responses/LocalOnlyInvalidRoute" }
+        "501": { $ref: "#/components/responses/LocalOnlyNotConfigured" }
+        "503": { $ref: "#/components/responses/BackendUnavailable" }
+    post:
+      operationId: createLocalOnlyTable
+      summary: Writable dedicated session only. Create a table in a team-owned local namespace.
+      parameters:
+        - { $ref: "#/components/parameters/catalog" }
+        - { $ref: "#/components/parameters/namespace" }
+      responses:
+        "201":
+          description: Created table
+          headers:
+            X-Hoglake-Local-Only: { $ref: "#/components/headers/LocalOnlyMarker" }
+        "400": { $ref: "#/components/responses/LocalOnlyBadRequest" }
+        "401": { $ref: "#/components/responses/LocalOnlyUnauthenticated" }
+        "403": { $ref: "#/components/responses/LocalOnlyForbidden" }
+        "404": { $ref: "#/components/responses/LocalOnlyNotFound" }
+        "405": { $ref: "#/components/responses/LocalOnlyMethodNotAllowed" }
+        "409": { description: Table already exists }
+        "422": { $ref: "#/components/responses/LocalOnlyInvalidRoute" }
+        "501": { $ref: "#/components/responses/LocalOnlyNotConfigured" }
+        "503": { $ref: "#/components/responses/BackendUnavailable" }
 
   /local-only/catalogs/{catalog}/namespaces/{namespace}/tables/{table}:
     get:
@@ -1064,6 +1181,54 @@ paths:
         "403": { $ref: "#/components/responses/LocalOnlyForbidden" }
         "404": { $ref: "#/components/responses/LocalOnlyNotFound" }
         "405": { $ref: "#/components/responses/LocalOnlyMethodNotAllowed" }
+        "422": { $ref: "#/components/responses/LocalOnlyInvalidRoute" }
+        "501": { $ref: "#/components/responses/LocalOnlyNotConfigured" }
+        "503": { $ref: "#/components/responses/BackendUnavailable" }
+    delete:
+      operationId: dropLocalOnlyTable
+      summary: Writable dedicated session only. Drop a table in a team-owned local namespace.
+      parameters:
+        - { $ref: "#/components/parameters/catalog" }
+        - { $ref: "#/components/parameters/namespace" }
+        - { $ref: "#/components/parameters/table" }
+        - in: query
+          name: table_uuid
+          required: false
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: Dropped table snapshot
+          headers:
+            X-Hoglake-Local-Only: { $ref: "#/components/headers/LocalOnlyMarker" }
+        "400": { $ref: "#/components/responses/LocalOnlyBadRequest" }
+        "401": { $ref: "#/components/responses/LocalOnlyUnauthenticated" }
+        "403": { $ref: "#/components/responses/LocalOnlyForbidden" }
+        "404": { $ref: "#/components/responses/LocalOnlyNotFound" }
+        "405": { $ref: "#/components/responses/LocalOnlyMethodNotAllowed" }
+        "409": { description: Table identity mismatch }
+        "422": { $ref: "#/components/responses/LocalOnlyInvalidRoute" }
+        "501": { $ref: "#/components/responses/LocalOnlyNotConfigured" }
+        "503": { $ref: "#/components/responses/BackendUnavailable" }
+
+  /local-only/catalogs/{catalog}/namespaces/{namespace}/tables/{table}/commit:
+    post:
+      operationId: commitLocalOnlyTable
+      summary: Writable dedicated session only. Commit data files or deletion vectors to a local table.
+      parameters:
+        - { $ref: "#/components/parameters/catalog" }
+        - { $ref: "#/components/parameters/namespace" }
+        - { $ref: "#/components/parameters/table" }
+      responses:
+        "200":
+          description: Committed snapshot
+          headers:
+            X-Hoglake-Local-Only: { $ref: "#/components/headers/LocalOnlyMarker" }
+        "400": { $ref: "#/components/responses/LocalOnlyBadRequest" }
+        "401": { $ref: "#/components/responses/LocalOnlyUnauthenticated" }
+        "403": { $ref: "#/components/responses/LocalOnlyForbidden" }
+        "404": { $ref: "#/components/responses/LocalOnlyNotFound" }
+        "405": { $ref: "#/components/responses/LocalOnlyMethodNotAllowed" }
+        "409": { description: Stale snapshot or table UUID conflict }
         "422": { $ref: "#/components/responses/LocalOnlyInvalidRoute" }
         "501": { $ref: "#/components/responses/LocalOnlyNotConfigured" }
         "503": { $ref: "#/components/responses/BackendUnavailable" }
@@ -1628,10 +1793,24 @@ paths:
         leave files 'pending' and retry on their own.
       description: >
         PostgreSQL and hoglite support this manual requeue operation.
-        The operation changes metadata only. It does not read object data.
-        The hoglite backend does not start a hydration sweep.
-        One transaction updates all matching failed live files.
-        The operation excludes ended files and dropped tables.
+        One transaction updates all matching failed live files. The
+        operation excludes ended files and dropped tables. On PostgreSQL
+        it changes metadata only; the background hydrator sweep reads
+        the footers. Hoglite has no hydrator loop, so after the requeue
+        a hoglite catalog runs one bounded hydration sweep over the same
+        scope: up to 1,000 live 'pending' files (including files
+        committed without column stats), started within 10 s, from after
+        the highest file id the requeue found 'failed'. The footer reads
+        stay under HOGLAKE_HOGLITE_DATA_PATH_TEMPLATE, or under the
+        catalog's broker session; with neither, with a catalog whose
+        data_path is not its template placement, or with a broker
+        refusing the catalog's session before the sweep, the hoglite
+        requeue does not sweep and records a failed hydrator run saying
+        why. The reads are held to each file's registered sizes, the
+        footer tail to HOGLAKE_HOGLITE_MAX_FOOTER_BYTES. The sweep is
+        recorded as its own hydrator run in the maintenance ledger; its
+        failure does not fail this response. Call again to drain a
+        larger backlog.
       parameters:
         - { $ref: "#/components/parameters/catalog" }
         - name: namespace
@@ -6992,8 +7171,8 @@ components:
             The RESPONDING PROCESS's configured cadence (0 = the loop is
             off in this process; manual triggers still work — which is
             how the API workload runs compaction). Absent only for a
-            task with no loop at all, of which there are none in the
-            task list. A
+            task with no loop at all: on a hoglite catalog, the hydrator
+            (rehydrate runs its sweep) and reindex. A
             deployment may run a task's loop in a pod other than the one
             serving the API, so this must not be read as "the task is
             not running" — use `loop`.
@@ -7002,9 +7181,9 @@ components:
             - { $ref: "#/components/schemas/LoopObservation" }
             - { type: object, nullable: true, enum: [null] }
           description: >
-            Always included; null when the task has no loop at all — no
-            task in the list is in that position, so null now means an
-            older server that had one. A MISSING key means an older server
+            Always included; null when the task has no loop at all: on a
+            hoglite catalog, the hydrator (rehydrate runs its sweep, so it
+            is manual only) and reindex. A MISSING key means an older server
             that does not report the field at all, which is not the same
             claim.
         last_run:

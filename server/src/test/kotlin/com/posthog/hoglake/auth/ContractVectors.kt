@@ -565,6 +565,88 @@ object ContractVectors {
                         ),
                     ),
             ),
+            Spec(
+                "operator_routed_without_admin",
+                "A routed operator whose cat grants read, not admin: a bound operator holds every scope on its " +
+                    "catalog whatever the words say, so a binding narrower than admin is refused as malformed, " +
+                    "never read as a reader and never as an operator. hoglite refuses the same token.",
+                "operator",
+                operatorInput().apply {
+                    put("org", ORG)
+                    put("catalog", ORG)
+                    set<JsonNode>("placement", placement())
+                },
+                14,
+                refuse(JwtViolation.MALFORMED),
+                ttl = OPERATOR_TTL,
+                mutation = "cat grants read instead of admin",
+                body =
+                    listOf(
+                        "sub" to text("issuer:provisioner"),
+                        "ten" to text("operator"),
+                        "org" to text(ORG),
+                        "cat" to cat("read"),
+                        "cli" to text("provisioner"),
+                        "rtg" to rtg(),
+                    ),
+            ),
+            Spec(
+                "operator_org_without_binding",
+                "An operator token carrying org but no cat: refused as malformed, never read as a " +
+                    "fleet-wide operator with its org dropped. hoglite accepts an unbound operator only when cat " +
+                    "and org are both absent.",
+                "operator",
+                operatorInput().apply { put("org", ORG) },
+                15,
+                refuse(JwtViolation.MALFORMED),
+                ttl = OPERATOR_TTL,
+                mutation = "org is set with no cat",
+                body =
+                    listOf(
+                        "sub" to text("issuer:provisioner"),
+                        "ten" to text("operator"),
+                        "org" to text(ORG),
+                        "cli" to text("provisioner"),
+                    ),
+            ),
+            Spec(
+                "operator_scope",
+                "An operator token whose binding is spelled in scope rather than cat: refused as malformed, never " +
+                    "read as bound or as fleet-wide. An operator token carries no scope; hoglite refuses any token " +
+                    "carrying one.",
+                "operator",
+                operatorInput(),
+                16,
+                refuse(JwtViolation.MALFORMED),
+                ttl = OPERATOR_TTL,
+                mutation = "scope carries hoglake:<org>:admin with no cat",
+                body =
+                    listOf(
+                        "sub" to text("issuer:provisioner"),
+                        "ten" to text("operator"),
+                        "scope" to text("hoglake:$ORG:admin"),
+                        "cli" to text("provisioner"),
+                    ),
+            ),
+            Spec(
+                "operator_blank_scope",
+                "An operator token whose scope is empty and which carries no cat: refused as malformed, never " +
+                    "read as a fleet-wide operator. An operator token carries no scope, whatever its value; hoglite " +
+                    "refuses any token carrying one.",
+                "operator",
+                operatorInput(),
+                17,
+                refuse(JwtViolation.MALFORMED),
+                ttl = OPERATOR_TTL,
+                mutation = "scope is set to the empty string with no cat",
+                body =
+                    listOf(
+                        "sub" to text("issuer:provisioner"),
+                        "ten" to text("operator"),
+                        "scope" to text(""),
+                        "cli" to text("provisioner"),
+                    ),
+            ),
             // hoglake accepts each of the following and hoglite refuses it
             // (docs/auth.md, "Backends that verify the token themselves").
             Spec(
@@ -572,7 +654,7 @@ object ContractVectors {
                 "A routed token with a third audience: hoglake needs its own in aud, hoglite exactly two.",
                 "client",
                 routedReader(),
-                14,
+                18,
                 accept("tenant"),
                 mutation = "aud gains a third value, other-service",
                 backendExpect = backendRefuse(401),
@@ -584,7 +666,7 @@ object ContractVectors {
                 "A routed token whose iat is a string: hoglake reads only an integer iat, hoglite refuses any other.",
                 "client",
                 routedReader(),
-                15,
+                19,
                 accept("tenant"),
                 mutation = "iat is the string form of issued_at",
                 backendExpect = backendRefuse(401),
@@ -598,7 +680,7 @@ object ContractVectors {
                     put("catalog", ORG)
                     set<JsonNode>("placement", placement())
                 },
-                16,
+                20,
                 accept("operator"),
                 ttl = OPERATOR_TTL,
                 mutation = "the org claim is omitted",
@@ -622,7 +704,7 @@ object ContractVectors {
                     put("catalog", ORG)
                     set<JsonNode>("placement", placement())
                 },
-                17,
+                21,
                 accept("operator"),
                 ttl = OPERATOR_TTL,
                 mutation = "sub is the empty string",
@@ -642,7 +724,7 @@ object ContractVectors {
                 "A routed token that omits ten: hoglake reads it as tenant, hoglite requires ten to say so.",
                 "client",
                 routedReader(),
-                18,
+                22,
                 accept("tenant"),
                 mutation = "the ten claim is omitted",
                 backendExpect = backendRefuse(403),
@@ -653,7 +735,7 @@ object ContractVectors {
                 "A routed token whose rtg carries a key besides b, be and t: refused here, as hoglite refuses it.",
                 "client",
                 routedReader(),
-                19,
+                23,
                 refuse(JwtViolation.MALFORMED),
                 mutation = "rtg gains a key, x",
                 body =
@@ -666,7 +748,7 @@ object ContractVectors {
                 "A routed token whose org is the empty string: hoglake needs a string, hoglite a non-empty one.",
                 "client",
                 routedReader(),
-                20,
+                24,
                 accept("tenant"),
                 mutation = "org is the empty string",
                 backendExpect = backendRefuse(401),
@@ -677,7 +759,7 @@ object ContractVectors {
                 "A routed token whose jti is the empty string: hoglake needs a string, hoglite a non-empty one.",
                 "client",
                 routedReader(),
-                21,
+                25,
                 accept("tenant"),
                 mutation = "jti is the empty string",
                 backendExpect = backendRefuse(401),
@@ -688,7 +770,7 @@ object ContractVectors {
                 "A routed token whose nbf is a string: hoglake reads only an integer nbf, hoglite refuses any other.",
                 "client",
                 routedReader(),
-                22,
+                26,
                 accept("tenant"),
                 mutation = "nbf is the string form of issued_at",
                 backendExpect = backendRefuse(401),
@@ -700,7 +782,7 @@ object ContractVectors {
                     "hoglake ignores it, hoglite refuses any scope claim.",
                 "client",
                 routedReader(),
-                23,
+                27,
                 accept("tenant"),
                 mutation = "scope openid is added",
                 backendExpect = backendRefuse(403),
@@ -711,7 +793,7 @@ object ContractVectors {
                 "A routed tenant token that carries usr: hoglake ignores it, hoglite refuses any usr claim.",
                 "client",
                 routedReader(),
-                24,
+                28,
                 accept("tenant"),
                 mutation = "usr is added",
                 backendExpect = backendRefuse(403),
@@ -723,36 +805,11 @@ object ContractVectors {
                     "hoglite refuses any prd claim.",
                 "client",
                 routedReader(),
-                25,
+                29,
                 accept("tenant"),
                 mutation = "prd is added",
                 backendExpect = backendRefuse(403),
                 body = routedReaderBody() + ("prd" to prd()),
-            ),
-            Spec(
-                "operator_routed_without_admin",
-                "A routed operator token whose cat holds read: hoglake does not read an operator's cat, " +
-                    "hoglite requires admin.",
-                "operator",
-                operatorInput().apply {
-                    put("org", ORG)
-                    put("catalog", ORG)
-                    set<JsonNode>("placement", placement())
-                },
-                26,
-                accept("operator"),
-                ttl = OPERATOR_TTL,
-                mutation = "cat holds read in place of admin",
-                backendExpect = backendRefuse(403),
-                body =
-                    listOf(
-                        "sub" to text("issuer:provisioner"),
-                        "ten" to text("operator"),
-                        "org" to text(ORG),
-                        "cat" to cat("read"),
-                        "cli" to text("provisioner"),
-                        "rtg" to rtg(),
-                    ),
             ),
         )
     }

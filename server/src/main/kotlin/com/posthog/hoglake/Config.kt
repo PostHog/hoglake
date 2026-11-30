@@ -8,6 +8,8 @@ import com.posthog.hoglake.auth.JwtVerifier
 import com.posthog.hoglake.auth.RESERVED_CLIENT_CLASSES
 import com.posthog.hoglake.auth.ReadSessionProfile
 import com.posthog.hoglake.hoglite.HogliteBackend
+import com.posthog.hoglake.hoglite.HogliteHydrator
+import com.posthog.hoglake.hydrator.FooterFetch
 import com.posthog.hoglake.service.OperatorTeamNamespaces
 import com.posthog.hoglake.service.ReservedNamespaces
 import com.posthog.hoglake.service.TeamNamespaces
@@ -39,6 +41,7 @@ class SecretString(
 }
 
 private val servedNamespacesLog = KotlinLogging.logger {}
+private val hogliteHydrationLog = KotlinLogging.logger {}
 
 /** Process configuration, with an optional backend allowlist file. */
 data class Config(
@@ -174,6 +177,16 @@ data class Config(
      */
     val servedNamespacesFile: String = env("HOGLAKE_SERVED_NAMESPACES_FILE", ""),
     val port: Int = env("HOGLAKE_PORT", "8080").toInt(),
+    /**
+     * Whether to mount the HTTP catalog, mutation, maintenance, admin, and debug
+     * API routes on [port]. Default `true` for backwards compatibility.
+     *
+     * Set `false` on worker-only deployments (compaction, cleanup, expiry,
+     * hydrator, retirement, reindex) so the HTTP listener exposes only liveness
+     * and readiness probes (`/livez`, `/healthz`) plus `/metrics` (on [port] when
+     * [metricsPort] is 0, or on [metricsPort] when set).
+     */
+    val apiEnabled: Boolean = boolEnv("HOGLAKE_API_ENABLED", true),
     /**
      * The infra listener's port (docs/auth-tenancy.md §6.7): `GET /metrics`
      * and nothing else, with no auth plugin. 0 = no infra listener; the
@@ -501,6 +514,33 @@ data class Config(
      */
     val hydratorMaxWholeObjectBytes: Long =
         env("HOGLAKE_HYDRATOR_MAX_WHOLE_OBJECT_BYTES", "${256L * 1024 * 1024}").toLong(),
+    /**
+     * Cap on the Hoglite rehydrate sweep's footer tail read (a
+     * registration's `footer_size`, #675): a larger `footer_size` is not
+     * usable, and the file takes the whole-object read under
+     * [hydratorMaxWholeObjectBytes]. A Hoglite tenant registers and can
+     * rewrite its own sizes (#668), and without the cap a `footer_size`
+     * near `file_size_bytes` pulls the whole object through the tail.
+     * Default 64 MiB. The PostgreSQL hydrator has no footer cap.
+     */
+    val hogliteMaxFooterBytes: Long =
+        env("HOGLAKE_HOGLITE_MAX_FOOTER_BYTES", "${HogliteHydrator.DEFAULT_MAX_FOOTER_BYTES}").toLong(),
+    /**
+     * The operator's `data_path` for every Hoglite catalog, `{catalog}`
+     * replaced by the catalog's name (`s3://warehouse/{catalog}`): the
+     * prefix a Hoglite rehydrate's footer reads are confined to (#675).
+     * A tenant can rewrite its own `meta.data_path` (#668), so that row
+     * cannot say where the server's storage identity may read. Set, it is
+     * enforced: a Hoglite catalog create with any other `data_path` is a
+     * 422, and a catalog whose `data_path` is not its placement (created
+     * before the template) is not swept. Empty,
+     * the default: under the `broker` provider the read uses the
+     * catalog's own broker session, which a rewritten `data_path` cannot
+     * widen; under `ambient` or `static` a Hoglite rehydrate requeues,
+     * reads no footers, and records a failed `hydrator` run saying why
+     * (and boot warns when Hoglite backends are configured that way).
+     */
+    val hogliteDataPathTemplate: String = env("HOGLAKE_HOGLITE_DATA_PATH_TEMPLATE", ""),
     /**
      * statement_timeout for ONE catalog's claim inside the hydrator
      * sweep (#269). A claim is `limit` rows off one range of
@@ -1590,6 +1630,18 @@ data class Config(
         }
 
     init {
+        require(hogliteDataPathTemplate.isEmpty() || HogliteHydrator.isDataPathTemplate(hogliteDataPathTemplate)) {
+            "HOGLAKE_HOGLITE_DATA_PATH_TEMPLATE must be an s3:// URI containing ${HogliteHydrator.CATALOG}"
+        }
+        if (hogliteBackends.isNotEmpty() && hogliteDataPathTemplate.isEmpty() &&
+            effectiveStorageProvider != StorageProviderKind.BROKER
+        ) {
+            hogliteHydrationLog.warn {
+                "Hoglite backends are configured with HOGLAKE_STORAGE_PROVIDER=${effectiveStorageProvider.wire} and " +
+                    "no HOGLAKE_HOGLITE_DATA_PATH_TEMPLATE: a Hoglite rehydrate only requeues, and pending files " +
+                    "never get column stats (#675). Set the template to hydrate them."
+            }
+        }
         require(readSessionRelay.trim().lowercase() in setOf("on", "off")) {
             "HOGLAKE_READ_SESSION_RELAY must be on or off"
         }
@@ -1791,6 +1843,9 @@ data class Config(
             "HOGLAKE_COMPACTION_SPILL_BYTES=$compactionSpillBytes must be at least 1 (the default is " +
                 "${com.posthog.hoglake.compaction.CompactionConfig.DEFAULT_SPILL_BYTES})"
         }
+        require(hogliteMaxFooterBytes in 1..FooterFetch.MAX_FOOTER_BYTES) {
+            "HOGLAKE_HOGLITE_MAX_FOOTER_BYTES=$hogliteMaxFooterBytes must be in 1..${FooterFetch.MAX_FOOTER_BYTES}"
+        }
         require(hydratorMinFileBytes >= 0) {
             "HOGLAKE_HYDRATOR_MIN_FILE_BYTES=$hydratorMinFileBytes must not be negative (0 writes stats " +
                 "rows for every file; the default is ${com.posthog.hoglake.hydrator.Hydrator.DEFAULT_MIN_FILE_BYTES})"
@@ -1878,6 +1933,9 @@ data class Config(
         }
         require(metricsPort == 0 || (metricsPort in 1..65535 && metricsPort != port)) {
             "HOGLAKE_METRICS_PORT=$metricsPort must be 0 (off) or a port other than HOGLAKE_PORT=$port"
+        }
+        require(publicPort == 0 || apiEnabled) {
+            "HOGLAKE_PUBLIC_PORT=$publicPort cannot be enabled when HOGLAKE_API_ENABLED=false"
         }
         require(publicPort == 0 || (publicPort in 1..65535 && publicPort != port && publicPort != metricsPort)) {
             "HOGLAKE_PUBLIC_PORT=$publicPort must be 0 (off) or a port other than HOGLAKE_PORT=$port " +
