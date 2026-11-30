@@ -41,6 +41,7 @@ class ContractVectorsTest {
             StaticSigningKeys(kid, key),
             60,
             predicateFields,
+            readOnlyOperatorAudience = ContractVectors.READ_ONLY_OPERATOR_AUDIENCE,
             backends =
                 vectors().mapNotNull { it["claims"]["rtg"]?.get("be")?.asText() }
                     .associate { UUID.fromString(it) to BackendKind.HOGLITE },

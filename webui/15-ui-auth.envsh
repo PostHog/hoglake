@@ -1,0 +1,39 @@
+# Select the template before the Nginx entrypoint runs envsubst.
+hoglake_ui_auth_error() {
+  echo "Invalid console auth configuration: $1" >&2
+  exit 1
+}
+
+if [ -z "${HOGLAKE_UI_AUTH_URL:-}" ]; then
+  if [ -n "${HOGLAKE_UI_AUTH_HEADER:-}" ]; then
+    hoglake_ui_auth_error "HOGLAKE_UI_AUTH_HEADER requires HOGLAKE_UI_AUTH_URL"
+  fi
+else
+  # These values become Nginx syntax. Accept only an HTTP origin plus a fixed path.
+  hoglake_ui_host='([A-Za-z0-9][A-Za-z0-9.-]*|\[[0-9A-Fa-f:]+\])(:[0-9]+)?'
+  if ! printf '%s' "$HOGLAKE_UI_AUTH_URL" | grep -Eq "^http://${hoglake_ui_host}/[A-Za-z0-9._~/-]*$"; then
+    hoglake_ui_auth_error "HOGLAKE_UI_AUTH_URL must be an absolute HTTP URL with a path"
+  fi
+  if ! printf '%s' "${HOGLAKE_API:-}" | grep -Eq "^https?://${hoglake_ui_host}$"; then
+    hoglake_ui_auth_error "HOGLAKE_API must be an HTTP or HTTPS origin"
+  fi
+  if ! printf '%s' "${HOGLAKE_UI_AUTH_HEADER:-}" | grep -Eq '^[A-Za-z][A-Za-z0-9-]*$'; then
+    hoglake_ui_auth_error "HOGLAKE_UI_AUTH_HEADER must name one signed identity header"
+  fi
+  # Reject request credentials and headers that control the HTTP exchange.
+  hoglake_ui_header="$(printf '%s' "$HOGLAKE_UI_AUTH_HEADER" | tr '[:upper:]' '[:lower:]')"
+  case "$hoglake_ui_header" in
+    authorization|proxy-*|cookie|host|content-*|connection|keep-alive|transfer-encoding|te|trailer|upgrade|expect)
+      hoglake_ui_auth_error "HOGLAKE_UI_AUTH_HEADER must name a dedicated identity header"
+      ;;
+  esac
+  # grep can match one line of a multiline value. Do not render those values.
+  case "$HOGLAKE_UI_AUTH_URL$HOGLAKE_API$HOGLAKE_UI_AUTH_HEADER" in
+    *'
+'*) hoglake_ui_auth_error "the values must be on one line" ;;
+  esac
+
+  HOGLAKE_UI_AUTH_VALUE='$http_'"$(printf '%s' "$hoglake_ui_header" | tr '-' '_')"
+  NGINX_ENVSUBST_TEMPLATE_DIR=/etc/nginx/hoglake/auth
+  export HOGLAKE_UI_AUTH_VALUE NGINX_ENVSUBST_TEMPLATE_DIR
+fi

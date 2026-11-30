@@ -1,5 +1,5 @@
 import { ApiError } from "../api/client";
-import { openSignIn } from "../lib/auth";
+import { openSignIn, proxyAuthEnabled } from "../lib/auth";
 
 export function ErrorBox({ error }: { error: unknown }) {
   if (error instanceof ApiError) {
@@ -8,7 +8,7 @@ export function ErrorBox({ error }: { error: unknown }) {
         <span className="error-status">{error.status}</span>
         <strong>{error.error}</strong>
         {error.detail && <span className="error-detail">{error.detail}</span>}
-        {error.status === 401 && (
+        {error.status === 401 && !proxyAuthEnabled() && (
           <button type="button" className="theme-toggle auth-button" onClick={openSignIn}>
             sign in
           </button>
