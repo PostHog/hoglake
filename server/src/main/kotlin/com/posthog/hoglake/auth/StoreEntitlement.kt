@@ -20,8 +20,7 @@ import io.ktor.server.application.ApplicationCall
  * Deny by default: only a request [storeRefusal] finds nothing against gets
  * a store. The modes follow the plugin. Under `off` (or with no plugin) no
  * caller is resolved and nothing is checked. Under `warn` a refusal is
- * counted, audited and let through, except for a scoped caller, which is
- * refused as in `enforce`.
+ * counted, audited and let through, except for a scoped or read-only operator caller.
  *
  * A request adds at most one refusal to the counts and the audit, however
  * many names its handler asks for, and none when the plugin already counted
@@ -36,7 +35,7 @@ internal fun ApplicationCall.requireCatalogEntitlement(catalog: String) {
     val refusal = storeRefusal(caller, catalog, match) ?: return
 
     val service = application.attributes[AuthServiceKey]
-    val enforced = service.mode.isEnforcing || caller?.kind == Caller.Kind.SCOPED
+    val enforced = service.mode.isEnforcing || caller?.kind?.requiresEnforcement() == true
     if (!attributes.contains(RefusalCountedKey)) {
         attributes.put(RefusalCountedKey, Unit)
         val client = service.clientClass(this)
@@ -61,7 +60,7 @@ internal fun ApplicationCall.refuseTokenAtStore(
     if (auth is AuthState.Off) return
     val caller = auth.callerOrNull
     val service = application.attributes[AuthServiceKey]
-    val enforced = service.mode.isEnforcing || caller?.kind == Caller.Kind.SCOPED
+    val enforced = service.mode.isEnforcing || caller?.kind?.requiresEnforcement() == true
     if (!attributes.contains(RefusalCountedKey)) {
         attributes.put(RefusalCountedKey, Unit)
         val match = attributes.getOrNull(RouteMatchKey)
@@ -119,6 +118,10 @@ private fun storeRefusal(
 ): HoglakeException? {
     if (caller == null) return HoglakeException.Unauthenticated(JwtViolation.NO_TOKEN, "a bearer token is required")
     if (!caller.knowsCatalog(catalog)) return unknownCatalog(catalog)
+    if (caller.kind == Caller.Kind.OPERATOR_READ_ONLY) {
+        if (AuthPolicy.allowsReadOnlyOperator(match) && match?.catalog == catalog) return null
+        return ReadOnlyOperator.refusal("a read-only operator token cannot use this catalog operation")
+    }
     val required = match?.requirement?.scopeOrNull() ?: return null
     if (caller.kind.isOperator() || caller.catalogClaimAllows(catalog, required)) return null
     return insufficientScope(catalog, required, match)

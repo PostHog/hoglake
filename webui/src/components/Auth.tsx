@@ -7,6 +7,7 @@ import {
   dismissSignIn,
   getAuthState,
   openSignIn,
+  proxyAuthEnabled,
   secondsLeft,
   signIn,
   signOut,
@@ -161,11 +162,9 @@ export function SignInPanel() {
           </p>
         )}
         <p className="subtle sign-in-help">
-          Paste a hoglake access token (a JWT). Create a hoglake credential in
-          PostHog (Data ops → Settings), then exchange its client id and secret
-          at hogtower's <span className="mono">/oauth/token</span> (client
-          credentials). The token stays in this tab's session storage and is
-          sent only to this server, as an Authorization header.
+          Paste a Hoglake access token (a JWT) from your issuer.
+          The token stays in this tab's session storage.
+          The console sends it only to this server in the Authorization header.
         </p>
         <div className="form-row">
           <label>
@@ -208,10 +207,16 @@ export function isOperatorRefusal(error: unknown): boolean {
 /** What an operator-only page shows instead of a broken one. */
 export function OperatorTokenNotice({ routes }: { routes: string }) {
   const auth = useAuth();
+  if (proxyAuthEnabled()) {
+    return (
+      <div className="notice-banner operator-notice" role="status">
+        The server denied access to {routes}.
+      </div>
+    );
+  }
   return (
     <div className="notice-banner operator-notice" role="status">
-      This page needs an operator token: it reads {routes}, which only a
-      PostHog operator token may call.{" "}
+      This page needs an operator token to read {routes}.{" "}
       {auth.token === null ? (
         <>
           <button type="button" className="theme-toggle auth-button" onClick={openSignIn}>

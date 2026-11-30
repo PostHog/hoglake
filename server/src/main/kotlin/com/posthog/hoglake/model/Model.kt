@@ -2827,6 +2827,9 @@ sealed class HoglakeException(message: String) : RuntimeException(message) {
      */
     class Forbidden(detail: String) : HoglakeException(detail)
 
+    /** A read-only operator token cannot authorize this operation: HTTP 403 `insufficient_scope`. */
+    class InsufficientScope(detail: String) : HoglakeException(detail)
+
     class OffsetRegression(detail: String) : HoglakeException(detail)
 
     /** Requested range fell below the catalog's expiry floor -> HTTP 410. */

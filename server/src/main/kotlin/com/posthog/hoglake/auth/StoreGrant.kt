@@ -55,6 +55,7 @@ internal class StoreGrant private constructor(
     private val caller: Caller?,
 ) {
     private val scoped = caller?.takeIf { it.kind == Caller.Kind.SCOPED }
+    private val readOnlyOperator = caller?.kind == Caller.Kind.OPERATOR_READ_ONLY
     private val held = ConcurrentHashMap<String, Optional<Pair<String, NamespaceContainment>>>()
     private val idNamespaces = ConcurrentHashMap<UUID, String>()
 
@@ -77,6 +78,15 @@ internal class StoreGrant private constructor(
         name: String,
         namespace: String,
     ) = mustHold(name, namespace, Scope.WRITE)
+
+    /** A write that leaves the scoped caller rule unchanged. */
+    fun mutation(
+        name: String,
+        scopedAllowed: Boolean = false,
+    ) {
+        if (scopedAllowed) open(name) else closed(name)
+        refuseReadOnlyMutation(name)
+    }
 
     /** An operation on [name] that names no namespace, or every one: not for a scoped caller. */
     fun closed(name: String) {
@@ -199,6 +209,7 @@ internal class StoreGrant private constructor(
         prefix: String,
     ) {
         open(name)
+        refuseReadOnlyMutation(name)
         if (scoped == null) return
         val path = dataPath ?: store.getCatalog(name).dataPath.also { dataPath = it }
         val namespace =
@@ -237,6 +248,7 @@ internal class StoreGrant private constructor(
         find: () -> String,
     ) {
         open(name)
+        refuseReadOnlyMutation(name)
         if (scoped == null) return
         mustHold(name, idNamespaces.computeIfAbsent(id) { find() }, Scope.WRITE, id)
     }
@@ -262,6 +274,7 @@ internal class StoreGrant private constructor(
         creation: UUID? = null,
     ) {
         open(name)
+        if (scope != Scope.READ) refuseReadOnlyMutation(name)
         val caller = scoped ?: return
         val held = held(name, namespace)?.second
         if (held == null || !caller.mayUseContained(name, held.field, held.value, held.org, scope)) {
@@ -284,6 +297,12 @@ internal class StoreGrant private constructor(
             Optional.ofNullable(scopedLookup { store.liveContainedNamespace(name, it) })
         }.orElse(null)
 
+    private fun refuseReadOnlyMutation(name: String) {
+        if (readOnlyOperator) {
+            refuse(ReadOnlyOperator.refusal("a read-only operator token cannot change catalog '$name'"), name)
+        }
+    }
+
     /**
      * Count [refusal] once for the request and answer [answer], as the
      * store's catalog check does ([requireCatalogEntitlement]). It returns
@@ -296,7 +315,7 @@ internal class StoreGrant private constructor(
         answer: HoglakeException = refusal,
     ) {
         val service = call.application.attributes[AuthServiceKey]
-        val enforced = service.mode.isEnforcing || scoped != null
+        val enforced = service.mode.isEnforcing || caller?.kind?.requiresEnforcement() == true
         if (!call.attributes.contains(RefusalCountedKey)) {
             call.attributes.put(RefusalCountedKey, Unit)
             val match = call.attributes.getOrNull(RouteMatchKey)

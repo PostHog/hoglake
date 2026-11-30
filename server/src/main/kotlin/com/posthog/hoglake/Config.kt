@@ -6,6 +6,7 @@ import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
 import com.posthog.hoglake.auth.AuthMode
 import com.posthog.hoglake.auth.JwtVerifier
 import com.posthog.hoglake.auth.RESERVED_CLIENT_CLASSES
+import com.posthog.hoglake.auth.ReadOnlyOperator
 import com.posthog.hoglake.auth.ReadSessionProfile
 import com.posthog.hoglake.hoglite.HogliteBackend
 import com.posthog.hoglake.hoglite.HogliteHydrator
@@ -406,6 +407,8 @@ data class Config(
      * that legitimately talks to whichever instance its catalog lives on.
      */
     val authAudience: String = env("HOGLAKE_AUTH_AUDIENCE", "hoglake"),
+    /** Opt in to a dedicated audience for read-only operator tokens on this instance. */
+    val authReadOnlyOperatorAudience: String = env(ReadOnlyOperator.AUDIENCE_ENV, ""),
     /**
      * A JWKS document on local disk — the in-cluster source.
      *
@@ -1652,6 +1655,7 @@ data class Config(
         }
 
     init {
+        ReadOnlyOperator.configuredAudience(authReadOnlyOperatorAudience, authAudience, storageBrokerAudience)
         require(hogliteDataPathTemplate.isEmpty() || HogliteHydrator.isDataPathTemplate(hogliteDataPathTemplate)) {
             "HOGLAKE_HOGLITE_DATA_PATH_TEMPLATE must be an s3:// URI containing ${HogliteHydrator.CATALOG}"
         }
