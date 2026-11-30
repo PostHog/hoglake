@@ -62,6 +62,7 @@ class BoundOperatorProvisioningIntegrationTest {
                 authMode = mode.wire,
                 authIssuer = TestTokens.ISSUER,
                 authJwksFile = keyFile.toString(),
+                authReadOnlyOperatorAudience = TestTokens.CONSOLE_AUDIENCE,
             )
         val app = App.build(cfg, db.jdbi)
         val server = embeddedServer(Netty, configure = { configureApiListener(cfg) }) { app.module(this) }

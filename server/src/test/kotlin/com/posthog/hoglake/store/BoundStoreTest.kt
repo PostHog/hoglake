@@ -93,6 +93,7 @@ class BoundStoreTest {
                     TestTokens.AUDIENCE,
                     StaticSigningKeys(TestTokens.KID, pair.public as ECPublicKey),
                     predicateFields = setOf("team_id"),
+                    readOnlyOperatorAudience = TestTokens.CONSOLE_AUDIENCE,
                 ) { 1_700_000_100L },
             )
         }

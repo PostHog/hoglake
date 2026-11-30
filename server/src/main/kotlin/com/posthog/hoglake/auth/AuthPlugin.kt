@@ -49,6 +49,7 @@ class AuthService(
      * publishes no key it does not own.
      */
     val localJwks: String? = null,
+    internal val readOnlyOperatorAudience: String? = verifier?.readOnlyOperatorAudience,
 ) {
     /** This request's `client` label: [clientClass] with this deployment's extra classes. */
     fun clientClass(call: ApplicationCall): String = clientClass(call, clientClasses)
@@ -87,7 +88,14 @@ class AuthService(
          */
         fun fromConfig(cfg: com.posthog.hoglake.Config): AuthService {
             val mode = AuthMode.parse("HOGLAKE_AUTH_MODE", cfg.authMode)
-            if (mode == AuthMode.OFF) return AuthService(mode, null, clientClasses = cfg.authClientClasses)
+            if (mode == AuthMode.OFF) {
+                return AuthService(
+                    mode,
+                    null,
+                    clientClasses = cfg.authClientClasses,
+                    readOnlyOperatorAudience = cfg.authReadOnlyOperatorAudience.trim().ifEmpty { null },
+                )
+            }
             if (mode == AuthMode.LOCAL) return local(cfg)
 
             val issuer = cfg.authIssuer.trim()
@@ -117,6 +125,7 @@ class AuthService(
                             cfg.authPredicateFields.split(',').map { it.trim() }.filter { it.isNotEmpty() }.toSet(),
                         sessionProfile = cfg.authSessionProfileEnabled,
                         ignoreUnknownScopedRouting = cfg.servedFamilies.isNotEmpty(),
+                        readOnlyOperatorAudience = cfg.authReadOnlyOperatorAudience.trim().ifEmpty { null },
                     ),
             )
         }
@@ -156,6 +165,7 @@ class AuthService(
                             cfg.authPredicateFields.split(',').map { it.trim() }.filter { it.isNotEmpty() }.toSet(),
                         sessionProfile = cfg.authSessionProfileEnabled,
                         ignoreUnknownScopedRouting = cfg.servedFamilies.isNotEmpty(),
+                        readOnlyOperatorAudience = cfg.authReadOnlyOperatorAudience.trim().ifEmpty { null },
                     ),
             )
         }
@@ -345,7 +355,9 @@ val HoglakeAuth =
             val authorization = call.request.headers.getAll(HttpHeaders.Authorization)
             if (profiles != null ||
                 authorization.orEmpty().any { header ->
-                    bearerToken(header)?.let(Jwt::declaresReadOnlyOperator) == true
+                    bearerToken(header)?.let {
+                        Jwt.declaresReadOnlyOperator(it, service.readOnlyOperatorAudience)
+                    } == true
                 }
             ) {
                 enforceReadOnlyOperator(call, service, profiles, authorization)

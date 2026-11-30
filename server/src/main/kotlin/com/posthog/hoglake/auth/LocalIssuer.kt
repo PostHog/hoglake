@@ -87,7 +87,8 @@ class LocalIssuer(
         subject: String,
         clientName: String,
         ttlSeconds: Long,
-    ): String = sign(readOnlyOperatorClaims(subject, clientName, ttlSeconds, audience, clock(), tokenId()))
+        dedicatedAudience: String,
+    ): String = sign(readOnlyOperatorClaims(subject, clientName, ttlSeconds, dedicatedAudience, clock(), tokenId()))
 
     internal fun readOnlyOperatorClaims(
         subject: String,
@@ -97,10 +98,14 @@ class LocalIssuer(
         issuedAt: Long,
         jti: String,
     ): ObjectNode {
+        val dedicated =
+            requireNotNull(ReadOnlyOperator.configuredAudience(audience, this.audience)) {
+                "${ReadOnlyOperator.AUDIENCE_ENV} is required for read-only operator tokens"
+            }
         require(ttlSeconds > 0) { "ttl must be positive" }
         return mapper.createObjectNode().apply {
             put("iss", issuer)
-            put("aud", audience)
+            put("aud", dedicated)
             put("sub", subject)
             put("jti", jti)
             put("ten", ReadOnlyOperator.KIND)

@@ -174,7 +174,14 @@ deployment needs them; hoglake applies them without knowing what they mean:
 Use `ten: "operator_read_only"` for a client with approved read access to all local catalogs.
 This is a separate token kind, not a `scope` value on an `operator` token.
 Use the normal issuer, signature, subject, token ID, and expiry.
-Set `aud` to the configured Hoglake audience as a single string.
+Set `HOGLAKE_AUTH_READ_ONLY_OPERATOR_AUDIENCE` only on the intended API target.
+The default is unset. An unset value disables this token kind, even in `warn`.
+Use a value unique to the intended target or replica pool.
+Set the token's `aud` to that value as a single string.
+The verifier rejects arrays, the machine audience, and every other audience for this kind.
+No other token kind can use the configured read-only operator audience.
+The setting must differ from `HOGLAKE_AUTH_AUDIENCE`, `HOGLAKE_STORAGE_BROKER_AUDIENCE`, and the reserved service audiences.
+Do not change the normal machine audience to enable the console.
 The only optional claims are `iat`, `nbf`, and `cli`.
 The verifier rejects additional claims, including `org`, `cat`, `scope`, `rtg`, delegation, predicates, and storage grants.
 Keep the compact JWT at or below 8,192 bytes.
@@ -207,13 +214,15 @@ Unmarked requests from other clients keep their existing policy.
 **Mixed versions:** Older enforcing verifiers reject the unfamiliar kind.
 Older `warn` and `off` servers do not enforce the profile or recognize the header.
 Do not send console traffic to a mixed-version pool.
-Deploy the server change first. Verify every eligible API endpoint before enabling the proxy route or token issuance.
+Deploy the server change first. Configure the read-only audience only on the console's API targets.
+Verify every eligible API endpoint before enabling the proxy route or token issuance.
 For the compatibility check, send the profile header without a bearer to `GET /v1/info`.
 A server that supports the header returns 401 `invalid_request`. An old server returns 200.
 Also verify a valid token works on each endpoint.
 Before any server rollback, disable issuance and the proxy route. Drain the console requests before old endpoints rejoin the pool.
 
-For local tests, use `hoglake token mint --operator --scope read --ttl 60s`.
+For local tests, set `HOGLAKE_AUTH_READ_ONLY_OPERATOR_AUDIENCE` in both the server and mint command environments.
+Use `hoglake token mint --operator --scope read --ttl 60s`.
 Do not specify `--catalog` or `--org` for this token.
 
 ### Backends that verify the token themselves

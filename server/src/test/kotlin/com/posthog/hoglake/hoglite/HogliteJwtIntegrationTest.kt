@@ -83,6 +83,7 @@ class HogliteJwtIntegrationTest {
                         "hoglake",
                         StaticSigningKeys(TestTokens.KID, pair.public as ECPublicKey),
                         backends = cfg.backendKinds,
+                        readOnlyOperatorAudience = TestTokens.CONSOLE_AUDIENCE,
                     ),
                 )
             val now = Instant.now().epochSecond

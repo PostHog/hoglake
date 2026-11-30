@@ -39,6 +39,7 @@ object TokenCommand {
                 --client    the client name recorded in the audit log (default: hoglake-token)
                 --ttl       lifetime, e.g. 15m, 24h (default), 7d, or seconds
                 HOGLAKE_AUTH_ISSUER and HOGLAKE_AUTH_AUDIENCE are honoured when set (defaults: hoglake, hoglake).
+                --operator --scope read requires HOGLAKE_AUTH_READ_ONLY_OPERATOR_AUDIENCE.
         """.trimIndent()
 
     /** Run with [args] (after `token`), returning the process exit code. */
@@ -118,7 +119,15 @@ object TokenCommand {
                     require(parsed.catalogs.isEmpty() && parsed.org == null) {
                         "a read-only operator token does not take --catalog or --org"
                     }
-                    local.readOnlyOperator(parsed.subject, parsed.client, parsed.ttlSeconds)
+                    val dedicated =
+                        requireNotNull(
+                            ReadOnlyOperator.configuredAudience(
+                                env(ReadOnlyOperator.AUDIENCE_ENV).orEmpty(),
+                                audience,
+                                env("HOGLAKE_STORAGE_BROKER_AUDIENCE") ?: LocalIssuer.DEFAULT_AUDIENCE,
+                            ),
+                        ) { "${ReadOnlyOperator.AUDIENCE_ENV} is required for --operator --scope read" }
+                    local.readOnlyOperator(parsed.subject, parsed.client, parsed.ttlSeconds, dedicated)
                 } else if (parsed.operator) {
                     require(parsed.scope == null || parsed.scope == Scope.ADMIN) {
                         "an operator token takes --scope read or --scope admin"

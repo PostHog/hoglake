@@ -1,5 +1,7 @@
 package com.posthog.hoglake.auth
 
+import com.posthog.hoglake.Config
+import com.posthog.hoglake.SecretString
 import com.posthog.hoglake.api.installErrorMapping
 import com.posthog.hoglake.configureHoglakeWire
 import com.posthog.hoglake.store.CatalogStoreSelector
@@ -21,6 +23,9 @@ import io.ktor.server.testing.testApplication
 import org.assertj.core.api.Assertions.assertThat
 import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.io.TempDir
+import java.nio.file.Files
+import java.nio.file.Path
 import java.security.interfaces.ECPublicKey
 
 class ReadOnlyOperatorRoutesTest {
@@ -32,6 +37,7 @@ class ReadOnlyOperatorRoutesTest {
             TestTokens.AUDIENCE,
             StaticSigningKeys(TestTokens.KID, keys.public as ECPublicKey),
             predicateFields = setOf("team_id"),
+            readOnlyOperatorAudience = TestTokens.CONSOLE_AUDIENCE,
         ) { 1_700_000_100L }
 
     @Test
@@ -50,7 +56,7 @@ class ReadOnlyOperatorRoutesTest {
     @Test
     fun `the profile rejects multiple audiences and downstream claims`() {
         val base = TestTokens.readOnlyOperatorClaims()
-        val severalAudiences = base.replace(""""aud":"hoglake"""", """"aud":["hoglake","hoglite"]""")
+
         val unexpected =
             mapOf(
                 "rtg" to "{}",
@@ -60,12 +66,116 @@ class ReadOnlyOperatorRoutesTest {
                 "storage" to "{}",
             )
         val extraClaims = unexpected.map { (key, value) -> base.dropLast(1) + ",\"$key\":$value}" }
-        val malformed = listOf(severalAudiences) + extraClaims
-        for (claims in malformed) {
+        for (claims in extraClaims) {
             assertThatThrownBy { verifier.verify(TestTokens.mint(keys, claims)) }
                 .isInstanceOfSatisfying(JwtViolation::class.java) {
                     assertThat(it.reason).isEqualTo(JwtViolation.MALFORMED)
                 }
+        }
+    }
+
+    @Test
+    fun `only opted-in API targets accept the profile with the same issuer and key`(
+        @TempDir dir: Path,
+    ) {
+        val key = LocalSigningKey.generate()
+        val issuer = LocalIssuer(key, TestTokens.ISSUER)
+        val jwks = Files.writeString(dir.resolve("jwks.json"), key.publicJwks()).toString()
+        val profile = issuer.readOnlyOperator("user:123", "console", 60, TestTokens.CONSOLE_AUDIENCE)
+        val machine = issuer.tenant("client", "org", mapOf("example" to Scope.READ), "sdk", 60)
+        for (mode in AuthMode.entries) {
+            for (optIn in listOf(false, true)) {
+                val auth =
+                    AuthService.fromConfig(
+                        Config(
+                            authMode = mode.wire,
+                            authIssuer = TestTokens.ISSUER,
+                            authJwksFile = if (mode == AuthMode.LOCAL) "" else jwks,
+                            authSigningKey = SecretString(if (mode == AuthMode.LOCAL) key.encode() else ""),
+                            authReadOnlyOperatorAudience = if (optIn) TestTokens.CONSOLE_AUDIENCE else "",
+                        ),
+                    )
+                exercise(auth) {
+                    val path = "/v1/catalogs/example"
+                    for (marked in listOf(false, true)) {
+                        val result =
+                            client.request(path) {
+                                if (marked) header(ReadOnlyOperator.REQUEST_HEADER, ReadOnlyOperator.KIND)
+                                header(HttpHeaders.Authorization, "Bearer $profile")
+                            }
+                        val expected =
+                            if (optIn && mode != AuthMode.OFF) HttpStatusCode.OK else HttpStatusCode.Unauthorized
+                        assertThat(result.status).describedAs("$mode opt-in=$optIn marked=$marked").isEqualTo(expected)
+                        if (!optIn && mode != AuthMode.OFF) {
+                            assertThat(result.bodyAsText()).contains(JwtViolation.PROFILE_NOT_ENABLED)
+                        }
+                    }
+                    val regular = client.request(path) { header(HttpHeaders.Authorization, "Bearer $machine") }
+                    assertThat(regular.status).isEqualTo(HttpStatusCode.OK)
+                    if (optIn) {
+                        val incorrectKind =
+                            issuer.tenant(
+                                "client",
+                                "org",
+                                mapOf("example" to Scope.READ),
+                                "sdk",
+                                60,
+                                audience = TestTokens.CONSOLE_AUDIENCE,
+                            )
+                        val result = client.request(path) { header(HttpHeaders.Authorization, "Bearer $incorrectKind") }
+                        assertThat(result.status).isEqualTo(HttpStatusCode.Unauthorized)
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    fun `the dedicated audience never authorizes a machine token or a mixed audience`() =
+        exercise(AuthService(AuthMode.WARN, verifier)) {
+            val console = TestTokens.CONSOLE_AUDIENCE
+            val base = TestTokens.readOnlyOperatorClaims()
+            val wrongProfileForms =
+                listOf(
+                    TestTokens.readOnlyOperatorClaims(audience = TestTokens.AUDIENCE),
+                    base.replace("\"$console\"", "[\"$console\"]"),
+                    base.replace("\"$console\"", "[\"hoglake\",\"$console\"]"),
+                )
+            val operator = TestTokens.operatorClaims()
+            val tenant = TestTokens.tenantClaims(catalogs = mapOf("example" to listOf("read")))
+            val scoped = TestTokens.scopedClaims()
+            val wrongKindForms =
+                listOf(operator, tenant, scoped).flatMap { claims ->
+                    listOf(
+                        claims.replace(""""aud":"hoglake"""", """"aud":"$console""""),
+                        claims.replace(""""aud":"hoglake"""", """"aud":["hoglake","$console"]"""),
+                    ).onEach { assertThat(it).isNotEqualTo(claims) }
+                }
+            for (claims in wrongProfileForms + wrongKindForms) {
+                val token = TestTokens.mint(keys, claims)
+                assertThatThrownBy { verifier.verify(token) }
+                    .isInstanceOfSatisfying(JwtViolation::class.java) {
+                        assertThat(it.reason).isEqualTo(JwtViolation.WRONG_AUDIENCE)
+                    }
+                val result =
+                    client.request("/v1/info") {
+                        header(HttpHeaders.Authorization, "Bearer $token")
+                    }
+                assertThat(result.status).isEqualTo(HttpStatusCode.Unauthorized)
+            }
+        }
+
+    @Test
+    fun `configuration rejects audience collisions before auth starts`() {
+        for (value in ReadSessionProfile.AUDIENCES + setOf("hoglake", "hoglite", "machine", "broker")) {
+            assertThatThrownBy {
+                Config(
+                    authAudience = "machine",
+                    storageBrokerAudience = "broker",
+                    authReadOnlyOperatorAudience = " $value ",
+                )
+            }.isInstanceOf(IllegalArgumentException::class.java)
+                .hasMessageContaining(ReadOnlyOperator.AUDIENCE_ENV)
         }
     }
 

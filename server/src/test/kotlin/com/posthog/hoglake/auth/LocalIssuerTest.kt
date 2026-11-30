@@ -46,7 +46,15 @@ class LocalIssuerTest {
         issuer: String,
         now: Long,
         predicateFields: Set<String> = setOf("team_id"),
-    ) = JwtVerifier(issuer, "hoglake", key.signingKeys(), 60, predicateFields, backends = backends) { now }
+    ) = JwtVerifier(
+        issuer,
+        "hoglake",
+        key.signingKeys(),
+        60,
+        predicateFields,
+        backends = backends,
+        readOnlyOperatorAudience = ContractVectors.READ_ONLY_OPERATOR_AUDIENCE,
+    ) { now }
 
     private val now = 2_000_000_000L
     private val key = LocalSigningKey.generate()

@@ -43,6 +43,7 @@ import java.util.Base64
 object ContractVectors {
     const val ISSUER = "https://hoglake.contract.test"
     const val AUDIENCE = "hoglake"
+    const val READ_ONLY_OPERATOR_AUDIENCE = TestTokens.CONSOLE_AUDIENCE
     const val ISSUED_AT = 1_767_225_600L
     const val VERIFY_AT = ISSUED_AT + 60
     const val PREDICATE_FIELD = "team_id"
@@ -313,6 +314,7 @@ object ContractVectors {
                 readOnlyInput(),
                 19,
                 accept("operator_read_only"),
+                audience = READ_ONLY_OPERATOR_AUDIENCE,
                 ttl = 60,
                 body = readOnlyClaims,
             ),
@@ -323,6 +325,7 @@ object ContractVectors {
                 readOnlyInput(),
                 20,
                 refuse(JwtViolation.MALFORMED),
+                audience = READ_ONLY_OPERATOR_AUDIENCE,
                 ttl = 60,
                 mutation = "add scope",
                 body = readOnlyClaims + ("scope" to text("hoglake:example:admin")),
@@ -334,6 +337,7 @@ object ContractVectors {
                 readOnlyInput(),
                 21,
                 refuse(JwtViolation.MALFORMED),
+                audience = READ_ONLY_OPERATOR_AUDIENCE,
                 ttl = 60,
                 mutation = "add cat",
                 body = readOnlyClaims + ("cat" to mapper.createObjectNode().apply { putArray("example").add("admin") }),

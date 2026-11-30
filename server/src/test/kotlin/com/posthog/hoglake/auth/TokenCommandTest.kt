@@ -121,15 +121,27 @@ class TokenCommandTest {
 
     @Test
     fun `operator scope read mints only the distinct read-only profile`() {
-        val env = keygen()
+        val signing = keygen()
+        val missing = run("mint", "--operator", "--scope", "read", env = signing)
+        assertThat(missing.exit).isEqualTo(2)
+        assertThat(missing.out).isEmpty()
+        assertThat(missing.err).contains(ReadOnlyOperator.AUDIENCE_ENV)
+        val env = signing + (ReadOnlyOperator.AUDIENCE_ENV to TestTokens.CONSOLE_AUDIENCE)
         val minted = run("mint", "--operator", "--scope", "read", env = env)
         assertThat(minted.exit).describedAs(minted.err).isZero()
         val server =
             AuthService.fromConfig(
-                Config(authMode = "local", authSigningKey = SecretString(env.getValue("HOGLAKE_AUTH_SIGNING_KEY"))),
+                Config(
+                    authMode = "local",
+                    authSigningKey = SecretString(env.getValue("HOGLAKE_AUTH_SIGNING_KEY")),
+                    authReadOnlyOperatorAudience = TestTokens.CONSOLE_AUDIENCE,
+                ),
             )
         val caller = server.verifier!!.verify(minted.out.trim())
         assertThat(caller.kind).isEqualTo(Caller.Kind.OPERATOR_READ_ONLY)
+        assertThat(claims(minted.out.trim())["aud"].asText()).isEqualTo(TestTokens.CONSOLE_AUDIENCE)
+        val ordinary = run("mint", "--catalog", "demo", env = env)
+        assertThat(claims(ordinary.out.trim())["aud"].asText()).isEqualTo(TestTokens.AUDIENCE)
         assertThat(caller.visibleCatalogs()).isNull()
         assertThat(Scope.entries.filter { caller.holds("any", it) }).containsExactly(Scope.READ)
         assertThat(run("mint", "--operator", "--scope", "read", "--catalog", "one", env = env).exit).isEqualTo(2)
