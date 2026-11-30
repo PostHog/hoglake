@@ -1225,6 +1225,11 @@ object Metrics {
             is HoglakeException.PartitionSpecMismatch -> "partition_spec_mismatch"
             is HoglakeException.CommitConflict -> "conflict"
             is HoglakeException.Validation -> "validation"
+            // A 422 the caller fixes by spelling a name exactly, as it
+            // fixes "unknown table" (a Validation). Not a Validation
+            // subclass, so without this arm it fell to the `else` and the
+            // refused commit was not counted at all.
+            is HoglakeException.AmbiguousName -> "validation"
             // Distinct, so "which writers still miss the object-prefix
             // layout" is a series rather than a slice of `validation`.
             is HoglakeException.ObjectPrefixViolation -> "object_prefix_violation"

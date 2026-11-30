@@ -936,13 +936,24 @@ class CommitService(
             resolvedEnds.forEach { names[it.tableId] = "${it.end.namespace}.${it.end.table}" }
             val tuple =
                 resolvedEnds.filter { it.end.partitions != null && tupleConflicts(h, catalogId, readSnapshot, it) }
-            // Only the tables the request resolved to: the read also took the
-            // change rows of a legacy pair's other member, which this commit
-            // does not touch.
+            // The read's `conflicts` are by CANDIDATE: every fold-equal table a
+            // key read, not only the one it resolved to. Narrowed here to the
+            // rule as stated on resolved tables: a DDL row counts for any
+            // table the request resolved to, a row-content row only for a
+            // table an UNCHANGED key resolved to. Filtering content rows by
+            // "chosen by some key" alone let an unchanged key's other
+            // candidate, chosen by an APPEND key, report that table's
+            // concurrent append: `events` (a guarded delete) beside `Events`
+            // (an append) in one commit, over a legacy pair, was a 409 for an
+            // append racing an append.
             val chosen = resolutions.values.mapTo(HashSet()) { it.tableId }
+            val unchangedChosen =
+                tableKeys.filter { it.unchanged }
+                    .mapTo(HashSet()) { resolutions.getValue(it.namespace to it.table).tableId }
             checkConflicts(
                 readSnapshot,
-                read.conflicts.filter { it.objectId in chosen } + tuple.map { CommitTail.Conflict(it.tableId, false) },
+                read.conflicts.filter { it.objectId in chosen && (it.ddl || it.objectId in unchangedChosen) } +
+                    tuple.map { CommitTail.Conflict(it.tableId, false) },
                 names,
             )
         }

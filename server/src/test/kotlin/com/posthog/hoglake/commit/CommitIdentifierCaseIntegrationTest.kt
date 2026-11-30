@@ -266,7 +266,13 @@ class CommitIdentifierCaseIntegrationTest {
         assertThat(owners).isEqualTo(mapOf("lower.parquet" to "plain", "upper.parquet" to "Plain"))
 
         val head = db.head(cat)
+        val registry = SimpleMeterRegistry()
+        Metrics.bind(registry)
         val ambiguous = catchThrowable { append(cat, "Ingest", "pLAIN", plainFile(data(cat, "x.parquet"))) }
+        // Counted as the 422 "unknown table" is: the caller fixes it by spelling the name exactly.
+        assertThat(
+            registry.find("hoglake_commits_total").tag("catalog", cat).tag("result", "validation").counter()?.count(),
+        ).isEqualTo(1.0)
         assertThat(ambiguous).isInstanceOf(HoglakeException.AmbiguousName::class.java)
         assertThat((ambiguous as HoglakeException.AmbiguousName).candidates).containsExactly("Plain", "plain")
         assertThat(ambiguous.message).contains("in namespace 'Ingest'")
