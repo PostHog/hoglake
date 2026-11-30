@@ -42,6 +42,11 @@ class CommitProxy:
         # Catalog.capabilities the proxy hides from GET /v1/catalogs/{name}
         # (what an older server, or one without the feature, advertises)
         self.withheld_capabilities = set()
+        # namespaces the proxy drops from GET .../namespaces (what a `*`
+        # caller's listing leaves out), so the extension must probe them
+        self.hidden_namespaces = set()
+        # stored name -> the "name" the proxy puts in GET .../namespaces/{ns}
+        self.namespace_name_overrides = {}
         # forwarded /commit answers as (status, body); a lost ack records
         # the server's real answer here and tells the client 503
         self.commit_results = []
@@ -148,6 +153,23 @@ class CommitProxy:
                                 for capability in body.get("capabilities", [])
                                 if capability not in owner.withheld_capabilities
                             ]
+                        if (
+                            self.command == "GET"
+                            and path.path.startswith("/v1/catalogs/")
+                            and path.path.endswith("/namespaces")
+                        ):
+                            body = [
+                                ns
+                                for ns in body
+                                if ns["name"] not in owner.hidden_namespaces
+                            ]
+                        if (
+                            self.command == "GET"
+                            and "/namespaces/" in path.path
+                            and path.path.count("/") == 5
+                            and body.get("name") in owner.namespace_name_overrides
+                        ):
+                            body["name"] = owner.namespace_name_overrides[body["name"]]
                         if self.command == "GET" and path.path.endswith(
                             "/snapshots/resolve"
                         ):
@@ -902,6 +924,63 @@ class AppendGuards(unittest.TestCase):
     def test_unknown_conflict_does_not_retry(self):
         self.proxy.injected = [(409, {"error": "future_guard", "detail": "changed"})]
         self.refused(f"INSERT INTO {self.prefix}x VALUES (11, 22)", "future_guard")
+
+    def test_unlisted_namespace_writes_under_its_stored_spelling(self):
+        # DESIGN.md "Identifier case": a namespace the listing does not
+        # show is probed by the typed name, and a server that resolves
+        # case answers the stored one. Object paths are bytes, so the
+        # write path and the commit's names must be the stored spelling
+        stored = self._testMethodName
+        typed = stored.upper()
+        self.proxy.hidden_namespaces = {stored}
+        sql = (
+            f"INSERT INTO lake.{typed}.x VALUES (11, 22), (33, 44); "
+            f"DELETE FROM lake.{typed}.x WHERE a = 11; "
+            f"SELECT CASE WHEN count(*) = 1 THEN 1 ELSE error('wrong count') END "
+            f"FROM lake.{typed}.x;"
+        )
+        if "case-insensitive-names-v1" not in self.catalog.refresh().capabilities:
+            # a server that compares names exactly has no `typed`
+            result = self.run_sql(sql, succeeds=False)
+            self.assertIn(f'"{typed}" does not exist', result.stderr)
+            self.assertEqual(self.proxy.commits, [])
+            return
+        self.run_sql(sql)
+        self.assertEqual(len(self.proxy.commits), 2)
+
+        def walk(value, key=None):
+            if isinstance(value, dict):
+                for k, v in value.items():
+                    yield from walk(v, k)
+            elif isinstance(value, list):
+                for v in value:
+                    yield from walk(v, key)
+            else:
+                yield key, value
+
+        prefix = f"/data/{stored}/x/"
+        names = [v for commit in self.proxy.commits for k, v in walk(commit) if k == "namespace"]
+        paths = [v for commit in self.proxy.commits for k, v in walk(commit) if k == "path"]
+        self.assertEqual(set(names), {stored})
+        self.assertTrue(any(p.endswith(".parquet") for p in paths), paths)
+        self.assertTrue(any(p.endswith(".puffin") for p in paths), paths)
+        self.assertEqual([p for p in paths if prefix not in p], [])
+        files = self.files("x")
+        self.assertEqual([f.path for f in files if prefix not in f.path], [])
+        self.assertEqual(sum(f.record_count for f in files), 2)
+
+    def test_unlisted_namespace_refuses_an_answer_for_another_name(self):
+        # the probe adopts the answer's spelling only when it folds to the
+        # typed name; any other name is a different namespace to write into
+        stored = self._testMethodName
+        self.proxy.hidden_namespaces = {stored}
+        self.proxy.namespace_name_overrides = {stored: "other_ns"}
+        result = self.run_sql(
+            f"INSERT INTO lake.{stored}.x VALUES (11, 22)", succeeds=False
+        )
+        self.assertIn('answered namespace "other_ns"', result.stderr)
+        self.assertEqual(self.proxy.commits, [])
+        self.assertEqual(self.files("x"), [])
 
 
 if __name__ == "__main__":

@@ -721,7 +721,18 @@ unique_ptr<HoglakeNamespaceInfo> HoglakeApiClient::TryGetNamespace(const string 
 		ThrowFor(response, "GET namespace \"" + ns + "\"");
 	}
 	JsonDoc doc(response.body);
-	return make_uniq<HoglakeNamespaceInfo>(ParseNamespaceInfo(ParseObjectResponse(doc, "GET namespace")));
+	auto info = make_uniq<HoglakeNamespaceInfo>(ParseNamespaceInfo(ParseObjectResponse(doc, "GET namespace")));
+	// a server that resolves case answers the STORED spelling, and the
+	// caller builds paths and commit names from it (DESIGN.md "Identifier
+	// case"). Adopt it only when it is the name we asked for after
+	// folding ASCII case (CIEquals is exactly that fold); anything else
+	// is some other namespace, never something to write into
+	if (!StringUtil::CIEquals(info->name, ns)) {
+		throw IOException("hoglake: GET namespace \"%s\" answered namespace \"%s\", which is not the requested name "
+		                  "ignoring case; refusing to use it",
+		                  ns, info->name);
+	}
+	return info;
 }
 
 void HoglakeApiClient::CreateNamespace(const string &name) {
