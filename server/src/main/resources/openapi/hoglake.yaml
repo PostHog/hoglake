@@ -6355,6 +6355,16 @@ components:
             hoglake_compaction_variant_layout_mismatch_total counts apart
             (a group whose inputs hold several layouts is rewritten per
             layout instead, and is not counted here).
+
+            Also groups holding an input in which a column has to bind
+            by name (its file field carries no field id) and the name is
+            ambiguous: two id-less file fields, or two live columns,
+            that differ only by ASCII case, with none spelled exactly
+            (`UserId` and `USERID` for column `userid`). The rewrite
+            refuses such an input and never null-fills the column. Like
+            the rest of this counter it clears only when the schema or
+            the file set changes: a colliding column is dropped, or the
+            file leaves the table.
         invalid_data:
           type: integer
           format: int64
