@@ -643,19 +643,24 @@ class HogliteCatalogStore(
         kind: CollidingNames.Kind,
         from: String,
         args: List<Any?>,
+        name: String,
         refusal: (stored: String) -> HoglakeException,
     ): (List<HogliteQueryResult>) -> Unit {
+        // The sibling named is the contract's first candidate: the exact
+        // spelling, then by the name's bytes (RelationNames on PostgreSQL).
+        val named = "SELECT name $from ORDER BY name = ? DESC, name LIMIT 1"
+        val namedArgs = (args + name).toTypedArray()
         if (collidingNames.refuse) {
             tx.expectZero("SELECT COUNT(*) $from", *args.toTypedArray()) {
                 val stored =
-                    queryCatalog(catalog, "SELECT name $from ORDER BY name LIMIT 1", *args.toTypedArray())
+                    queryCatalog(catalog, named, *namedArgs)
                         .firstRow()?.get(0)?.asString()
                 if (stored != null) site.found(kind) { refusal(stored) }
                 HoglakeException.CommitConflict("a name this request collided with changed under it; retry")
             }
             return {}
         }
-        val at = tx.add("SELECT name $from ORDER BY name LIMIT 1", *args.toTypedArray())
+        val at = tx.add(named, *namedArgs)
         return { results ->
             results[at].firstRow()?.get(0)?.asString()?.let { stored -> site.found(kind) { refusal(stored) } }
         }
@@ -687,6 +692,7 @@ class HogliteCatalogStore(
                 CollidingNames.Kind.TABLE,
                 HogliteNames.TABLE_FOLD_COLLISION,
                 listOf(namespace, name, selfId ?: -1L),
+                name,
             ) { CollidingNames.tableExists(it, namespace) }
         val views =
             stageCollision(
@@ -696,6 +702,7 @@ class HogliteCatalogStore(
                 CollidingNames.Kind.TABLE_VIEW,
                 HogliteNames.VIEW_FOLD_COLLISION,
                 listOf(namespace, name),
+                name,
             ) { CollidingNames.viewExists(it, namespace) }
         return { results ->
             tables(results)
@@ -735,6 +742,7 @@ class HogliteCatalogStore(
                     CollidingNames.Kind.NAMESPACE,
                     HogliteNames.NAMESPACE_FOLD_COLLISION,
                     listOf(name),
+                    name,
                 ) { CollidingNames.namespaceExists(it) }
             tx.allocateDdlSnapshot()
             tx.insertSnapshotRow(author, message)

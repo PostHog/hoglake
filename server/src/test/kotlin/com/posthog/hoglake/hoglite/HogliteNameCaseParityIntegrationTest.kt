@@ -1516,4 +1516,48 @@ class HogliteNameCaseParityIntegrationTest {
         assertThat(done.state to done.reason).isEqualTo("rejected" to "namespace_changed")
         assertThat(tables(cat, "NS")).isEmpty()
     }
+
+    /**
+     * Two fold-equal views live (`events`, `EVENTS`): a refused table names
+     * the contract's first candidate, the exact spelling, else by bytes.
+     */
+    @ParameterizedTest(name = "{displayName} [{0}]")
+    @EnumSource(Backend::class)
+    fun `a refusal against a legacy group names the exact spelling first, then by bytes`(backend: Backend) {
+        select(backend)
+        val cat = catalog()
+        store.createNamespace(cat, "ns")
+        accept.views.create(cat, "ns", "events", "SELECT 1")
+        accept.views.create(cat, "ns", "EVENTS", "SELECT 2")
+        assertThat(answer { refuse.store.createTable(cat, "ns", "events", listOf(col("id"))) })
+            .isEqualTo(exists("view 'events' already exists in namespace 'ns'"))
+        assertThat(answer { refuse.store.createTable(cat, "ns", "Events", listOf(col("id"))) })
+            .isEqualTo(exists("view 'EVENTS' already exists in namespace 'ns'"))
+    }
+
+    /**
+     * With the flag on, a guarded replacement of `Events` while its twin
+     * `EVENTS` is live is refused by the staging, naming the twin, not the
+     * target. (The receipt is left `prepared` on both stores; not asserted.)
+     */
+    @ParameterizedTest(name = "{displayName} [{0}]")
+    @EnumSource(Backend::class)
+    fun `a guarded replacement refused for a twin names the twin, not its target`(backend: Backend) {
+        select(backend)
+        val cat = catalog()
+        store.createNamespace(cat, "ns")
+        val old = store.createTable(cat, "ns", "Events", listOf(col("id")))
+        store.createTable(cat, "ns", "EVENTS", listOf(col("id")))
+        val op = UUID.randomUUID()
+        val prepared =
+            refuse.creations.prepare(
+                cat,
+                op,
+                creation("Events", ReplacementTarget(old.tableUuid, head(cat))),
+            )
+        val files = listOf(FileRegistration(prepared.writePath + "a.parquet", 10, 100, 50))
+        assertThat(answer { refuse.creations.publish(cat, op, files) })
+            .isEqualTo(exists("table 'EVENTS' already exists in namespace 'ns'"))
+        assertThat(store.getTable(cat, "ns", "Events").tableUuid).isEqualTo(old.tableUuid)
+    }
 }

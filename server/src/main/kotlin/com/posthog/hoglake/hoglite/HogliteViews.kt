@@ -73,6 +73,7 @@ internal class HogliteViews(
                         CollidingNames.Kind.VIEW,
                         HogliteNames.VIEW_FOLD_COLLISION,
                         listOf(ns.name, name),
+                        name,
                     ) { CollidingNames.viewExists(it, ns.name) }
                 val tables =
                     store.stageCollision(
@@ -82,6 +83,7 @@ internal class HogliteViews(
                         CollidingNames.Kind.TABLE_VIEW,
                         HogliteNames.TABLE_FOLD_COLLISION,
                         listOf(ns.name, name, -1L),
+                        name,
                     ) { CollidingNames.tableExists(it, ns.name) }
                 tx.allocateDdlSnapshot()
                 tx.insertSnapshotRow(author, message)

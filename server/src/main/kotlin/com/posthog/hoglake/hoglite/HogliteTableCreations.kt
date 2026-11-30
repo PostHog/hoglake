@@ -492,9 +492,10 @@ internal class HogliteTableCreations(
                     )
                 }
                 // Fold collisions of the name being taken: a live table in
-                // another spelling, a live view in any. After the retire
-                // statements, so a replaced target is already dropped here and
-                // excluded without naming it.
+                // another spelling, a live view in any. A replaced target is
+                // excluded BY ID: it is dropped by the retire statements above,
+                // but a refusal's stored name is re-read after the rollback,
+                // when it is live again, and must name the sibling, not it.
                 val staged =
                     store.stageTableName(
                         catalog,
@@ -502,7 +503,7 @@ internal class HogliteTableCreations(
                         originalNamespace,
                         storedNamespace,
                         definition.name,
-                        selfId = null,
+                        selfId = retired,
                     )
                 tx.affectOne(
                     "UPDATE meta SET next_table_id = next_table_id + 1 WHERE id = 1",
