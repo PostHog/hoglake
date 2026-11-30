@@ -759,8 +759,8 @@ class CatalogService(
                 .mapTo(Boolean::class.java).one()
         if (reused) {
             throw HoglakeException.CommitConflict(
-                "namespace name '${ns.name}' has belonged to another, dropped namespace in this catalog; " +
-                    "only a name no other namespace has had can be marked contained",
+                "namespace name '${ns.name}' is held by another live namespace or has belonged to another, " +
+                    "dropped namespace in this catalog; only a name no other namespace has had can be marked contained",
             )
         }
     }

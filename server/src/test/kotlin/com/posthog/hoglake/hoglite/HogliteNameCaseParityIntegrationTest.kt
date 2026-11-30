@@ -1263,8 +1263,9 @@ class HogliteNameCaseParityIntegrationTest {
             ApiErrorDto(
                 error = "commit_conflict",
                 detail =
-                    "namespace name '$name' has belonged to another, dropped namespace in this catalog; only a " +
-                        "name no other namespace has had can be marked contained",
+                    "namespace name '$name' is held by another live namespace or has belonged to another, " +
+                        "dropped namespace in this catalog; only a name no other namespace has had can be marked " +
+                        "contained",
             )
 
     @ParameterizedTest(name = "{displayName} [{0}]")
@@ -1533,6 +1534,20 @@ class HogliteNameCaseParityIntegrationTest {
             .isEqualTo(exists("view 'events' already exists in namespace 'ns'"))
         assertThat(answer { refuse.store.createTable(cat, "ns", "Events", listOf(col("id"))) })
             .isEqualTo(exists("view 'EVENTS' already exists in namespace 'ns'"))
+    }
+
+    /** A LIVE fold-equal twin that has held a table refuses the mark with the same text. */
+    @ParameterizedTest(name = "{displayName} [{0}]")
+    @EnumSource(Backend::class)
+    fun `a contained mark is refused for a name a live fold-equal twin that holds a table has`(backend: Backend) {
+        select(backend)
+        val cat = catalog()
+        store.createNamespace(cat, "Acme")
+        store.createTable(cat, "Acme", "t", listOf(col("id")))
+        store.createNamespace(cat, "ACME")
+        assertThat(answer { store.setNamespaceContainment(cat, "ACME", NamespaceContainment("team_id", 5)) })
+            .isEqualTo(reusedName("ACME"))
+        assertThat(store.getNamespace(cat, "ACME").containment).isNull()
     }
 
     /**

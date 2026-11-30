@@ -1276,8 +1276,8 @@ class HogliteCatalogStore(
 
     private fun nameReusedRefusal(namespace: String) =
         HoglakeException.CommitConflict(
-            "namespace name '$namespace' has belonged to another, dropped namespace in this catalog; " +
-                "only a name no other namespace has had can be marked contained",
+            "namespace name '$namespace' is held by another live namespace or has belonged to another, " +
+                "dropped namespace in this catalog; only a name no other namespace has had can be marked contained",
         )
 
     private fun prefixTaken(
