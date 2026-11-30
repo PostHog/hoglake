@@ -55,7 +55,7 @@ internal class StoreGrant private constructor(
     private val caller: Caller?,
 ) {
     private val scoped = caller?.takeIf { it.kind == Caller.Kind.SCOPED }
-    private val held = ConcurrentHashMap<String, Optional<NamespaceContainment>>()
+    private val held = ConcurrentHashMap<String, Optional<Pair<String, NamespaceContainment>>>()
     private val idNamespaces = ConcurrentHashMap<UUID, String>()
 
     @Volatile
@@ -140,8 +140,33 @@ internal class StoreGrant private constructor(
     ): NamespaceContainment? {
         open(name)
         val caller = scoped ?: return store.liveContainment(name, namespace)
-        return held(name, namespace)?.takeIf { caller.mayUseContained(name, it.field, it.value, it.org, Scope.READ) }
+        return readable(caller, name, namespace)?.second
     }
+
+    /**
+     * [containment] with the stored name [namespace] resolved to, which an
+     * upload claim's prefix must spell ([claim]). For a scoped caller, null
+     * as [containment] answers it.
+     */
+    fun containedNamespace(
+        name: String,
+        namespace: String,
+    ): Pair<String, NamespaceContainment>? {
+        open(name)
+        val caller = scoped ?: return store.liveContainedNamespace(name, namespace)
+        return readable(caller, name, namespace)
+    }
+
+    /** What [namespace] resolves to, when [caller] may read it: what [containment] and [containedNamespace] answer. */
+    private fun readable(
+        caller: Caller,
+        name: String,
+        namespace: String,
+    ): Pair<String, NamespaceContainment>? =
+        held(name, namespace)?.takeIf {
+                (_, it) ->
+            caller.mayUseContained(name, it.field, it.value, it.org, Scope.READ)
+        }
 
     /**
      * The namespace contained for `field = value` and its containment. For a
@@ -180,7 +205,7 @@ internal class StoreGrant private constructor(
             scopedClaimNamespace(
                 path,
                 prefix.trimEnd('/') + "/trino-upload/x",
-                containment = { held(name, it) },
+                named = { containedNamespace(name, it) },
                 owner = { field, value -> store.liveContainedFor(name, field, value) },
             )
         if (namespace == null) {
@@ -238,7 +263,7 @@ internal class StoreGrant private constructor(
     ) {
         open(name)
         val caller = scoped ?: return
-        val held = held(name, namespace)
+        val held = held(name, namespace)?.second
         if (held == null || !caller.mayUseContained(name, held.field, held.value, held.org, scope)) {
             val refusal = HoglakeException.NotFound("namespace '$namespace' in catalog '$name'")
             val missing = creation?.let { HoglakeException.NotFound("table creation operation '$it'") }
@@ -246,11 +271,18 @@ internal class StoreGrant private constructor(
         }
     }
 
+    /**
+     * The stored name and containment [namespace] resolves to, read once per
+     * request and spelling, for a scoped caller only. A legacy pair is a
+     * missing namespace to it ([scopedLookup]).
+     */
     private fun held(
         name: String,
         namespace: String,
-    ): NamespaceContainment? =
-        held.computeIfAbsent(namespace) { Optional.ofNullable(store.liveContainment(name, it)) }.orElse(null)
+    ): Pair<String, NamespaceContainment>? =
+        held.computeIfAbsent(namespace) {
+            Optional.ofNullable(scopedLookup { store.liveContainedNamespace(name, it) })
+        }.orElse(null)
 
     /**
      * Count [refusal] once for the request and answer [answer], as the

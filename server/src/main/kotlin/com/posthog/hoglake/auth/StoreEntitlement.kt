@@ -240,7 +240,9 @@ class ProvenTeam private constructor(
             call.requireCatalogEntitlement(catalog)
             val caller = call.hoglakeAuth.callerOrNull
             if (caller != null && caller.readsRemoteSchema(catalog, namespace)) {
-                val mark = store.liveContainment(family.sourceCatalog, namespace)
+                // By fold, as the reader resolves it. A legacy pair in the source catalog proves
+                // nothing and is the 404 below: the 422 would name the source catalog's namespaces.
+                val mark = scopedLookup { store.liveContainment(family.sourceCatalog, namespace) }
                 val team = orgBound.prove(caller, family.predicateField, id, mark)
                 // `*` is a grant over every value, and is safe here only because the org
                 // bound has already proved this team is the caller's own org's.

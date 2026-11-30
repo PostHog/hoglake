@@ -52,7 +52,14 @@ internal val PendingNamespaceKey = AttributeKey<AuthDecision.ByNamespace>("Hogla
  *
  * [containment] is `(catalog, namespace) -> its containment`, null when the
  * namespace is missing, dropped or uncontained. One indexed read
- * (`hog_namespace_live_name`) per scoped request on these routes.
+ * (`hog_namespace_live_name_folded`) per scoped request on these routes.
+ *
+ * The namespace resolves by fold, as the handler resolves it, so `TEAM_5` is
+ * authorized as `team_5` is, on the mark of the namespace it resolves to. A
+ * name that resolves to a legacy pair, neither spelled as asked, is the 404
+ * of a missing namespace here, never the 422 a caller that is not scoped
+ * gets: the caller's view of the store answers it as missing
+ * (StoreGrant.kt, [scopedLookup]).
  */
 fun Application.installNamespaceGate(
     /** The catalog's data_path, null when it is missing: a scoped upload claim's check (ScopedWrites.kt). */
@@ -83,6 +90,9 @@ fun Application.installNamespaceGate(selector: CatalogStoreSelector) {
                 namespace,
             ->
             selector.forCatalog(call, catalog).liveContainment(catalog, namespace)
+        },
+        containedNamespace = { call, catalog, namespace ->
+            selector.forCatalog(call, catalog).liveContainedNamespace(catalog, namespace)
         },
         containedFor = { call, catalog, field, value ->
             selector.forCatalog(call, catalog).liveContainedFor(catalog, field, value)
@@ -137,6 +147,7 @@ fun Application.installNamespaceGate(selector: CatalogStoreSelector) {
 private fun Application.installCallNamespaceGate(
     dataPath: (ApplicationCall, String) -> String?,
     containment: (ApplicationCall, String, String) -> NamespaceContainment?,
+    containedNamespace: (ApplicationCall, String, String) -> Pair<String, NamespaceContainment>? = { _, _, _ -> null },
     containedFor: (
         ApplicationCall,
         String,
@@ -157,7 +168,16 @@ private fun Application.installCallNamespaceGate(
         NamespaceGatePhase,
     )
     attributes.put(NamespaceGateKey, Unit)
-    attributes.put(ScopedLookupsKey, ScopedLookups(containment, dataPath, containedFor, refuseRemoteSchemas))
+    attributes.put(
+        ScopedLookupsKey,
+        ScopedLookups(
+            containment = containment,
+            dataPath = dataPath,
+            containedNamespace = containedNamespace,
+            containedFor = containedFor,
+            refuseRemoteSchemas = refuseRemoteSchemas,
+        ),
+    )
     intercept(NamespaceGatePhase) {
         val pending = call.attributes.getOrNull(PendingNamespaceKey) ?: return@intercept
         val caller = call.hoglakeAuth.callerOrNull

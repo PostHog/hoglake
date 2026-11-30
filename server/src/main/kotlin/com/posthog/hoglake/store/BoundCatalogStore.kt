@@ -135,6 +135,11 @@ internal class BoundCatalogStore(
         namespace: String,
     ): NamespaceContainment? = grant.containment(catalog, namespace)
 
+    override fun liveContainedNamespace(
+        catalog: String,
+        namespace: String,
+    ): Pair<String, NamespaceContainment>? = grant.containedNamespace(catalog, namespace)
+
     override fun liveContainedFor(
         catalog: String,
         field: String,

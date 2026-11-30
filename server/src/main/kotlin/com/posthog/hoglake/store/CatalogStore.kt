@@ -123,11 +123,27 @@ interface CatalogStore {
      * The live containment of [namespace], or null. Also null when the
      * catalog or the namespace does not exist: the namespace gate
      * (auth/NamespaceGate.kt) then answers 404 with its own error shape.
+     * [namespace] resolves by fold, as a handler resolves it
+     * (docs/identifier-case.md, "Authorization"), so a legacy pair asked
+     * for in neither spelling throws [com.posthog.hoglake.model.HoglakeException.AmbiguousName];
+     * what a scoped caller sees for that is the gate's to decide.
      */
     fun liveContainment(
         catalog: String,
         namespace: String,
     ): NamespaceContainment?
+
+    /**
+     * [liveContainment] with the STORED name of the namespace [namespace]
+     * resolved to, which may differ from [namespace] in ASCII case. A
+     * scoped upload claim reads it: an object prefix is bytes, so a claim
+     * under `data/team_5/` is not under the prefix of a namespace stored
+     * as `Team_5` (auth/ScopedWrites.kt, `scopedClaimNamespace`).
+     */
+    fun liveContainedNamespace(
+        catalog: String,
+        namespace: String,
+    ): Pair<String, NamespaceContainment>?
 
     /**
      * The live namespace contained for `field = value`, with its

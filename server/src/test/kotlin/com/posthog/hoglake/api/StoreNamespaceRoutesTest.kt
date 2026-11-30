@@ -178,7 +178,8 @@ class StoreNamespaceRoutesTest {
                     wrong += "$what: not every operation reached the store"
                 }
                 // The gate (or the first check) read the containment; no later check read it again.
-                val lookups = stores.calls.filter { it.name == "CatalogStore.liveContainment" }.map { it.arguments }
+                val lookups =
+                    stores.calls.filter { it.name == "CatalogStore.liveContainedNamespace" }.map { it.arguments }
                 if (lookups != listOf(listOf("alpha", "mine"))) wrong += "$what: containment was read as $lookups"
 
                 // A namespace of another team, and one that is not contained: nothing is served.
@@ -211,7 +212,9 @@ class StoreNamespaceRoutesTest {
                 // A tenant is not held to namespaces: unchanged.
                 val asTenant = ask(tenant(), "theirs")
                 if (asTenant != HttpStatusCode.OK to "refused 0") wrong += "$what as a tenant: $asTenant $refused"
-                if (stores.count("CatalogStore.liveContainment") != 0) wrong += "$what as a tenant read containment"
+                val read =
+                    stores.count("CatalogStore.liveContainment") + stores.count("CatalogStore.liveContainedNamespace")
+                if (read != 0) wrong += "$what as a tenant read containment"
             }
             assertThat(wrong).isEmpty()
             // Not vacuous: every route open to a scoped caller, every operation that names a namespace.

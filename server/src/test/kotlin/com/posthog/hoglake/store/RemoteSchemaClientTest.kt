@@ -178,6 +178,7 @@ class RemoteSchemaClientTest {
                         NamespaceInfo(4, "other"),
                     )
                 "liveContainment" -> team.takeUnless { args!![1] == "nope" }
+                "liveContainedNamespace" -> (args!![1] as String).takeUnless { it == "nope" }?.let { it to team }
                 "getNamespace" -> NamespaceInfo(2, args!![1] as String, team)
                 // The local `posthog` holds one live table; consumers hold offsets on it and on others.
                 "listTables" ->

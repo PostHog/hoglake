@@ -112,6 +112,11 @@ class PostgresCatalogStore(
         namespace: String,
     ): NamespaceContainment? = catalogs.liveContainment(catalog, namespace)
 
+    override fun liveContainedNamespace(
+        catalog: String,
+        namespace: String,
+    ): Pair<String, NamespaceContainment>? = catalogs.liveContainedNamespace(catalog, namespace)
+
     override fun liveContainedFor(
         catalog: String,
         field: String,

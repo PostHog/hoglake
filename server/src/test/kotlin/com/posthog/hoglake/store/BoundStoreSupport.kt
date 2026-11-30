@@ -135,6 +135,7 @@ internal object BoundStoreCalls {
                     "dropNamespace" to Rule.CLOSED,
                     "setNamespaceContainment" to Rule.CLOSED,
                     "liveContainment" to Rule.LOOKUP,
+                    "liveContainedNamespace" to Rule.LOOKUP,
                     "liveContainedFor" to Rule.LOOKUP,
                     "createTable" to Rule.WRITE,
                     "getTable" to Rule.READ,
@@ -362,6 +363,7 @@ internal class RecordingStores(
             calls += Call("${type.simpleName}.${method.name}", given)
             when {
                 method.name == "liveContainment" -> contained[given[1]]
+                method.name == "liveContainedNamespace" -> contained[given[1]]?.let { given[1] to it }
                 method.name == "liveContainedFor" ->
                     contained.entries.firstOrNull { it.value.field == given[1] && it.value.value == given[2] }
                         ?.let { it.key to it.value }
