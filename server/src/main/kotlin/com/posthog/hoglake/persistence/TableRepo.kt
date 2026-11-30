@@ -6,6 +6,7 @@ import com.posthog.hoglake.model.Column
 import com.posthog.hoglake.model.ColumnDef
 import com.posthog.hoglake.model.HoglakeException
 import com.posthog.hoglake.model.TableSummaryInfo
+import com.posthog.hoglake.service.NameResolution
 import org.jdbi.v3.core.Handle
 import org.jdbi.v3.core.mapper.RowMapper
 import org.jdbi.v3.core.statement.UnableToExecuteStatementException
@@ -277,7 +278,10 @@ object TableRepo {
     }
 
     /**
-     * Resolve a table by (namespace, name) visible at [snapshot].
+     * Resolve a table by (namespace, name) visible at [snapshot], by
+     * fold ([NameResolution]): the exact spelling if one is visible,
+     * otherwise the one fold-equal name, otherwise
+     * [HoglakeException.AmbiguousName].
      *
      * THE VERSION ROW IS THE GATE, and the `hog_table` clause is
      * defence in depth. [markDropped] closes the live `hog_table_version`
@@ -303,30 +307,54 @@ object TableRepo {
         name: String,
         snapshot: Long,
     ): TableRow? =
-        handle.createQuery(
-            """
+        resolve(
+            handle,
+            catalogId,
+            namespaceId,
+            name,
+            handle.createQuery(FIND_AT_SQL)
+                .bind("catalogId", catalogId)
+                .bind("namespaceId", namespaceId)
+                .bind("name", name)
+                .bind("snapshot", snapshot)
+                .map(tableRowMapper)
+                .list(),
+        )
+
+    /**
+     * [findAt]'s statement, `internal` so the plan test EXPLAINs the SQL
+     * production runs. The name is compared after folding
+     * ([NamespaceRepo.folded]), the exact spelling ordered first
+     * ([NamespaceRepo.exactFirst]).
+     *
+     * No name index serves a read at a snapshot, folded or not: the
+     * live-name indexes hold only rows with `end_snapshot IS NULL`. The
+     * statement reads the namespace's version rows through
+     * `hog_table_version_namespace` and filters, before and after the
+     * fold alike; folding changes the filter and not the plan
+     * (`NameFoldedLookupPlanIntegrationTest` measures both).
+     */
+    internal val FIND_AT_SQL =
+        """
             SELECT t.table_id, t.table_uuid, tv.namespace_id, tv.name, tv.comment, tv.properties
             FROM hog_table_version tv
             JOIN hog_table t
               ON t.catalog_id = tv.catalog_id AND t.table_id = tv.table_id
             WHERE tv.catalog_id = :catalogId
               AND tv.namespace_id = :namespaceId
-              AND tv.name = :name
+              AND ${NamespaceRepo.folded("tv.name")}
               AND tv.begin_snapshot <= :snapshot
               AND (tv.end_snapshot IS NULL OR :snapshot < tv.end_snapshot)
               AND (t.dropped_snapshot IS NULL OR :snapshot < t.dropped_snapshot)
-            """,
-        )
-            .bind("catalogId", catalogId)
-            .bind("namespaceId", namespaceId)
-            .bind("name", name)
-            .bind("snapshot", snapshot)
-            .map(tableRowMapper)
-            .findOne()
-            .orElse(null)
+            ${NamespaceRepo.exactFirst("tv.name")}
+        """
 
     /**
-     * Resolve a live (head-visible) table by (namespace, name).
+     * Resolve a live (head-visible) table by (namespace, name), by fold
+     * ([NameResolution]): `events` finds `Events`. Two live fold-equal
+     * tables and neither exact is [HoglakeException.AmbiguousName]. Not an
+     * existence check for a create or a rename, which reads
+     * [liveFoldEqual] to tell an exact duplicate from a fold-equal one.
      *
      * `dropped_snapshot IS NULL` is the commit read's own resolution
      * clause (`CommitTail.READ_SQL`, `resolved`), verbatim, and it is
@@ -344,26 +372,73 @@ object TableRepo {
         catalogId: Long,
         namespaceId: Long,
         name: String,
-    ): TableRow? =
-        handle.createQuery(
-            """
+    ): TableRow? = resolve(handle, catalogId, namespaceId, name, liveFoldEqual(handle, catalogId, namespaceId, name))
+
+    /**
+     * Up to [NameResolution.CANDIDATE_LIMIT] live tables of the namespace
+     * whose names are fold-equal to [name], the exact spelling first, then
+     * by the name's bytes: [findLive]'s candidates, and what a create or a
+     * rename reads to tell an exact duplicate (refused) from a fold-equal
+     * one (staged through `CollidingNames`). One probe of
+     * `hog_table_version_live_name_folded`.
+     */
+    fun liveFoldEqual(
+        handle: Handle,
+        catalogId: Long,
+        namespaceId: Long,
+        name: String,
+    ): List<TableRow> =
+        handle.createQuery(FIND_LIVE_SQL)
+            .bind("catalogId", catalogId)
+            .bind("namespaceId", namespaceId)
+            .bind("name", name)
+            .map(tableRowMapper)
+            .list()
+
+    /** [liveFoldEqual]'s statement, `internal` so the plan test EXPLAINs the SQL production runs. */
+    internal val FIND_LIVE_SQL =
+        """
             SELECT t.table_id, t.table_uuid, tv.namespace_id, tv.name, tv.comment, tv.properties
             FROM hog_table_version tv
             JOIN hog_table t
               ON t.catalog_id = tv.catalog_id AND t.table_id = tv.table_id
             WHERE tv.catalog_id = :catalogId
               AND tv.namespace_id = :namespaceId
-              AND tv.name = :name
+              AND ${NamespaceRepo.folded("tv.name")}
               AND tv.end_snapshot IS NULL
               AND t.dropped_snapshot IS NULL
-            """,
+            ${NamespaceRepo.exactFirst("tv.name")}
+        """
+
+    /**
+     * [NameResolution] over a lookup's candidates. The ambiguity refusal
+     * names the namespace by its STORED name, which the candidates do not
+     * carry, so it is read only on that path.
+     */
+    private fun resolve(
+        handle: Handle,
+        catalogId: Long,
+        namespaceId: Long,
+        name: String,
+        candidates: List<TableRow>,
+    ): TableRow? {
+        val ambiguous = candidates.size > 1 && candidates.none { it.name == name }
+        val where = if (ambiguous) NameResolution.inNamespace(namespaceName(handle, catalogId, namespaceId)) else ""
+        return NameResolution.resolve("table", name, candidates, where) { it.name }
+    }
+
+    private fun namespaceName(
+        handle: Handle,
+        catalogId: Long,
+        namespaceId: Long,
+    ): String =
+        handle.createQuery(
+            "SELECT name FROM hog_namespace WHERE catalog_id = :catalogId AND namespace_id = :namespaceId",
         )
             .bind("catalogId", catalogId)
             .bind("namespaceId", namespaceId)
-            .bind("name", name)
-            .map(tableRowMapper)
-            .findOne()
-            .orElse(null)
+            .mapTo(String::class.java)
+            .one()
 
     /**
      * All live tables in a namespace, ordered by name.

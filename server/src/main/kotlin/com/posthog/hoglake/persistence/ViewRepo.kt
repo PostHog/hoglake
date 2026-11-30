@@ -2,6 +2,7 @@ package com.posthog.hoglake.persistence
 
 import com.posthog.hoglake.model.HoglakeException
 import com.posthog.hoglake.model.ViewInfo
+import com.posthog.hoglake.service.NameResolution
 import org.jdbi.v3.core.Handle
 import org.jdbi.v3.core.mapper.RowMapper
 import org.jdbi.v3.core.statement.UnableToExecuteStatementException
@@ -84,7 +85,11 @@ object ViewRepo {
             throw e
         }
 
-    /** Resolve a live (head-visible) view by name. [namespace] is only carried into the result. */
+    /**
+     * Resolve a live (head-visible) view by name, by fold
+     * ([NameResolution]); [namespace] is the namespace's STORED name, carried
+     * into the result and into the ambiguity refusal.
+     */
     fun findLiveByName(
         handle: Handle,
         catalogId: Long,
@@ -92,19 +97,40 @@ object ViewRepo {
         namespace: String,
         name: String,
     ): ViewInfo? =
-        handle.createQuery(
-            """
-            SELECT view_id, view_uuid, name, dialect, sql FROM hog_view
-            WHERE catalog_id = :catalogId AND namespace_id = :namespaceId
-              AND name = :name AND end_snapshot IS NULL
-            """,
-        )
+        NameResolution.resolve(
+            "view",
+            name,
+            liveFoldEqual(handle, catalogId, namespaceId, namespace, name),
+            NameResolution.inNamespace(namespace),
+        ) { it.name }
+
+    /**
+     * Up to [NameResolution.CANDIDATE_LIMIT] live views of the namespace
+     * whose names are fold-equal to [name], the exact spelling first, then
+     * by the name's bytes. One probe of `hog_view_live_name_folded`.
+     */
+    fun liveFoldEqual(
+        handle: Handle,
+        catalogId: Long,
+        namespaceId: Long,
+        namespace: String,
+        name: String,
+    ): List<ViewInfo> =
+        handle.createQuery(FIND_LIVE_SQL)
             .bind("catalogId", catalogId)
             .bind("namespaceId", namespaceId)
             .bind("name", name)
             .map(viewMapper(namespace))
-            .findOne()
-            .orElse(null)
+            .list()
+
+    /** [liveFoldEqual]'s statement, `internal` so the plan test EXPLAINs the SQL production runs. */
+    internal val FIND_LIVE_SQL =
+        """
+            SELECT view_id, view_uuid, name, dialect, sql FROM hog_view
+            WHERE catalog_id = :catalogId AND namespace_id = :namespaceId
+              AND ${NamespaceRepo.folded("name")} AND end_snapshot IS NULL
+            ${NamespaceRepo.exactFirst("name")}
+        """
 
     /** All live views in a namespace, ordered by name. */
     fun listLive(

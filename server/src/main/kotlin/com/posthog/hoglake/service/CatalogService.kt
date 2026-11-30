@@ -477,6 +477,10 @@ class CatalogService(
             val (cat, scannedFrom, scannedPrefix) =
                 jdbi.inTransactionUnchecked { h ->
                     val cat = requireCatalog(h, catalog)
+                    // Every name below is the STORED one: the prefix this
+                    // checks is spelled with it (`data/<namespace>/`), and S3
+                    // keys are case-sensitive, so a check built from another
+                    // spelling would scan a prefix nothing is under.
                     val ns = requireNamespace(h, cat, namespace)
                     val from = scanWatermark(h, cat.catalogId)
                     // The cheap refusals first, so a namespace that holds
@@ -485,14 +489,14 @@ class CatalogService(
                     var scanned: String? = null
                     val current = ns.containment
                     if (current?.org != null && current != containment) {
-                        requireOrgMarkReplaceable(h, cat, namespace, ns, current, null)
+                        requireOrgMarkReplaceable(h, cat, ns.name, ns, current, null)
                     }
                     if (containment != null && current != containment && (current == null || current.org != null)) {
                         requireNeverHeld(h, cat.catalogId, ns)
-                        foreignFileUnderPrefix(h, cat.catalogId, cat.dataPath, namespace, containment, null)?.let {
-                            throw prefixTaken(namespace, it)
+                        foreignFileUnderPrefix(h, cat.catalogId, cat.dataPath, ns.name, containment, null)?.let {
+                            throw prefixTaken(ns.name, it)
                         }
-                        scanned = Containment.namespaceRoot(cat.dataPath, namespace, containment)
+                        scanned = Containment.namespaceRoot(cat.dataPath, ns.name, containment)
                     }
                     Triple(cat, from, scanned)
                 }
@@ -505,12 +509,12 @@ class CatalogService(
                 // or cleared only while nothing can depend on it.
                 val current = ns.containment
                 if (current?.org != null) {
-                    requireOrgMarkReplaceable(h, cat, namespace, ns, current, scannedFrom)
+                    requireOrgMarkReplaceable(h, cat, ns.name, ns, current, scannedFrom)
                 }
                 if (containment != null) {
                     if (current != null && current.org == null) {
                         throw HoglakeException.CommitConflict(
-                            "namespace '$namespace' is already contained for " +
+                            "namespace '${ns.name}' is already contained for " +
                                 "${ns.containment.field} = ${ns.containment.value}; clear it first",
                         )
                     }
@@ -518,21 +522,21 @@ class CatalogService(
                     // watermark, so it stands in for the full scan of THIS prefix
                     // alone. A namespace that was marked, or marked for another
                     // prefix, when the scan was decided has had no such scan.
-                    if (scannedPrefix != Containment.namespaceRoot(cat.dataPath, namespace, containment)) {
+                    if (scannedPrefix != Containment.namespaceRoot(cat.dataPath, ns.name, containment)) {
                         throw HoglakeException.CommitConflict(
-                            "namespace '$namespace' containment changed concurrently; retry",
+                            "namespace '${ns.name}' containment changed concurrently; retry",
                         )
                     }
                     requireNeverHeld(h, cat.catalogId, ns)
-                    foreignFileUnderPrefix(h, cat.catalogId, cat.dataPath, namespace, containment, scannedFrom)?.let {
-                        throw prefixTaken(namespace, it)
+                    foreignFileUnderPrefix(h, cat.catalogId, cat.dataPath, ns.name, containment, scannedFrom)?.let {
+                        throw prefixTaken(ns.name, it)
                     }
                 } else {
                     if (TableRepo.listLive(h, cat.catalogId, ns.namespaceId).isNotEmpty() ||
                         ViewRepo.listLive(h, cat.catalogId, ns.namespaceId, ns.name).isNotEmpty()
                     ) {
                         throw HoglakeException.NamespaceNotEmpty(
-                            "namespace '$namespace' still holds tables or views; containment can only be " +
+                            "namespace '${ns.name}' still holds tables or views; containment can only be " +
                                 "cleared from an empty namespace",
                         )
                     }
@@ -728,10 +732,12 @@ class CatalogService(
                     "marked contained",
             )
         }
-        // And no other namespace may ever have had its name. Reads at a past
-        // snapshot resolve a namespace BY NAME (NamespaceRepo.findAt), so a
-        // dropped namespace that once had this name would be served to
-        // whoever may read this one. With the name only ever this
+        // And no other namespace may ever have had its name, IN ANY CASE.
+        // Reads at a past snapshot resolve a namespace BY NAME after folding
+        // ASCII case (NamespaceRepo.findAt), so a dropped `Team_5` is what a
+        // pinned read of `team_5` may resolve to; the comparison is the
+        // lookup's own folded predicate. A dropped namespace that once had
+        // this name would be served to whoever may read this one. With the name only ever this
         // namespace's, every resolution of it at any snapshot is this
         // namespace or nothing, and authorizing the live one authorizes them
         // all. A later namespace reusing the name (after this one is dropped)
@@ -743,7 +749,7 @@ class CatalogService(
                 """
                 SELECT EXISTS (
                     SELECT 1 FROM hog_namespace o
-                     WHERE o.catalog_id = :c AND o.name = :name AND o.namespace_id <> :n
+                     WHERE o.catalog_id = :c AND ${NamespaceRepo.folded("o.name")} AND o.namespace_id <> :n
                        AND (EXISTS (SELECT 1 FROM hog_table_version t
                                      WHERE t.catalog_id = :c AND t.namespace_id = o.namespace_id)
                             OR EXISTS (SELECT 1 FROM hog_view v
@@ -797,9 +803,11 @@ class CatalogService(
                 containment?.let {
                     jdbi.inTransactionUnchecked { h ->
                         val cat = requireCatalog(h, catalog)
-                        // Before the scan: an existing namespace's own files sit under its prefix.
-                        if (NamespaceRepo.findLiveByName(h, cat.catalogId, name) != null) {
-                            throw HoglakeException.AlreadyExists("namespace '$name' already exists")
+                        // Before the scan: an existing namespace's own files sit
+                        // under its prefix. Exact only: a fold-equal one is staged
+                        // under the lock below, and counted once there.
+                        NamespaceRepo.liveFoldEqual(h, cat.catalogId, name).firstOrNull { it.name == name }?.let {
+                            throw CollidingNames.namespaceExists(it.name)
                         }
                         val from = scanWatermark(h, cat.catalogId)
                         foreignFileUnderPrefix(h, cat.catalogId, cat.dataPath, name, it, null)?.let { path ->
@@ -814,9 +822,7 @@ class CatalogService(
                     throw HoglakeException.CommitConflict("catalog '$catalog' changed concurrently; retry")
                 }
                 Locks.acquireCatalogCommitLock(h, cat.catalogId, cat.name, CommitLockPath.DDL)
-                if (NamespaceRepo.findLiveByName(h, cat.catalogId, name) != null) {
-                    throw HoglakeException.AlreadyExists("namespace '$name' already exists")
-                }
+                requireNamespaceNameFree(h, cat, name)
                 val alloc = CatalogRepo.allocateSnapshot(h, cat.catalogId)
                 SnapshotRepo.insert(h, cat.catalogId, alloc.snapshotId, alloc.schemaVersion, author, message)
                 val namespaceId = CatalogRepo.allocateNamespaceId(h, cat.catalogId)
@@ -921,13 +927,13 @@ class CatalogService(
                 Locks.acquireCatalogCommitLock(h, cat.catalogId, cat.name, CommitLockPath.DROP)
                 val ns = requireNamespace(h, cat, namespace)
                 if (expectedNamespaceId != null && ns.namespaceId != expectedNamespaceId) {
-                    throw HoglakeException.CommitConflict("namespace '$namespace' no longer has the expected identity")
+                    throw HoglakeException.CommitConflict("namespace '${ns.name}' no longer has the expected identity")
                 }
                 // Under the lock marking takes, so a namespace marked while
                 // this drop queued is refused rather than dropped.
                 if (ns.containment != null && !mayDropContained) {
                     throw HoglakeException.Forbidden(
-                        "namespace '$namespace' is contained; only an operator may drop it",
+                        "namespace '${ns.name}' is contained; only an operator may drop it",
                     )
                 }
                 // Emptiness under the commit lock: a concurrent createTable
@@ -943,7 +949,7 @@ class CatalogService(
                             if (liveViews.isNotEmpty()) add("${liveViews.size} view(s)")
                         }.joinToString(" and ")
                     throw HoglakeException.NamespaceNotEmpty(
-                        "namespace '$namespace' in catalog '$catalog' is not empty: $what remain",
+                        "namespace '${ns.name}' in catalog '$catalog' is not empty: $what remain",
                     )
                 }
                 val alloc = CatalogRepo.allocateSnapshot(h, cat.catalogId)
@@ -1006,16 +1012,33 @@ class CatalogService(
         val cols = initialColumns(columns)
         // Publication catches definition validation and records a rejected receipt.
         // All such refusals must precede snapshot allocation or table mutation.
-        AlterService(jdbi).validatePartitionFields(cols, partitionFields)
-        AlterService(jdbi).validateSortFields(cols, sortFields)
+        AlterService(jdbi, collidingNames).validatePartitionFields(cols, partitionFields)
+        AlterService(jdbi, collidingNames).validateSortFields(cols, sortFields)
         val cat = requireCatalog(h, catalog)
         Locks.acquireCatalogCommitLock(h, cat.catalogId, cat.name, CommitLockPath.DDL)
         val ns = requireNamespace(h, cat, namespace)
-        if (TableRepo.findLive(h, cat.catalogId, ns.namespaceId, name)?.tableId != replacementTableId) {
-            throw HoglakeException.AlreadyExists(
-                "table '$name' already exists in namespace '$namespace'",
-            )
+        // A replacement retires the table [name] resolves to, so that table
+        // has to be the one the request read. By fold, as every lookup is.
+        if (replacementTableId != null &&
+            TableRepo.findLive(h, cat.catalogId, ns.namespaceId, name)?.tableId != replacementTableId
+        ) {
+            throw CollidingNames.tableExists(name, ns.name)
         }
+        RelationNames.requireFree(
+            h,
+            cat.catalogId,
+            cat.name,
+            ns,
+            name,
+            CollidingNames.Kind.TABLE,
+            collidingNames,
+            selfTableId = replacementTableId,
+        )
+        // The definition's fold collisions (sibling columns that differ only
+        // by case, the `_hog` prefix in another case), staged now that the
+        // site can name its parent. validateTableDefinition above checked
+        // everything else, before the lock.
+        ColumnTrees.validate(columns, colliding = collidingNames.at(cat.name, ns.namespaceId))
         // An atomic replacement of a table with the object-prefix layout
         // would mint an incarnation WITHOUT it under the same name, i.e. the
         // same path scope, and its writers could put unchecked files under
@@ -1077,6 +1100,7 @@ class CatalogService(
         val partitionSpec =
             AlterService(
                 jdbi,
+                collidingNames,
             ).installPartitionSpec(h, cat.catalogId, tableId, alloc.snapshotId, cols, partitionFields)
         return TableInfo(
             tableId = tableId,
@@ -1094,6 +1118,7 @@ class CatalogService(
             sortSpec =
                 AlterService(
                     jdbi,
+                    collidingNames,
                 ).installSortSpec(h, cat.catalogId, tableId, alloc.snapshotId, cols, sortFields),
             // EXACT, not sampled, and not null: a table created in this
             // transaction has no files, so zero is a fact rather than a
@@ -1154,9 +1179,9 @@ class CatalogService(
                         ?: throw HoglakeException.NotFound("table '$namespace.$table' in catalog '$catalog'")
                 if (expectedTableUuid != null && t.tableUuid != expectedTableUuid) {
                     throw HoglakeException.TableRecreated(
-                        "table '$namespace.$table' no longer has the expected UUID: it was " +
+                        "table '${ns.name}.${t.name}' no longer has the expected UUID: it was " +
                             "recreated; re-read it before retrying",
-                        table = "$namespace.$table",
+                        table = "${ns.name}.${t.name}",
                         expectedTableUuid = expectedTableUuid,
                         currentTableUuid = t.tableUuid,
                     )
@@ -1221,9 +1246,9 @@ class CatalogService(
                         ?: throw HoglakeException.NotFound("table '$namespace.$table' in catalog '$catalog'")
                 if (t.tableUuid != expectedTableUuid) {
                     throw HoglakeException.TableRecreated(
-                        "table '$namespace.$table' no longer has the expected UUID: it was " +
+                        "table '${ns.name}.${t.name}' no longer has the expected UUID: it was " +
                             "recreated; re-read it before retrying",
-                        table = "$namespace.$table",
+                        table = "${ns.name}.${t.name}",
                         expectedTableUuid = expectedTableUuid,
                         currentTableUuid = t.tableUuid,
                     )
@@ -1458,7 +1483,7 @@ class CatalogService(
                 if (bad != null) {
                     throw HoglakeException.Validation(
                         "partition key_index $bad is out of range for table " +
-                            "'$namespace.$table' ($arity partition keys)",
+                            "'${ns.name}.${t.name}' ($arity partition keys)",
                     )
                 }
             }
@@ -1647,7 +1672,7 @@ class CatalogService(
             val file =
                 FileRepo.findAt(h, cat.catalogId, t.tableId, fileId, at)
                     ?: throw HoglakeException.NotFound(
-                        "data file $fileId of table '$namespace.$table' in catalog " +
+                        "data file $fileId of table '${ns.name}.${t.name}' in catalog " +
                             "'$catalog' at snapshot $at",
                     )
             // pending/failed files have no stats rows by construction —
@@ -1744,7 +1769,7 @@ class CatalogService(
                     .findOne()
             if (truncated.isPresent) {
                 throw HoglakeException.ReconciliationRequired(
-                    "table '$namespace.$table' was truncated or replaced at snapshot ${truncated.get()}; " +
+                    "table '${ns.name}.${t.name}' was truncated or replaced at snapshot ${truncated.get()}; " +
                         "changefeed window ($fromSnapshot, $to] cannot represent this deletion. " +
                         "Reconcile the destination from a full snapshot before advancing its checkpoint.",
                 )
@@ -1982,6 +2007,26 @@ class CatalogService(
     ): NamespaceInfo =
         NamespaceRepo.findLiveByName(h, cat.catalogId, name)
             ?: throw HoglakeException.NotFound("namespace '$name' in catalog '${cat.name}'")
+
+    /**
+     * Uniqueness of a new namespace's name (docs/identifier-case.md,
+     * "Uniqueness"), under the commit lock: a live namespace spelled
+     * exactly as [name] is refused as it always was; one fold-equal to it
+     * is staged through [collidingNames].
+     */
+    private fun requireNamespaceNameFree(
+        h: Handle,
+        cat: CatalogInfo,
+        name: String,
+    ) {
+        val live = NamespaceRepo.liveFoldEqual(h, cat.catalogId, name)
+        live.firstOrNull { it.name == name }?.let { throw CollidingNames.namespaceExists(it.name) }
+        live.firstOrNull()?.let { other ->
+            collidingNames.at(cat.name, null).found(CollidingNames.Kind.NAMESPACE) {
+                CollidingNames.namespaceExists(other.name)
+            }
+        }
+    }
 
     /** Time-travel target: default head; reject out-of-range ids. */
     private fun resolveSnapshot(

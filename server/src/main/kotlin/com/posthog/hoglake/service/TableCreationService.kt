@@ -100,12 +100,24 @@ class TableCreationService(
                 catalogs.validateTableDefinition(definition.name, definition.columns)
                 AlterService(
                     jdbi,
+                    catalogs.collidingNames,
                 ).validatePartitionFields(initialColumns(definition.columns), definition.partitionFields)
-                AlterService(jdbi).validateSortFields(initialColumns(definition.columns), definition.sortFields)
+                AlterService(jdbi, catalogs.collidingNames).validateSortFields(
+                    initialColumns(definition.columns),
+                    definition.sortFields,
+                )
                 Identifiers.validate("namespace", definition.namespace)
                 val ns =
                     NamespaceRepo.findLiveByName(h, cat.catalogId, definition.namespace)
                         ?: throw HoglakeException.NotFound("namespace '${definition.namespace}'")
+                // The definition's fold collisions, staged here so a refusal
+                // comes before a receipt exists; publish (createTable) stages
+                // them again, so with the flag off one atomic creation counts
+                // twice in hoglake_colliding_names_total.
+                ColumnTrees.validate(
+                    definition.columns,
+                    colliding = catalogs.collidingNames.at(cat.name, ns.namespaceId),
+                )
                 definition.replacement?.let {
                     if (it.expectedTableUuid != null) requireOperationMetadata(definition.author, definition.message)
                     if (it.readSnapshot < cat.earliestSnapshotId || it.readSnapshot > cat.headSnapshotId) {
@@ -122,7 +134,7 @@ class TableCreationService(
                     // CatalogService.createTable is the backstop.
                     if (target != null && LayoutRepo.live(h, cat.catalogId, listOf(target.tableId)).isNotEmpty()) {
                         throw HoglakeException.Validation(
-                            "cannot replace table '${definition.namespace}.${definition.name}': it has the " +
+                            "cannot replace table '${ns.name}.${target.name}': it has the " +
                                 "object-prefix layout (object_prefix_field), which a replacement would not carry " +
                                 "over; drop the table and create it instead",
                         )
@@ -338,8 +350,11 @@ class TableCreationService(
                         h,
                         cat.catalogId,
                         cat.dataPath,
-                        definition.namespace,
-                        definition.name,
+                        // The STORED names: the commit path's prefix checks
+                        // spell paths with them, and the definition may name
+                        // the namespace in another case.
+                        table.namespace,
+                        table.name,
                         table.tableId,
                         published.headSnapshotId,
                         files,

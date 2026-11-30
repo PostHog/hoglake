@@ -61,11 +61,16 @@ class ViewService(
                 val cat = requireCatalog(h, catalog)
                 Locks.acquireCatalogCommitLock(h, cat.catalogId, cat.name, CommitLockPath.DDL)
                 val ns = requireNamespace(h, cat.catalogId, catalog, namespace)
-                if (ViewRepo.findLiveByName(h, cat.catalogId, ns.namespaceId, ns.name, name) != null) {
-                    throw HoglakeException.AlreadyExists(
-                        "view '$name' already exists in namespace '$namespace'",
-                    )
-                }
+                // Against live views AND live tables: one name scope.
+                RelationNames.requireFree(
+                    h,
+                    cat.catalogId,
+                    cat.name,
+                    ns,
+                    name,
+                    CollidingNames.Kind.VIEW,
+                    collidingNames,
+                )
                 val alloc = CatalogRepo.allocateSnapshot(h, cat.catalogId)
                 SnapshotRepo.insert(h, cat.catalogId, alloc.snapshotId, alloc.schemaVersion, author, message)
                 val viewId = ViewRepo.allocateViewId(h, cat.catalogId)

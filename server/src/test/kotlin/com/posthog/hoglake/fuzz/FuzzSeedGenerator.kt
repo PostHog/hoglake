@@ -266,6 +266,15 @@ object FuzzSeedGenerator {
                 "invalid_unicode" to "tåble🦔",
                 "invalid_control" to "tab le\n",
                 "request_id_shape" to "req-1.2_3",
+                // Case variants (docs/identifier-case.md): names are compared
+                // after folding ASCII A-Z only, so the reserved prefix in
+                // another case, the Kelvin sign that a Unicode lowercase
+                // folds to `k`, and the Turkish capital I all have to keep
+                // the decisions the fold makes.
+                "case_mixed" to "EvEnTs",
+                "case_reserved_prefix" to "_HOG_row_id",
+                "case_kelvin" to "\u212Aelvin",
+                "case_dotted_capital_i" to "TEAM_\u0130",
             )
         for ((name, value) in samples) {
             write(out, name, value.toByteArray(Charsets.UTF_8))
@@ -383,6 +392,20 @@ object FuzzSeedGenerator {
                           {"source_field_id":1,"direction":"asc","null_order":"nulls_last"}]},
                        {"op":"set_object_prefix_field","name":"team_id"}]}""",
                 "alter_unknown_op" to """{"ops":[{"op":"explode"}]}""",
+                // Case variants of names on the wire: a definition whose
+                // sibling columns differ only by case (staged, so it must
+                // still parse), a case-only rename, and a commit naming its
+                // table in another case than any stored spelling.
+                "case_creation_colliding_columns" to
+                    """{"namespace":"Sales","name":"Events","columns":[{"name":"UserId","type":"long"},
+                       {"name":"userid","type":"long"},{"name":"_HOG_ROW_ID","type":"long"}]}""",
+                "case_alter_rename" to
+                    """{"ops":[{"op":"rename_table","new_name":"EVENTS"},
+                       {"op":"rename_column","from":"userid","to":"UserID"}]}""",
+                "case_commit_append" to
+                    """{"appends":[{"namespace":"SALES","table":"events","files":[
+                       {"path":"s3://b/data/Sales/Events/f.parquet","record_count":1,
+                        "file_size_bytes":10,"footer_size":4}]}]}""",
                 // A variant's shredded layout, which a definition carries in
                 // type_params and which the target checks as the DDL paths
                 // do: one every writer can honour, and one nested in a
