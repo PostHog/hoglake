@@ -1,0 +1,66 @@
+# name: test/sql/hoglake_idless.test
+# description: data files WITHOUT parquet field ids (#761), registered by
+#   the fixture as an external writer would. A field with an id binds by
+#   id; an id-less field binds to the column spelled exactly like it, else
+#   to its one fold-equal (ASCII case) column; a column no field matches
+#   reads NULL; two id-less fields fold-equal to one column are an error
+#   naming the file, the column and the fields (docs/identifier-case.md,
+#   "Ingestion and file registration"). Before the fix every value of
+#   such a file read as NULL.
+# group: [hoglake]
+
+require hoglake
+
+require parquet
+
+require httpfs
+
+require-env HOGLAKE_URL
+
+require-env DUCKEXT_S3_ENDPOINT
+
+statement ok
+CREATE SECRET duckext_minio (TYPE s3, KEY_ID 'hoglake', SECRET 'hoglake123',
+    ENDPOINT '{DUCKEXT_S3_ENDPOINT}', URL_STYLE 'path', USE_SSL false)
+
+statement ok
+ATTACH 'hoglake:duckext-idless' AS lakeid (ENDPOINT '{HOGLAKE_URL}')
+
+# file 1, no ids: `id` exact and `UserId` in another case; `absent` is in
+# no file. File 2 puts id-less `UserID` and `ID` before `id`, which carries
+# its field id: `UserID` folds to userid, and `ID` binds to nothing because
+# `id` holds that column by id. File 3 has `userid` exact beside `USERID`,
+# and the exact one wins.
+query III
+SELECT id, userid, absent FROM lakeid.ns1.idless ORDER BY id
+----
+1	10	NULL
+2	20	NULL
+3	30	NULL
+4	40	NULL
+
+# a filter on a column bound by name reaches the right field
+query II
+SELECT id, userid FROM lakeid.ns1.idless WHERE userid = 20
+----
+2	20
+
+query I
+SELECT count(*) FROM lakeid.ns1.idless WHERE absent IS NULL
+----
+4
+
+# `UserId` and `USERID` both fold to `userid`, neither exact: refuse,
+# never NULL and never the first match
+statement error
+SELECT * FROM lakeid.ns1.idless_ambig
+----
+<REGEX>:.*data file ".*idless_ambig/.*\.parquet" has no field ids for its fields "UserId", "USERID", which all match column "userid".*
+
+query I
+SELECT 'alive'
+----
+alive
+
+statement ok
+DETACH lakeid

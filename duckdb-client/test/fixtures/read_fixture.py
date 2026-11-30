@@ -361,6 +361,64 @@ def main() -> None:
         })
         print(f"fixture ready: {SQLTEST}/ns1.bad_fieldid (reserved field id on a positional file)")
 
+        # ---- files WITHOUT field ids (#761): registered as an external
+        # writer would, footer-shipped with no stats. hoglake_idless.test
+        # reads them: exact spelling, another case, a column the files lack,
+        # a file mixing fields with and without ids, exact spelling beating
+        # a fold match, and (own table) an ambiguous file. No fold-equal
+        # pair exists in the catalog, so a server that refuses those works.
+        # Its own catalog: the suite compacts duckext-sqltest, and a server
+        # that binds id-less fields by exact name only would rewrite these
+        # files without the values the test reads.
+        IDLESS = "duckext-idless"
+        if rest("GET", f"/catalogs/{IDLESS}").status_code == 404:
+            rest("POST", "/catalogs", json={"name": IDLESS, "data_path": f"s3://{BUCKET}/idless/"})
+        id_cat = client.catalog(IDLESS)
+        try:
+            id_ns = id_cat.create_namespace("ns1")
+        except AlreadyExistsError:
+            id_ns = id_cat.namespace("ns1")
+
+        def register_raw(table, columns, ids, rows):
+            fields = [
+                pa.field(name, pa.int64(), metadata=(
+                    {b"PARQUET:field_id": str(ids[name]).encode()} if name in ids else None))
+                for name in columns
+            ]
+            sink = _io.BytesIO()
+            _pq.write_table(pa.table([pa.array(col, pa.int64()) for col in zip(*rows)],
+                                     schema=pa.schema(fields)), sink)
+            raw = sink.getvalue()
+            key = f"{BUCKET}/idless/data/ns1/{table}/{_uuid.uuid4()}.parquet"
+            with s3.filesystem().open_output_stream(key) as out:
+                out.write(raw)
+            rest("POST", f"/catalogs/{IDLESS}/commit", json={
+                "appends": [{
+                    "namespace": "ns1", "table": table,
+                    "files": [{"path": f"s3://{key}", "record_count": len(rows),
+                                "file_size_bytes": len(raw)}],
+                }],
+            })
+
+        idless_schema = pa.schema([pa.field(n, pa.int64()) for n in ("id", "userid", "absent")])
+        for name in ("idless", "idless_ambig"):
+            try:
+                id_ns.table(name).drop(author="duckdb-client-tests", message="drop test fixture")
+            except NotFoundError:
+                pass
+        idless = id_ns.create_table("idless", idless_schema)
+        id_of = {c.name: c.field_id for c in idless.columns}
+        # no ids: `id` exact, `UserId` folds to userid, `absent` missing
+        register_raw("idless", ["id", "UserId"], {}, [(1, 10), (2, 20)])
+        # mixed, id-less fields first: `UserID` folds to userid; `id` carries
+        # its column by id, so the id-less `ID` binds to nothing
+        register_raw("idless", ["UserID", "ID", "id"], {"id": id_of["id"]}, [(30, 777, 3)])
+        # `userid` exact wins over `USERID`, which is then bound to nothing
+        register_raw("idless", ["id", "USERID", "userid"], {}, [(4, 99, 40)])
+        id_ns.create_table("idless_ambig", idless_schema)
+        register_raw("idless_ambig", ["id", "UserId", "USERID"], {}, [(5, 50, 51)])
+        print(f"fixture ready: {IDLESS}/ns1.idless + idless_ambig (files without field ids)")
+
         # ---- flag-true / column-missing (R6-2): the complementary
         # direction of the reserved-field-id contract. Only compaction
         # sets explicit_row_ids, so the fixture lets the server compact

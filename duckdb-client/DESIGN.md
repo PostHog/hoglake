@@ -346,6 +346,31 @@ conflict checks, and the fixture-created ambiguous pairs.
    feeds a clone of `parquet_scan` through a `HoglakeMultiFileReader`
    (DuckLake's exact pattern), with field-id-based column mapping so
    renames/adds/drops bind correctly against old files.
+   **Fields without field ids** (an external writer's file, which the
+   hydrator marks `missing_field_ids`) bind by the rule of
+   [identifier-case.md](../docs/identifier-case.md) "Ingestion and file
+   registration", per field, so a file may mix the two:
+   - a field with an id binds by id, and a column some field carries by
+     id takes no id-less field;
+   - an id-less field binds to the column spelled exactly like it, else
+     to the column it equals after folding ASCII `A`-`Z`;
+   - two id-less fields that both match one column (no exact spelling)
+     refuse the file, naming the file, the column and the fields. They
+     are never read as NULL and never as the first match;
+   - a column no field matches reads NULL, like a column added after the
+     file was written.
+
+   `HoglakeMultiFileReader::CreateMapping` gives each such field its
+   column's id, or an id no column has, and then maps by id as for every
+   other file. The names it compares are the FOOTER's: DuckDB's parquet
+   reader renames a field that equals an earlier sibling ignoring case
+   (`USERID` beside `UserId` reads as `USERID_1`), so they are read from
+   the reader's parsed footer. The extension's types are flat, so there
+   are no struct children to bind. Before #761 the extension mapped such
+   files with DuckDB's by-name mapper, which looked each column up by its
+   field id rendered as a string, matched nothing and read every value
+   as NULL. `hoglake_idless.test` covers the cases, in its own catalog
+   (`duckext-idless`) because the suite compacts `duckext-sqltest`.
 3. **Prune**: partition pruning client-side from `spec_id` +
    `partition_values` on each file — identity transforms only;
    `bucket/year/month/day/hour` fields do not prune. Files whose

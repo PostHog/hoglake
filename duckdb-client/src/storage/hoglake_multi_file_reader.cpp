@@ -7,6 +7,7 @@
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "common/hoglake_types.hpp"
 #include "storage/hoglake_delete_filter.hpp"
+#include "parquet_reader.hpp"
 #include "storage/hoglake_multi_file_list.hpp"
 #include "storage/hoglake_table_entry.hpp"
 #include "storage/hoglake_transaction.hpp"
@@ -100,26 +101,114 @@ ReaderInitializeType HoglakeMultiFileReader::InitializeReader(MultiFileReaderDat
 	                                         context, gstate);
 }
 
-static bool ColumnsHaveFieldIds(const vector<MultiFileColumnDefinition> &columns) {
-	for (auto &col : columns) {
-		if (col.identifier.IsNull()) {
-			return false;
+//! The footer's own spelling of each top-level field, in the order of the
+//! reader's columns. The parquet reader renames a field whose name equals an
+//! earlier sibling's ignoring case (`USERID` beside `UserId` reads as
+//! `USERID_1`), and that pair is exactly what the fold below has to see, so
+//! the names come from the reader's parsed footer (data members only: no
+//! parquet-extension symbol is linked).
+static vector<string> FooterFieldNames(const string &file, BaseFileReader &reader) {
+	if (reader.GetReaderType() != "Parquet") {
+		throw InternalException("hoglake: data file \"%s\" is read by a %s reader, not parquet", file,
+		                        reader.GetReaderType());
+	}
+	// the field tree, flattened depth first under one root
+	auto &schema = static_cast<ParquetReader &>(reader).metadata->metadata->schema;
+	vector<string> names;
+	idx_t next = 1;
+	while (next < schema.size() && names.size() < NumericCast<idx_t>(schema[0].num_children)) {
+		names.push_back(schema[next].name);
+		idx_t pending = 1;
+		while (pending > 0 && next < schema.size()) {
+			auto &element = schema[next++];
+			pending--;
+			if (element.__isset.num_children) {
+				pending += NumericCast<idx_t>(element.num_children);
+			}
 		}
 	}
-	return !columns.empty();
+	if (names.size() != reader.columns.size()) {
+		throw IOException("hoglake: data file \"%s\": its footer has %llu top-level fields but the reader has %llu "
+		                  "columns, so its fields cannot be matched to the table's columns by name",
+		                  file, names.size(), reader.columns.size());
+	}
+	return names;
+}
+
+//! Binds the fields of a file that carry no field id (a registered external
+//! file, hog_data_file.missing_field_ids) by the rule of
+//! docs/identifier-case.md "Ingestion and file registration": a field with
+//! an id binds by id; an id-less field binds to the column spelled exactly
+//! like it, else to the column it equals after folding ASCII case, when it
+//! is that column's only such field; two candidates are an error, never the
+//! first. A column some field already carries by id takes no id-less field.
+//! Binding means giving the field the column's id, so the ordinary field-id
+//! mapping does the rest. Every other id-less field gets an id no column
+//! has, because FieldIdMapper stops at the first field without one. The ids
+//! stay on this reader, which serves this one scan.
+//! (Two columns fold-equal to one field cannot occur here: a table with
+//! fold-equal columns is refused when it is bound, CacheTableInternal.)
+static void BindIdlessFields(const string &file, vector<MultiFileColumnDefinition> &local_columns,
+                             const vector<string> &field_names,
+                             const vector<MultiFileColumnDefinition> &global_columns) {
+	unordered_set<int32_t> carried;
+	vector<idx_t> idless;
+	for (idx_t i = 0; i < local_columns.size(); i++) {
+		if (local_columns[i].identifier.IsNull()) {
+			idless.push_back(i);
+		} else {
+			carried.insert(local_columns[i].GetIdentifierFieldId());
+		}
+	}
+	vector<Value> assigned(local_columns.size());
+	for (auto &column : global_columns) {
+		auto field_id = column.GetIdentifierFieldId();
+		if (carried.count(field_id)) {
+			continue;
+		}
+		auto &column_name = column.name.GetIdentifierName();
+		vector<idx_t> exact, folded;
+		for (auto i : idless) {
+			if (field_names[i] == column_name) {
+				exact.push_back(i);
+			} else if (StringUtil::CIEquals(field_names[i], column_name)) {
+				// CIEquals folds ASCII A-Z only, which is the fold
+				folded.push_back(i);
+			}
+		}
+		auto &candidates = exact.empty() ? folded : exact;
+		if (candidates.size() > 1) {
+			vector<string> names;
+			for (auto i : candidates) {
+				names.push_back("\"" + field_names[i] + "\"");
+			}
+			throw InvalidInputException(
+			    "hoglake: data file \"%s\" has no field ids for its fields %s, which all match column \"%s\" when "
+			    "ASCII case is ignored; which of them holds the column is ambiguous, so the file cannot be read. "
+			    "Rewrite the file with field ids or with one field for the column",
+			    file, StringUtil::Join(names, ", "), column_name);
+		}
+		if (!candidates.empty()) {
+			assigned[candidates[0]] = Value::INTEGER(field_id);
+		}
+	}
+	// field ids are non-negative, so these match no column
+	int32_t unbound = NumericLimits<int32_t>::Minimum();
+	for (auto i : idless) {
+		local_columns[i].identifier = assigned[i].IsNull() ? Value::INTEGER(unbound++) : assigned[i];
+	}
 }
 
 ReaderInitializeType HoglakeMultiFileReader::CreateMapping(
     ClientContext &context, MultiFileReaderData &reader_data, const vector<MultiFileColumnDefinition> &global_columns,
     const vector<ColumnIndex> &global_column_ids, optional_ptr<TableFilterSet> filters, MultiFileList &multi_file_list,
     const MultiFileReaderBindData &bind_data, const virtual_column_map_t &virtual_columns) {
-	if (!ColumnsHaveFieldIds(reader_data.reader->columns)) {
-		// a registered external file without parquet field ids
-		// (hog_data_file.missing_field_ids): the server binds such files
-		// by NAME - mirror that here
-		return MultiFileReader::CreateMapping(context, reader_data, global_columns, global_column_ids, filters,
-		                                      multi_file_list, bind_data, virtual_columns,
-		                                      MultiFileColumnMappingMode::BY_NAME);
+	auto &reader = *reader_data.reader;
+	bool idless = std::any_of(reader.columns.begin(), reader.columns.end(),
+	                          [](const MultiFileColumnDefinition &column) { return column.identifier.IsNull(); });
+	if (idless) {
+		auto &file = reader_data.file_to_be_opened.path;
+		BindIdlessFields(file, reader.columns, FooterFieldNames(file, reader), global_columns);
 	}
 	return MultiFileReader::CreateMapping(context, reader_data, global_columns, global_column_ids, filters,
 	                                      multi_file_list, bind_data, virtual_columns);
@@ -164,10 +253,9 @@ MultiFileReaderVirtualColumnBinding HoglakeMultiFileReader::GetVirtualColumnExpr
 				// carries no default_expression, so handing it to the
 				// mapper for a file without field id 2147483646 reaches
 				// FieldIdMapper::GetDefault -> InternalException ->
-				// whole-instance invalidation. (A file with NO field ids
-				// at all falls back to BY_NAME and fails typed on its
-				// own; the fatal case is precisely the field-id-bearing
-				// one, i.e. what compaction outputs are.)
+				// whole-instance invalidation. A file without field ids
+				// lands here too: BindIdlessFields never assigns the
+				// reserved id.
 				throw InvalidInputException(
 				    "hoglake: data file \"%s\" is registered WITH explicit row ids but its parquet has no column "
 				    "carrying the reserved field id %d (_hog_row_id) - the file does not match its registration and "
