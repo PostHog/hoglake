@@ -28,6 +28,110 @@
   "test_private_key_d": "KioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKio",
   "vectors": [
     {
+      "name": "operator_read_only",
+      "description": "A read-only operator token for the catalog API.",
+      "operator": {
+        "subject": "user:123",
+        "client": "console",
+        "read_only": true
+      },
+      "audience": "hoglake",
+      "jti": "00000000-0000-4000-8000-000000000019",
+      "expect": {
+        "verdict": "accept",
+        "kind": "operator_read_only"
+      },
+      "token": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImNjMTBiNWFiNjQ5YzM0YTQiLCJ0eXAiOiJKV1QifQ.eyJpc3MiOiJodHRwczovL2hvZ2xha2UuY29udHJhY3QudGVzdCIsImF1ZCI6ImhvZ2xha2UiLCJzdWIiOiJ1c2VyOjEyMyIsImp0aSI6IjAwMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAxOSIsInRlbiI6Im9wZXJhdG9yX3JlYWRfb25seSIsImNsaSI6ImNvbnNvbGUiLCJleHAiOjE3NjcyMjU2NjAsImlhdCI6MTc2NzIyNTYwMCwibmJmIjoxNzY3MjI1NjAwfQ.83UYVgaJU9pxm9ujCsAmVhjYB2Sf_7di4I8b2UNd_Mqhq72WI4zRcFzSNL3ZEvsDXX9rVHV1Sa9hzfBtxG_QRA",
+      "header": {
+        "alg": "ES256",
+        "kid": "cc10b5ab649c34a4",
+        "typ": "JWT"
+      },
+      "claims": {
+        "aud": "hoglake",
+        "cli": "console",
+        "exp": 1767225660,
+        "iat": 1767225600,
+        "iss": "https://hoglake.contract.test",
+        "jti": "00000000-0000-4000-8000-000000000019",
+        "nbf": 1767225600,
+        "sub": "user:123",
+        "ten": "operator_read_only"
+      }
+    },
+    {
+      "name": "operator_read_only_with_scope",
+      "description": "A read-only operator token cannot carry scope.",
+      "operator": {
+        "subject": "user:123",
+        "client": "console",
+        "read_only": true
+      },
+      "audience": "hoglake",
+      "jti": "00000000-0000-4000-8000-000000000020",
+      "mutation": "add scope",
+      "expect": {
+        "verdict": "refuse",
+        "reason": "invalid_token"
+      },
+      "token": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImNjMTBiNWFiNjQ5YzM0YTQiLCJ0eXAiOiJKV1QifQ.eyJpc3MiOiJodHRwczovL2hvZ2xha2UuY29udHJhY3QudGVzdCIsImF1ZCI6ImhvZ2xha2UiLCJzdWIiOiJ1c2VyOjEyMyIsImp0aSI6IjAwMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAyMCIsInRlbiI6Im9wZXJhdG9yX3JlYWRfb25seSIsImNsaSI6ImNvbnNvbGUiLCJzY29wZSI6ImhvZ2xha2U6ZXhhbXBsZTphZG1pbiIsImV4cCI6MTc2NzIyNTY2MCwiaWF0IjoxNzY3MjI1NjAwLCJuYmYiOjE3NjcyMjU2MDB9.5aRZ2W5dujF8nmQXESmt3df6_A86EAPfwF2kZAJmP9JIImtue4atRFBSItLwG0eAtsitpB58Tvfe4LiRp7BarA",
+      "header": {
+        "alg": "ES256",
+        "kid": "cc10b5ab649c34a4",
+        "typ": "JWT"
+      },
+      "claims": {
+        "aud": "hoglake",
+        "cli": "console",
+        "exp": 1767225660,
+        "iat": 1767225600,
+        "iss": "https://hoglake.contract.test",
+        "jti": "00000000-0000-4000-8000-000000000020",
+        "nbf": 1767225600,
+        "scope": "hoglake:example:admin",
+        "sub": "user:123",
+        "ten": "operator_read_only"
+      }
+    },
+    {
+      "name": "operator_read_only_with_cat",
+      "description": "A read-only operator token cannot carry a catalog grant.",
+      "operator": {
+        "subject": "user:123",
+        "client": "console",
+        "read_only": true
+      },
+      "audience": "hoglake",
+      "jti": "00000000-0000-4000-8000-000000000021",
+      "mutation": "add cat",
+      "expect": {
+        "verdict": "refuse",
+        "reason": "invalid_token"
+      },
+      "token": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImNjMTBiNWFiNjQ5YzM0YTQiLCJ0eXAiOiJKV1QifQ.eyJpc3MiOiJodHRwczovL2hvZ2xha2UuY29udHJhY3QudGVzdCIsImF1ZCI6ImhvZ2xha2UiLCJzdWIiOiJ1c2VyOjEyMyIsImp0aSI6IjAwMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAyMSIsInRlbiI6Im9wZXJhdG9yX3JlYWRfb25seSIsImNsaSI6ImNvbnNvbGUiLCJjYXQiOnsiZXhhbXBsZSI6WyJhZG1pbiJdfSwiZXhwIjoxNzY3MjI1NjYwLCJpYXQiOjE3NjcyMjU2MDAsIm5iZiI6MTc2NzIyNTYwMH0.oMxIXAIUhRZYFqk7L3T_nULu3oOLeIkknM2dSBvtUIZdw2bMRKbJ72KG6zlPeHf46I48umxsjV0UkQWdTHEiLw",
+      "header": {
+        "alg": "ES256",
+        "kid": "cc10b5ab649c34a4",
+        "typ": "JWT"
+      },
+      "claims": {
+        "aud": "hoglake",
+        "cat": {
+          "example": [
+            "admin"
+          ]
+        },
+        "cli": "console",
+        "exp": 1767225660,
+        "iat": 1767225600,
+        "iss": "https://hoglake.contract.test",
+        "jti": "00000000-0000-4000-8000-000000000021",
+        "nbf": 1767225600,
+        "sub": "user:123",
+        "ten": "operator_read_only"
+      }
+    },
+    {
       "name": "tenant_read",
       "description": "A customer's read credential, default audience.",
       "client": {

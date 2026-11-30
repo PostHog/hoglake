@@ -26,6 +26,7 @@ object TokenCommand {
                hoglake token mint --catalog <name>[=<scope>] [--catalog …] [--scope <scope>]
                                   [--org <id>] [--sub <name>] [--client <name>] [--ttl <duration>]
                hoglake token mint --operator [--catalog <name> --org <id>] [--sub <name>] [--client <name>] [--ttl <duration>]
+               hoglake token mint --operator --scope read [--sub <name>] [--client <name>] [--ttl <duration>]
 
         keygen  prints a fresh HOGLAKE_AUTH_SIGNING_KEY=<value> line: export it where the server
                 (HOGLAKE_AUTH_MODE=local) and this command both read it.
@@ -78,9 +79,9 @@ object TokenCommand {
 
     private class MintArgs(
         val catalogs: LinkedHashMap<String, Scope?> = LinkedHashMap(),
-        var scope: Scope = Scope.READ,
+        var scope: Scope? = null,
         var operator: Boolean = false,
-        var org: String = "local",
+        var org: String? = null,
         var subject: String = "local",
         var client: String = "hoglake-token",
         var ttlSeconds: Long = parseDuration(DEFAULT_TTL),
@@ -113,22 +114,30 @@ object TokenCommand {
         val local = LocalIssuer(key, issuer, audience, clock = now)
         val token =
             try {
-                if (parsed.operator) {
+                if (parsed.operator && parsed.scope == Scope.READ) {
+                    require(parsed.catalogs.isEmpty() && parsed.org == null) {
+                        "a read-only operator token does not take --catalog or --org"
+                    }
+                    local.readOnlyOperator(parsed.subject, parsed.client, parsed.ttlSeconds)
+                } else if (parsed.operator) {
+                    require(parsed.scope == null || parsed.scope == Scope.ADMIN) {
+                        "an operator token takes --scope read or --scope admin"
+                    }
                     val catalog = parsed.catalogs.keys.singleOrNull()
                     require(parsed.catalogs.size <= 1) { "an operator token is bound to at most one --catalog" }
                     local.operator(
                         subject = parsed.subject,
                         clientName = parsed.client,
                         ttlSeconds = parsed.ttlSeconds,
-                        org = if (catalog == null) null else parsed.org,
+                        org = if (catalog == null) null else parsed.org ?: "local",
                         catalog = catalog,
                     )
                 } else {
                     require(parsed.catalogs.isNotEmpty()) { "--catalog is required for a tenant token" }
                     local.tenant(
                         subject = parsed.subject,
-                        org = parsed.org,
-                        catalogs = parsed.catalogs.mapValues { (_, s) -> s ?: parsed.scope },
+                        org = parsed.org ?: "local",
+                        catalogs = parsed.catalogs.mapValues { (_, s) -> s ?: parsed.scope ?: Scope.READ },
                         clientName = parsed.client,
                         ttlSeconds = parsed.ttlSeconds,
                     )

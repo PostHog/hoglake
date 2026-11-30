@@ -151,6 +151,16 @@ class LocalIssuerTest {
                 )
             }
         vector["operator"]?.let { op ->
+            if (op["read_only"]?.asBoolean() == true) {
+                return issuer.readOnlyOperatorClaims(
+                    subject = op["subject"].asText(),
+                    clientName = op["client"].asText(),
+                    ttlSeconds = 60,
+                    audience = audience,
+                    issuedAt = issuedAt,
+                    jti = jti,
+                )
+            }
             return issuer.operatorClaims(
                 subject = op["subject"].asText(),
                 clientName = op["client"].asText(),
@@ -225,6 +235,8 @@ class LocalIssuerTest {
     fun `the verifier-only vectors are the ones this issuer never mints`() {
         val mutated = root["vectors"].filter { it["mutation"] != null }.map { it["name"].asText() }
         assertThat(mutated).containsExactlyInAnyOrder(
+            "operator_read_only_with_scope",
+            "operator_read_only_with_cat",
             "tenant_without_ten",
             "scoped_without_ten",
             "operator_without_ten",

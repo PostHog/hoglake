@@ -21,6 +21,10 @@ object TestTokens {
     const val ISSUER = "https://hoglake.test"
     const val AUDIENCE = "hoglake"
 
+    fun readOnlyOperatorClaims(exp: Long = 4_000_000_000L): String =
+        """{"iss":"$ISSUER","aud":"$AUDIENCE","ten":"operator_read_only",""" +
+            """"sub":"user:123","jti":"read-only","exp":$exp}"""
+
     fun keyPair(): KeyPair =
         KeyPairGenerator.getInstance("EC").run {
             initialize(ECGenParameterSpec("secp256r1"))

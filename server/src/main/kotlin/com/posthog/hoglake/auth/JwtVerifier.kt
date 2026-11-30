@@ -391,7 +391,11 @@ class JwtVerifier(
         validateTimes(claims, now)
         validateIssuerAndAudience(claims)
 
-        return toCaller(claims)
+        val caller = toCaller(claims)
+        if (caller.kind == Caller.Kind.OPERATOR_READ_ONLY && token.length > ReadOnlyOperator.MAX_TOKEN_LENGTH) {
+            throw JwtViolation(JwtViolation.MALFORMED, "read-only operator token is too long")
+        }
+        return caller
     }
 
     /**
@@ -522,6 +526,10 @@ class JwtVerifier(
         // string is still refused, and a scoped or operator token must say so.
         val kindText = if (claims.has("ten")) Jwt.text(claims, "ten") else null
         val clientName = Jwt.textOrNull(claims, "cli")
+        if (kindText == ReadOnlyOperator.KIND) {
+            ReadOnlyOperator.validate(claims)
+            return Caller(subject, null, Caller.Kind.OPERATOR_READ_ONLY, emptyMap(), tokenId, clientName)
+        }
         val routing = routing(claims)
         // routing() is null with an `rtg` present only when it was ignored as unknown.
         val routingIgnored = routing == null && claims.has("rtg")
@@ -616,7 +624,7 @@ class JwtVerifier(
 
             else -> throw JwtViolation(
                 JwtViolation.MALFORMED,
-                "claim 'ten' must be 'tenant', 'scoped' or 'operator', got '$kindText'",
+                "unsupported token kind '$kindText'",
             )
         }
     }

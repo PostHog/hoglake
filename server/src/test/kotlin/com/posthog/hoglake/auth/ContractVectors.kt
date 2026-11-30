@@ -248,7 +248,7 @@ object ContractVectors {
                 if (audience == AUDIENCE &&
                     (
                         input["placement"]?.get("backend_type")?.asText() == "hoglite" ||
-                            (inputKey == "operator" && input["placement"] == null)
+                            (inputKey == "operator" && input["placement"] == null && input["read_only"] == null)
                     )
                 ) {
                     mapper.valueToTree(listOf(AUDIENCE, "hoglite"))
@@ -296,7 +296,48 @@ object ContractVectors {
                 put("client", "provisioner")
             }
         }
+        val readOnlyInput = {
+            mapper.createObjectNode().put("subject", "user:123").put("client", "console").put("read_only", true)
+        }
+        val readOnlyClaims =
+            listOf(
+                "sub" to text("user:123"),
+                "ten" to text("operator_read_only"),
+                "cli" to text("console"),
+            )
         return listOf(
+            Spec(
+                "operator_read_only",
+                "A read-only operator token for the catalog API.",
+                "operator",
+                readOnlyInput(),
+                19,
+                accept("operator_read_only"),
+                ttl = 60,
+                body = readOnlyClaims,
+            ),
+            Spec(
+                "operator_read_only_with_scope",
+                "A read-only operator token cannot carry scope.",
+                "operator",
+                readOnlyInput(),
+                20,
+                refuse(JwtViolation.MALFORMED),
+                ttl = 60,
+                mutation = "add scope",
+                body = readOnlyClaims + ("scope" to text("hoglake:example:admin")),
+            ),
+            Spec(
+                "operator_read_only_with_cat",
+                "A read-only operator token cannot carry a catalog grant.",
+                "operator",
+                readOnlyInput(),
+                21,
+                refuse(JwtViolation.MALFORMED),
+                ttl = 60,
+                mutation = "add cat",
+                body = readOnlyClaims + ("cat" to mapper.createObjectNode().apply { putArray("example").add("admin") }),
+            ),
             Spec(
                 "tenant_read",
                 "A customer's read credential, default audience.",

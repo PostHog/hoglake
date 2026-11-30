@@ -158,6 +158,20 @@ internal object Jwt {
                 )
             }
 
+    /** Inspect a bounded payload for refusal only. This check does not verify a token. */
+    fun declaresReadOnlyOperator(token: String): Boolean {
+        val start = token.indexOf('.') + 1
+        if (start !in 2..ReadOnlyOperator.MAX_TOKEN_LENGTH) return false
+        val end = token.indexOf('.', start).let { if (it < 0) token.length else it }
+        if (end - start !in 1..ReadOnlyOperator.MAX_TOKEN_LENGTH) return false
+        return try {
+            val claims = readJson(decodeSegment(token.substring(start, end), "payload"), "payload")
+            claims.get("ten")?.textValue() == ReadOnlyOperator.KIND
+        } catch (_: JwtViolation) {
+            false
+        }
+    }
+
     /** A compact JWS is `header.payload.signature`; nothing else is accepted. */
     fun parse(token: String): ParsedJws {
         val parts = token.trim().split('.')

@@ -137,6 +137,45 @@ describe("api client with a token", () => {
 });
 
 describe("sign-in UI", () => {
+  it("does not send a stored token or offer token sign-in in managed mode", async () => {
+    signIn(tenantToken());
+    const marker = document.createElement("meta");
+    marker.name = "hoglake-ui-auth";
+    marker.content = "proxy";
+    document.head.append(marker);
+    try {
+      expect(signIn(tenantToken())).toMatch(/does not accept/);
+      const fetchMock = mockFetch((url) =>
+        url === "/v1/catalogs" ? unauthorizedResponse("token_expired") : undefined,
+      );
+      renderApp("/");
+      expect(await screen.findByText("token refused")).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "sign in" })).toBeNull();
+      expect(screen.queryByRole("button", { name: "sign out" })).toBeNull();
+      expect(screen.queryByRole("region", { name: "Sign in" })).toBeNull();
+      for (const call of fetchMock.mock.calls) {
+        expect(headersOf(call).Authorization).toBeUndefined();
+      }
+    } finally {
+      marker.remove();
+    }
+  });
+
+  it("shows catalog data without a creation form in managed mode", async () => {
+    const marker = document.createElement("meta");
+    marker.name = "hoglake-ui-auth";
+    marker.content = "proxy";
+    document.head.append(marker);
+    try {
+      mockFetch((url) => (url === "/v1/catalogs" ? jsonResponse(catalogsFixture) : undefined));
+      renderApp("/");
+      expect(await screen.findByText("analytics")).toBeInTheDocument();
+      expect(screen.queryByRole("heading", { name: "Create catalog" })).toBeNull();
+    } finally {
+      marker.remove();
+    }
+  });
+
   it("shows only a sign-in control when the server never asks (auth off)", async () => {
     const fetchMock = mockFetch((url) => (url === "/v1/catalogs" ? jsonResponse(catalogsFixture) : undefined));
     renderApp("/");

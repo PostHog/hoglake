@@ -120,6 +120,24 @@ class TokenCommandTest {
     }
 
     @Test
+    fun `operator scope read mints only the distinct read-only profile`() {
+        val env = keygen()
+        val minted = run("mint", "--operator", "--scope", "read", env = env)
+        assertThat(minted.exit).describedAs(minted.err).isZero()
+        val server =
+            AuthService.fromConfig(
+                Config(authMode = "local", authSigningKey = SecretString(env.getValue("HOGLAKE_AUTH_SIGNING_KEY"))),
+            )
+        val caller = server.verifier!!.verify(minted.out.trim())
+        assertThat(caller.kind).isEqualTo(Caller.Kind.OPERATOR_READ_ONLY)
+        assertThat(caller.visibleCatalogs()).isNull()
+        assertThat(Scope.entries.filter { caller.holds("any", it) }).containsExactly(Scope.READ)
+        assertThat(run("mint", "--operator", "--scope", "read", "--catalog", "one", env = env).exit).isEqualTo(2)
+        assertThat(run("mint", "--operator", "--scope", "read", "--org", "one", env = env).exit).isEqualTo(2)
+        assertThat(run("mint", "--operator", "--scope", "write", env = env).exit).isEqualTo(2)
+    }
+
+    @Test
     fun `an operator token, fleet-wide or bound to one catalog`() {
         val env = keygen()
         val server =

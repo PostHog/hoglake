@@ -14,6 +14,7 @@ import com.posthog.hoglake.auth.AuthPolicy
 import com.posthog.hoglake.auth.Caller
 import com.posthog.hoglake.auth.Jwt
 import com.posthog.hoglake.auth.JwtViolation
+import com.posthog.hoglake.auth.ReadOnlyOperator
 import com.posthog.hoglake.auth.ReadSessionProfile
 import com.posthog.hoglake.auth.ReadSessionTarget
 import com.posthog.hoglake.auth.Routing
@@ -449,7 +450,15 @@ class CatalogStoreSelector(
                 requirePlaced(call, catalog)
                 val routing = call.hoglakeAuth.callerOrNull?.routing
                 val routed = routing != null && routing.catalog == catalog
-                val store = if (routed) routed(call, checkNotNull(routing)) else fallback(catalog)
+                val store =
+                    when {
+                        call.hoglakeAuth.callerOrNull?.kind == Caller.Kind.OPERATOR_READ_ONLY ->
+                            defaultPostgres() ?: throw ReadOnlyOperator.refusal(
+                                "read-only operator catalog access requires PostgreSQL",
+                            )
+                        routed -> routed(call, checkNotNull(routing))
+                        else -> fallback(catalog)
+                    }
                 val hogliteVerified = routed && checkNotNull(routing).backend == BackendKind.HOGLITE
                 pathSchema(call, catalog, store, hogliteVerified) ?: CatalogBinding.Local(store)
             }
@@ -711,6 +720,10 @@ class CatalogStoreSelector(
     /** A hoglite listing must carry the token's single catalog as an explicit filter. */
     fun forListing(call: ApplicationCall): Listing {
         val caller = call.hoglakeAuth.callerOrNull
+        if (caller?.kind == Caller.Kind.OPERATOR_READ_ONLY) {
+            val store = defaultPostgres()
+            return Listing(listed(call, store), catalogs = null, usePostgresTotals = store != null)
+        }
         val routing = caller?.routing
         if (caller?.routingIgnored == true) {
             // No placement, so no catalog of this instance to list.

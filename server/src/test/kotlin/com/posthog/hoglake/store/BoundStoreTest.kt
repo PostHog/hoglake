@@ -39,6 +39,7 @@ import io.ktor.server.routing.routing
 import io.ktor.server.testing.testApplication
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry
 import org.assertj.core.api.Assertions.assertThat
+import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.assertj.core.api.Assertions.entry
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Test
@@ -201,6 +202,56 @@ class BoundStoreTest {
                 assertThat(stores.calls).isEmpty()
             }
         }
+    }
+
+    @Test
+    fun `a read-only operator cannot change the store through an allowed read route in warn`() {
+        val readOnly = TestTokens.mint(pair, TestTokens.readOnlyOperatorClaims())
+        val stores = RecordingStores(contained)
+        val mutations =
+            setOf(
+                "CatalogStore.createCatalog",
+                "CatalogStore.dropCatalog",
+                "CatalogStore.createNamespace",
+                "CatalogStore.dropNamespace",
+                "CatalogStore.setNamespaceContainment",
+                "CatalogStore.commitOffset",
+                "OptionsBackend.patch",
+                "ExpiryBackend.runOnce",
+                "CleanupBackend.runOnce",
+                "CompactionBackend.runOnce",
+                "RetirementBackend.runOnce",
+                "HydratorMaintenanceBackend.rehydrateFailed",
+                "UploadBackend.renew",
+                "UploadBackend.abandon",
+                "UploadBackend.scheduleExpired",
+                "TableCreationBackend.status",
+            )
+        val writes = ops.filter { it.name in mutations || it.rule in setOf(Rule.WRITE, Rule.BODY, Rule.ID_WRITE) }
+        assertThat(writes.map { it.name }).containsAll(mutations)
+        request(AuthMode.WARN, readOnly, stores) { views ->
+            for (op in writes) {
+                val refusal = BoundStoreCalls.call(views.getValue(op.type), op, arguments(op, "alpha", "mine"))
+                assertThat(refusal).describedAs(op.name).isInstanceOf(HoglakeException.Forbidden::class.java)
+            }
+            val emptyCommit = CommitRequest()
+            assertThatThrownBy { views.view<CatalogStore>().commit("alpha", emptyCommit, null) }
+                .isInstanceOf(HoglakeException.Forbidden::class.java)
+        }
+        assertThat(stores.calls).isEmpty()
+    }
+
+    @Test
+    fun `a read-only operator store grant is bound to the named catalog in warn`() {
+        val readOnly = TestTokens.mint(pair, TestTokens.readOnlyOperatorClaims())
+        val stores = RecordingStores(contained)
+        val (status, body) =
+            serve(AuthMode.WARN, readOnly, stores, namespaces) { selector, call ->
+                selector.forCatalog(call, "beta")
+            }
+        assertThat(status).isEqualTo(HttpStatusCode.Forbidden)
+        assertThat(body).contains("insufficient_scope")
+        assertThat(stores.calls).isEmpty()
     }
 
     @Test
