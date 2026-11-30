@@ -13,6 +13,10 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  # The merge queue's run of the required checks. It fires only once the
+  # main ruleset requires the merge queue.
+  merge_group:
+    types: [checks_requested]
 
 permissions:
   contents: read
@@ -24,22 +28,44 @@ jobs:
   # checks stale (PR #65 collided with #66's V4 exactly this way, with
   # every check passing). This job fetches main FRESH at run time and
   # checks the union, so a re-run — or a merge-queue run — catches the
-  # collision. Residual gap: nothing forces the re-run; "require
-  # branches to be up to date before merging" closes it fully.
+  # collision. Residual gap: nothing forces the re-run; the merge
+  # queue (or "require branches to be up to date") closes it fully.
   migration-chain:
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read # the queued PR's labels, on merge_group
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # merge_group: HEAD^1 is the queue entry ahead (or main).
+          fetch-depth: ${{ github.event_name == 'merge_group' && 2 || 1 }}
 
       - name: No duplicate versions, no edits to shipped migrations
         env:
           OVERRIDE: ${{ contains(github.event.pull_request.labels.*.name, 'migration-chain-override') }}
+          EVENT: ${{ github.event_name }}
+          QUEUE_REF: ${{ github.event.merge_group.head_ref }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           git fetch --no-tags --depth=1 origin main
           MIG=server/src/main/resources/db/migration
+
+          # The merge queue's commit carries no labels and every entry
+          # ahead of this one. Read the override from the queued PR,
+          # named in the ref (gh-readonly-queue/main/pr-<n>-<sha>), and
+          # hold the append-only half to the files this entry's own
+          # commit touches: an entry ahead that carried the label must
+          # not red the entries behind it.
+          scope=("$MIG")
+          if [ "$EVENT" = merge_group ]; then
+            pr=$(sed -nE 's:^(refs/heads/)?gh-readonly-queue/[^/]+/pr-([0-9]+)-[0-9a-f]+$:\2:p' <<<"$QUEUE_REF")
+            [ -n "$pr" ] || { echo "::error::cannot read the PR number from $QUEUE_REF"; exit 1; }
+            OVERRIDE=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$pr" --jq 'any(.labels[]; .name == "migration-chain-override")')
+            mapfile -t scope < <(git diff --name-only --no-renames HEAD^1 HEAD -- "$MIG")
+          fi
 
           # Append-only: every migration file on CURRENT main must be
           # byte-identical here. Only additions are allowed. The
@@ -48,7 +74,10 @@ jobs:
           # PRs each added the same version; the second to merge left
           # main unable to boot, and its file had to be renumbered).
           # The duplicate-version half below never skips.
-          bad=$(git diff --name-status origin/main HEAD -- "$MIG" | grep -v '^A' || true)
+          bad=""
+          if [ "${#scope[@]}" -gt 0 ]; then
+            bad=$(git diff --name-status origin/main HEAD -- "${scope[@]}" | grep -v '^A' || true)
+          fi
           if [ -n "$bad" ] && [ "$OVERRIDE" != "true" ]; then
             echo "::error::Migration chain is append-only; changed or removed vs latest main:"
             echo "$bad"

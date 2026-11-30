@@ -5,6 +5,10 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  # The merge queue's run of the required checks. It fires only once the
+  # main ruleset requires the merge queue.
+  merge_group:
+    types: [checks_requested]
 
 permissions:
   contents: read
@@ -81,8 +85,9 @@ jobs:
       - name: Tests
         run: npm test
 
+      # PRs and the merge queue; a main push builds the image in `deploy`.
       - name: Docker build + boot smoke
-        if: github.event_name == 'pull_request'
+        if: github.event_name != 'push'
         working-directory: .
         run: |
           docker build -t hoglake-webui:ci webui/

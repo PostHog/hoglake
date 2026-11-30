@@ -5,6 +5,10 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  # The merge queue's run of the required checks. It fires only once the
+  # main ruleset requires the merge queue.
+  merge_group:
+    types: [checks_requested]
 
 permissions:
   contents: read
@@ -202,8 +206,10 @@ jobs:
     # The deployable image must assemble and BOOT from every PR —
     # build-only checks miss runtime breakage (read-only-rootfs and
     # boot-order findings both got past a build-only gate in review).
+    # The merge queue runs it too: the queued merge result must boot.
+    # Never on a main push, where `deploy` builds the image.
     needs: changes
-    if: github.event_name == 'pull_request' && needs.changes.outputs.server == 'true'
+    if: github.event_name != 'push' && needs.changes.outputs.server == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     services:
