@@ -11,6 +11,7 @@ import com.posthog.hoglake.model.CommitResult
 import com.posthog.hoglake.model.DeleteFileRegistration
 import com.posthog.hoglake.model.FileRegistration
 import com.posthog.hoglake.model.HoglakeException
+import com.posthog.hoglake.model.NamespaceContainment
 import com.posthog.hoglake.model.PartitionFieldDef
 import com.posthog.hoglake.model.TableAppend
 import com.posthog.hoglake.model.TableDeletes
@@ -1728,7 +1729,13 @@ class HogliteExtendedGuardRaceIntegrationTest {
         // live table under the name or silently retire the newcomer.
         val hook =
             Hook(
-                { m, p, b -> m == "POST" && p.endsWith("/query") && "SELECT t.id, t.table_uuid FROM tables t" in b },
+                {
+                        m,
+                        p,
+                        b,
+                    ->
+                    m == "POST" && p.endsWith("/query") && "SELECT t.id, t.table_uuid, t.name FROM tables t" in b
+                },
                 after = { store.createTable(c, "ns", "fresh", listOf(ColumnDef("id", ColType.LONG))) },
             )
         hooks += hook
@@ -1756,7 +1763,8 @@ class HogliteExtendedGuardRaceIntegrationTest {
                         p,
                         b,
                     ->
-                    m == "POST" && p.endsWith("/tx") && isReadBatch(b) && "FROM namespaces WHERE name = ?" in b
+                    m == "POST" && p.endsWith("/tx") && isReadBatch(b) &&
+                        "FROM namespaces WHERE name = ? COLLATE NOCASE" in b
                 },
                 after = { store.dropNamespace(c, "vns", null, "test", "drop") },
             )
@@ -1923,7 +1931,7 @@ class HogliteExtendedGuardRaceIntegrationTest {
     ) = m == "POST" &&
         (p.endsWith("/query") || (p.endsWith("/tx") && isReadBatch(b))) &&
         "t.next_row_id, t.schema_version" in b &&
-        "FROM table_versions v" in b
+        "table_versions v" in b
 
     @Test
     fun `a commit plans with one read-only transaction, not one query per read`() {
@@ -2227,5 +2235,43 @@ class HogliteExtendedGuardRaceIntegrationTest {
         assertThat(result.exceptionOrNull()).isExactlyInstanceOf(HoglakeException.NotFound::class.java)
         val row = client.query(old, "SELECT snapshot_retention_seconds, consumer_floor FROM meta").firstRow()!!
         assertThat(row.map { it.asLong() }).containsExactly(100L, 1L)
+    }
+
+    // ---- identifier case (docs/identifier-case.md): the in-tx halves ----
+
+    @Test
+    fun `a namespace of another spelling created and dropped during a containment mark refuses it`() {
+        val c = freshCatalog()
+        store.createNamespace(c, "Team_5")
+        // The pre-read saw no reused name; the guard in the mark's own
+        // transaction must, by fold.
+        hooks +=
+            Hook({ m, p, b -> isTx(m, p, b) && "SET contained_field" in b }, before = {
+                store.createNamespace(c, "TEAM_5")
+                store.dropNamespace(c, "TEAM_5", null, "p", "p", false)
+            })
+        assertThatThrownBy {
+            pstore.setNamespaceContainment(
+                c,
+                "team_5",
+                NamespaceContainment("team_id", 5),
+                "op",
+            )
+        }.hasMessageContaining("has belonged to another, dropped namespace")
+        assertThat(store.liveContainment(c, "Team_5")).isNull()
+    }
+
+    @Test
+    fun `a table recreated in another spelling during a guarded commit is table_recreated`() {
+        val (c, t) = setup()
+        // Dropped and recreated as `T` between the plan and the write: the
+        // classification after the rollback finds the successor by fold.
+        hooks +=
+            Hook({ m, p, b -> isTx(m, p, b) && "raced-case.parquet" in b }, before = {
+                store.dropTable(c, "ns", "t", null, "p", "p")
+                store.createTable(c, "ns", "T", listOf(ColumnDef("id", ColType.LONG)), "p", "p")
+            })
+        assertThatThrownBy { pstore.commit(c, appendReq(c, "raced-case.parquet", expected = t.tableUuid)) }
+            .isInstanceOf(HoglakeException.TableRecreated::class.java)
     }
 }

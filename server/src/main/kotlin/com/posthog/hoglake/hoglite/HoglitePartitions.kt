@@ -94,7 +94,7 @@ internal class HoglitePartitions(
         }
     }
 
-    /** The live-manifest group read for one catalog, optionally one table. */
+    /** The live-manifest group read for one catalog, optionally one table; [namespace] and [table] are STORED names. */
     private fun groups(
         catalog: String,
         namespace: String?,
@@ -208,11 +208,15 @@ internal class HoglitePartitions(
                 throw HoglakeException.Validation("limit must be positive (got $limit)")
             }
             val cappedLimit = limit.coerceAtMost(PartitionStatsService.MAX_LIMIT)
+            // Both filters resolve by fold; the manifest read then filters
+            // on the STORED names.
+            var storedNamespace: String? = null
+            var storedTable: String? = null
             if (namespace != null) {
-                store.liveNamespace(catalog, namespace)
-                if (table != null) store.liveTable(catalog, namespace, table)
+                storedNamespace = store.liveNamespace(catalog, namespace).name
+                if (table != null) storedTable = store.liveTable(catalog, namespace, table).name
             }
-            val groups = groups(catalog, namespace, table)
+            val groups = groups(catalog, storedNamespace, storedTable)
             val names = fieldNames(catalog, groups.map { it.tableId }.distinct())
             val headSpecs = groups.map { it.tableId }.distinct().associateWith { headSpec(catalog, it)?.specId }
             val debts =
@@ -286,7 +290,7 @@ internal class HoglitePartitions(
                 )
             }
             val t = store.liveTable(catalog, namespace, table)
-            val groups = groups(catalog, namespace, table)
+            val groups = groups(catalog, t.namespace, t.name)
             if (groups.size > PartitionListingService.MAX_GROUPS) {
                 throw HoglakeException.Validation(
                     "table '$namespace.$table' has more than ${PartitionListingService.MAX_GROUPS} partition groups; " +

@@ -19,6 +19,7 @@ import com.posthog.hoglake.model.Containment
 import com.posthog.hoglake.model.DeleteFileRegistration
 import com.posthog.hoglake.model.FileRegistration
 import com.posthog.hoglake.model.HoglakeException
+import com.posthog.hoglake.model.NamespaceInfo
 import com.posthog.hoglake.model.ObjectPrefix
 import com.posthog.hoglake.model.ObjectPrefixLayout
 import com.posthog.hoglake.model.PartitionFieldDef
@@ -30,6 +31,7 @@ import com.posthog.hoglake.model.pathStaysUnder
 import com.posthog.hoglake.model.validateFooterSize
 import com.posthog.hoglake.model.validateSplitOffsets
 import com.posthog.hoglake.observability.Metrics
+import com.posthog.hoglake.service.NameResolution
 import io.github.oshai.kotlinlogging.KotlinLogging
 import java.util.UUID
 
@@ -150,7 +152,7 @@ internal object HogliteCommit {
         // Merge duplicate (namespace, table) entries preserving order,
         // as the Postgres path does, so one table gets one guard set
         // and one change row per kind.
-        val order = LinkedHashMap<String, Touched>()
+        var order = LinkedHashMap<String, Touched>()
 
         fun touch(
             namespace: String,
@@ -161,7 +163,7 @@ internal object HogliteCommit {
             if (expectedUuid != null) t.expectedUuids += expectedUuid
             return t
         }
-        val appends =
+        var appends =
             request.appends.groupBy { it.namespace to it.table }.values.map { group ->
                 val first = group.first()
                 val t = touch(first.namespace, first.table, null)
@@ -172,7 +174,7 @@ internal object HogliteCommit {
                     expectedTableUuid = group.firstNotNullOfOrNull { it.expectedTableUuid },
                 )
             }
-        val deletes =
+        var deletes =
             request.deletes.groupBy { it.namespace to it.table }.values.map { group ->
                 val first = group.first()
                 val t = touch(first.namespace, first.table, null)
@@ -186,7 +188,7 @@ internal object HogliteCommit {
 
         // A table whose files this request ends is touched like a delete
         // target: guarded by incarnation and by the unchanged-since-read rule.
-        val ends = request.fileEnds.orEmpty()
+        var ends = request.fileEnds.orEmpty()
         for (end in ends) {
             val t = touch(end.namespace, end.table, end.expectedTableUuid)
             t.ends = true
@@ -239,21 +241,26 @@ internal object HogliteCommit {
                     plan.table(t)
                 } catch (e: HoglakeException.NotFound) {
                     // A failure path (the commit is refused either way):
-                    // this probe stays a separate read after the batch.
+                    // this probe stays a separate read after the batch. By
+                    // fold inside the RESOLVED namespace, naming the stored
+                    // names; no namespace resolved, no probe.
+                    val ns = plan.resolvedNamespace(t) ?: throw e
                     val dropped =
                         store.queryCatalog(
                             catalog,
-                            "SELECT t.dropped_snapshot FROM tables t " +
-                                "JOIN table_versions v ON v.table_id = t.id " +
-                                "WHERE v.namespace = ? AND v.name = ? " +
-                                "AND t.dropped_snapshot IS NOT NULL ORDER BY t.dropped_snapshot DESC LIMIT 1",
-                            t.namespace,
+                            "SELECT t.dropped_snapshot, v.namespace, v.name FROM tables t " +
+                                "JOIN table_versions v ON v.table_id = t.id AND v.end_snapshot = t.dropped_snapshot " +
+                                "WHERE v.namespace_id = ? AND v.name = ? COLLATE NOCASE " +
+                                "AND t.dropped_snapshot IS NOT NULL " +
+                                "ORDER BY t.dropped_snapshot DESC, v.name = ? DESC, v.name LIMIT 1",
+                            ns.namespaceId,
+                            t.table,
                             t.table,
                         ).firstRow()
                     if (dropped != null) {
                         throw HoglakeException.TableDropped(
-                            "table '${t.namespace}.${t.table}' in catalog '$catalog' was dropped at " +
-                                "snapshot ${dropped[0].asLong()}; stop, or recreate it",
+                            "table '${dropped[1].asString()}.${dropped[2].asString()}' in catalog '$catalog' was " +
+                                "dropped at snapshot ${dropped[0].asLong()}; stop, or recreate it",
                         )
                     }
                     throw e
@@ -261,15 +268,72 @@ internal object HogliteCommit {
             val expected = t.expectedUuids.firstOrNull { it != row.tableUuid }
             if (expected != null) {
                 throw HoglakeException.TableRecreated(
-                    "table '${t.namespace}.${t.table}' no longer has the expected UUID: it was " +
+                    "table '${row.namespace}.${row.name}' no longer has the expected UUID: it was " +
                         "recreated; re-read it before retrying",
-                    table = "${t.namespace}.${t.table}",
+                    table = "${row.namespace}.${row.name}",
                     expectedTableUuid = expected,
                     currentTableUuid = row.tableUuid,
                 )
             }
             resolved["${t.namespace}.${t.table}"] = row
         }
+
+        // From here on every table is named by its STORED names, and one
+        // table named in two spellings is one table, as on PostgreSQL:
+        // appends and deletes merge by resolved table id (the first
+        // spelling's position, files in request order), and two ends of
+        // one table are the existing duplicate refusal. The members of a
+        // legacy pair resolve to two ids and stay two tables. The plan's
+        // per-table reads are found by table id (PlanReads.keyOf), so the
+        // re-keying does not move them.
+        fun storedRow(
+            namespace: String,
+            table: String,
+        ) = resolved.getValue("$namespace.$table")
+        appends =
+            appends.groupBy { storedRow(it.namespace, it.table).tableId }.values.map { group ->
+                val row = storedRow(group.first().namespace, group.first().table)
+                group.first().copy(
+                    namespace = row.namespace,
+                    table = row.name,
+                    files = group.flatMap { it.files },
+                    expectedTableUuid = group.firstNotNullOfOrNull { it.expectedTableUuid },
+                )
+            }
+        deletes =
+            deletes.groupBy { storedRow(it.namespace, it.table).tableId }.values.map { group ->
+                val row = storedRow(group.first().namespace, group.first().table)
+                group.first().copy(
+                    namespace = row.namespace,
+                    table = row.name,
+                    files = group.flatMap { it.files },
+                    expectedTableUuid = group.firstNotNullOfOrNull { it.expectedTableUuid },
+                )
+            }
+        val endedIds = HashSet<Long>()
+        ends =
+            ends.map { end ->
+                val row = storedRow(end.namespace, end.table)
+                if (!endedIds.add(row.tableId)) {
+                    throw HoglakeException.Validation("file_ends names ${row.namespace}.${row.name} more than once")
+                }
+                end.copy(namespace = row.namespace, table = row.name)
+            }
+        val merged = LinkedHashMap<String, Touched>()
+        for ((key, t) in order) {
+            val row = resolved.getValue(key)
+            val into = merged.getOrPut("${row.namespace}.${row.name}") { Touched(row.namespace, row.name) }
+            into.expectedUuids += t.expectedUuids
+            into.appends = into.appends || t.appends
+            into.deletes = into.deletes || t.deletes
+            into.ends = into.ends || t.ends
+            into.endsAll = into.endsAll || t.endsAll
+        }
+        order = merged
+        val byStored = LinkedHashMap<String, HogliteCatalogStore.TableRow>()
+        for (row in resolved.values) byStored.putIfAbsent("${row.namespace}.${row.name}", row)
+        resolved.clear()
+        resolved.putAll(byStored)
 
         // ---- the conflict window (the mixed rule needs the UNION, so
         // pre-flight collects it; the in-tx guards below close the race
@@ -505,31 +569,39 @@ internal object HogliteCommit {
             val sanitized =
                 plannedAppends.filter { it.table.tableId == table.tableId }
                     .map { it.file.copy(columnStats = it.sanitizedStats) }
+            // The STORED names: the table root is spelled with them
+            // (docs/identifier-case.md, "The commit path"), so a path built
+            // from another spelling of the request is refused.
             val violations =
                 ObjectPrefixRules.appendViolations(
                     sanitized,
                     layout,
                     keyIndex,
-                    append.namespace,
-                    append.table,
+                    table.namespace,
+                    table.name,
                     meta.dataPath,
                 )
             if (violations.isNotEmpty()) {
-                throw ObjectPrefixRules.violation(append.namespace, append.table, meta.dataPath, layout, violations)
+                throw ObjectPrefixRules.violation(table.namespace, table.name, meta.dataPath, layout, violations)
             }
         }
         // Namespace containment (CommitService step 4a'), on every
         // registered path, data and DV, after the object-prefix check of
         // the appends. The containment was read with the plan. The guard
         // below refuses a namespace marked since then.
+        // The targets' STORED namespace names: containment compares path
+        // prefixes as bytes. The plan read the containment of each target
+        // with its resolution, and of the paths' literal segments by name.
         val containmentNames =
             containmentNames(
                 meta.dataPath,
-                order.values.map { it.namespace },
+                resolved.values.map { it.namespace },
                 allPaths.keys.toList(),
             )
-        val contained = plan.contained().intersect(containmentNames.toSet())
-        containmentRefusal(meta.dataPath, appends, deletes, contained)?.let { throw it }
+        val targetsContained =
+            resolved.values.map { plan.namespace(it) }.filter { it.containment != null }.map { it.name }
+        val contained = (plan.contained() + targetsContained).intersect(containmentNames.toSet())
+        containmentRefusal(meta.dataPath, appends, deletes, resolved, contained)?.let { throw it }
         // Deletion vectors on an option-on table live under their TARGET's
         // prefix. Computed here from immutable facts (a staged target's
         // planned values; a durable target's own spec and values), and
@@ -608,7 +680,8 @@ internal object HogliteCommit {
                             "SELECT t.dropped_snapshot, " +
                                 "(SELECT COUNT(*) FROM tables s JOIN table_versions w " +
                                 "ON w.table_id = s.id AND w.end_snapshot IS NULL " +
-                                "WHERE s.dropped_snapshot IS NULL AND w.namespace = ? AND w.name = ? " +
+                                "WHERE s.dropped_snapshot IS NULL AND w.namespace = ? COLLATE NOCASE " +
+                                "AND w.name = ? COLLATE NOCASE " +
                                 "AND s.table_uuid <> ?) " +
                                 "FROM tables t WHERE t.id = ?",
                             t.namespace,
@@ -818,7 +891,7 @@ internal object HogliteCommit {
                         store.json.writeValueAsString(containmentNames),
                     ).rows.map { it[0].asString() }.toSet()
                 // An if, not an Elvis: see HogliteTx.classify.
-                val refusal = containmentRefusal(meta.dataPath, appends, deletes, now)
+                val refusal = containmentRefusal(meta.dataPath, appends, deletes, resolved, now)
                 if (refusal != null) {
                     refusal
                 } else {
@@ -1344,6 +1417,9 @@ internal object HogliteCommit {
         private var metaAt = -1
         private var receiptAt: Int? = null
         private val namespaceAt = HashMap<String, Int>()
+        private val namespaceRows = HashMap<String, NamespaceInfo>()
+        private val namespaceById = HashMap<Long, NamespaceInfo>()
+        private val keysOf = HashMap<Long, MutableList<String>>()
         private val tableAt = HashMap<String, Int>()
         private val specAt = HashMap<String, Int>()
         private val columnTypesAt = HashMap<String, Int>()
@@ -1374,35 +1450,61 @@ internal object HogliteCommit {
         /** (fingerprint, snapshot_id, schema_version) of the request's key, or null. */
         fun receipt(): List<Any?>? = results[checkNotNull(receiptAt)].firstRow()
 
-        /** [HogliteCatalogStore.liveTable]'s answer and refusals for [t]. */
+        /**
+         * [HogliteCatalogStore.liveTable]'s answer and refusals for [t],
+         * both names resolved by fold ([NameResolution]). The per-table
+         * statements read the FIRST fold-equal candidate, which is the
+         * resolved one whenever this returns; an ambiguous name throws
+         * here, before any of them is read.
+         */
         fun table(t: Touched): HogliteCatalogStore.TableRow {
             val key = key(t.namespace, t.table)
-            if (results[namespaceAt.getValue(key)].firstRow() == null) {
-                throw HoglakeException.NotFound("namespace '${t.namespace}' in catalog '$catalog'")
-            }
+            val ns =
+                store.resolveNamespace(t.namespace, results[namespaceAt.getValue(key)].rows)
+                    ?: throw HoglakeException.NotFound("namespace '${t.namespace}' in catalog '$catalog'")
+            namespaceRows[key] = ns
             val row =
-                results[tableAt.getValue(key)].firstRow()
+                store.resolveTable(ns.name, t.table, results[tableAt.getValue(key)].rows)
                     ?: throw HoglakeException.NotFound("table '${t.namespace}.${t.table}' in catalog '$catalog'")
-            return store.tableRowOf(row)
+            val table = store.tableRowOf(row)
+            keysOf.getOrPut(table.tableId) { mutableListOf() } += key
+            namespaceById[table.tableId] = ns
+            return table
         }
+
+        /** The namespace [table] resolved [t]'s namespace to, or null when it did not resolve. */
+        fun resolvedNamespace(t: Touched): NamespaceInfo? = namespaceRows[key(t.namespace, t.table)]
+
+        /** The resolved live namespace of [table], once [table] resolved it. */
+        fun namespace(table: HogliteCatalogStore.TableRow): NamespaceInfo = namespaceById.getValue(table.tableId)
+
+        /**
+         * [table]'s statement in [map]: under the first request spelling
+         * that planned one. Every spelling of one table read the same row
+         * (the first fold-equal candidate), so any of them answers.
+         */
+        private fun <T> at(
+            map: Map<String, T>,
+            table: HogliteCatalogStore.TableRow,
+        ): T = keysOf.getValue(table.tableId).firstNotNullOf { map[it] }
 
         /** Whether [table] has only ever had one partition spec, begun with the table. */
         fun singleSpec(table: HogliteCatalogStore.TableRow): Boolean =
-            results[singleSpecAt.getValue(key(table.namespace, table.name))].firstRow()!![0].asLong() == 1L
+            results[at(singleSpecAt, table)].firstRow()!![0].asLong() == 1L
 
         /** Whether another commit touched the tuples a `partitions` end of [table] targets since the read. */
         fun tupleConflict(table: HogliteCatalogStore.TableRow): Boolean =
-            results[tupleConflictAt.getValue(key(table.namespace, table.name))].firstRow()!![0].asLong() > 0L
+            results[at(tupleConflictAt, table)].firstRow()!![0].asLong() > 0L
 
         /** The live partition spec at the plan head of an appended table ([HogliteCatalogStore.specAt]). */
         fun spec(table: HogliteCatalogStore.TableRow): PartitionSpec? =
-            results[specAt.getValue(key(table.namespace, table.name))].firstRow()?.let { r ->
+            results[at(specAt, table)].firstRow()?.let { r ->
                 PartitionSpec(r[0].asLong(), store.json.readValue<List<PartitionFieldDef>>(r[1].asString()))
             }
 
         /** The live field_id -> type map stats validation checks against (every node, containers included). */
         fun columnTypes(table: HogliteCatalogStore.TableRow): Map<Long, ColType> =
-            results[columnTypesAt.getValue(key(table.namespace, table.name))].rows
+            results[at(columnTypesAt, table)].rows
                 .associate { it[0].asLong() to ColType.fromWire(it[1].asString()) }
 
         /**
@@ -1415,7 +1517,7 @@ internal object HogliteCommit {
          * the check.
          */
         fun layout(table: HogliteCatalogStore.TableRow): ObjectPrefixLayout? {
-            val row = results[layoutAt.getValue(key(table.namespace, table.name))].firstRow() ?: return null
+            val row = results[at(layoutAt, table)].firstRow() ?: return null
             val fieldId = row[0].asLong()
             val name = row[1] as? String
             val type = (row[2] as? String)?.let { ColType.fromWire(it) }
@@ -1489,19 +1591,16 @@ internal object HogliteCommit {
                 val head = HogliteSchema.HEAD_SQL
                 for (t in touched) {
                     val key = key(t.namespace, t.table)
-                    val id = listOf(t.namespace, t.table)
+                    val id = HogliteNames.tableArgs(t.namespace, t.table)
                     p.namespaceAt[key] =
-                        p.add(
-                            "SELECT id, name FROM namespaces WHERE name = ? AND dropped_snapshot IS NULL",
-                            listOf(t.namespace),
-                        )
+                        p.add(HogliteNames.LIVE_NAMESPACE_CANDIDATES, HogliteNames.nameArgs(t.namespace))
                     p.tableAt[key] =
                         p.add(
-                            "SELECT t.id, t.table_uuid, v.namespace_id, v.namespace, v.name, v.comment, " +
-                                "v.properties_json, t.next_row_id, t.schema_version FROM table_versions v " +
-                                "JOIN tables t ON t.id = v.table_id " +
-                                "WHERE v.namespace_id = ($LIVE_NAMESPACE_ID_SQL) AND v.name = ? " +
-                                "AND v.end_snapshot IS NULL AND t.dropped_snapshot IS NULL",
+                            "SELECT ${HogliteCatalogStore.TABLE_ROW_COLUMNS} FROM tables t " +
+                                "JOIN table_versions v ON v.table_id = t.id AND v.end_snapshot IS NULL " +
+                                "WHERE t.namespace = ${HogliteNames.LIVE_NAMESPACE_NAME_FIRST} " +
+                                "AND t.name = ? COLLATE NOCASE AND t.dropped_snapshot IS NULL " +
+                                "ORDER BY t.name = ? DESC, t.name LIMIT ${NameResolution.CANDIDATE_LIMIT}",
                             id,
                         )
                     if (t.ends &&
@@ -1622,7 +1721,7 @@ internal object HogliteCommit {
                 if (readSnapshot != null) {
                     for (end in request.fileEnds.orEmpty()) {
                         if (end.partitions == null) continue
-                        val id = listOf(end.namespace, end.table)
+                        val id = HogliteNames.tableArgs(end.namespace, end.table)
                         p.tupleConflictAt[key(end.namespace, end.table)] =
                             p.add(
                                 tupleConflictSql(LIVE_TABLE_ID_SQL),
@@ -1681,17 +1780,13 @@ internal object HogliteCommit {
         readSnapshot: Long,
     ): List<Any?> = tableArgs + tuplesJson + readSnapshot + readSnapshot + tableArgs + tuplesJson + readSnapshot
 
-    /** The live namespace id of a name, as [HogliteCatalogStore.liveNamespace] resolves it. One `?`: the name. */
-    private const val LIVE_NAMESPACE_ID_SQL = "SELECT id FROM namespaces WHERE name = ? AND dropped_snapshot IS NULL"
-
     /**
      * The live table id of (namespace, name), as [HogliteCatalogStore.liveTable]
-     * resolves it, for a read that cannot bind the id yet. Two `?`: namespace, name.
+     * resolves it by fold, for a read that cannot bind the id yet: the first
+     * fold-equal candidate, which is the resolved table whenever
+     * [PlanReads.table] answers. Args: [HogliteNames.tableArgs].
      */
-    private const val LIVE_TABLE_ID_SQL =
-        "(SELECT t.id FROM table_versions v JOIN tables t ON t.id = v.table_id " +
-            "WHERE v.namespace_id = ($LIVE_NAMESPACE_ID_SQL) AND v.name = ? " +
-            "AND v.end_snapshot IS NULL AND t.dropped_snapshot IS NULL)"
+    private const val LIVE_TABLE_ID_SQL = HogliteNames.LIVE_TABLE_ID_FIRST
 
     /**
      * The same scalar resolution for each bound [namespace, name] pair.
@@ -1701,11 +1796,12 @@ internal object HogliteCommit {
      * changing result indexes. It does not bound rows, bytes or execution time.
      */
     private const val LIVE_TABLE_IDS_SQL =
-        "SELECT (SELECT t.id FROM table_versions v JOIN tables t ON t.id = v.table_id " +
-            "WHERE v.namespace_id = (SELECT id FROM namespaces " +
-            "WHERE name = json_extract(requested.value, '$[0]') AND dropped_snapshot IS NULL) " +
-            "AND v.name = json_extract(requested.value, '$[1]') " +
-            "AND v.end_snapshot IS NULL AND t.dropped_snapshot IS NULL) FROM json_each(?) requested"
+        "SELECT (SELECT t.id FROM tables t WHERE t.namespace = (SELECT n.name FROM namespaces n " +
+            "WHERE n.name = json_extract(requested.value, '$[0]') COLLATE NOCASE AND n.dropped_snapshot IS NULL " +
+            "ORDER BY n.name = json_extract(requested.value, '$[0]') DESC, n.name LIMIT 1) " +
+            "AND t.name = json_extract(requested.value, '$[1]') COLLATE NOCASE AND t.dropped_snapshot IS NULL " +
+            "ORDER BY t.name = json_extract(requested.value, '$[1]') DESC, t.name LIMIT 1) " +
+            "FROM json_each(?) requested"
 
     /**
      * The namespace names a commit must know the containment of: its
@@ -1728,12 +1824,33 @@ internal object HogliteCommit {
         dataPath: String,
         appends: List<TableAppend>,
         deletes: List<TableDeletes>,
+        resolved: Map<String, HogliteCatalogStore.TableRow>,
         contained: Set<String>,
     ): HoglakeException.ContainmentViolation? {
         if (contained.isEmpty()) return null
+
+        // Each table by its STORED names, whatever spelling the request used.
+        fun stored(
+            namespace: String,
+            table: String,
+        ) = resolved.getValue("$namespace.$table")
         val tables =
-            appends.map { a -> Triple(a.namespace, a.table, a.files.map { it.path }) } +
-                deletes.map { d -> Triple(d.namespace, d.table, d.files.map { it.path }) }
+            appends.map {
+                    a ->
+                stored(a.namespace, a.table).let { Triple(it.namespace, it.name, a.files.map { f -> f.path }) }
+            } +
+                deletes.map {
+                        d ->
+                    stored(d.namespace, d.table).let {
+                        Triple(
+                            it.namespace, it.name,
+                            d.files.map {
+                                    f ->
+                                f.path
+                            },
+                        )
+                    }
+                }
         for ((namespace, table, paths) in tables) {
             val refused =
                 paths.mapNotNull { p -> Containment.violation(dataPath, namespace, p, contained)?.let { p to it } }

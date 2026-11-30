@@ -259,6 +259,30 @@ internal object HogliteSchema {
             "CREATE INDEX IF NOT EXISTS dvs_changes ON dvs(table_id, begin_snapshot, delete_file_id)",
         )
 
+    /**
+     * The fold lookups' indexes (docs/identifier-case.md, "Hoglite"):
+     * `COLLATE NOCASE` cannot use the BINARY live-name indexes for the
+     * name, so without these a lookup scans the namespace's live names.
+     * NOT unique, for the reason PostgreSQL's folded indexes start out not unique: a tenant
+     * may hold fold-equal names from before the rule, and uniqueness is the
+     * store's staged transaction guard. Partial on the live predicate the
+     * lookups repeat. Laid down by the bootstrap only, and no operation
+     * depends on them for its answer: a tenant created before them answers
+     * the same, scanning one namespace's live names per lookup, until a
+     * tenant upgrade adds them. That upgrade (which the KDoc above requires
+     * before an operation READS a new shape, and these are not read) is
+     * these statements alone: `CREATE INDEX IF NOT EXISTS`, no table rebuilt.
+     */
+    val NAME_NOCASE_INDEXES =
+        listOf(
+            "CREATE INDEX IF NOT EXISTS namespaces_live_name_nocase " +
+                "ON namespaces(name COLLATE NOCASE) WHERE dropped_snapshot IS NULL",
+            "CREATE INDEX IF NOT EXISTS tables_live_name_nocase " +
+                "ON tables(namespace, name COLLATE NOCASE) WHERE dropped_snapshot IS NULL",
+            "CREATE INDEX IF NOT EXISTS views_live_name_nocase " +
+                "ON views(namespace, name COLLATE NOCASE) WHERE dropped_snapshot IS NULL",
+        )
+
     /** At most one live deletion vector per data file. */
     const val DVS_ONE_LIVE_DDL =
         "CREATE UNIQUE INDEX IF NOT EXISTS dvs_one_live_per_data_file ON dvs(data_file_id) WHERE end_snapshot IS NULL"
@@ -639,7 +663,7 @@ internal object HogliteSchema {
             )""",
             "CREATE INDEX IF NOT EXISTS maintenance_runs_task ON maintenance_runs(task, id)",
             "CREATE INDEX IF NOT EXISTS maintenance_runs_started_at ON maintenance_runs(started_at, id)",
-        ) + SCALE_INDEXES
+        ) + SCALE_INDEXES + NAME_NOCASE_INDEXES
 
     private val TS_FORMAT: DateTimeFormatter =
         DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'").withZone(ZoneOffset.UTC)

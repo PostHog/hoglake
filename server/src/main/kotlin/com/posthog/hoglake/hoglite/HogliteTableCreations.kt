@@ -5,6 +5,7 @@ import com.fasterxml.jackson.module.kotlin.readValue
 import com.posthog.hoglake.model.Containment
 import com.posthog.hoglake.model.FileRegistration
 import com.posthog.hoglake.model.HoglakeException
+import com.posthog.hoglake.model.NamespaceInfo
 import com.posthog.hoglake.model.initialColumns
 import com.posthog.hoglake.model.pathStaysUnder
 import com.posthog.hoglake.model.validateFooterSize
@@ -12,6 +13,7 @@ import com.posthog.hoglake.observability.Audit
 import com.posthog.hoglake.observability.Metrics
 import com.posthog.hoglake.service.AlterService
 import com.posthog.hoglake.service.Identifiers
+import com.posthog.hoglake.service.NameResolution
 import com.posthog.hoglake.service.TableCreation
 import com.posthog.hoglake.service.TableCreationBackend
 import com.posthog.hoglake.service.TableCreationDefinition
@@ -86,13 +88,21 @@ internal class HogliteTableCreations(
                 AlterService.validateSortFields(cols, definition.sortFields)
                 Identifiers.validate("namespace", definition.namespace)
                 val ns = store.liveNamespace(catalog, definition.namespace)
+                // Sibling columns that differ only by case, and `_hog` in
+                // another case, staged at PREPARE against the namespace (the
+                // table has no id yet). Publish re-validates exact rules only,
+                // so one creation is counted once.
+                com.posthog.hoglake.service.ColumnTrees.validate(
+                    definition.columns,
+                    colliding = store.collidingNames.at(catalog, ns.namespaceId),
+                )
                 definition.replacement?.let {
                     if (it.expectedTableUuid != null) requireOperationMetadata(definition.author, definition.message)
                     if (it.readSnapshot < meta.earliestSnapshotId || it.readSnapshot > meta.head) {
                         throw HoglakeException.CommitConflict("replacement read snapshot is not retained")
                     }
                     val target =
-                        tableAtOrNull(catalog, ns.namespaceId, definition.namespace, definition.name, it.readSnapshot)
+                        tableAtOrNull(catalog, ns, definition.namespace, definition.name, it.readSnapshot)
                     if (target?.tableUuid != it.expectedTableUuid) {
                         throw HoglakeException.CommitConflict("replacement target does not match read snapshot")
                     }
@@ -220,30 +230,55 @@ internal class HogliteTableCreations(
                     it.validateFooterSize(required = true)
                 }
                 val definition = operation.definition
-                val ns =
-                    store.queryCatalog(
-                        catalog,
-                        "SELECT id FROM namespaces WHERE name = ? AND dropped_snapshot IS NULL",
+                // The namespace resolves by fold to its stored name, which the
+                // new rows carry and the containment check compares.
+                val nsInfo =
+                    store.resolveNamespace(
                         definition.namespace,
-                    ).firstRow()?.get(0)?.asLong()
+                        store.queryCatalog(
+                            catalog,
+                            HogliteNames.LIVE_NAMESPACE_CANDIDATES,
+                            *HogliteNames.nameArgs(definition.namespace).toTypedArray(),
+                        ).rows,
+                    )
+                val ns = nsInfo?.namespaceId
                 val originalNamespace =
                     store.queryCatalog(
                         catalog,
                         "SELECT namespace_id FROM table_creations WHERE operation = ?",
                         operationId.toString(),
                     ).firstRow()!![0].asLong()
-                val target =
-                    ns?.let {
-                        store.queryCatalog(
-                            catalog,
-                            "SELECT t.id, t.table_uuid FROM tables t JOIN table_versions v ON v.table_id = t.id " +
-                                "WHERE v.namespace_id = ? AND v.name = ? AND v.end_snapshot IS NULL " +
-                                "AND t.dropped_snapshot IS NULL",
-                            it,
-                            definition.name,
-                        ).firstRow()
-                    }
                 val replacement = definition.replacement
+                // A guarded replacement names its target, so the target
+                // resolves by fold ([NameResolution]) like any lookup: replacing
+                // `events` retires `Events`. Otherwise the name is being TAKEN,
+                // and only the exact spelling is the existing target; another
+                // spelling is a fold collision, staged in the transaction below
+                // as CatalogStore.createTable stages it.
+                val target =
+                    nsInfo?.let {
+                        val rows =
+                            store.queryCatalog(
+                                catalog,
+                                "SELECT t.id, t.table_uuid, t.name FROM tables t " +
+                                    "WHERE t.namespace = ? AND t.name = ? COLLATE NOCASE " +
+                                    "AND t.dropped_snapshot IS NULL " +
+                                    "ORDER BY t.name = ? DESC, t.name LIMIT ${NameResolution.CANDIDATE_LIMIT}",
+                                it.name,
+                                definition.name,
+                                definition.name,
+                            ).rows
+                        if (replacement?.expectedTableUuid != null) {
+                            NameResolution.resolve(
+                                "table",
+                                definition.name,
+                                rows,
+                                NameResolution.inNamespace(it.name),
+                            ) { r -> r[2].asString() }
+                        } else {
+                            rows.firstOrNull { r -> r[2].asString() == definition.name }
+                        }
+                    }
                 val targetModified =
                     replacement != null && target != null &&
                         store.queryCatalog(
@@ -302,7 +337,9 @@ internal class HogliteTableCreations(
                 val maxFieldId = cols.flatMap { it.selfAndDescendants() }.maxOf { it.fieldId }
                 val newIdSql = "(SELECT next_table_id - 1 FROM meta WHERE id = 1)"
                 val tx = HogliteTx()
-                guardContainment(catalog, tx, meta.dataPath, definition.namespace, definition.name, files)
+                // The stored namespace name: containment compares path prefixes as bytes.
+                val storedNamespace = checkNotNull(nsInfo) { "a publish past the reject branch has its namespace" }.name
+                guardContainment(catalog, tx, meta.dataPath, storedNamespace, definition.name, files)
                 tx.affectOne(
                     "UPDATE table_creations SET files_json = ? WHERE operation = ? AND $preparedAndLive",
                     encodedFiles,
@@ -345,12 +382,14 @@ internal class HogliteTableCreations(
                         // The guarded target must still be the live incarnation,
                         // and nothing but compaction may have touched it since
                         // the read. The preflight proved target's uuid matches.
+                        // By the resolved target's id: the target may be spelled
+                        // otherwise than the definition (it resolved by fold).
                         tx.expectOne(
                             "SELECT COUNT(*) FROM tables t JOIN table_versions v ON v.table_id = t.id " +
-                                "WHERE v.namespace_id = ? AND v.name = ? AND v.end_snapshot IS NULL " +
+                                "WHERE t.id = ? AND v.namespace_id = ? AND v.end_snapshot IS NULL " +
                                 "AND t.dropped_snapshot IS NULL AND t.table_uuid = ?",
+                            checkNotNull(target) { "a matched replacement target is live" }[0].asLong(),
                             originalNamespace,
-                            definition.name,
                             expectedUuid.toString(),
                         ) { targetChangedRace }
                         tx.expectZero(
@@ -433,6 +472,19 @@ internal class HogliteTableCreations(
                         oldId,
                     )
                 }
+                // Fold collisions of the name being taken: a live table in
+                // another spelling, a live view in any. After the retire
+                // statements, so a replaced target is already dropped here and
+                // excluded without naming it.
+                val staged =
+                    store.stageTableName(
+                        catalog,
+                        tx,
+                        originalNamespace,
+                        storedNamespace,
+                        definition.name,
+                        selfId = null,
+                    )
                 tx.affectOne(
                     "UPDATE meta SET next_table_id = next_table_id + 1 WHERE id = 1",
                 ) { HoglakeException.NotFound("catalog '$catalog'") }
@@ -441,7 +493,7 @@ internal class HogliteTableCreations(
                         "next_field_id, created_snapshot) " +
                         "VALUES ($newIdSql, ?, ?, ?, ?, ?, ?, ${HogliteSchema.HEAD_SQL})",
                     originalNamespace,
-                    definition.namespace,
+                    storedNamespace,
                     definition.name,
                     operation.tableUuid.toString(),
                     retired,
@@ -467,7 +519,7 @@ internal class HogliteTableCreations(
                     "INSERT INTO table_versions(table_id, namespace_id, namespace, name, comment, properties_json, " +
                         "begin_snapshot) VALUES ($newIdSql, ?, ?, ?, ?, ?, ${HogliteSchema.HEAD_SQL})",
                     originalNamespace,
-                    definition.namespace,
+                    storedNamespace,
                     definition.name,
                     definition.comment,
                     mapper.writeValueAsString(definition.properties),
@@ -580,7 +632,7 @@ internal class HogliteTableCreations(
                     operationId.toString(),
                 ) { throw PublishRace(store.loadCreationOrThrow(catalog, operationId)) }
                 try {
-                    store.runTx(catalog, HogliteCatalogStore.freshTxid("publish"), null, tx)
+                    staged(store.runTx(catalog, HogliteCatalogStore.freshTxid("publish"), null, tx))
                 } catch (race: PublishRace) {
                     replay = true
                     if (race.receipt.state != "aborted") requireSameFiles(catalog, operationId, encodedFiles)
@@ -775,13 +827,13 @@ internal class HogliteTableCreations(
 
     private fun tableAtOrNull(
         catalog: String,
-        namespaceId: Long,
+        ns: NamespaceInfo,
         namespace: String,
         table: String,
         at: Long,
     ): HogliteCatalogStore.TableRow? =
         try {
-            store.tableAt(catalog, namespaceId, namespace, table, at)
+            store.tableAt(catalog, ns.namespaceId, namespace, table, at, ns.name)
         } catch (e: HoglakeException.NotFound) {
             null
         }
