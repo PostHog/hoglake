@@ -23,6 +23,51 @@ URL = os.environ["HOGLAKE_URL"].rstrip("/")
 S3_ENDPOINT = os.environ["DUCKEXT_S3_ENDPOINT"]
 SCHEMA = pa.schema([("a", pa.int64()), ("b", pa.int64())])
 
+# The case-colliding pairs hoglake_case.test reads, in read_fixture.py's
+# catalog. The fixture creates only the first name of each; with
+# poison_metadata the proxy lists the second beside it and serves it from
+# the first, so the suite needs no fold-equal pair on the server (which
+# refuses one once HOGLAKE_REFUSE_COLLIDING_NAMES is on). The extension
+# decides ambiguity from the listings alone.
+TWIN_CATALOG = "/v1/catalogs/duckext-read"
+TWIN_NAMESPACES = {"AmbigNs": "ambigns"}
+TWIN_TABLES = {("ns1", "Ambig_T"): "ambig_t"}
+
+
+def twin_target(path):
+    """The real object's path for a request that names a twin, else None."""
+    parts = path.split("/")
+    if not path.startswith(TWIN_CATALOG + "/namespaces/") or len(parts) < 6:
+        return None
+    # /v1/catalogs/duckext-read/namespaces/{ns}[/tables/{table}[/...]]
+    ns, table = parts[5], parts[7] if len(parts) > 7 and parts[6] == "tables" else None
+    renamed = list(parts)
+    if ns in TWIN_NAMESPACES:
+        renamed[5] = TWIN_NAMESPACES[ns]
+    if table is not None and (ns, table) in TWIN_TABLES:
+        renamed[7] = TWIN_TABLES[(ns, table)]
+    return "/".join(renamed) if renamed != parts else None
+
+
+def add_twins(path, body):
+    """List each twin beside its real half, unless the server already has it."""
+    if path == TWIN_CATALOG + "/namespaces":
+        pairs = {real: twin for twin, real in TWIN_NAMESPACES.items()}
+    else:
+        pairs = {
+            real: twin
+            for (ns, twin), real in TWIN_TABLES.items()
+            if path == f"{TWIN_CATALOG}/namespaces/{ns}/tables"
+        }
+    if not pairs:
+        return body
+    names = {entry["name"] for entry in body}
+    for entry in list(body):
+        twin = pairs.get(entry["name"])
+        if twin is not None and twin not in names:
+            body.append(dict(entry, name=twin))
+    return body
+
 
 class CommitProxy:
     def __init__(self):
@@ -134,13 +179,28 @@ class CommitProxy:
                                         "DDL fixture files did not hydrate within 15 seconds"
                                     )
                                 time.sleep(0.05)
+                        twin = (
+                            twin_target(path.path)
+                            if owner.poison_metadata and self.command == "GET"
+                            else None
+                        )
+                        target = self.path
+                        if twin is not None:
+                            target = twin + (f"?{path.query}" if path.query else "")
                         response = client.request(
                             self.command,
-                            URL + self.path,
+                            URL + target,
                             content=data,
                             headers={"Content-Type": "application/json"},
                         )
                     body = response.json()
+                    if response.is_success and owner.poison_metadata:
+                        parts = path.path.split("/")
+                        if twin is not None and len(parts) in (6, 8):
+                            # the twin's own answer carries the twin's name
+                            body["name"] = parts[-1]
+                        elif self.command == "GET" and isinstance(body, list):
+                            body = add_twins(path.path, body)
                     if response.is_success:
                         if (
                             owner.withheld_capabilities

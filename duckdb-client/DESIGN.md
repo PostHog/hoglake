@@ -363,9 +363,12 @@ capability:
   ambiguous_name — ...`.
 
 `hoglake_case.test` covers cold-cache lookups, DDL, DML, the conflict
-checks, and the fixture-created ambiguous pairs; the fixture can create
-those pairs only while the server's `HOGLAKE_REFUSE_COLLIDING_NAMES` is
-off.
+checks, and the ambiguous pairs. The fixture creates only `ambig_t` and
+`ambigns`; the sqllogictests proxy (`verify_append_guards.py`) lists the
+twins `Ambig_T` and `AmbigNs` beside them and serves each twin from its
+real half. Ambiguity is decided from the listings alone, so the suite
+needs no fold-equal pair on the server and runs with
+`HOGLAKE_REFUSE_COLLIDING_NAMES` on or off.
 
 ## Read path
 
