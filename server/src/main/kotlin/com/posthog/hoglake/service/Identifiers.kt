@@ -140,18 +140,30 @@ object Identifiers {
      * plus the [RESERVED_COLUMN_PREFIX] refusal. [qualified] is the
      * dotted path for the message (the bare name for a top-level
      * column), so a rejected struct field says where it is.
+     *
+     * The prefix is reserved IN ANY CASE: an engine that lowercases
+     * footer names reads `_HOG_ROW_ID` as compaction's `_hog_row_id`. The
+     * exact prefix is refused outright, as it always was. Another case of
+     * it is a new refusal on a path deployed writers use, so it is staged
+     * through [colliding] ([CollidingNames]); with no site it is accepted,
+     * as before the fold.
      */
     fun validateColumn(
         name: String,
         qualified: String = name,
+        colliding: CollidingNames.Site? = null,
     ) {
         validate("column", name)
-        if (name.startsWith(RESERVED_COLUMN_PREFIX)) {
-            throw HoglakeException.Validation(
-                "column name '$qualified' uses the reserved prefix " +
-                    "'$RESERVED_COLUMN_PREFIX': names starting with it belong to hoglake's own " +
-                    "physical columns (compaction's _hog_row_id)",
-            )
+        if (name.startsWith(RESERVED_COLUMN_PREFIX)) throw reservedPrefix(qualified)
+        if (colliding != null && fold(name).startsWith(RESERVED_COLUMN_PREFIX)) {
+            colliding.found(CollidingNames.Kind.RESERVED_COLUMN) { reservedPrefix(qualified) }
         }
     }
+
+    private fun reservedPrefix(qualified: String) =
+        HoglakeException.Validation(
+            "column name '$qualified' uses the reserved prefix " +
+                "'$RESERVED_COLUMN_PREFIX': names starting with it belong to hoglake's own " +
+                "physical columns (compaction's _hog_row_id)",
+        )
 }

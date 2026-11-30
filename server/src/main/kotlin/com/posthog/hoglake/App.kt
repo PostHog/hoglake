@@ -113,8 +113,11 @@ class App private constructor(
      */
     val auth: com.posthog.hoglake.auth.AuthService by lazy { com.posthog.hoglake.auth.AuthService.fromConfig(cfg) }
 
+    /** HOGLAKE_REFUSE_COLLIDING_NAMES, shared by every service that creates a name. */
+    private val collidingNames = com.posthog.hoglake.service.CollidingNames(cfg.refuseCollidingNames)
+
     private val catalogService by lazy {
-        CatalogService(jdbi)
+        CatalogService(jdbi, collidingNames)
     }
 
     private val commitService by lazy {
@@ -126,7 +129,7 @@ class App private constructor(
     }
 
     private val alterService by lazy {
-        AlterService(jdbi)
+        AlterService(jdbi, collidingNames)
     }
 
     private val scanService by lazy {
@@ -176,7 +179,7 @@ class App private constructor(
     }
 
     private val viewService by lazy {
-        ViewService(jdbi)
+        ViewService(jdbi, collidingNames)
     }
 
     private val tableCreationService by lazy {

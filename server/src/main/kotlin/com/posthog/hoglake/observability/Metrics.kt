@@ -393,6 +393,27 @@ object Metrics {
     fun statsRepaired(source: String) = increment("hoglake_stats_repaired_total", 1.0, "source", source)
 
     /**
+     * hoglake_colliding_names_total{catalog,kind} — requests that would
+     * create a name colliding with a live sibling after ASCII case
+     * folding, counted per occurrence whether the request was then
+     * accepted or refused (docs/identifier-case.md, "Rollout").
+     *
+     * The flip signal for HOGLAKE_REFUSE_COLLIDING_NAMES, and a counter
+     * for the reason the blind-append one below is: the WARN beside it
+     * fires once per parent per pod, so only a rate can say that the
+     * fleet has stopped. `kind` is `CollidingNames.Kind.wire`: what
+     * collided, which is also who has to act (`namespace`, `table`,
+     * `view`, `table_view` for a table and a view sharing a name,
+     * `column`, `reserved_column` for the `_hog` prefix in another case).
+     * No name is a label: a name is caller-supplied, and one series per
+     * spelling a client cares to send is unbounded.
+     */
+    fun collidingName(
+        catalog: String,
+        kind: String,
+    ) = increment("hoglake_colliding_names_total", 1.0, "catalog", catalog, "kind", kind)
+
+    /**
      * hoglake_blind_partitioned_appends_total{catalog,namespace,table} —
      * prepared appends that carried partition values with NO
      * read_snapshot, counted per occurrence.

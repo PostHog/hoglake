@@ -44,7 +44,7 @@ class PostgresCatalogStore(
         this({ catalogs }, { commits }, { scans })
 
     constructor(jdbi: () -> Jdbi, cfg: Config) : this(
-        { CatalogService(jdbi()) },
+        { CatalogService(jdbi(), com.posthog.hoglake.service.CollidingNames(cfg.refuseCollidingNames)) },
         { CommitService(jdbi(), cfg.commitLockTimeoutMs, cfg.refuseBlindPartitionedAppends) },
         { ScanService(jdbi()) },
     )

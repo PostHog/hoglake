@@ -1119,6 +1119,7 @@ class CatalogStoreSelector(
                 }
             },
             refuseBlindPartitionedAppends = checkNotNull(cfg).refuseBlindPartitionedAppends,
+            collidingNames = com.posthog.hoglake.service.CollidingNames(cfg.refuseCollidingNames),
             ledgerRetentionSeconds = cfg.removalLedgerRetentionSeconds,
             smallFileThresholdBytes = cfg.compactionTargetBytes,
             minInputFiles = cfg.compactionMinInputFiles,

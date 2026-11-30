@@ -112,6 +112,10 @@ data class CatalogDto(
             "object-prefix-layout-v1",
             "mutable-variant-shredding-v1",
             "atomic-partition-replacement-v1",
+            // Names resolve after folding ASCII case and responses carry
+            // the stored spelling (docs/identifier-case.md). A client
+            // reads it to tell this server from one that matches exactly.
+            "case-insensitive-names-v1",
             ORG_MARKED_CONTAINMENT,
         ),
     /**

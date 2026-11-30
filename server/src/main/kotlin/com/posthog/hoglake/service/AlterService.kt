@@ -55,7 +55,15 @@ import java.util.UUID
  * row is deleted instead of ended — it was never visible at any
  * snapshot, and end == begin would violate the schema CHECK.
  */
-class AlterService(private val jdbi: Jdbi) : AlterBackend {
+class AlterService(
+    private val jdbi: Jdbi,
+    /**
+     * HOGLAKE_REFUSE_COLLIDING_NAMES: where this service stages the
+     * refusal of a name that collides with a live sibling after ASCII
+     * case folding. See [CollidingNames].
+     */
+    internal val collidingNames: CollidingNames = CollidingNames.ACCEPT,
+) : AlterBackend {
     override fun alterTable(
         catalog: String,
         namespace: String,
