@@ -259,8 +259,25 @@ class TableCreationService(
                     """,
                     )
                         .bind("catalog", cat.catalogId).bind("operation", operationId).mapTo(Long::class.java).one()
-                val target = ns?.let { TableRepo.findLive(h, cat.catalogId, it.namespaceId, definition.name) }
                 val replacement = definition.replacement
+                // A replacement names what the caller read, so its target
+                // resolves by fold like any lookup. A plain creation is TAKING
+                // the name: only the exact spelling is an existing target
+                // (`target_exists`), and a fold-equal table or view is the
+                // creation's own collision, staged by createTable's
+                // RelationNames.requireFree as on POST /tables
+                // (docs/identifier-case.md, rollout step 3). Never
+                // `ambiguous_name`: a legacy pair is just a collision here.
+                // Same statement either way (liveFoldEqual, LIMIT 2).
+                val target =
+                    ns?.let {
+                        if (replacement != null) {
+                            TableRepo.findLive(h, cat.catalogId, it.namespaceId, definition.name)
+                        } else {
+                            TableRepo.liveFoldEqual(h, cat.catalogId, it.namespaceId, definition.name)
+                                .firstOrNull { t -> t.name == definition.name }
+                        }
+                    }
                 // Any recorded change to the target since the guarded
                 // snapshot rejects the replacement — EXCEPT
                 // 'table_compacted'. Compaction rewrites which files back
@@ -335,6 +352,17 @@ class TableCreationService(
                                 author = definition.author,
                                 message = definition.message,
                             )
+                        } catch (e: HoglakeException.AlreadyExists) {
+                            // A plain creation refused for a fold-equal table or
+                            // view (HOGLAKE_REFUSE_COLLIDING_NAMES on; counted by
+                            // requireFree already) is the same durable answer as
+                            // the exact target: thrown, it would roll back and
+                            // leave the receipt `prepared` until expiry. Nothing
+                            // is written before requireFree, so the transaction
+                            // is still usable.
+                            if (replacement != null) throw e
+                            transition(h, cat.catalogId, operationId, "rejected", "target_exists")
+                            return@operationTransaction load(h, cat.catalogId, operationId)
                         } catch (e: HoglakeException.Validation) {
                             log.warn {
                                 "table creation $operationId in $catalog was prepared with a " +

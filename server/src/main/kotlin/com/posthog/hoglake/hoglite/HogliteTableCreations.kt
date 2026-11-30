@@ -249,12 +249,14 @@ internal class HogliteTableCreations(
                         operationId.toString(),
                     ).firstRow()!![0].asLong()
                 val replacement = definition.replacement
-                // A guarded replacement names its target, so the target
-                // resolves by fold ([NameResolution]) like any lookup: replacing
-                // `events` retires `Events`. Otherwise the name is being TAKEN,
-                // and only the exact spelling is the existing target; another
-                // spelling is a fold collision, staged in the transaction below
-                // as CatalogStore.createTable stages it.
+                // A replacement (guarded or replace-if-absent) names what the
+                // caller read, so its target resolves by fold ([NameResolution])
+                // like any lookup: replacing `events` retires `Events`, as
+                // TableCreationService's TableRepo.findLive does. A plain
+                // creation is TAKING the name: only the exact spelling is the
+                // existing target (`target_exists`); another spelling, a legacy
+                // pair included, is a fold collision, staged in the transaction
+                // below as CatalogStore.createTable stages it.
                 val target =
                     nsInfo?.let {
                         val rows =
@@ -268,7 +270,7 @@ internal class HogliteTableCreations(
                                 definition.name,
                                 definition.name,
                             ).rows
-                        if (replacement?.expectedTableUuid != null) {
+                        if (replacement != null) {
                             NameResolution.resolve(
                                 "table",
                                 definition.name,
@@ -660,6 +662,21 @@ internal class HogliteTableCreations(
                             encodedFiles,
                             "target_exists",
                         ) { replay = true }
+                        // A plain creation's staged collision with the flag on
+                        // (a fold-equal table, or a view in any spelling;
+                        // counted by the staging): the same durable answer as
+                        // the exact target, as TableCreationService answers it.
+                        is HoglakeException.AlreadyExists ->
+                            if (replacement == null) {
+                                return@catalogOperation rejectDurably(
+                                    catalog,
+                                    operationId,
+                                    encodedFiles,
+                                    "target_exists",
+                                ) { replay = true }
+                            } else {
+                                throw e
+                            }
                         else -> throw e
                     }
                 }

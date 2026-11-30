@@ -1377,4 +1377,62 @@ class HogliteNameCaseParityIntegrationTest {
             .isEqualTo(conflict("replacement target does not match read snapshot"))
         assertThat(tables(cat, "ns")).containsExactly("Events")
     }
+
+    /**
+     * A plain atomic creation TAKES its name (docs/identifier-case.md,
+     * rollout step 3): only the exact spelling is an existing target, and a
+     * fold-equal live table is a staged collision, as on `createTable`. With
+     * the flag on it is the durable `rejected`/`target_exists`; with it off
+     * the creation commits. Counted once either way.
+     */
+    @ParameterizedTest(name = "{displayName} [{0}]")
+    @EnumSource(Backend::class)
+    fun `a plain atomic creation in another spelling of a live table is staged`(backend: Backend) {
+        select(backend)
+        val cat = catalog()
+        store.createNamespace(cat, "ns")
+        store.createTable(cat, "ns", "Events", listOf(col("id")))
+        assertThat(publish(refuse, cat, creation("eVeNtS", null))).isEqualTo("rejected" to "target_exists")
+        assertThat(tables(cat, "ns")).containsExactly("Events")
+        assertThat(counted(cat, "table")).isEqualTo(1.0)
+        assertThat(publish(accept, cat, creation("EVENTS", null))).isEqualTo("committed" to null)
+        assertThat(tables(cat, "ns")).containsExactlyInAnyOrder("Events", "EVENTS")
+        assertThat(counted(cat, "table")).isEqualTo(2.0)
+        // The exact spelling is the target, durable whatever the flag says, and not counted.
+        for (ports in listOf(accept, refuse)) {
+            assertThat(publish(ports, cat, creation("Events", null))).isEqualTo("rejected" to "target_exists")
+        }
+        assertThat(countedAnyKind(cat)).isEqualTo(2.0)
+    }
+
+    /** A legacy pair is a collision to a plain creation, never `ambiguous_name`. */
+    @ParameterizedTest(name = "{displayName} [{0}]")
+    @EnumSource(Backend::class)
+    fun `a plain atomic creation fold-equal to a legacy pair is staged, never ambiguous`(backend: Backend) {
+        select(backend)
+        val cat = legacyPairs()
+        val before = counted(cat, "table")
+        assertThat(publish(refuse, cat, creation("events", null))).isEqualTo("rejected" to "target_exists")
+        assertThat(tables(cat, "ns")).containsExactlyInAnyOrder("Events", "EVENTS", "t")
+        assertThat(counted(cat, "table")).isEqualTo(before + 1)
+        assertThat(publish(accept, cat, creation("events", null))).isEqualTo("committed" to null)
+        assertThat(tables(cat, "ns")).containsExactlyInAnyOrder("Events", "EVENTS", "events", "t")
+        assertThat(counted(cat, "table")).isEqualTo(before + 2)
+    }
+
+    /** A view in any spelling holding the name: the same staged answer, counted as `table_view`. */
+    @ParameterizedTest(name = "{displayName} [{0}]")
+    @EnumSource(Backend::class)
+    fun `a plain atomic creation fold-equal to a view is staged as table_view`(backend: Backend) {
+        select(backend)
+        val cat = catalog()
+        store.createNamespace(cat, "ns")
+        accept.views.create(cat, "ns", "Daily", "SELECT 1")
+        assertThat(publish(refuse, cat, creation("DAILY", null))).isEqualTo("rejected" to "target_exists")
+        assertThat(tables(cat, "ns")).isEmpty()
+        assertThat(counted(cat, "table_view")).isEqualTo(1.0)
+        assertThat(publish(accept, cat, creation("DAILY", null))).isEqualTo("committed" to null)
+        assertThat(tables(cat, "ns")).containsExactly("DAILY")
+        assertThat(counted(cat, "table_view")).isEqualTo(2.0)
+    }
 }
