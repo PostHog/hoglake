@@ -62,22 +62,27 @@ jobs:
   # Runs (and fails) when `changes` itself failed: a skipped gate
   # passes the ruleset, so a broken filter must not read as "nothing
   # to check".
+  # The image boot smoke gates the merge queue only: on a PR it stays
+  # advisory (its Docker build flakes), and a main push does not run it.
   server-checks:
     if: always() && (needs.changes.result != 'success' || needs.changes.outputs.server == 'true')
-    needs: [changes, server-test, python-live, hoglite-live]
+    needs: [changes, server-test, python-live, hoglite-live, image]
     runs-on: ubuntu-latest
     steps:
       - name: Require every suite
         env:
+          EVENT: ${{ github.event_name }}
           CHANGES_RESULT: ${{ needs.changes.result }}
           SERVER_RESULT: ${{ needs.server-test.result }}
           LIVE_RESULT: ${{ needs.python-live.result }}
           HOGLITE_RESULT: ${{ needs.hoglite-live.result }}
+          IMAGE_RESULT: ${{ needs.image.result }}
         run: |
           test "$CHANGES_RESULT" = success &&
             test "$SERVER_RESULT" = success &&
             test "$LIVE_RESULT" = success &&
-            test "$HOGLITE_RESULT" = success
+            test "$HOGLITE_RESULT" = success &&
+            { test "$EVENT" != merge_group || test "$IMAGE_RESULT" = success; }
 
   server-test:
     needs: changes

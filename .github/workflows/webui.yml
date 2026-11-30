@@ -54,9 +54,12 @@ jobs:
               - "server/src/test/resources/vectors/**"
               - ".github/workflows/webui.yml"
 
+  # THE REQUIRED CHECK. It runs (and fails at its first step) when
+  # `changes` itself failed: a skipped required check passes the
+  # ruleset, so a broken filter must not read as "nothing to check".
   webui-test:
     needs: changes
-    if: needs.changes.outputs.webui == 'true'
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.webui == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     concurrency:
@@ -66,6 +69,12 @@ jobs:
       run:
         working-directory: webui
     steps:
+      - name: Change detection succeeded
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+        working-directory: .
+        run: test "$CHANGES_RESULT" = success
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false

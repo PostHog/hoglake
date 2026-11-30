@@ -40,7 +40,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          # merge_group: HEAD^1 is the queue entry ahead (or main).
+          # merge_group: HEAD^1, the queue entry ahead (or main), is BASE.
           fetch-depth: ${{ github.event_name == 'merge_group' && 2 || 1 }}
 
       - name: No duplicate versions, no edits to shipped migrations
@@ -53,33 +53,37 @@ jobs:
           git fetch --no-tags --depth=1 origin main
           MIG=server/src/main/resources/db/migration
 
-          # The merge queue's commit carries no labels and every entry
-          # ahead of this one. Read the override from the queued PR,
-          # named in the ref (gh-readonly-queue/main/pr-<n>-<sha>), and
-          # hold the append-only half to the files this entry's own
-          # commit touches: an entry ahead that carried the label must
-          # not red the entries behind it.
-          scope=("$MIG")
+          # BASE is what this run's additions are checked against. On a
+          # PR (and a main push) it is latest main. In the merge queue
+          # it is this entry's first parent: the entry ahead of it, or
+          # main for the first entry. Each entry lands, and deploys, on
+          # top of exactly that commit, so a V11 queued behind a V12
+          # must fail here even though both sit above main's newest,
+          # and an edit to a migration the entry ahead adds is an edit.
+          # The queue commit carries no labels: the override is read
+          # from the queued PR, named in the ref
+          # (gh-readonly-queue/main/pr-<n>-<sha>).
+          BASE=origin/main
           if [ "$EVENT" = merge_group ]; then
+            git rev-parse --verify --quiet 'HEAD^1^{commit}' >/dev/null ||
+              { echo "::error::the merge queue commit's first parent is missing; refusing to check against nothing"; exit 1; }
+            BASE=$(git rev-parse 'HEAD^1')
             pr=$(sed -nE 's:^(refs/heads/)?gh-readonly-queue/[^/]+/pr-([0-9]+)-[0-9a-f]+$:\2:p' <<<"$QUEUE_REF")
             [ -n "$pr" ] || { echo "::error::cannot read the PR number from $QUEUE_REF"; exit 1; }
             OVERRIDE=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$pr" --jq 'any(.labels[]; .name == "migration-chain-override")')
-            mapfile -t scope < <(git diff --name-only --no-renames HEAD^1 HEAD -- "$MIG")
           fi
 
-          # Append-only: every migration file on CURRENT main must be
+          # Append-only: every migration file in BASE must be
           # byte-identical here. Only additions are allowed. The
           # `migration-chain-override` label skips this half for a PR
           # that repairs a chain no database can have applied (two
           # PRs each added the same version; the second to merge left
           # main unable to boot, and its file had to be renumbered).
           # The duplicate-version half below never skips.
-          bad=""
-          if [ "${#scope[@]}" -gt 0 ]; then
-            bad=$(git diff --name-status origin/main HEAD -- "${scope[@]}" | grep -v '^A' || true)
-          fi
+          diff=$(git diff --name-status "$BASE" HEAD -- "$MIG")
+          bad=$(grep -v '^A' <<<"$diff" || true)
           if [ -n "$bad" ] && [ "$OVERRIDE" != "true" ]; then
-            echo "::error::Migration chain is append-only; changed or removed vs latest main:"
+            echo "::error::Migration chain is append-only; changed or removed vs $BASE:"
             echo "$bad"
             echo "::error::A repair of an unapplied chain may carry the migration-chain-override label."
             exit 1
@@ -103,19 +107,19 @@ jobs:
                  END { exit dup }'
 
           # Ordering: a new migration must be numbered ABOVE everything
-          # already on main. Flyway (outOfOrder=false, our setting)
-          # refuses a pending version below an applied one, so a branch
-          # that merges "under" main's max wedges every deployed
-          # database at startup — dev auto-deploys, so that wedge is
-          # immediate. (#65 landed V6 while V5 was still on a branch;
+          # already in BASE (main, or the queue entry ahead). Flyway
+          # (outOfOrder=false, our setting) refuses a pending version
+          # below an applied one, so a branch that merges "under"
+          # BASE's max wedges every deployed database at startup —
+          # dev auto-deploys, so that wedge is immediate. (#65 landed V6 while V5 was still on a branch;
           # this check would have forced the branch to renumber.)
-          main_max=$(git ls-tree -r --name-only origin/main -- "$MIG" |
-            grep -E '/V[0-9]+__[^/]+\.sql$' | sed -E 's:.*/V([0-9]+)__.*:\1:' | sort -n | tail -1)
+          base_files=$(git ls-tree -r --name-only "$BASE" -- "$MIG")
+          main_max=$(grep -E '/V[0-9]+__[^/]+\.sql$' <<<"$base_files" | sed -E 's:.*/V([0-9]+)__.*:\1:' | sort -n | tail -1)
           comm -13 \
-            <(git ls-tree -r --name-only origin/main -- "$MIG" | grep -E '\.sql$' | sed 's:.*/::' | sort) \
+            <(grep -E '\.sql$' <<<"$base_files" | sed 's:.*/::' | sort) \
             <(git ls-files -- "$MIG" | grep -E '\.sql$' | sed 's:.*/::' | sort) |
             grep -E '^V[0-9]+__' | sed -E 's/^V([0-9]+)__.*/\1 &/' | sort -n |
             awk -v max="$main_max" '
-              $1 <= max { printf "::error::Migration %s is numbered at or below main'\''s newest (V%s); renumber above it\n", $2, max; bad = 1 }
+              $1 <= max { printf "::error::Migration %s is numbered at or below the newest in BASE (V%s); renumber above it\n", $2, max; bad = 1 }
               END { exit bad }'
 
