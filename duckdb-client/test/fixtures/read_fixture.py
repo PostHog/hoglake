@@ -207,12 +207,16 @@ def main() -> None:
         # case-colliding pairs the EXTENSION refuses to create but other
         # clients legally can: a table pair (ambiguity errors + listings
         # must survive) and a namespace pair. Idempotent; namespaces
-        # cannot be dropped on the wire, so the pair persists.
+        # cannot be dropped on the wire, so the pair persists. Drop both
+        # before creating either: a server that resolves case answers a
+        # drop of `Ambig_T` with `ambig_t` when that is the only one left.
+        # The creates need HOGLAKE_REFUSE_COLLIDING_NAMES off.
         for tname in ("ambig_t", "Ambig_T"):
             try:
                 ns.table(tname).drop(author="duckdb-client-tests", message="drop test fixture")
             except NotFoundError:
                 pass
+        for tname in ("ambig_t", "Ambig_T"):
             ns.create_table(tname, pa.schema([pa.field("x", pa.int64())]))
         print(f"fixture ready: {CATALOG}/ns1.ambig_t + Ambig_T (CI-colliding pair)")
         for nsname in ("ambigns", "AmbigNs"):
