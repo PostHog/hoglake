@@ -2706,6 +2706,41 @@ sealed class HoglakeException(message: String) : RuntimeException(message) {
 
     class AlreadyExists(what: String) : HoglakeException(what)
 
+    /**
+     * A lookup by name that two visible siblings answer, neither of them
+     * spelled as requested -> HTTP 422 `ambiguous_name`
+     * (docs/identifier-case.md, "Resolution").
+     *
+     * Names are compared after folding ASCII case, and no two live
+     * siblings may be fold-equal, so this is reachable only through a
+     * pair that predates that rule (`Events` beside `EVENTS`, asked for as
+     * `events`). Not retryable as sent: the caller spells one of
+     * [candidates] exactly, which always resolves, or the pair's owner
+     * renames one. [kind] is `namespace`, `table`, `view` or `column`;
+     * [where] places the name (` in namespace 'ns'`) and is empty for a
+     * namespace.
+     *
+     * NOT a [NotFound] and not a [Validation] subtype: a client must be
+     * able to tell "nothing has this name" (create it) from "two things
+     * do" (never create a third), and a 422 `validation` reads as a
+     * malformed request. A scoped caller on a namespace-gated route is
+     * answered 404 instead, as for a missing namespace; the gate maps
+     * that, not this type.
+     */
+    class AmbiguousName(
+        val kind: String,
+        val requested: String,
+        val candidates: List<String>,
+        where: String = "",
+    ) : HoglakeException(
+            // The requested name has not passed the identifier pattern, so
+            // it is capped as Identifiers.cap caps one; the candidates are
+            // stored names and are not.
+            "$kind name '${if (requested.length > 64) requested.take(61) + "..." else requested}' " +
+                "is ambiguous$where: it matches ${candidates.joinToString(" and ") { "'$it'" }}, " +
+                "which differ only by case. Spell one of them exactly",
+        )
+
     /** A changefeed window crosses a deletion it cannot represent; never blindly retry or skip it. */
     class ReconciliationRequired(detail: String) : HoglakeException(detail)
 

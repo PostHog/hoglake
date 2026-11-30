@@ -2,6 +2,7 @@ package com.posthog.hoglake.service
 
 import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.databind.ObjectMapper
+import com.posthog.hoglake.model.HoglakeException
 import io.kotest.property.Arb
 import io.kotest.property.arbitrary.stringPattern
 import io.kotest.property.checkAll
@@ -15,12 +16,10 @@ import java.util.Locale
 /**
  * The shared identifier-case vectors
  * (`pyhoglake/tests/vectors/identifier_case_vectors.json`) against
- * [Identifiers.fold] and [Identifiers.foldEquals]. pyhoglake holds
- * `pyhoglake.identifiers` to the same file and pins the same count
- * (`test_identifier_case_vectors.py`), so the server and a client cannot
- * come to fold one name two ways. The file's `resolution_cases` are held
- * to the fold by pyhoglake's test; nothing on the server resolves by fold
- * yet.
+ * [Identifiers.fold], [Identifiers.foldEquals] and [NameResolution].
+ * pyhoglake holds `pyhoglake.identifiers` to the same file and pins the
+ * same count (`test_identifier_case_vectors.py`), so the server and a
+ * client cannot come to fold one name two ways.
  */
 class IdentifierCaseVectorsTest {
     private val root: JsonNode = ObjectMapper().readTree(Files.readString(IdentifierCaseVectorFile.resolve()))
@@ -56,6 +55,27 @@ class IdentifierCaseVectorsTest {
             if (Identifiers.foldEquals(a, b) != expected) failures += "$at: foldEquals is not $expected"
             if (Identifiers.foldEquals(b, a) != expected) failures += "$at: foldEquals, reversed, is not $expected"
             if ((Identifiers.fold(a) == Identifiers.fold(b)) != expected) failures += "$at: the folds disagree"
+        }
+        assertThat(failures).isEmpty()
+    }
+
+    @Test
+    fun `every resolution case gets its outcome`() {
+        val failures = mutableListOf<String>()
+        for ((i, v) in root["resolution_cases"].withIndex()) {
+            val requested = v["requested"].asText()
+            val visible = v["visible"].map { it.asText() }
+            val outcome =
+                try {
+                    NameResolution.among("table", requested, visible) { it }?.let { "found:$it" } ?: "not_found"
+                } catch (e: HoglakeException.AmbiguousName) {
+                    "ambiguous"
+                }
+            val found = v["outcome"].asText() == "found"
+            val expected = if (found) "found:${v["resolves"].asText()}" else v["outcome"].asText()
+            if (outcome != expected) {
+                failures += "resolution_cases[$i]: '$requested' among $visible was $outcome, expected $expected"
+            }
         }
         assertThat(failures).isEmpty()
     }

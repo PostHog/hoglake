@@ -90,6 +90,13 @@ class HogliteCatalogStore(
     private val tenants: HogliteTenantResolver,
     /** CommitService's blind-partitioned-append enforcement flag, for the commit port. */
     internal val refuseBlindPartitionedAppends: Boolean = false,
+    /**
+     * HOGLAKE_REFUSE_COLLIDING_NAMES: where this store and its ports stage the
+     * refusal of a name that collides with a live sibling after ASCII case
+     * folding. The same class the PostgreSQL services take.
+     */
+    internal val collidingNames: com.posthog.hoglake.service.CollidingNames =
+        com.posthog.hoglake.service.CollidingNames.ACCEPT,
     internal val ledgerRetentionSeconds: Long = com.posthog.hoglake.service.CleanupService.LEDGER_RETENTION_SECONDS,
     internal val smallFileThresholdBytes: Long = 512L * 1024 * 1024,
     internal val minInputFiles: Int = com.posthog.hoglake.compaction.CompactionGrouping.DEFAULT_MIN_INPUT_FILES,

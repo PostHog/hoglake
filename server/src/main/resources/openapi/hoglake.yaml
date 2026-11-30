@@ -86,6 +86,40 @@ info:
 
     Malformed bodies/params and unknown request fields are 400
     bad_request; semantic failures are 422.
+
+    ## Identifier case
+
+    Namespace, table, view and column names are STORED AS WRITTEN and
+    COMPARED AFTER FOLDING ASCII CASE (capability
+    `case-insensitive-names-v1`; a server without it compares names
+    exactly). The fold lowers `A`-`Z` and changes nothing else. Catalog
+    names are lowercase by their own pattern. Property keys, consumer
+    names, object paths, partition values and keys inside VARIANT, JSON
+    and MAP values are not names and are compared exactly.
+
+    - A name in a path or a body finds the object whose stored name is
+      fold-equal to it: `GET .../tables/events` reads the table created
+      as `Events`, and `DELETE .../tables/events` drops it.
+    - Every response carries the STORED spelling in `name` and
+      `namespace`, whatever the request spelled. Build object paths
+      (`<data_path>/data/<namespace>/<table>/`) from the response, never
+      from the request: paths are compared as bytes, and where a prefix
+      is enforced (an object-prefix table, a contained namespace) a file
+      under another spelling is refused.
+    - Among live siblings no two names may be fold-equal: namespaces of
+      a catalog, tables and views of a namespace (ONE scope: a table
+      and a view cannot share a name), columns of one parent. Creating
+      or renaming into such a name is 409 `already_exists` (namespace,
+      table, view) or 422 `validation` (column), naming the stored
+      spelling; a rename that changes only the case of the object
+      itself is allowed. The `_hog` column prefix is reserved in any
+      case. These refusals are staged: until the server sets
+      `HOGLAKE_REFUSE_COLLIDING_NAMES` such a request is accepted and
+      counted. A name that is an exact duplicate is refused regardless.
+    - A catalog may hold siblings that were fold-equal before the rule
+      (`Events` beside `EVENTS`). The exact spelling of either always
+      resolves to it. Any other spelling is 422 `ambiguous_name`, whose
+      `detail` names both. Listings show both.
 servers:
   - url: /v1
 security:
@@ -4261,7 +4295,13 @@ components:
       type: object
       required: [error]
       properties:
-        error: { type: string }
+        error:
+          type: string
+          description: >
+            The machine-readable code; switch on it, never on `detail`.
+            `ambiguous_name` (422) is a lookup that two stored names
+            answer and neither is spelled as requested (see Identifier
+            case): spell one of the names in `detail` exactly.
         detail: { type: string }
         tables:
           type: array
@@ -4327,7 +4367,7 @@ components:
       properties:
         name: { type: string }
         data_path: { type: string }
-        capabilities: { type: array, items: { type: string }, description: "Includes atomic-table-creation-v1, idempotent-append-v1, idempotent-delete-v1, idempotent-mutation-v1, guarded-table-lifecycle-v1, atomic-table-replacement-v1 guarded-schema-evolution-v1 recursive-write-schema-v1 atomic-partitioned-table-creation-v1 atomic-sorted-table-creation-v1 and versioned-table-metadata-v1 and claimed-uploads-v1 and atomic-dml-transactions-v1 and object-prefix-layout-v1 and mutable-variant-shredding-v1 and atomic-partition-replacement-v1 and org-marked-containment-v1 when supported. Each gates a write." }
+        capabilities: { type: array, items: { type: string }, description: "Includes atomic-table-creation-v1, idempotent-append-v1, idempotent-delete-v1, idempotent-mutation-v1, guarded-table-lifecycle-v1, atomic-table-replacement-v1 guarded-schema-evolution-v1 recursive-write-schema-v1 atomic-partitioned-table-creation-v1 atomic-sorted-table-creation-v1 and versioned-table-metadata-v1 and claimed-uploads-v1 and atomic-dml-transactions-v1 and object-prefix-layout-v1 and mutable-variant-shredding-v1 and atomic-partition-replacement-v1 and org-marked-containment-v1 when supported. Each of those gates a write. case-insensitive-names-v1 gates none: it says names resolve after folding ASCII case and responses carry the stored spelling (see Identifier case)." }
         head_snapshot_id: { type: integer, format: int64 }
         schema_version: { type: integer, format: int64 }
         earliest_snapshot_time:
@@ -4497,7 +4537,9 @@ components:
           description: >
             Identifier policy (shared by namespace/table/view/column
             names): letter or underscore start, then letters, digits,
-            underscore, hyphen; max 128 chars.
+            underscore, hyphen; max 128 chars. Stored as written and
+            compared after folding ASCII case (see Identifier case), so
+            no two sibling columns may differ only by case.
 
             COLUMN names carry one rule the others do not: the `_hog`
             prefix is RESERVED, at every nesting level, for hoglake's own

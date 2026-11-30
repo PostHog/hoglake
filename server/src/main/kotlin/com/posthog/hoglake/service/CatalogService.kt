@@ -63,7 +63,15 @@ import java.util.UUID
  * Reads honor the versioned-row rule: visible at S iff
  * begin_snapshot <= S AND (end_snapshot IS NULL OR S < end_snapshot).
  */
-class CatalogService(private val jdbi: Jdbi) {
+class CatalogService(
+    private val jdbi: Jdbi,
+    /**
+     * HOGLAKE_REFUSE_COLLIDING_NAMES: where this service stages the
+     * refusal of a name that collides with a live sibling after ASCII
+     * case folding. See [CollidingNames].
+     */
+    internal val collidingNames: CollidingNames = CollidingNames.ACCEPT,
+) {
     companion object {
         /** The prefix scan's bound when marking a namespace contained; see setNamespaceContainment. */
         const val CONTAINMENT_SCAN_TIMEOUT_MS = 10_000L

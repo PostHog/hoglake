@@ -28,7 +28,15 @@ import org.jdbi.v3.core.kotlin.withHandleUnchecked
  * or rewrites it — it is an opaque string in the declared dialect,
  * interpreted only by the query engine that reads it back.
  */
-class ViewService(private val jdbi: Jdbi) : ViewBackend {
+class ViewService(
+    private val jdbi: Jdbi,
+    /**
+     * HOGLAKE_REFUSE_COLLIDING_NAMES: where this service stages the
+     * refusal of a name that collides with a live sibling after ASCII
+     * case folding. See [CollidingNames].
+     */
+    internal val collidingNames: CollidingNames = CollidingNames.ACCEPT,
+) : ViewBackend {
     override fun create(
         catalog: String,
         namespace: String,
