@@ -392,9 +392,11 @@ paths:
               schema: { $ref: "#/components/schemas/Namespace" }
         "403":
           description: >-
-            A non-operator creating a `containment` mark, or a namespace named
-            `team_<digits>` (any case, any leading zeros) in a catalog listed in
-            `HOGLAKE_OPERATOR_TEAM_NAMESPACE_CATALOGS`. Error `forbidden`.
+            A caller without operator access cannot set a `containment` mark.
+            With auth enabled, creating `team_<digits>` in a catalog listed in
+            `HOGLAKE_OPERATOR_TEAM_NAMESPACE_CATALOGS` requires a verified operator token.
+            The name matches in any case, with or without leading zeros.
+            Error `forbidden`.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/ApiError" }
@@ -989,6 +991,48 @@ paths:
               schema: { $ref: "#/components/schemas/ApiError" }
         "503": { $ref: "#/components/responses/BackendUnavailable" }
 
+  /local-only/catalogs/{catalog}/namespaces:
+    get:
+      operationId: listLocalOnlyNamespaces
+      summary: Dedicated session only. List local namespaces owned by the session's team.
+      parameters:
+        - { $ref: "#/components/parameters/catalog" }
+        - in: query
+          name: after
+          required: false
+          schema: { type: string }
+      responses:
+        "200":
+          description: Paginated team-owned local namespaces
+          headers:
+            X-Hoglake-Local-Only: { $ref: "#/components/headers/LocalOnlyMarker" }
+        "400": { $ref: "#/components/responses/LocalOnlyBadRequest" }
+        "401": { $ref: "#/components/responses/LocalOnlyUnauthenticated" }
+        "404": { $ref: "#/components/responses/LocalOnlyNotFound" }
+        "405": { $ref: "#/components/responses/LocalOnlyMethodNotAllowed" }
+        "422": { $ref: "#/components/responses/LocalOnlyInvalidRoute" }
+        "501": { $ref: "#/components/responses/LocalOnlyNotConfigured" }
+        "503": { $ref: "#/components/responses/BackendUnavailable" }
+    post:
+      operationId: createLocalOnlyNamespace
+      summary: Writable dedicated session only. Create a non-reserved team-owned local namespace.
+      parameters:
+        - { $ref: "#/components/parameters/catalog" }
+      responses:
+        "201":
+          description: Created namespace
+          headers:
+            X-Hoglake-Local-Only: { $ref: "#/components/headers/LocalOnlyMarker" }
+        "400": { $ref: "#/components/responses/LocalOnlyBadRequest" }
+        "401": { $ref: "#/components/responses/LocalOnlyUnauthenticated" }
+        "403": { $ref: "#/components/responses/LocalOnlyForbidden" }
+        "404": { $ref: "#/components/responses/LocalOnlyNotFound" }
+        "405": { $ref: "#/components/responses/LocalOnlyMethodNotAllowed" }
+        "409": { description: Namespace already exists }
+        "422": { $ref: "#/components/responses/LocalOnlyInvalidRoute" }
+        "501": { $ref: "#/components/responses/LocalOnlyNotConfigured" }
+        "503": { $ref: "#/components/responses/BackendUnavailable" }
+
   /local-only/catalogs/{catalog}/namespaces/{namespace}:
     get:
       operationId: getLocalOnlyNamespace
@@ -1022,6 +1066,74 @@ paths:
         "422": { $ref: "#/components/responses/LocalOnlyInvalidRoute" }
         "501": { $ref: "#/components/responses/LocalOnlyNotConfigured" }
         "503": { $ref: "#/components/responses/BackendUnavailable" }
+    delete:
+      operationId: dropLocalOnlyNamespace
+      summary: Writable dedicated session only. Drop an empty team-owned local namespace.
+      parameters:
+        - { $ref: "#/components/parameters/catalog" }
+        - { $ref: "#/components/parameters/namespace" }
+        - in: query
+          name: namespace_id
+          required: false
+          schema: { type: integer, format: int64, minimum: 1 }
+      responses:
+        "200":
+          description: Dropped namespace snapshot
+          headers:
+            X-Hoglake-Local-Only: { $ref: "#/components/headers/LocalOnlyMarker" }
+        "400": { $ref: "#/components/responses/LocalOnlyBadRequest" }
+        "401": { $ref: "#/components/responses/LocalOnlyUnauthenticated" }
+        "403": { $ref: "#/components/responses/LocalOnlyForbidden" }
+        "404": { $ref: "#/components/responses/LocalOnlyNotFound" }
+        "405": { $ref: "#/components/responses/LocalOnlyMethodNotAllowed" }
+        "409": { description: Namespace non-empty or identity mismatch }
+        "422": { $ref: "#/components/responses/LocalOnlyInvalidRoute" }
+        "501": { $ref: "#/components/responses/LocalOnlyNotConfigured" }
+        "503": { $ref: "#/components/responses/BackendUnavailable" }
+
+  /local-only/catalogs/{catalog}/namespaces/{namespace}/tables:
+    get:
+      operationId: listLocalOnlyTables
+      summary: Dedicated session only. List live tables in a team-owned local namespace.
+      parameters:
+        - { $ref: "#/components/parameters/catalog" }
+        - { $ref: "#/components/parameters/namespace" }
+        - in: query
+          name: after
+          required: false
+          schema: { type: string }
+      responses:
+        "200":
+          description: Paginated live tables
+          headers:
+            X-Hoglake-Local-Only: { $ref: "#/components/headers/LocalOnlyMarker" }
+        "400": { $ref: "#/components/responses/LocalOnlyBadRequest" }
+        "401": { $ref: "#/components/responses/LocalOnlyUnauthenticated" }
+        "404": { $ref: "#/components/responses/LocalOnlyNotFound" }
+        "405": { $ref: "#/components/responses/LocalOnlyMethodNotAllowed" }
+        "422": { $ref: "#/components/responses/LocalOnlyInvalidRoute" }
+        "501": { $ref: "#/components/responses/LocalOnlyNotConfigured" }
+        "503": { $ref: "#/components/responses/BackendUnavailable" }
+    post:
+      operationId: createLocalOnlyTable
+      summary: Writable dedicated session only. Create a table in a team-owned local namespace.
+      parameters:
+        - { $ref: "#/components/parameters/catalog" }
+        - { $ref: "#/components/parameters/namespace" }
+      responses:
+        "201":
+          description: Created table
+          headers:
+            X-Hoglake-Local-Only: { $ref: "#/components/headers/LocalOnlyMarker" }
+        "400": { $ref: "#/components/responses/LocalOnlyBadRequest" }
+        "401": { $ref: "#/components/responses/LocalOnlyUnauthenticated" }
+        "403": { $ref: "#/components/responses/LocalOnlyForbidden" }
+        "404": { $ref: "#/components/responses/LocalOnlyNotFound" }
+        "405": { $ref: "#/components/responses/LocalOnlyMethodNotAllowed" }
+        "409": { description: Table already exists }
+        "422": { $ref: "#/components/responses/LocalOnlyInvalidRoute" }
+        "501": { $ref: "#/components/responses/LocalOnlyNotConfigured" }
+        "503": { $ref: "#/components/responses/BackendUnavailable" }
 
   /local-only/catalogs/{catalog}/namespaces/{namespace}/tables/{table}:
     get:
@@ -1052,6 +1164,54 @@ paths:
         "403": { $ref: "#/components/responses/LocalOnlyForbidden" }
         "404": { $ref: "#/components/responses/LocalOnlyNotFound" }
         "405": { $ref: "#/components/responses/LocalOnlyMethodNotAllowed" }
+        "422": { $ref: "#/components/responses/LocalOnlyInvalidRoute" }
+        "501": { $ref: "#/components/responses/LocalOnlyNotConfigured" }
+        "503": { $ref: "#/components/responses/BackendUnavailable" }
+    delete:
+      operationId: dropLocalOnlyTable
+      summary: Writable dedicated session only. Drop a table in a team-owned local namespace.
+      parameters:
+        - { $ref: "#/components/parameters/catalog" }
+        - { $ref: "#/components/parameters/namespace" }
+        - { $ref: "#/components/parameters/table" }
+        - in: query
+          name: table_uuid
+          required: false
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: Dropped table snapshot
+          headers:
+            X-Hoglake-Local-Only: { $ref: "#/components/headers/LocalOnlyMarker" }
+        "400": { $ref: "#/components/responses/LocalOnlyBadRequest" }
+        "401": { $ref: "#/components/responses/LocalOnlyUnauthenticated" }
+        "403": { $ref: "#/components/responses/LocalOnlyForbidden" }
+        "404": { $ref: "#/components/responses/LocalOnlyNotFound" }
+        "405": { $ref: "#/components/responses/LocalOnlyMethodNotAllowed" }
+        "409": { description: Table identity mismatch }
+        "422": { $ref: "#/components/responses/LocalOnlyInvalidRoute" }
+        "501": { $ref: "#/components/responses/LocalOnlyNotConfigured" }
+        "503": { $ref: "#/components/responses/BackendUnavailable" }
+
+  /local-only/catalogs/{catalog}/namespaces/{namespace}/tables/{table}/commit:
+    post:
+      operationId: commitLocalOnlyTable
+      summary: Writable dedicated session only. Commit data files or deletion vectors to a local table.
+      parameters:
+        - { $ref: "#/components/parameters/catalog" }
+        - { $ref: "#/components/parameters/namespace" }
+        - { $ref: "#/components/parameters/table" }
+      responses:
+        "200":
+          description: Committed snapshot
+          headers:
+            X-Hoglake-Local-Only: { $ref: "#/components/headers/LocalOnlyMarker" }
+        "400": { $ref: "#/components/responses/LocalOnlyBadRequest" }
+        "401": { $ref: "#/components/responses/LocalOnlyUnauthenticated" }
+        "403": { $ref: "#/components/responses/LocalOnlyForbidden" }
+        "404": { $ref: "#/components/responses/LocalOnlyNotFound" }
+        "405": { $ref: "#/components/responses/LocalOnlyMethodNotAllowed" }
+        "409": { description: Stale snapshot or table UUID conflict }
         "422": { $ref: "#/components/responses/LocalOnlyInvalidRoute" }
         "501": { $ref: "#/components/responses/LocalOnlyNotConfigured" }
         "503": { $ref: "#/components/responses/BackendUnavailable" }
@@ -1546,16 +1706,20 @@ paths:
         sweeps use the same operation. Hoglite supports manual sweeps
         through token placement, without a background loop; each
         successful Hoglite sweep then runs retirement, which records its
-        own run and whose failure does not fail the sweep. The response
-        waits for retirement: it starts no batch later than twice the
-        purge budget after the request arrived, and never later than
-        20 s, except one batch it owes (a batch that commits no rows
-        does not pay that debt, and none starts more than 1 s past the
+        own run and whose failure does not fail the sweep, except a
+        request token that lapses during it (503
+        `commit_outcome_unknown`). A Hoglite sweep's purge stops after
+        10 s whatever its budget. The response waits for retirement: it
+        starts no batch later than twice the purge budget after the
+        request arrived, and never later than 20 s, except one batch it
+        owes (a batch that commits no rows does not pay that debt, and
+        after the first owed batch none starts more than 1 s past the
         window or its own start), and its backend calls and ledger
         write end within 3 s of that, or of its own start if the sweep
         ran longer. A sweep that ends more than 22 s after arrival skips
         retirement, so retirement never ends past 25 s after arrival.
-        The next sweep continues a backlog.
+        The next sweep continues a backlog, from the table the last
+        one stopped at on that pod.
         Each sweep is bounded, preserves head, and respects the enabled
         consumer floor. Ended file rows enter the removal ledger;
         expiry does not delete their objects.

@@ -775,7 +775,8 @@ the token's placement. Each call runs one bounded sweep for that catalog.
 The operation advances the retention floor, purges expired metadata,
 and queues ended files in the removal ledger. It does not delete objects.
 `HOGLAKE_EXPIRY_PURGE_PAGE` and `HOGLAKE_EXPIRY_PURGE_BUDGET_MS` bound the
-purge. PostgreSQL keeps its background sweeps. Hoglite has no background
+purge; on Hoglite the purge stops after 10 s whatever the budget, to leave
+the retirement that follows its window. PostgreSQL keeps its background sweeps. Hoglite has no background
 sweep, catalog registry, or loop lease.
 
 The lineage is **recorded, not derived**: V14 adds
@@ -2613,7 +2614,9 @@ The catalog reports on itself instead of waiting for ops SQL:
   The response waits for it, so it starts no batch later than twice the expiry purge budget after the request
   arrived, capped at 20 s whatever the budget, except one batch it owes each run, even under a zero purge
   budget. A batch that commits no rows (a stuck table) does not pay it: the run tries the next table, starting
-  none more than 1 s past the window or its own start. Its backend calls, backlog count and ledger write end
+  none after the first owed batch more than 1 s past the window or its own start, and the next run on the pod
+  resumes at the table this one stopped at, wrapping around. The sweep's purge stops after 10 s whatever
+  `HOGLAKE_EXPIRY_PURGE_BUDGET_MS` says, so a standing purge backlog leaves retirement its window. Its backend calls, backlog count and ledger write end
   within 3 s of the window, or of its own start if the sweep ran longer. A sweep that ends more than 22 s after
   arrival skips retirement (a warning and a `retirement` audit event with outcome `skipped_late`, no ledger
   row), so retirement never ends past 25 s after arrival, inside pyhoglake's 30 s read timeout; the expiry
@@ -2621,7 +2624,9 @@ The catalog reports on itself instead of waiting for ops SQL:
   `HOGLAKE_RETIREMENT_QUEUE_CEILING` and `HOGLAKE_RETIREMENT_BATCH`,
   the batch capped at 1,000 rows (one Hoglite transaction).
   With a Hoglite backend configured, boot refuses either one below 1: no interval turns this hand-off off.
-  A retirement failure is logged and recorded as a failed `retirement` run, and does not fail the expiry response.
+  A retirement failure is logged and recorded as a failed `retirement` run, and does not fail the expiry response,
+  except a token that lapses during it: that answers 503 `commit_outcome_unknown`, as in the sweep
+  ([docs/auth.md](../docs/auth.md#backends-that-verify-the-token-themselves)).
   Each retirement batch queues current vector and data paths before it deletes their rows.
   Candidate and victim reads use bounded keyset pages.
 - **`GET /stats/partitions`** (`service/PartitionStatsService.kt`) —

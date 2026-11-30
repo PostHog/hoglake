@@ -576,6 +576,151 @@ class HogliteClientTest {
         assertThat(elapsedMs).isLessThan(150)
     }
 
+    /** A pool whose `tx` answer, once [stalled], stalls 3 s after its headers and first 4 body bytes. */
+    private fun stallingBody(stalled: AtomicBoolean): String {
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/") { ex ->
+            ex.requestBody.readBytes()
+            val body = "{\"results\":[{\"cols\":null,\"rows\":null,\"affected\":1}]}".toByteArray()
+            runCatching {
+                ex.sendResponseHeaders(200, body.size.toLong())
+                ex.responseBody.write(body, 0, 4)
+                ex.responseBody.flush()
+                if (stalled.get()) Thread.sleep(3_000)
+                ex.responseBody.use { it.write(body, 4, body.size - 4) }
+            }
+        }
+        server.executor = java.util.concurrent.Executors.newCachedThreadPool()
+        server.start()
+        servers += server
+        return "http://127.0.0.1:${server.address.port}"
+    }
+
+    @Test
+    fun `a body that stalls after its headers ends by the caller deadline`() {
+        val stalled = AtomicBoolean(false)
+        val c = HogliteClient(standardUrl = stallingBody(stalled), sleeper = {})
+        // Warm, so the deadline below is spent on the stalled body, not on the first call's setup.
+        txOne(c)
+        stalled.set(true)
+        val started = System.nanoTime()
+        val failure = catchThrowable { HogliteClient.withDeadline(started + 300_000_000) { txOne(c) } }
+        val elapsedMs = (System.nanoTime() - started) / 1_000_000
+        // MUTATION: send blocking, as before, and JDK 25's request timeout stops at the headers: the
+        // call waits out the 3 s stall and succeeds.
+        assertThat(failure)
+            .isInstanceOf(HoglakeException.CommitOutcomeUnknown::class.java)
+            .hasMessageContaining("before the caller's deadline")
+        assertThat(elapsedMs).isLessThan(1_000)
+    }
+
+    @Test
+    fun `a body that stalls after its headers ends by the retry budget under a later caller deadline`() {
+        val stalled = AtomicBoolean(false)
+        val c = HogliteClient(standardUrl = stallingBody(stalled), retryBudgetMs = 500, sleeper = {})
+        txOne(c)
+        stalled.set(true)
+        val started = System.nanoTime()
+        // The 500 ms budget binds, not the 1.5 s deadline.
+        val failure = catchThrowable { HogliteClient.withDeadline(started + 1_500_000_000) { txOne(c) } }
+        val elapsedMs = (System.nanoTime() - started) / 1_000_000
+        // MUTATION: bound the exchange only when the deadline binds and the call waits out the 3 s
+        // stall, past both the budget and the deadline, and succeeds.
+        assertThat(failure)
+            .isInstanceOf(HoglakeException.CommitOutcomeUnknown::class.java)
+            .hasMessageContaining("within the 500ms retry budget")
+        assertThat(elapsedMs).isLessThan(1_000)
+    }
+
+    /** A client whose breaker opens on one counted failure, for [openMs], over a pool that can stall. */
+    private fun probing(
+        stalled: AtomicBoolean,
+        openMs: Long,
+    ): HogliteClient {
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/") { ex ->
+            ex.requestBody.readBytes()
+            if (stalled.get()) runCatching { Thread.sleep(2_000) }
+            val body = "{\"cols\":[\"x\"],\"rows\":[[1]],\"affected\":0}".toByteArray()
+            runCatching {
+                ex.sendResponseHeaders(200, body.size.toLong())
+                ex.responseBody.use { it.write(body) }
+            }
+        }
+        server.executor = java.util.concurrent.Executors.newCachedThreadPool()
+        server.start()
+        servers += server
+        val c =
+            HogliteClient(
+                standardUrl = "http://127.0.0.1:${server.address.port}",
+                readTimeoutMs = 150,
+                circuitFailureThreshold = 1,
+                circuitOpenMs = openMs,
+                sleeper = {},
+            )
+        // One full read timeout opens the circuit.
+        assertThatThrownBy { c.query("t", "SELECT 1") }.hasMessageContaining("circuit is open")
+        return c
+    }
+
+    @Test
+    fun `a call the caller deadline refuses does not take the half-open trial`() {
+        val stalled = AtomicBoolean(true)
+        val c = probing(stalled, openMs = 300)
+        stalled.set(false)
+        Thread.sleep(400)
+        assertThatThrownBy { HogliteClient.withDeadline(System.nanoTime() + 20_000_000) { c.query("t", "SELECT 1") } }
+            .hasMessageContaining("before the caller's deadline")
+        // MUTATION: admit before the deadline check and the refused call took the trial: this one meets
+        // an open circuit for another 300 ms.
+        assertThat(c.query("t", "SELECT 1").rows).containsExactly(listOf(1))
+    }
+
+    @Test
+    fun `a trial the caller deadline cut short is handed back without a new open window`() {
+        val stalled = AtomicBoolean(true)
+        val c = probing(stalled, openMs = 300)
+        Thread.sleep(400)
+        // The trial's attempt gets 100 ms of its 150 ms read timeout, and the stall outlasts both.
+        assertThatThrownBy { HogliteClient.withDeadline(System.nanoTime() + 100_000_000) { c.query("t", "SELECT 1") } }
+            .hasMessageContaining("before the caller's deadline")
+        stalled.set(false)
+        // MUTATION: keep the trial's fresh open window and this call meets an open circuit.
+        assertThat(c.query("t", "SELECT 1").rows).containsExactly(listOf(1))
+    }
+
+    @Test
+    fun `a call that ends while a trial is out does not keep the trial from being handed back`() {
+        val breaker = HogliteClient.CircuitBreaker(threshold = 1, openMs = 200)
+        breaker.onFailure()
+        assertThat(breaker.admit()).isEqualTo(HogliteClient.CircuitBreaker.Admission.Refused)
+        Thread.sleep(250)
+        val trial = breaker.admit() as HogliteClient.CircuitBreaker.Admission.Trial
+        // A call admitted before the circuit opened fails while the trial is out.
+        breaker.onFailure()
+        breaker.release(trial)
+        // MUTATION: have any failure restart the open window and the handed-back trial is lost: the
+        // next call meets an open circuit for another 200 ms.
+        assertThat(breaker.admit()).isInstanceOf(HogliteClient.CircuitBreaker.Admission.Trial::class.java)
+    }
+
+    @Test
+    fun `a trial handed back after the circuit closed does not restore its old open window`() {
+        val breaker = HogliteClient.CircuitBreaker(threshold = 1, openMs = 200)
+        breaker.onFailure()
+        breaker.admit()
+        Thread.sleep(250)
+        val trial = breaker.admit() as HogliteClient.CircuitBreaker.Admission.Trial
+        // Another call succeeds, closing the circuit, then one fails, opening it afresh.
+        breaker.onSuccess()
+        breaker.onFailure()
+        assertThat(breaker.admit()).isEqualTo(HogliteClient.CircuitBreaker.Admission.Refused)
+        breaker.release(trial)
+        // MUTATION: restore the trial's replaced window unconditionally and the fresh open window is
+        // already spent: this call is a trial.
+        assertThat(breaker.admit()).isEqualTo(HogliteClient.CircuitBreaker.Admission.Refused)
+    }
+
     @Test
     fun `an unlabelled 503 on a tx may have applied`() {
         // an engine that predates the labels answered 503 for segment and

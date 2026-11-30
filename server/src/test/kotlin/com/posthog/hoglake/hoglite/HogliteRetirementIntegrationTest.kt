@@ -628,6 +628,50 @@ class HogliteRetirementIntegrationTest {
     }
 
     @Test
+    fun `later runs reach a retirable table past a run of stuck ones`() {
+        val cat = catalog()
+        // Each stuck table's file carries a vector of the next one's, so every batch on them is refused.
+        val stuck = (0 until 6).map { droppedWithFiles(cat, "stuck$it", "s3://hoglake-it/$cat/stuck$it.parquet") }
+        val healthy = droppedWithFiles(cat, "t", "s3://hoglake-it/$cat/live.parquet")
+        behindRetention(cat)
+        stuck.forEachIndexed { i, table ->
+            write(
+                cat,
+                "INSERT INTO dvs(delete_file_id, table_id, data_file_id, path, delete_count, file_size_bytes, " +
+                    "begin_snapshot, epoch) SELECT ?, ?, id, ?, 1, 20, 1, 1 FROM files WHERE table_id = ?",
+                1_000 + i,
+                stuck[(i + 1) % stuck.size],
+                "s3://hoglake-it/$cat/foreign$i.puffin",
+                table,
+            )
+        }
+        HogliteInterposer(engine.url()).use { proxy ->
+            // Every batch takes 500 ms, so a zero-budget run tries two or three tables before its 1 s cap.
+            repeat(40) {
+                proxy.hook({ m, p, b -> HogliteInterposer.isWriteTx(m, p, b) && "retire-batch:" in b }) {
+                    Thread.sleep(500)
+                }
+            }
+            // One per backend, as the selector shares it across the request-scoped stores.
+            val cursors = HogliteRetirementCursors()
+            val runs =
+                (1..6).takeWhile {
+                    HogliteCatalogStore(
+                        proxy.client,
+                        HogliteConformanceEngine.TENANTS,
+                        expiryPurgeBudgetMs = 0,
+                        retirementCursors = cursors,
+                    ).expiry.runOnce(cat, 100)
+                    query(cat, "SELECT id FROM files WHERE table_id = ?", healthy).rows.isNotEmpty()
+                }.size + 1
+            // MUTATION: start every run at the lowest table and each one spends its second on the same stuck ones.
+            assertThat(query(cat, "SELECT id FROM files WHERE table_id = ?", healthy).rows).isEmpty()
+            assertThat(runs).isGreaterThan(1)
+            assertThat(query(cat, "SELECT id FROM files").rows).hasSize(stuck.size)
+        }
+    }
+
+    @Test
     fun `a retirement that fails before reading its floor sends no backlog count`() {
         val cat = catalog()
         droppedFiles(cat)

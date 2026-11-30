@@ -100,6 +100,8 @@ class HogliteCatalogStore(
     internal val expiryPurgeBudgetMs: Long = com.posthog.hoglake.service.ExpiryService.PURGE_BUDGET_MS,
     internal val retirementBatch: Int = HogliteRetirement.DEFAULT_BATCH,
     internal val retirementQueueCeiling: Long = HogliteRetirement.DEFAULT_QUEUE_CEILING,
+    /** Where retirement runs resume; the selector shares one per backend across request-scoped stores. */
+    internal val retirementCursors: HogliteRetirementCursors = HogliteRetirementCursors(),
     /**
      * HOGLAKE_HOGLITE_DATA_PATH_TEMPLATE, or null: every catalog's `data_path`, `{catalog}` its name.
      * [createCatalog] refuses any other, and [HogliteHydrator] reads footers only under it (#675).
@@ -3092,7 +3094,7 @@ class HogliteCatalogStore(
         HogliteExpiry(this, expiryPurgePage, expiryPurgeBudgetMs, retirement)
     }
     internal val retirement: HogliteRetirement by lazy {
-        HogliteRetirement(this, retirementBatch, retirementQueueCeiling)
+        HogliteRetirement(this, retirementBatch, retirementQueueCeiling, cursors = retirementCursors)
     }
     internal val hydratorMaintenance: HogliteHydrator by lazy { HogliteHydrator(this) }
 

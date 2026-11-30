@@ -21,11 +21,15 @@ import java.time.DateTimeException
  * Each page commits its deletions and removal rows together.
  *
  * Hoglite serializes writes per tenant. It needs no PostgreSQL advisory lock or statement-timeout ladder.
- * The page size and wall-clock budget retain their PostgreSQL meanings.
+ * The page size and wall-clock budget retain their PostgreSQL meanings, except that phase B stops after
+ * half of [RETIREMENT_WINDOW_MAX_MS] whatever the budget, so a standing purge backlog leaves retirement
+ * the rest of its window.
  *
  * Hoglite has no retirement loop, so a successful sweep runs [retirement] after it (#674): the floor it
  * just advanced is what makes a dropped table eligible. Retirement records its own ledger run; its failure
- * is logged and does not fail the sweep, which has already committed. The response waits for it, so it
+ * is logged and does not fail the sweep, which has already committed, except a token that lapsed during
+ * it ([HoglakeException.CommitOutcomeUnknown.tokenLapsed]), which answers 503 as a lapse in phase B
+ * does (docs/auth.md). The response waits for it, so it
  * starts no batch past twice the purge budget, at most [RETIREMENT_WINDOW_MAX_MS], from the request's
  * arrival (queue wait included), except one it owes, so neither a zero budget nor a sweep that used the
  * whole window stops it. Its backend calls and bookkeeping end within [HogliteRetirement.OVERRUN_MS] +
@@ -46,6 +50,9 @@ internal class HogliteExpiry(
         require(purgePage > 0) { "expiry purge page must be positive (got $purgePage)" }
         require(purgeBudgetMs >= 0) { "expiry purge budget must be >= 0 (got $purgeBudgetMs)" }
     }
+
+    /** Phase B's budget: the configured one, capped so purge cannot take retirement's window. */
+    private val purgeWindowMs = minOf(purgeBudgetMs, RETIREMENT_WINDOW_MAX_MS / 2)
 
     override fun runOnce(
         catalog: String,
@@ -82,11 +89,16 @@ internal class HogliteExpiry(
             )
             return
         }
-        val window = 2 * minOf(purgeBudgetMs, RETIREMENT_WINDOW_MAX_MS / 2)
+        val window = 2 * purgeWindowMs
         try {
             retirement.runUntil(catalog, trigger, arrived + window * 1_000_000, owed = true)
         } catch (e: Exception) {
             if (e is InterruptedException) Thread.currentThread().interrupt()
+            // A lapse means the request partly ran: hiding it behind a 200 is what #680 ruled out,
+            // also when retirement wrapped it with the batches it committed first.
+            generateSequence<Throwable>(e) { it.cause }.take(8)
+                .firstOrNull { it is HoglakeException.CommitOutcomeUnknown && it.tokenLapsed }
+                ?.let { throw it }
             log.error(e) {
                 "retirement after expiry failed for catalog '$catalog'"
             }
@@ -433,7 +445,7 @@ internal class HogliteExpiry(
         var failures = 0L
         var truncated = false
 
-        fun overBudget() = (System.nanoTime() - started) / 1_000_000 >= purgeBudgetMs
+        fun overBudget() = (System.nanoTime() - started) / 1_000_000 >= purgeWindowMs
 
         // Arm 1: superseded vectors with nothing to ride — their own
         // end_snapshot below the floor, data file wherever it is.

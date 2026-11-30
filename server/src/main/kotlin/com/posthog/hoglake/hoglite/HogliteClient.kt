@@ -17,6 +17,9 @@ import java.net.http.HttpResponse
 import java.time.Duration
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
@@ -135,7 +138,12 @@ class HogliteRejected(
  * of the retry budget and that deadline ends first. An attempt that
  * deadline would leave under [MIN_RETRY_ATTEMPT_MS] is not sent, nor
  * paused for, so the call ends at the deadline, not a backoff after it;
- * a timeout it cut short does not feed the breaker.
+ * a timeout it cut short does not feed the breaker. Under a deadline,
+ * whichever of it and the budget ends first bounds the whole exchange,
+ * body included: on JDK 25 the request timeout ends at the response
+ * headers, so a body that stalls after them would hold the call past
+ * both. A call the deadline refuses is refused before the
+ * breaker admits it, so it never takes the half-open trial.
  *
  * ## Request authority
  *
@@ -169,7 +177,8 @@ class HogliteRejected(
  * 503) proves the pool is up and resets the count. An open breaker
  * fails fast with [HoglakeException.BackendUnavailable] until
  * [circuitOpenMs] has passed, then lets one trial through (half-open:
- * success closes, failure re-opens). This is what converts a down pool
+ * success closes, failure re-opens; a trial whose timeout a caller's
+ * deadline cut short hands the trial back with no new open window). This is what converts a down pool
  * into instant typed 503s instead of timeout convoys — hoglake's
  * Postgres path fails fast through Hikari's 5 s connectionTimeout, and
  * this is the hoglite equivalent of that contract.
@@ -312,6 +321,31 @@ class HogliteClient(
             table,
             snapshot,
             tableUuid,
+            readTimeoutMs,
+        )
+    }
+
+    /** Forward one typed local-only metadata list or mutation to the Hoglite owner with the caller's token. */
+    internal fun forwardScopedMetadata(
+        method: String,
+        tenant: String,
+        catalog: String,
+        subpath: String,
+        query: String?,
+        requestBody: ByteArray?,
+    ): ScopedForwardResult {
+        val token = bearerToken
+        if (shared == null || token == null) throw HogliteScopedNamespaceRead.metadataUnavailable()
+        return HogliteScopedNamespaceRead.forwardMetadata(
+            http,
+            standardUrl,
+            token,
+            method,
+            tenant,
+            catalog,
+            subpath,
+            query,
+            requestBody,
             readTimeoutMs,
         )
     }
@@ -721,10 +755,25 @@ class HogliteClient(
             return parse(status, bytes)
         }
         while (true) {
+            // Never START an attempt that cannot fit the budget: cap
+            // the attempt's timeout at what is left so the worst case is
+            // the budget, not budget + one full timeout.
+            // A RETRY squeezed into the budget's last few milliseconds
+            // can only time out, and a tx attempt that timed out after
+            // being sent is outcome-unknown: it would turn a clean "not
+            // applied" exhaustion into a spurious unknown. A caller's
+            // deadline can leave even a first attempt only those
+            // milliseconds, so it gets the same floor. Checked before the
+            // breaker: a refused call must not take its half-open trial.
+            val remainingMs = (deadline - System.nanoTime()) / 1_000_000
+            if (remainingMs <= 0 || ((lastFailure != null || callerBinds) && remainingMs < MIN_RETRY_ATTEMPT_MS)) {
+                throw exhausted()
+            }
             val pin = tenantRoutes[tenant]
             val (pool, base) = routeFor(pin)
             val breaker = breakers.getValue(pool)
-            if (!breaker.admit()) {
+            val admission = breaker.admit()
+            if (admission == CircuitBreaker.Admission.Refused) {
                 throw unavailable(
                     "hoglite ${pool.name.lowercase()} pool circuit is open " +
                         "(${breaker.consecutiveFailures} consecutive failures); refusing fast for " +
@@ -737,22 +786,13 @@ class HogliteClient(
                         ),
                 )
             }
-            // Never START an attempt that cannot fit the budget: cap
-            // the attempt's timeout at what is left so the worst case is
-            // the budget, not budget + one full timeout.
-            // A RETRY squeezed into the budget's last few milliseconds
-            // can only time out, and a tx attempt that timed out after
-            // being sent is outcome-unknown: it would turn a clean "not
-            // applied" exhaustion into a spurious unknown. A caller's
-            // deadline can leave even a first attempt only those
-            // milliseconds, so it gets the same floor.
-            val remainingMs = (deadline - System.nanoTime()) / 1_000_000
-            if (remainingMs <= 0 || ((lastFailure != null || callerBinds) && remainingMs < MIN_RETRY_ATTEMPT_MS)) {
-                throw exhausted()
-            }
+            // Under any caller deadline, the whole exchange ends by the deadline or the budget,
+            // whichever binds: a body that stalls after its headers must not hold the call past
+            // the deadline even when the budget, ending first, is the bound.
+            val exchangeMs = remainingMs.takeIf { callerEnd != null }
             val resp =
                 try {
-                    send(base, path, body, minOf(timeoutMs, remainingMs), method)
+                    send(base, path, body, minOf(timeoutMs, remainingMs), method, exchangeMs)
                 } catch (e: InterruptedException) {
                     // Shutdown, not a backend failure: restore the flag and
                     // stop retrying.
@@ -769,8 +809,13 @@ class HogliteClient(
                     // THIS outcome feeds the breaker — a 503 is per-tenant
                     // owner loss, not a pool outage.
                     if (pin is Route.Owner) tenantRoutes.remove(tenant, pin)
-                    // A timeout the caller's deadline cut short says nothing about the pool.
-                    if (!(callerBinds && cutShort(e, remainingMs, timeoutMs))) breaker.onFailure()
+                    // A timeout the caller's deadline cut short says nothing about the pool,
+                    // so a trial it ended is handed back rather than re-opening the circuit.
+                    if (!(callerBinds && cutShort(e, remainingMs, timeoutMs))) {
+                        breaker.onFailure()
+                    } else if (admission is CircuitBreaker.Admission.Trial) {
+                        breaker.release(admission)
+                    }
                     // Only a connect that never completed proves the
                     // request was not sent; a timeout or reset after that
                     // can follow a commit.
@@ -938,12 +983,19 @@ class HogliteClient(
         }
     }
 
+    /**
+     * One attempt. [timeoutMs] is the request timeout, which on JDK 25
+     * ends at the response headers; [exchangeMs], when set, bounds the
+     * whole exchange, body included, so a body that stalls after its
+     * headers ends as an [java.net.http.HttpTimeoutException] by then.
+     */
     private fun send(
         base: String,
         path: String,
         body: ByteArray?,
         timeoutMs: Long,
         method: String,
+        exchangeMs: Long? = null,
     ): HttpResponse<ByteArray> {
         val builder =
             HttpRequest.newBuilder(URI.create(base.trimEnd('/') + path))
@@ -962,7 +1014,22 @@ class HogliteClient(
                     body?.let(HttpRequest.BodyPublishers::ofByteArray) ?: HttpRequest.BodyPublishers.noBody(),
                 )
         }
-        return http.send(builder.build(), HttpResponse.BodyHandlers.ofByteArray())
+        if (exchangeMs == null) return http.send(builder.build(), HttpResponse.BodyHandlers.ofByteArray())
+        val pending = http.sendAsync(builder.build(), HttpResponse.BodyHandlers.ofByteArray())
+        try {
+            return pending.get(exchangeMs, TimeUnit.MILLISECONDS)
+        } catch (e: TimeoutException) {
+            pending.cancel(true)
+            throw java.net.http.HttpTimeoutException("response not complete within ${exchangeMs}ms").apply {
+                initCause(e)
+            }
+        } catch (e: InterruptedException) {
+            pending.cancel(true)
+            throw e
+        } catch (e: ExecutionException) {
+            // The transport failure itself, as the blocking send throws it.
+            throw e.cause ?: e
+        }
     }
 
     // ---- wire codecs --------------------------------------------------------
@@ -1107,16 +1174,39 @@ class HogliteClient(
 
         val consecutiveFailures: Int get() = failures
 
-        /** True when a call may proceed. A tripped breaker re-admits one trial after [openMs]. */
+        /** What [admit] let through: nothing, a call past a closed breaker, or the half-open trial. */
+        sealed interface Admission {
+            data object Refused : Admission
+
+            data object Closed : Admission
+
+            /** The half-open trial: the open window it [replaced] and the one it [started]. */
+            class Trial(val replaced: Long, val started: Long) : Admission
+        }
+
+        /** Whether a call may proceed. A tripped breaker re-admits one trial after [openMs]. */
         @Synchronized
-        fun admit(): Boolean {
-            if (threshold <= 0 || failures < threshold) return true
+        fun admit(): Admission {
+            if (threshold <= 0 || failures < threshold) return Admission.Closed
             if (openSinceNanos == 0L) openSinceNanos = System.nanoTime()
-            if ((System.nanoTime() - openSinceNanos) / 1_000_000 < openMs) return false
+            if ((System.nanoTime() - openSinceNanos) / 1_000_000 < openMs) return Admission.Refused
             // Half-open: let ONE trial through. A failure re-opens with a
             // fresh clock; a success closes in onSuccess.
+            val replaced = openSinceNanos
             openSinceNanos = System.nanoTime()
-            return true
+            return Admission.Trial(replaced, openSinceNanos)
+        }
+
+        /**
+         * Hand back [trial], which ended saying nothing about the pool: the
+         * next call is the trial, with no new open window. Only while the
+         * window is still the one [trial] started, whatever other calls
+         * ended meanwhile: a success since then closed the circuit, and a
+         * later trial owns the window it started.
+         */
+        @Synchronized
+        fun release(trial: Admission.Trial) {
+            if (openSinceNanos == trial.started) openSinceNanos = trial.replaced
         }
 
         @Synchronized
