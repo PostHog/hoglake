@@ -19,6 +19,7 @@ from .client import (
 )
 from .errors import (
     AlreadyExistsError,
+    AmbiguousNameError,
     CatalogFilesPendingExpiryError,
     CatalogHasAbandonedUploadsError,
     CatalogHasActiveCompactionClaimsError,
@@ -95,6 +96,7 @@ __all__ = [
     "VARIANT_NULL",
     "AlreadyExistsError",
     "AlterOp",
+    "AmbiguousNameError",
     "AppendResult",
     "AppendedFile",
     "BearerToken",

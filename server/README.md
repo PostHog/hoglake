@@ -2522,6 +2522,113 @@ Coverage is 100% of live layouts, not just the easy ones:
   first, so a drain that won the race just aborts the group — cleanup
   can reclaim aborted outputs and can never reclaim committed ones.
 
+### Identifier case
+
+Namespace, table, view and column names are **case-preserving and
+case-insensitive**. The design, the prior art and the reasons are in
+[docs/identifier-case.md](../docs/identifier-case.md); this is what an
+operator needs.
+
+**The rule.** A name is stored as written (`Events` stays `Events`) and
+compared after folding ASCII `A`-`Z` to `a`-`z`, and nothing else: not
+`lowercase()`, which maps the Kelvin sign to `k`. The fold is
+`Identifiers.fold` in Kotlin, `lower(name COLLATE "C")` in PostgreSQL,
+`COLLATE NOCASE` in Hoglite, and `pyhoglake.identifiers.fold` in Python;
+`pyhoglake/tests/vectors/identifier_case_vectors.json` holds all of them
+to the same answers. Catalog names (lowercase by their pattern), property
+keys, consumer names, object paths, partition values, and keys inside
+VARIANT, JSON and MAP values are not names and stay exact.
+
+**Lookups.** Every lookup by name, at head or at a snapshot, reads the
+visible siblings whose fold equals the requested name's:
+
+| Siblings found | Answer |
+|---|---|
+| None | 404 `not_found`, as before |
+| One | That object, whatever the request spelled |
+| Two, one spelled exactly as requested | The exact one |
+| Two, neither spelled as requested | 422 `ambiguous_name`, whose `detail` names both |
+
+So `GET .../tables/events` reads a table created as `Events`, and
+`DELETE .../tables/events` drops it; `expected_table_uuid` stays the
+guard against acting on the wrong incarnation. Two fold-equal siblings
+exist only where they were created before the rule (or while the flag
+below is off); the exact spelling of either always reaches it, and
+listings show both. A scoped caller on a namespace-gated route is
+answered 404 for an ambiguous namespace, as for a missing one, so it
+learns nothing about names outside its grant.
+
+**Responses carry the stored spelling**, in `name` and `namespace`,
+whatever the request spelled. Clients build object paths
+(`<data_path>/data/<namespace>/<table>/`) from the response: paths are
+bytes on S3, and on an object-prefix table or in a contained namespace
+the commit checks registered paths against the stored names, so a file
+under the request's spelling is refused with the existing
+object-prefix or containment error and nothing is registered.
+
+**The capability** `case-insensitive-names-v1` is in every catalog's
+`capabilities`. It gates no write; a client reads it to tell a server
+that resolves names this way from one that compares them exactly.
+
+**Uniqueness, staged.** Among live siblings no two names may be
+fold-equal: the namespaces of a catalog, the tables AND views of a
+namespace (one scope, so a table and a view cannot share a name, even
+spelled the same), the columns under one parent at every depth. The
+`_hog` column prefix is reserved in any case. A rename that changes only
+the case of the object itself is allowed, and a dropped name may be
+reused in another case. Exact duplicates are refused as they always
+were. What the fold adds is staged behind
+**`HOGLAKE_REFUSE_COLLIDING_NAMES`** (default **false**), as every new
+refusal on a deployed writer's path is:
+
+- off: the request is accepted, counted, and logged at WARN once per
+  kind and resolved parent per pod, quoting the refusal it will get;
+- on: a namespace, table or view is 409 `already_exists`, a column is
+  422 `validation`, each naming the stored spelling that holds the name.
+
+Either way it is counted in
+**`hoglake_colliding_names_total{catalog,kind}`**, where `kind` is what
+collided and so who has to act: `namespace`, `table`, `view`,
+`table_view` (a table and a view of one namespace), `column`, or
+`reserved_column` (`_hog` in another case). No name is a label. Lookups
+resolve by fold whatever the flag says.
+
+The lookups are served by three partial indexes on the folded name of
+live namespaces, table versions and views (V38), not unique, because a
+database may already hold fold-equal pairs.
+
+**Rollout**, per environment:
+
+1. **Audit.** Run the read-only queries in the design's
+   [appendix](../docs/identifier-case.md#appendix-audit-queries) on a
+   replica, or with a statement timeout (the column query reads every
+   live `hog_column` row). Four numbers matter: case-only pairs (per
+   kind), tables and views that share a name, live version rows on
+   dropped tables, and live names that are not already lowercase (what
+   Trino cannot address before this release). Hoglite has its own
+   versions of the first two, run per tenant.
+2. **Upgrade writers first.** truffle must build write paths, and the
+   names in its commits, from the table response before the server
+   resolves case, or its first `INSERT` into a table it could not address
+   before lands under the lowercased prefix (refused where a prefix is
+   enforced, misplaced where none is). pyhoglake takes stored names from
+   responses from the release with this changeset on.
+3. **Deploy and watch the counter.** A request that would create a
+   colliding name is still accepted. Find the writer behind each series
+   of `hoglake_colliding_names_total` from the WARN, and have it stop.
+4. **Refuse.** Set `HOGLAKE_REFUSE_COLLIDING_NAMES=true` once the counter
+   has stayed at zero. Pairs from before stay addressable by their exact
+   spelling; their owners rename one of each (an `ambiguous_name` in
+   client logs is the reminder).
+5. **Database enforcement** is a later migration that makes the folded
+   indexes unique. It needs the flag on and three audits empty in every
+   environment: case-only pairs, tables and views sharing a name, and
+   live version rows on dropped tables. It is not in this release.
+
+One thing a client can notice besides the counter: a lookup that
+answered 404 for `events` now finds `Events`, so a client that creates
+on 404 stops creating case twins.
+
 ### Views
 
 Versioned name + SQL text + dialect (`hog_view`), stored verbatim —
