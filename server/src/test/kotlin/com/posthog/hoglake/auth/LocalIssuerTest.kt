@@ -46,7 +46,15 @@ class LocalIssuerTest {
         issuer: String,
         now: Long,
         predicateFields: Set<String> = setOf("team_id"),
-    ) = JwtVerifier(issuer, "hoglake", key.signingKeys(), 60, predicateFields, backends = backends) { now }
+    ) = JwtVerifier(
+        issuer,
+        "hoglake",
+        key.signingKeys(),
+        60,
+        predicateFields,
+        backends = backends,
+        readOnlyOperatorAudience = ContractVectors.READ_ONLY_OPERATOR_AUDIENCE,
+    ) { now }
 
     private val now = 2_000_000_000L
     private val key = LocalSigningKey.generate()
@@ -151,6 +159,16 @@ class LocalIssuerTest {
                 )
             }
         vector["operator"]?.let { op ->
+            if (op["read_only"]?.asBoolean() == true) {
+                return issuer.readOnlyOperatorClaims(
+                    subject = op["subject"].asText(),
+                    clientName = op["client"].asText(),
+                    ttlSeconds = 60,
+                    audience = audience,
+                    issuedAt = issuedAt,
+                    jti = jti,
+                )
+            }
             return issuer.operatorClaims(
                 subject = op["subject"].asText(),
                 clientName = op["client"].asText(),
@@ -225,6 +243,8 @@ class LocalIssuerTest {
     fun `the verifier-only vectors are the ones this issuer never mints`() {
         val mutated = root["vectors"].filter { it["mutation"] != null }.map { it["name"].asText() }
         assertThat(mutated).containsExactlyInAnyOrder(
+            "operator_read_only_with_scope",
+            "operator_read_only_with_cat",
             "tenant_without_ten",
             "scoped_without_ten",
             "operator_without_ten",

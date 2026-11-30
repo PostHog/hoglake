@@ -40,7 +40,7 @@ one issuer among possible issuers.
 | mode | behaviour | when |
 | --- | --- | --- |
 | `off` (default) | no verification; every request is accepted and the caller-supplied `author` is trusted | local development, CI, a single-tenant install on a trusted network |
-| `warn` | verifies tokens and counts decisions. Enforces restrictions on verified scoped tokens. Requires a verified operator token for [protected team namespace creation](auth-tenancy.md#62d-operator-only-team-namespaces). | measuring before a cutover: watch `hoglake_auth_requests_total{outcome="missing"}` reach zero per client class |
+| `warn` | verifies tokens and counts decisions. Enforces restrictions on verified scoped tokens and [read-only operator requests](#read-only-operators). Requires a verified operator token for [protected team namespace creation](auth-tenancy.md#62d-operator-only-team-namespaces). | measuring before a cutover: watch `hoglake_auth_requests_total{outcome="missing"}` reach zero per client class |
 | `enforce` | deny by default; a route without a verified, sufficient token gets 401 or 403 | production |
 | `local` | `enforce`, with the server's own signing key as the issuer; see [Local issuer](#local-issuer) | a standalone install that wants real authentication and no extra service |
 
@@ -136,7 +136,7 @@ The core, which every issuer must emit:
 | --- | --- | --- |
 | `iss`, `aud`, `sub`, `exp` | yes | as above; `sub` becomes the audit actor |
 | `jti` | yes, by decision | token id, for correlating a request with a token. Required because the access log names each request's token by it, and an audit line written while a request is handled reaches the token through its `request_id`; an identity provider that does not emit one is fronted by a small issuer that does (every provider named in this document emits it) |
-| `ten` | no; absent means `tenant` | the token kind: `tenant`, `scoped` or `operator`. A token without `ten` that carries `prd` is refused rather than read as a tenant token |
+| `ten` | no; absent means `tenant` | the token kind: `tenant`, `scoped`, `operator`, or [`operator_read_only`](#read-only-operators). A token without `ten` that carries `prd` is refused rather than read as a tenant token |
 | `org` | tenant and scoped, today; optional on a catalog-bound operator; forbidden on an unbound one | the tenant the token belongs to, for the audit log. On a scoped token hoglake also compares it with a namespace's org mark and refuses a namespace marked for another org as if it did not exist ([auth-tenancy.md](auth-tenancy.md) §6.2b). Required by the verifier today on tenant and scoped tokens; making it optional is tracked. On an operator token it is the binding's: a catalog-bound operator may carry it or not, and an operator token carrying `org` with no `cat` is refused as malformed, never read as fleet-wide with its org dropped |
 | `cat`, or `scope` | tenant and scoped, one or both; `cat` alone on an operator, where it binds it | `cat` is `{"<catalog>": ["read", "write", …]}`: the catalogs the token may use and the scopes on each. On a tenant token an unknown scope word is dropped, not refused; a scoped token is stricter, below. `scope` is the standard form, next paragraph. On an `operator` token `cat` is the binding: the token is an operator on the catalogs it names and nothing elsewhere (below). Every bound catalog must carry `admin`, or the token is refused as malformed; a binding that names no catalog is refused. An operator token carries no `scope`; hoglake refuses one, as hoglite does |
 
@@ -145,6 +145,10 @@ Authorization is per catalog. The scope vocabulary is ordered,
 (expire, compact, rehydrate, cleanup, publications) includes `write`, and
 `admin` (drop the catalog) includes everything. A catalog the token does not
 name answers 404, not 403, so a token cannot enumerate catalogs it may not see.
+One exception: dropping a catalog placed on a hoglite backend also needs an
+`operator` token. hoglite deletes a tenant only for an operator
+([below](#backends-that-verify-the-token-themselves)), so a `tenant` token
+with `admin` gets 403 there, before the drop fences anything.
 
 So that standard identity providers can express the same thing, the OAuth
 `scope` claim is accepted as an alternative: a space-separated string whose
@@ -168,6 +172,62 @@ deployment needs them; hoglake applies them without knowing what they mean:
 | `prd` | on a `scoped` token: `{"<field>": {"<value>": "read" \| "write", …}}`, or `{"<field>": {"*": …}}`. The field must be one of `HOGLAKE_AUTH_PREDICATE_FIELDS`. hoglake filters metadata by `field ∈ values` and refuses commits whose files are attributed to a value the token may not write. This is how a multi-tenant issuer narrows one catalog to one tenant; PostHog's field is `team_id` |
 | `usr` | on a `scoped` token: an opaque end-user name for access logs, never used for authorization |
 | `rtg` | verified placement of the single catalog the token names on a configured backend (`b`, `be`, and `t` for hoglite); mismatches answer 401 `unknown_backend`. Exception: on a Host with served namespaces, a scoped token's `rtg` naming an unknown backend is ignored; such a token can read only served namespaces and gets 404 for everything else |
+
+### Read-only operators
+
+Use `ten: "operator_read_only"` for a client with approved read access to all local catalogs.
+This is a separate token kind, not a `scope` value on an `operator` token.
+Use the normal issuer, signature, subject, token ID, and expiry.
+Set `HOGLAKE_AUTH_READ_ONLY_OPERATOR_AUDIENCE` only on the intended API target.
+The default is unset. An unset value disables this token kind, even in `warn`.
+Use a value unique to the intended target or replica pool.
+Set the token's `aud` to that value as a single string.
+The verifier rejects arrays, the machine audience, and every other audience for this kind.
+No other token kind can use the configured read-only operator audience.
+The setting must differ from `HOGLAKE_AUTH_AUDIENCE`, `HOGLAKE_STORAGE_BROKER_AUDIENCE`, and the reserved service audiences.
+Do not change the normal machine audience to enable the console.
+The only optional claims are `iat`, `nbf`, and `cli`.
+The verifier rejects additional claims, including `org`, `cat`, `scope`, `rtg`, delegation, predicates, and storage grants.
+Keep the compact JWT at or below 8,192 bytes.
+Use a short lifetime for interactive clients.
+
+The token permits local PostgreSQL catalog listings and catalog reads.
+It permits `/metrics`, `/v1/database/health`, `/v1/maintenance/status`, and `/v1/maintenance/runs` reads.
+It permits the read-only partition lookup `POST`.
+It does not permit other `POST` operations, `PUT`, `PATCH`, or `DELETE`.
+It does not permit the table creation status `GET`. That operation can expire a pending creation.
+Write, maintenance, admin, and other privileged operations return 403 `insufficient_scope`.
+The default permission of an `operator` token does not change.
+
+Hoglite does not accept this token kind.
+The catalog list omits Hoglite catalogs.
+On an instance with PostgreSQL, a name not found in PostgreSQL returns 404.
+On an instance without PostgreSQL, catalog detail requests return 403 `insufficient_scope`.
+Hoglake does not forward the token or substitute an administrator credential.
+Remote schemas and dedicated read-session routes keep their separate rules.
+
+For a console proxy, set `X-Hoglake-Auth-Profile: operator_read_only` on each authenticated console API request.
+Set the header in the proxy. Do not accept a browser value.
+The header requires one valid token of this kind, even on public paths and in `warn`.
+Missing, invalid, scoped, or full operator tokens on these requests return 401.
+The public listener and `off` mode refuse this profile.
+Without the header, a token that declares this kind still does not use a `warn` bypass.
+The header is essential when a missing or unreadable token cannot declare its kind.
+Unmarked requests from other clients keep their existing policy.
+
+**Mixed versions:** Older enforcing verifiers reject the unfamiliar kind.
+Older `warn` and `off` servers do not enforce the profile or recognize the header.
+Do not send console traffic to a mixed-version pool.
+Deploy the server change first. Configure the read-only audience only on the console's API targets.
+Verify every eligible API endpoint before enabling the proxy route or token issuance.
+For the compatibility check, send the profile header without a bearer to `GET /v1/info`.
+A server that supports the header returns 401 `invalid_request`. An old server returns 200.
+Also verify a valid token works on each endpoint.
+Before any server rollback, disable issuance and the proxy route. Drain the console requests before old endpoints rejoin the pool.
+
+For local tests, set `HOGLAKE_AUTH_READ_ONLY_OPERATOR_AUDIENCE` in both the server and mint command environments.
+Use `hoglake token mint --operator --scope read --ttl 60s`.
+Do not specify `--catalog` or `--org` for this token.
 
 ### Backends that verify the token themselves
 

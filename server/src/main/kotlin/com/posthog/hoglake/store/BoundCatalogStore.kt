@@ -44,7 +44,7 @@ internal class BoundCatalogStore(
         author: String?,
         message: String?,
     ): CatalogInfo {
-        grant.closed(name)
+        grant.mutation(name)
         return try {
             inner.createCatalog(name, dataPath, author, message)
         } catch (e: HoglakeException.Validation) {
@@ -68,7 +68,7 @@ internal class BoundCatalogStore(
         author: String?,
         message: String?,
     ): DroppedCatalog {
-        grant.closed(catalog)
+        grant.mutation(catalog)
         return inner.dropCatalog(catalog, author, message)
     }
 
@@ -86,7 +86,7 @@ internal class BoundCatalogStore(
         message: String?,
         containment: NamespaceContainment?,
     ): NamespaceInfo {
-        grant.closed(catalog)
+        grant.mutation(catalog)
         return inner.createNamespace(catalog, name, author, message, containment)
     }
 
@@ -115,7 +115,7 @@ internal class BoundCatalogStore(
         message: String?,
         mayDropContained: Boolean,
     ): CommitResult {
-        grant.closed(catalog)
+        grant.mutation(catalog)
         return inner.dropNamespace(catalog, namespace, expectedNamespaceId, author, message, mayDropContained)
     }
 
@@ -125,7 +125,7 @@ internal class BoundCatalogStore(
         containment: NamespaceContainment?,
         author: String?,
     ): NamespaceInfo {
-        grant.closed(catalog)
+        grant.mutation(catalog)
         return inner.setNamespaceContainment(catalog, namespace, containment, author)
     }
 
@@ -283,7 +283,7 @@ internal class BoundCatalogStore(
         request: CommitRequest,
         userAgent: String?,
     ): CommitResult {
-        grant.open(catalog)
+        grant.mutation(catalog, scopedAllowed = true)
         for (append in request.appends) grant.write(catalog, append.namespace)
         for (delete in request.deletes) grant.write(catalog, delete.namespace)
         for (ends in request.fileEnds.orEmpty()) grant.write(catalog, ends.namespace)
@@ -344,7 +344,7 @@ internal class BoundCatalogStore(
         tableUuid: UUID,
         snapshotId: Long,
     ): ConsumerOffset {
-        grant.closed(catalog)
+        grant.mutation(catalog)
         return inner.commitOffset(catalog, consumerId, tableUuid, snapshotId)
     }
 }

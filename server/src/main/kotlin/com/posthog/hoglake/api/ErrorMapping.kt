@@ -201,6 +201,7 @@ internal fun errorBody(cause: HoglakeException): Pair<HttpStatusCode, ApiErrorDt
         is HoglakeException.BackendRefusedAuthority ->
             HttpStatusCode.Forbidden to apiError("backend_refused_authority", cause)
         is HoglakeException.Forbidden -> HttpStatusCode.Forbidden to apiError("forbidden", cause)
+        is HoglakeException.InsufficientScope -> HttpStatusCode.Forbidden to apiError("insufficient_scope", cause)
         is HoglakeException.Expired -> HttpStatusCode.Gone to apiError("expired", cause)
         // Explicit backpressure: the commit queued too long on the catalog
         // lock. Clients back off and retry; the Retry-After header is

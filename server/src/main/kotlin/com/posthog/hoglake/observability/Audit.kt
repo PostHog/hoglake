@@ -204,7 +204,7 @@ object Audit {
             // whoever reads it after a stuck writer has is exactly "was
             // this caller turned away, or did we break".
             is HoglakeException.Unauthenticated -> "unauthenticated"
-            is HoglakeException.Forbidden -> "forbidden"
+            is HoglakeException.Forbidden, is HoglakeException.InsufficientScope -> "forbidden"
             else -> "error"
         }
 }

@@ -6,6 +6,7 @@ import type { Catalog } from "../api/types";
 import { ErrorBox } from "../components/ErrorBox";
 import { SkeletonRows } from "../components/Skeleton";
 import { SnapshotId } from "../components/SnapshotId";
+import { proxyAuthEnabled } from "../lib/auth";
 import { formatAge, formatBytes, formatCount } from "../lib/format";
 import { ageColumn, applySort, int64Column, nextSort, textColumn } from "../lib/sort";
 import type { ColumnSort, SortState } from "../lib/sort";
@@ -213,7 +214,7 @@ export function CatalogsPage() {
           )}
         </table>
       )}
-      <CreateCatalogForm />
+      {!proxyAuthEnabled() && <CreateCatalogForm />}
     </section>
   );
 }
