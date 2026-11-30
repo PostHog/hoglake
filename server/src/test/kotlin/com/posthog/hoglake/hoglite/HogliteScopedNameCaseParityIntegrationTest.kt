@@ -49,6 +49,7 @@ import org.junit.jupiter.api.AfterAll
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Tag
+import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.TestInstance
 import org.junit.jupiter.params.ParameterizedTest
 import org.junit.jupiter.params.provider.EnumSource
@@ -180,6 +181,7 @@ class HogliteScopedNameCaseParityIntegrationTest {
                         TestTokens.AUDIENCE,
                         StaticSigningKeys(TestTokens.KID, pair.public as ECPublicKey),
                         predicateFields = setOf("team_id"),
+                        readOnlyOperatorAudience = TestTokens.CONSOLE_AUDIENCE,
                     ) { 1_700_000_100L },
                 ),
             )
@@ -204,6 +206,9 @@ class HogliteScopedNameCaseParityIntegrationTest {
     /** A tenant: not scoped, so not held to namespaces. */
     private fun tenant(cat: String) =
         "Bearer " + TestTokens.mint(pair, TestTokens.tenantClaims(catalogs = mapOf(cat to listOf("read", "write"))))
+
+    /** The console's read-only operator (#757): not scoped, and refused every write. */
+    private fun readOnlyOperator() = "Bearer " + TestTokens.mint(pair, TestTokens.readOnlyOperatorClaims())
 
     private suspend fun ApplicationTestBuilder.namespace(
         lake: Lake,
@@ -350,6 +355,39 @@ class HogliteScopedNameCaseParityIntegrationTest {
             }
             // A namespace that does not exist answers as before.
             assertThat(answer(claim(lake, token, "data/team_404/t"))).isEqualTo(missing(lake, "team_404"))
+        }
+    }
+
+    /**
+     * PostgreSQL only: the selector sends a read-only operator to the default
+     * PostgreSQL store and refuses it everywhere else (#757), so there is no
+     * Hoglite row to state.
+     */
+    @Test
+    fun `a legacy pair is ambiguous_name to a read-only operator and a missing namespace to a scoped caller`() {
+        val lake = Lake(Backend.POSTGRES)
+        lake.contained("Team_5", 5)
+        lake.store.createNamespace(lake.cat, "TEAM_5")
+        val ambiguous =
+            body(
+                422,
+                """{"error":"ambiguous_name","detail":"namespace name 'team_5' is ambiguous: it matches 'TEAM_5' """ +
+                    "and 'Team_5', which differ only by case. Spell one of them exactly\"}",
+            )
+        serve(lake) {
+            // It reads every namespace of the catalog, so naming both stored spellings tells it nothing new.
+            // MUTATION: map AmbiguousName to a miss in the grant for every caller and these are the 404.
+            for (path in listOf("", "/tables", "/tables/x")) {
+                assertThat(answer(namespace(lake, readOnlyOperator(), "team_5$path"))).describedAs(path)
+                    .isEqualTo(ambiguous)
+                // The control: the same request from a scoped caller holding team 5.
+                assertThat(answer(namespace(lake, scoped(lake.cat), "team_5$path"))).describedAs(path)
+                    .isEqualTo(missing(lake, "team_5"))
+            }
+            // The exact spelling still resolves for it.
+            val exact = namespace(lake, readOnlyOperator(), "Team_5")
+            assertThat(exact.status.value).describedAs(exact.bodyAsText()).isEqualTo(200)
+            assertThat(name(exact.bodyAsText())).isEqualTo("Team_5")
         }
     }
 }
