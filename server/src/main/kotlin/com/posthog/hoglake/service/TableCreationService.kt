@@ -250,7 +250,17 @@ class TableCreationService(
                 )
                     .bind("files", encoded).bind("catalog", cat.catalogId).bind("operation", operationId).execute()
                 val definition = operation.definition
-                val ns = NamespaceRepo.findLiveByName(h, cat.catalogId, definition.namespace)
+                // A lookup that has turned ambiguous since prepare (a twin
+                // created in another case) is a durable rejection, never a 422
+                // that rolls back and leaves the receipt `prepared` until
+                // expiry: `namespace_changed` here, `target_changed` below.
+                val ns =
+                    try {
+                        NamespaceRepo.findLiveByName(h, cat.catalogId, definition.namespace)
+                    } catch (e: HoglakeException.AmbiguousName) {
+                        transition(h, cat.catalogId, operationId, "rejected", "namespace_changed")
+                        return@operationTransaction load(h, cat.catalogId, operationId)
+                    }
                 val originalNamespace =
                     h.createQuery(
                         """
@@ -269,10 +279,16 @@ class TableCreationService(
                 // (docs/identifier-case.md, rollout step 3). Never
                 // `ambiguous_name`: a legacy pair is just a collision here.
                 // Same statement either way (liveFoldEqual, LIMIT 2).
+                var targetAmbiguous = false
                 val target =
                     ns?.let {
                         if (replacement != null) {
-                            TableRepo.findLive(h, cat.catalogId, it.namespaceId, definition.name)
+                            try {
+                                TableRepo.findLive(h, cat.catalogId, it.namespaceId, definition.name)
+                            } catch (e: HoglakeException.AmbiguousName) {
+                                targetAmbiguous = true
+                                null
+                            }
                         } else {
                             TableRepo.liveFoldEqual(h, cat.catalogId, it.namespaceId, definition.name)
                                 .firstOrNull { t -> t.name == definition.name }
@@ -310,7 +326,7 @@ class TableCreationService(
                     )
                 if (ns == null || ns.namespaceId != originalNamespace) {
                     transition(h, cat.catalogId, operationId, "rejected", "namespace_changed")
-                } else if (targetChanged) {
+                } else if (targetAmbiguous || targetChanged) {
                     transition(h, cat.catalogId, operationId, "rejected", "target_changed")
                 } else if (replacement == null && target != null) {
                     transition(h, cat.catalogId, operationId, "rejected", "target_exists")

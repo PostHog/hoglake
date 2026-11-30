@@ -1435,4 +1435,85 @@ class HogliteNameCaseParityIntegrationTest {
         assertThat(tables(cat, "ns")).containsExactly("DAILY")
         assertThat(counted(cat, "table_view")).isEqualTo(2.0)
     }
+
+    /**
+     * Replace-if-absent read at S when nothing like `events` existed; `Events`
+     * is created at S+1. Prepare (at S) passes; publish finds `Events` by fold,
+     * as prepare would at head: `target_changed`, whatever the flag says.
+     */
+    @ParameterizedTest(name = "{displayName} [{0}]")
+    @EnumSource(Backend::class)
+    fun `a replace-if-absent raced by a create in another spelling is target_changed at publish`(backend: Backend) {
+        select(backend)
+        val cat = catalog()
+        store.createNamespace(cat, "ns")
+        val read = head(cat)
+        val ops = listOf(accept, refuse).map { it to UUID.randomUUID() }
+        val prepared =
+            ops.map {
+                    (ports, op) ->
+                ports.creations.prepare(cat, op, creation("events", ReplacementTarget(null, read)))
+            }
+        store.createTable(cat, "ns", "Events", listOf(col("id")))
+        for ((i, pair) in ops.withIndex()) {
+            val (ports, op) = pair
+            val done =
+                ports.creations.publish(
+                    cat,
+                    op,
+                    listOf(FileRegistration(prepared[i].writePath + "a.parquet", 10, 100, 50)),
+                )
+            assertThat(done.state to done.reason).isEqualTo("rejected" to "target_changed")
+        }
+        assertThat(tables(cat, "ns")).containsExactly("Events")
+    }
+
+    /**
+     * A guarded replacement prepared against `Events` (requested as `events`),
+     * and then a twin `EVENTS` created: the target lookup is ambiguous at
+     * publish, which is the durable `target_changed`, never a 422 that leaves
+     * the receipt `prepared`.
+     */
+    @ParameterizedTest(name = "{displayName} [{0}]")
+    @EnumSource(Backend::class)
+    fun `a replacement whose target turned ambiguous after prepare is target_changed`(backend: Backend) {
+        select(backend)
+        val cat = catalog()
+        store.createNamespace(cat, "ns")
+        val old = store.createTable(cat, "ns", "Events", listOf(col("id")))
+        val op = UUID.randomUUID()
+        val prepared =
+            accept.creations.prepare(
+                cat,
+                op,
+                creation("events", ReplacementTarget(old.tableUuid, head(cat))),
+            )
+        store.createTable(cat, "ns", "EVENTS", listOf(col("id")))
+        val files = listOf(FileRegistration(prepared.writePath + "a.parquet", 10, 100, 50))
+        val done = accept.creations.publish(cat, op, files)
+        assertThat(done.state to done.reason).isEqualTo("rejected" to "target_changed")
+        assertThat(accept.creations.status(cat, op).state).isEqualTo("rejected")
+        assertThat(tables(cat, "ns")).containsExactlyInAnyOrder("Events", "EVENTS")
+    }
+
+    /** The namespace twin: prepared in `NS` (requested as `ns`), then `Ns` created: `namespace_changed`. */
+    @ParameterizedTest(name = "{displayName} [{0}]")
+    @EnumSource(Backend::class)
+    fun `a creation whose namespace turned ambiguous after prepare is namespace_changed`(backend: Backend) {
+        select(backend)
+        val cat = catalog()
+        store.createNamespace(cat, "NS")
+        val op = UUID.randomUUID()
+        val prepared =
+            accept.creations.prepare(
+                cat,
+                op,
+                TableCreationDefinition("ns", "events", listOf(col("id")), author = "test", message = "create"),
+            )
+        store.createNamespace(cat, "Ns")
+        val files = listOf(FileRegistration(prepared.writePath + "a.parquet", 10, 100, 50))
+        val done = accept.creations.publish(cat, op, files)
+        assertThat(done.state to done.reason).isEqualTo("rejected" to "namespace_changed")
+        assertThat(tables(cat, "NS")).isEmpty()
+    }
 }

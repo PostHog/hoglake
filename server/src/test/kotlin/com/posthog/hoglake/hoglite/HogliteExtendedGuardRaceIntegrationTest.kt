@@ -2274,4 +2274,38 @@ class HogliteExtendedGuardRaceIntegrationTest {
         assertThatThrownBy { pstore.commit(c, appendReq(c, "raced-case.parquet", expected = t.tableUuid)) }
             .isInstanceOf(HoglakeException.TableRecreated::class.java)
     }
+
+    @Test
+    fun `a replace-if-absent raced by a create in another spelling inside publish is target_changed`() {
+        val c = freshCatalog()
+        store.createNamespace(c, "ns")
+        val op = UUID.randomUUID()
+        val prepared =
+            pstore.tableCreations.prepare(
+                c,
+                op,
+                com.posthog.hoglake.service.TableCreationDefinition(
+                    "ns",
+                    "events",
+                    listOf(ColumnDef("id", ColType.LONG)),
+                    replacement = com.posthog.hoglake.service.ReplacementTarget(null, head(c)),
+                    author = "p",
+                    message = "p",
+                ),
+            )
+        // Created after the publish preflight read, before its transaction:
+        // only the in-transaction guard can see it, and it must fold.
+        hooks +=
+            Hook({ m, p, b -> isTx(m, p, b) && "raced-rif.parquet" in b }, before = {
+                store.createTable(c, "ns", "Events", listOf(ColumnDef("id", ColType.LONG)), "p", "p")
+            })
+        val done =
+            pstore.tableCreations.publish(
+                c,
+                op,
+                listOf(FileRegistration(prepared.writePath + "raced-rif.parquet", 10, 100, 50)),
+            )
+        assertThat(done.state to done.reason).isEqualTo("rejected" to "target_changed")
+        assertThat(store.listTables(c, "ns", null, null).map { it.name }).containsExactly("Events")
+    }
 }

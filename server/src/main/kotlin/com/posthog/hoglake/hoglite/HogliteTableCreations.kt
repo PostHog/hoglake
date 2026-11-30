@@ -232,15 +232,25 @@ internal class HogliteTableCreations(
                 val definition = operation.definition
                 // The namespace resolves by fold to its stored name, which the
                 // new rows carry and the containment check compares.
+                // A lookup that has turned ambiguous since prepare (a twin
+                // created in another case) is a durable rejection, never a 422
+                // that rolls back and leaves the receipt `prepared` until expiry:
+                // `namespace_changed` here, `target_changed` for the target.
+                var nsAmbiguous = false
                 val nsInfo =
-                    store.resolveNamespace(
-                        definition.namespace,
-                        store.queryCatalog(
-                            catalog,
-                            HogliteNames.LIVE_NAMESPACE_CANDIDATES,
-                            *HogliteNames.nameArgs(definition.namespace).toTypedArray(),
-                        ).rows,
-                    )
+                    try {
+                        store.resolveNamespace(
+                            definition.namespace,
+                            store.queryCatalog(
+                                catalog,
+                                HogliteNames.LIVE_NAMESPACE_CANDIDATES,
+                                *HogliteNames.nameArgs(definition.namespace).toTypedArray(),
+                            ).rows,
+                        )
+                    } catch (e: HoglakeException.AmbiguousName) {
+                        nsAmbiguous = true
+                        null
+                    }
                 val ns = nsInfo?.namespaceId
                 val originalNamespace =
                     store.queryCatalog(
@@ -257,6 +267,7 @@ internal class HogliteTableCreations(
                 // existing target (`target_exists`); another spelling, a legacy
                 // pair included, is a fold collision, staged in the transaction
                 // below as CatalogStore.createTable stages it.
+                var targetAmbiguous = false
                 val target =
                     nsInfo?.let {
                         val rows =
@@ -271,12 +282,17 @@ internal class HogliteTableCreations(
                                 definition.name,
                             ).rows
                         if (replacement != null) {
-                            NameResolution.resolve(
-                                "table",
-                                definition.name,
-                                rows,
-                                NameResolution.inNamespace(it.name),
-                            ) { r -> r[2].asString() }
+                            try {
+                                NameResolution.resolve(
+                                    "table",
+                                    definition.name,
+                                    rows,
+                                    NameResolution.inNamespace(it.name),
+                                ) { r -> r[2].asString() }
+                            } catch (e: HoglakeException.AmbiguousName) {
+                                targetAmbiguous = true
+                                null
+                            }
                         } else {
                             rows.firstOrNull { r -> r[2].asString() == definition.name }
                         }
@@ -298,8 +314,8 @@ internal class HogliteTableCreations(
                     )
                 val rejectReason =
                     when {
-                        ns == null || ns != originalNamespace -> "namespace_changed"
-                        targetChanged -> "target_changed"
+                        nsAmbiguous || ns == null || ns != originalNamespace -> "namespace_changed"
+                        targetAmbiguous || targetChanged -> "target_changed"
                         replacement == null && target != null -> "target_exists"
                         else -> null
                     }
@@ -373,9 +389,10 @@ internal class HogliteTableCreations(
                         // and (preflight) still is. Nothing is retired; a table
                         // that appeared since is a changed target, as the
                         // preflight would have answered.
+                        // By fold, as the preflight resolves the target.
                         tx.expectZero(
                             "SELECT COUNT(*) FROM tables t JOIN table_versions v ON v.table_id = t.id " +
-                                "WHERE v.namespace_id = ? AND v.name = ? AND v.end_snapshot IS NULL " +
+                                "WHERE v.namespace_id = ? AND v.name = ? COLLATE NOCASE AND v.end_snapshot IS NULL " +
                                 "AND t.dropped_snapshot IS NULL",
                             originalNamespace,
                             definition.name,
