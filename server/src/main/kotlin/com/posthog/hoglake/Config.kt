@@ -178,6 +178,16 @@ data class Config(
     val servedNamespacesFile: String = env("HOGLAKE_SERVED_NAMESPACES_FILE", ""),
     val port: Int = env("HOGLAKE_PORT", "8080").toInt(),
     /**
+     * Whether to mount the HTTP catalog, mutation, maintenance, admin, and debug
+     * API routes on [port]. Default `true` for backwards compatibility.
+     *
+     * Set `false` on worker-only deployments (compaction, cleanup, expiry,
+     * hydrator, retirement, reindex) so the HTTP listener exposes only liveness
+     * and readiness probes (`/livez`, `/healthz`) plus `/metrics` (on [port] when
+     * [metricsPort] is 0, or on [metricsPort] when set).
+     */
+    val apiEnabled: Boolean = boolEnv("HOGLAKE_API_ENABLED", true),
+    /**
      * The infra listener's port (docs/auth-tenancy.md §6.7): `GET /metrics`
      * and nothing else, with no auth plugin. 0 = no infra listener; the
      * scrape then has to use [port], where `/metrics` is operator-only.
@@ -1923,6 +1933,9 @@ data class Config(
         }
         require(metricsPort == 0 || (metricsPort in 1..65535 && metricsPort != port)) {
             "HOGLAKE_METRICS_PORT=$metricsPort must be 0 (off) or a port other than HOGLAKE_PORT=$port"
+        }
+        require(publicPort == 0 || apiEnabled) {
+            "HOGLAKE_PUBLIC_PORT=$publicPort cannot be enabled when HOGLAKE_API_ENABLED=false"
         }
         require(publicPort == 0 || (publicPort in 1..65535 && publicPort != port && publicPort != metricsPort)) {
             "HOGLAKE_PUBLIC_PORT=$publicPort must be 0 (off) or a port other than HOGLAKE_PORT=$port " +
