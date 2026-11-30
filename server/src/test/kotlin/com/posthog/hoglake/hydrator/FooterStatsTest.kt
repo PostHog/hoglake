@@ -306,6 +306,19 @@ class FooterStatsTest {
     }
 
     @Test
+    fun `bindIndex for a name outside the siblings is ambiguous when a sibling spelled otherwise folds to it`() {
+        // bindIndex's rule: a fold match binds nothing when another of
+        // siblingNames is fold-equal to the field. Here `userid` is asked
+        // about without being among the siblings, the one id-less field
+        // `UserId` folds to it and is no sibling's exact spelling, and the
+        // sibling `USERID` folds to the same name: two catalog spellings
+        // for one field, so neither binds.
+        val fields = listOf(leaf("UserId", PrimitiveType.PrimitiveTypeName.INT64))
+        val got = FooterStats.bindIndex(fields, 1, "userid", useFieldIds = false, siblingNames = listOf("USERID"))
+        assertThat(got).isEqualTo(FooterStats.AMBIGUOUS)
+    }
+
+    @Test
     fun `an id-bearing field never answers to a fold-equal name`() {
         // The file binds by id; its id-bearing `UserId` carries some
         // other column's id and must not be taken for `userid`.

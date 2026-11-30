@@ -2173,8 +2173,9 @@ object ParquetRewriter {
         variants: VariantPolicy,
     ): List<Step?> {
         val names = liveColumns.map { it.def.name }
+        val binder = FooterStats.Binder(srcFields, names, useFieldIds)
         return liveColumns.map { column ->
-            val srcIndex = FooterStats.bindIndex(srcFields, column.fieldId, column.def.name, useFieldIds, names)
+            val srcIndex = binder.bind(column.fieldId, column.def.name)
             if (srcIndex == FooterStats.AMBIGUOUS) {
                 throw UnconvertibleSchemaException(
                     "column '${column.def.name}' (field ${column.fieldId}) cannot be bound in $inputPath: " +

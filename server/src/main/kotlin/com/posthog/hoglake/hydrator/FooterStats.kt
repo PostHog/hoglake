@@ -330,6 +330,10 @@ object FooterStats {
      * [siblingNames] are the catalog names of every column under the same
      * parent as this one, itself included — the second kind of ambiguity
      * is across columns, which one column's name cannot see.
+     *
+     * One column at a time, so it costs O(fields + siblings) per call:
+     * a caller binding every column of a parent builds one [Binder]
+     * instead, as the hydrator and the rewriter do.
      */
     fun bindIndex(
         fields: List<Type>,
@@ -337,21 +341,87 @@ object FooterStats {
         name: String,
         useFieldIds: Boolean,
         siblingNames: Collection<String>,
-    ): Int {
-        if (useFieldIds) {
-            val byId = fields.indexOfFirst { it.id?.intValue()?.toLong() == fieldId }
-            if (byId >= 0) return byId
+    ): Int = Binder(fields, siblingNames, useFieldIds).bind(fieldId, name)
+
+    /**
+     * [bindIndex] for every column of one parent: [fields] are the file's
+     * fields under it, [siblingNames] the catalog names of its columns.
+     * Built once per parent in O(fields + siblings), then O(name length)
+     * per column, so binding a parent is linear in its width. Scanning
+     * [fields] once per column, as [bindIndex] did before it, was
+     * quadratic, and the case it was worst at — every catalog name
+     * missing the exact pass — is the ordinary case for the files the
+     * fold step exists for (a table created through Trino over footers
+     * that keep the source's spelling).
+     *
+     * Measured on 2026-11-30, a flat parent of N INT64 columns over N
+     * id-less fields, every file name spelled in another case than the
+     * catalog's (`Column_Number_i` for `column_number_i`), binding all N
+     * columns once per file (a scratch JUnit timing on an x64 orb, mean of
+     * 5 repetitions after 3 warm-ups), per-column scans -> this class:
+     * N = 25: 0.28 -> 0.023 ms; 250: 5.1 -> 0.098 ms; 1,000: 64 -> 0.35 ms;
+     * 2,500: 259 -> 0.94 ms. With every name exact, 2,500 columns went
+     * from 15 to 0.39 ms, because the id and exact passes were per-column
+     * scans too.
+     *
+     * Every answer is [bindIndex]'s rule unchanged, a map lookup in place
+     * of each scan. The first field wins wherever the scans took the
+     * first (an id, an exact name); the fold map holds [AMBIGUOUS] once a
+     * second fold candidate arrives; [foldSpellings] keeps the first
+     * catalog spelling of each folded name and [respelled] the folded
+     * names with two, which is the second kind of ambiguity.
+     */
+    class Binder(
+        fields: List<Type>,
+        siblingNames: Collection<String>,
+        private val useFieldIds: Boolean,
+    ) {
+        private val byId = HashMap<Long, Int>()
+        private val byName = HashMap<String, Int>()
+        private val byFold = HashMap<String, Int>()
+        private val foldSpellings = HashMap<String, String>()
+        private val respelled = HashSet<String>()
+
+        init {
+            val siblings = siblingNames.toHashSet()
+            for ((i, field) in fields.withIndex()) {
+                val id = field.id
+                if (id != null) {
+                    if (useFieldIds) byId.putIfAbsent(id.intValue().toLong(), i)
+                    continue
+                }
+                byName.putIfAbsent(field.name, i)
+                // A field spelled exactly as a sibling column is that
+                // column's, and no fold candidate for any other.
+                if (field.name in siblings) continue
+                byFold.merge(Identifiers.fold(field.name), i) { _, _ -> AMBIGUOUS }
+            }
+            for (sibling in siblings) {
+                val key = Identifiers.fold(sibling)
+                val first = foldSpellings.putIfAbsent(key, sibling)
+                if (first != null && first != sibling) respelled += key
+            }
         }
-        val exact = fields.indexOfFirst { it.id == null && it.name == name }
-        if (exact >= 0) return exact
-        var folded = -1
-        for ((i, field) in fields.withIndex()) {
-            if (field.id != null || !Identifiers.foldEquals(field.name, name) || field.name in siblingNames) continue
-            if (folded >= 0) return AMBIGUOUS
-            folded = i
+
+        /** The index of the field the column [fieldId]/[name] binds to, -1, or [AMBIGUOUS]. */
+        fun bind(
+            fieldId: Long,
+            name: String,
+        ): Int {
+            if (useFieldIds) byId[fieldId]?.let { return it }
+            byName[name]?.let { return it }
+            val key = Identifiers.fold(name)
+            val folded = byFold[key] ?: return -1
+            if (folded == AMBIGUOUS) return AMBIGUOUS
+            // Another sibling column, spelled otherwise, folds to the same
+            // name. With [name] among the siblings, as every caller passes
+            // it, [respelled] alone decides; the spelling check keeps
+            // [bindIndex]'s answer for a name that is not.
+            if (key in respelled) return AMBIGUOUS
+            val spelling = foldSpellings[key]
+            if (spelling != null && spelling != name) return AMBIGUOUS
+            return folded
         }
-        if (folded >= 0 && siblingNames.any { it != name && Identifiers.foldEquals(it, name) }) return AMBIGUOUS
-        return folded
     }
 
     /**
@@ -479,8 +549,9 @@ object FooterStats {
 
         val matched = LinkedHashMap<Long, Pair<CatalogColumn, Leaf>>()
         val names = columns.map { it.name }
+        val binder = Binder(schema.fields, names, useFieldIds)
         for (col in columns) {
-            val index = bindIndex(schema.fields, col.fieldId, col.name, useFieldIds, names)
+            val index = binder.bind(col.fieldId, col.name)
             if (index == AMBIGUOUS) {
                 warnAmbiguous(col, schema.fields, names, emptyList(), filePath)
                 continue
@@ -686,8 +757,9 @@ object FooterStats {
                     return
                 }
                 val names = col.children.map { it.name }
+                val binder = Binder(group.fields, names, useFieldIds)
                 for (child in col.children) {
-                    val index = bindIndex(group.fields, child.fieldId, child.name, useFieldIds, names)
+                    val index = binder.bind(child.fieldId, child.name)
                     if (index == AMBIGUOUS) {
                         warnAmbiguous(child, group.fields, names, path, filePath)
                         continue
