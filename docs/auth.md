@@ -388,8 +388,8 @@ Scan GET requires canonical `snapshot` and `table_uuid` query parameters.
 Hoglake checks every returned data file and deletion vector path against verified primary-catalog storage grants.
 It refuses any out-of-grant or malformed path with a redacted `403`.
 
-The initial read scope covers one primary catalog with a Hoglite placement.
-It requires one explicit team with read permission.
+The read scope covers one primary catalog with a Hoglite placement.
+It requires between 1 and 200 explicit positive-integer teams in `prd.team_id` with a uniform scope (`"read"` for read-only sessions, `"write"` for writable sessions; wildcards and empty maps are refused).
 The token carries generation `1`, a session identifier, and a finite session deadline.
 Require `nbf <= iat < exp <= aws.expires_at <= session_deadline`.
 Clock skew does not extend AWS expiry.
@@ -408,12 +408,12 @@ The verifier does not retain or log the AWS credentials.
 A dedicated session (`purpose: "user-session"`) is either **read-only** or **writable**.
 The verifier enforces strict coupling across `cat`, `prd`, and primary-catalog storage grants so half-writable tokens are always refused (`invalid_token`):
 
-- **Read-only session:** `cat.<primary_catalog>` is `["read"]`, `prd.team_id.<team_id>` is `"read"`, and every primary-catalog storage grant allows only `["s3:GetObject"]`.
-- **Writable session:** `cat.<primary_catalog>` is `["read", "write"]` (sorted), `prd.team_id.<team_id>` is `"write"`, and every primary-catalog storage grant is a slash-terminated `prefix` whose `actions` are exactly `["s3:AbortMultipartUpload", "s3:GetObject", "s3:ListMultipartUploadParts", "s3:PutObject"]` (sorted; never `s3:DeleteObject`, `s3:ListBucket`, or a literal `object_key`).
-  The issuer must derive the primary-catalog write prefixes from trusted catalog and namespace placement so both the signed write grants and the effective S3 session policy stay strictly within the data prefixes owned by the team in `prd`.
+- **Read-only session:** `cat.<primary_catalog>` is `["read"]`, every entry in `prd.team_id` is `"read"`, and every primary-catalog storage grant allows only `["s3:GetObject"]`.
+- **Writable session:** `cat.<primary_catalog>` is `["read", "write"]` (sorted), every entry in `prd.team_id` is `"write"`, and every primary-catalog storage grant is a slash-terminated `prefix` whose `actions` are exactly `["s3:AbortMultipartUpload", "s3:GetObject", "s3:ListMultipartUploadParts", "s3:PutObject"]` (sorted; never `s3:DeleteObject`, `s3:ListBucket`, or a literal `object_key`).
+  The issuer must derive the primary-catalog write prefixes from trusted catalog placement so both the signed write grants and the effective S3 session policy stay strictly within the data prefixes authorized for the session.
   The effective S3 session policy must also enforce conditional create-only writes (`s3:if-none-match: "*"` for both `PutObject` and `CompleteMultipartUpload`, while allowing `CreateMultipartUpload` and `UploadPart`) so embedded credentials cannot overwrite existing snapshot objects.
   Because writable sessions reuse the existing profile version and audiences, an issuer must enable writable-session minting only after all downstream verifiers (the Client, its backend owner, and any remote Host) accept the writable form.
-- **Always read-only:** `remote_schemas` stays `{"team": ["read"]}`, the manifest grant stays a literal `object_key` with `["s3:GetObject"]`, and both remote target grants stay `["s3:GetObject"]`.
+- **Always read-only:** `remote_schemas` stays `{"team": ["read"]}`, the manifest grant stays a literal `object_key` with `["s3:GetObject"]`, and all remote target grants (one or more per configured remote target, sorted and non-overlapping) stay `["s3:GetObject"]`.
 
 Both read-only and writable sessions are admitted on the local-only read routes and on the four relayed or served remote `GET` routes.
 On a remote `GET` route, a writable session's `prd.team_id.<team_id>: "write"` satisfies read-only authority for `team_<team_id>` and grants no write permission.

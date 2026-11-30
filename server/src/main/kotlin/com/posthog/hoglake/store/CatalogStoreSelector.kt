@@ -163,11 +163,13 @@ class CatalogStoreSelector(
                 val result = outcome.value
                 val fields = checkNotNull(cfg).authPredicateFields.split(',').map { it.trim() }.toSet()
                 val mark = result.containment
-                if (mark.org != null || mark.field !in fields || mark.value <= 0) {
-                    throw HoglakeException.BackendUnavailable("hoglite scoped table read unavailable")
-                }
-                if (!caller.mayUseContained(target.catalog, mark.field, mark.value, null, Scope.READ)) {
-                    throw HoglakeException.NotFound("table")
+                if (mark != null) {
+                    if (mark.org != null || mark.field !in fields || mark.value <= 0) {
+                        throw HoglakeException.BackendUnavailable("hoglite scoped table read unavailable")
+                    }
+                    if (!caller.mayUseContained(target.catalog, mark.field, mark.value, null, Scope.READ)) {
+                        throw HoglakeException.NotFound("table")
+                    }
                 }
                 result.table
             }
@@ -227,9 +229,10 @@ class CatalogStoreSelector(
                 .readScopedNamespace(tenant, target.catalog, namespace) ?: return null
         val held = result.containment
         val fields = checkNotNull(cfg).authPredicateFields.split(',').map { it.trim() }.toSet()
-        if (result.name != namespace || result.namespaceId?.let { it > 0 } != true ||
-            result.remote != null || held == null || held.org != null || held.field !in fields || held.value <= 0
-        ) {
+        if (result.name != namespace || result.namespaceId?.let { it > 0 } != true || result.remote != null) {
+            throw HoglakeException.BackendUnavailable("scoped namespace unavailable")
+        }
+        if (held != null && (held.org != null || held.field !in fields || held.value <= 0)) {
             throw HoglakeException.BackendUnavailable("scoped namespace unavailable")
         }
         return result
