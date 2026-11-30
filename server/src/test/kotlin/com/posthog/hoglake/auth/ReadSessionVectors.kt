@@ -61,6 +61,48 @@ internal object ReadSessionVectors {
      * namespace. The Host applies the same rule to the claims before it
      * reads the namespace's mark.
      */
+    private fun multiTeamClaims(): ObjectNode =
+        claims().apply {
+            (this["prd"]["team_id"] as ObjectNode).put("43", "read")
+            val grants = this["grants"] as ArrayNode
+            val events43 =
+                mapper.createObjectNode().apply {
+                    put("catalog", "example-catalog")
+                    put("target", "remote:events")
+                    put("bucket", "example-remote")
+                    put("prefix", "events/team_id=43/")
+                    put("region", "us-east-1")
+                    putArray("actions").add("s3:GetObject")
+                }
+            val imports43 =
+                mapper.createObjectNode().apply {
+                    put("catalog", "example-catalog")
+                    put("target", "remote:imports")
+                    put("bucket", "example-remote")
+                    put("prefix", "imports/team_id=43/")
+                    put("region", "us-east-1")
+                    putArray("actions").add("s3:GetObject")
+                }
+            // Insert in sorted (bucket, key) order: events/42, events/43, imports/42, imports/43.
+            grants.insert(3, events43)
+            grants.add(imports43)
+        }
+
+    private fun multiTeamWritableClaims(): ObjectNode =
+        multiTeamClaims().apply {
+            (this["cat"] as ObjectNode).putArray("example-catalog").add("read").add("write")
+            (this["prd"]["team_id"] as ObjectNode).apply {
+                put("42", "write")
+                put("43", "write")
+            }
+            (this["grants"][0] as ObjectNode).apply {
+                remove("object_key")
+                put("prefix", "data/")
+                val actions = putArray("actions")
+                ReadSessionProfile.WRITE_ACTIONS.forEach { actions.add(it) }
+            }
+        }
+
     private fun relay(root: ObjectNode) {
         val vectors = root.putArray("relay")
 
@@ -91,6 +133,9 @@ internal object ReadSessionVectors {
         add("the family label itself", "example-catalog", "team", "not_found")
         add("writable session on the team it holds", "example-catalog", "team_42", "relay", writableClaims())
         add("writable session on another team", "example-catalog", "team_43", "not_found", writableClaims())
+        add("multi-team session on first team", "example-catalog", "team_42", "relay", multiTeamClaims())
+        add("multi-team session on second team", "example-catalog", "team_43", "relay", multiTeamClaims())
+        add("multi-team session on ungranted team", "example-catalog", "team_44", "not_found", multiTeamClaims())
     }
 
     fun document(): ObjectNode {
@@ -134,6 +179,17 @@ internal object ReadSessionVectors {
         }
         add("complete read session", "accept")
         add("complete writable session", "accept", base = ::writableClaims, writable = true)
+        add("multi-team read session", "accept", base = ::multiTeamClaims)
+        add("multi-team writable session", "accept", base = ::multiTeamWritableClaims, writable = true)
+        add("multi-team mixed scopes", base = ::multiTeamWritableClaims) {
+            (it["prd"]["team_id"] as ObjectNode).put("43", "read")
+        }
+        add("multi-team wildcard entry", base = ::multiTeamClaims) {
+            (it["prd"]["team_id"] as ObjectNode).put("*", "read")
+        }
+        add("empty team_id map") {
+            (it["prd"]["team_id"] as ObjectNode).removeAll()
+        }
         add("writable cat with read predicate", base = ::writableClaims) {
             (it["prd"]["team_id"] as ObjectNode).put("42", "read")
         }
