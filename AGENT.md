@@ -897,7 +897,7 @@ half. Look for the same shape in new code:
 | A guard PostgreSQL enforces in SQL, a constraint or a lock | No `data_path` overlap check at catalog create (#666); no foreign keys or cascades in the tenant schema, and 5 CHECKs against PostgreSQL's ~75 |
 | A check that assumes one database sees every catalog | PostgreSQL's overlap and name checks cannot see Hoglite tenants; names are not unique across backends (#689) |
 | Authority that comes from a row the tenant can write | `meta.data_path` and `removals` rows steer hoglake's S3 deletes and writes (#668); `meta.name` never compared with the requested catalog (#670) |
-| Auth rules that differ between hoglake and hoglite | A catalog-bound operator token is fleet-wide in hoglake (#667); tokens hoglake accepts and hoglite refuses (#681); the token re-verified on every hop, so long operations fail midway (#680); catalog drop needs an `operator` token on Hoglite where PostgreSQL accepts a tenant `admin` token (#683) |
+| Auth rules that differ between hoglake and hoglite | A catalog-bound operator token was fleet-wide in hoglake until #667 bound it as hoglite does; tokens hoglake accepts and hoglite refuses (#681); the token re-verified on every hop, so long operations fail midway (#680); catalog drop needs an `operator` token on Hoglite where PostgreSQL accepts a tenant `admin` token (#683) |
 | A background loop with no Hoglite driver | Retirement unreachable, so a catalog with a dropped table can never be dropped (#674); no hydration, so pending files never get stats (#675) |
 | Audit, metrics or status emitted only on the PostgreSQL path | Most Hoglite mutations unaudited (#676); Hoglite catalogs absent from per-catalog gauges, fleet status and `hoglake_commits_total` (#677); configured loop intervals reported for loops that never run (#690) |
 | Retries and idempotency | A 503 `commit_outcome_unknown` that may be durable, retried blindly by a client (#669); non-commit writes with a fresh txid per call (#682); a guard on `dropping` added to the drop's fence tx, which would stop a retry from resuming a half-way drop (#683) |
@@ -2056,7 +2056,9 @@ history holds them.
 by table, with each index's rationale beside it) ·
 [docs/iceberg-federation.md](docs/iceberg-federation.md) /
 [docs/trino-integration.md](docs/trino-integration.md) (engine
-surfaces).
+surfaces) · [docs/identifier-case.md](docs/identifier-case.md)
+(PROPOSED, not built: case-preserving, case-insensitive names; the
+server still compares names exactly).
 
 Rehearsing a Postgres major-version move: the integration harness pins
 the version production runs, overridable for a dry run of the whole

@@ -74,11 +74,13 @@ class HogliteCatalogLifecycleIntegrationTest {
         val c = HogliteConformanceEngine.uniqueName("halfdrop")
         store.createCatalog(c, "s3://hoglake-it/$c", null, null)
         HogliteInterposer(engine.url()).use { proxy ->
-            proxy.hook({ m, p, _ -> m == "DELETE" && p.startsWith("/v1/tenants/") }) {
-                error("tenant delete lost")
-            }
+            val lost =
+                proxy.hook({ m, p, _ -> m == "DELETE" && p.startsWith("/v1/tenants/") }) {
+                    error("tenant delete lost")
+                }
             assertThatThrownBy { proxy.store.dropCatalog(c, null, null) }
                 .isNotInstanceOf(HoglakeException.NotFound::class.java)
+            assertThat(lost.fired).describedAs("the drop failed at the tenant DELETE, after its fence").isTrue()
             assertThat(store.getCatalog(c).name).isEqualTo(c)
             assertThatThrownBy { store.createNamespace(c, "late", null, null) }
                 .isInstanceOf(HoglakeException.NotFound::class.java)
