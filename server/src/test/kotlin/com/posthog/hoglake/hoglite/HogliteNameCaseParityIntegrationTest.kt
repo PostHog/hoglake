@@ -20,7 +20,11 @@ import com.posthog.hoglake.service.AlterBackend
 import com.posthog.hoglake.service.AlterService
 import com.posthog.hoglake.service.CatalogService
 import com.posthog.hoglake.service.CollidingNames
+import com.posthog.hoglake.service.ReplacementTarget
 import com.posthog.hoglake.service.ScanService
+import com.posthog.hoglake.service.TableCreationBackend
+import com.posthog.hoglake.service.TableCreationDefinition
+import com.posthog.hoglake.service.TableCreationService
 import com.posthog.hoglake.service.ViewBackend
 import com.posthog.hoglake.service.ViewService
 import com.posthog.hoglake.store.CatalogStore
@@ -84,7 +88,12 @@ class HogliteNameCaseParityIntegrationTest {
     enum class Backend { POSTGRES, HOGLITE }
 
     /** One backend's ports, all built with one colliding-names policy. */
-    class Ports(val store: CatalogStore, val alters: AlterBackend, val views: ViewBackend)
+    class Ports(
+        val store: CatalogStore,
+        val alters: AlterBackend,
+        val views: ViewBackend,
+        val creations: TableCreationBackend,
+    )
 
     private var pg: PgTestSupport.TestDb? = null
     private var live: HogliteConformanceEngine? = null
@@ -103,16 +112,16 @@ class HogliteNameCaseParityIntegrationTest {
             Backend.POSTGRES -> {
                 val db = pg ?: PgTestSupport.freshDatabase().also { pg = it }
 
-                fun ports(policy: CollidingNames) =
-                    Ports(
-                        PostgresCatalogStore(
-                            CatalogService(db.jdbi, policy),
-                            CommitService(db.jdbi),
-                            ScanService(db.jdbi),
-                        ),
+                fun ports(policy: CollidingNames): Ports {
+                    val catalogs = CatalogService(db.jdbi, policy)
+                    val commits = CommitService(db.jdbi)
+                    return Ports(
+                        PostgresCatalogStore(catalogs, commits, ScanService(db.jdbi)),
                         AlterService(db.jdbi, policy),
                         ViewService(db.jdbi, policy),
+                        TableCreationService(db.jdbi, catalogs, commits),
                     )
+                }
                 accept = ports(CollidingNames.ACCEPT)
                 refuse = ports(CollidingNames(refuse = true))
             }
@@ -122,7 +131,7 @@ class HogliteNameCaseParityIntegrationTest {
                 fun ports(policy: CollidingNames): Ports {
                     val store =
                         HogliteCatalogStore(engine.client, HogliteConformanceEngine.TENANTS, collidingNames = policy)
-                    return Ports(store, HogliteAlters(store), HogliteViews(store))
+                    return Ports(store, HogliteAlters(store), HogliteViews(store), store.tableCreations)
                 }
                 accept = ports(CollidingNames.ACCEPT)
                 refuse = ports(CollidingNames(refuse = true))
@@ -1282,5 +1291,90 @@ class HogliteNameCaseParityIntegrationTest {
         assertThat(store.getNamespace(cat, "acme").containment).isNull()
         // Through another spelling of the live namespace too: the refusal names the stored one.
         assertThat(answer { store.setNamespaceContainment(cat, "ACME", marked) }).isEqualTo(reusedName("acme"))
+    }
+
+    // ---- a name taken by both a table and a view; replacement targets -----
+
+    /**
+     * Fold-equal to a table AND a view: the refusal names the sibling of the
+     * kind being created first (a table for a table create or rename, a view
+     * for a view create), and only that collision is counted.
+     */
+    @ParameterizedTest(name = "{displayName} [{0}]")
+    @EnumSource(Backend::class)
+    fun `a name fold-equal to both a table and a view reports the sibling of its own kind first`(backend: Backend) {
+        select(backend)
+        val cat = catalog()
+        store.createNamespace(cat, "ns")
+        store.createTable(cat, "ns", "Events", listOf(col("id")))
+        accept.views.create(cat, "ns", "EVENTS", "SELECT 1")
+        store.createTable(cat, "ns", "Other", listOf(col("id")))
+        val before = listOf("table", "view", "table_view").map { counted(cat, it) }
+
+        assertThat(answer { refuse.store.createTable(cat, "ns", "events", listOf(col("id"))) })
+            .isEqualTo(exists("table 'Events' already exists in namespace 'ns'"))
+        assertThat(answer { refuse.alters.alterTable(cat, "ns", "Other", listOf(AlterOp.RenameTable("events"))) })
+            .isEqualTo(exists("table 'Events' already exists in namespace 'ns'"))
+        assertThat(answer { refuse.views.create(cat, "ns", "events", "SELECT 1") })
+            .isEqualTo(exists("view 'EVENTS' already exists in namespace 'ns'"))
+        assertThat(listOf("table", "view", "table_view").map { counted(cat, it) })
+            .isEqualTo(listOf(before[0] + 2, before[1] + 1, before[2]))
+        assertThat(tables(cat, "ns")).containsExactlyInAnyOrder("Events", "Other")
+    }
+
+    private fun conflict(detail: String) = 409 to ApiErrorDto(error = "commit_conflict", detail = detail)
+
+    private fun creation(
+        name: String,
+        replacement: ReplacementTarget?,
+    ) = TableCreationDefinition(
+        "NS",
+        name,
+        listOf(col("id")),
+        replacement = replacement,
+        author = "test",
+        message = "create",
+    )
+
+    private fun publish(
+        ports: Ports,
+        cat: String,
+        definition: TableCreationDefinition,
+    ): Pair<String, String?> {
+        val op = UUID.randomUUID()
+        val prepared = ports.creations.prepare(cat, op, definition)
+        val published =
+            ports.creations.publish(cat, op, listOf(FileRegistration(prepared.writePath + "a.parquet", 10, 100, 50)))
+        return published.state to published.reason
+    }
+
+    /** A guarded replacement names its target, so the target resolves by fold. */
+    @ParameterizedTest(name = "{displayName} [{0}]")
+    @EnumSource(Backend::class)
+    fun `a guarded replacement in another spelling replaces the stored table`(backend: Backend) {
+        select(backend)
+        val cat = catalog()
+        store.createNamespace(cat, "ns")
+        val old = store.createTable(cat, "ns", "Events", listOf(col("id")))
+        val read = head(cat)
+        assertThat(publish(accept, cat, creation("EVENTS", ReplacementTarget(old.tableUuid, read))).first)
+            .isEqualTo("committed")
+        assertThat(tables(cat, "ns")).hasSize(1)
+        assertThat(store.getTable(cat, "ns", "events").tableUuid).isNotEqualTo(old.tableUuid)
+    }
+
+    /** Replace-if-absent in another spelling: the target exists by fold at the read snapshot. */
+    @ParameterizedTest(name = "{displayName} [{0}]")
+    @EnumSource(Backend::class)
+    fun `a replace-if-absent in another spelling finds the stored table and is refused at prepare`(backend: Backend) {
+        select(backend)
+        val cat = catalog()
+        store.createNamespace(cat, "ns")
+        store.createTable(cat, "ns", "Events", listOf(col("id")))
+        val read = head(cat)
+        val absent = creation("EVENTS", ReplacementTarget(null, read))
+        assertThat(answer { accept.creations.prepare(cat, UUID.randomUUID(), absent) })
+            .isEqualTo(conflict("replacement target does not match read snapshot"))
+        assertThat(tables(cat, "ns")).containsExactly("Events")
     }
 }
