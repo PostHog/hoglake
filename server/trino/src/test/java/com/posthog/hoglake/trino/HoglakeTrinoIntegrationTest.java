@@ -34,11 +34,12 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
+
 import java.util.stream.LongStream;
 import java.util.stream.Stream;
 
+import static com.posthog.hoglake.trino.DeletionVectorFailureAssertions.assertCardinalityMismatch;
+import static com.posthog.hoglake.trino.DeletionVectorFailureAssertions.assertWrongDataFile;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -91,16 +92,8 @@ class HoglakeTrinoIntegrationTest
     /** Tables the schema-evolution tests create as they run. */
     private static final List<String> EVOLVED_TABLES = List.of("renamed_events", "int_events");
 
-    /**
-     * The data file {@code misreferenced_dv_events}' vector wrongly claims
-     * to belong to. Nothing registers it and no object exists at it, so the
-     * only place this string can come from is the vector's own bytes.
-     */
-    private static final String MISREFERENCED_TARGET =
-            "s3://" + BUCKET + "/nonexistent/never-registered.parquet";
-
-    /** The JDBC driver's own prefix on every failure message. */
-    private static final Pattern JDBC_PREAMBLE = Pattern.compile("^Query failed \\(#[^)]*\\): ");
+    /** Only the deletion vector contains this key. No object exists at the key. */
+    private static final String MISREFERENCED_TARGET_KEY = "nonexistent/never-registered.parquet";
 
     private static final ObjectMapper JSON = new ObjectMapper();
     private static final HttpClient HTTP = HttpClient.newHttpClient();
@@ -253,7 +246,7 @@ class HoglakeTrinoIntegrationTest
         String dataFilePath = s3(table + "/part-0.parquet");
         long snapshot = commitAppend(table, dataFilePath, fileSize);
         registerDeletionVector(table, snapshot, dataFilePath, table + "/part-0.dv",
-                TestPuffin.deletionVector(MISREFERENCED_TARGET, List.of(1L, 2L, 3L)), 3);
+                TestPuffin.deletionVector(s3(MISREFERENCED_TARGET_KEY), List.of(1L, 2L, 3L)), 3);
     }
 
     /**
@@ -825,26 +818,12 @@ class HoglakeTrinoIntegrationTest
     void deletionVectorNamingAnotherDataFileFailsTheQuery()
     {
         assertThatThrownBy(() -> query("SELECT id FROM hoglake.analytics.misreferenced_dv_events"))
-                .isInstanceOf(SQLException.class)
-                .satisfies(failure -> {
-                    // Requiring the PAIRED file as well narrows this to
-                    // messages naming both sides. The referenced path alone
-                    // would also be satisfied by a failure to OPEN it, which
-                    // pointing the blob at an unreachable path made
-                    // structurally possible. It does not prove the failure
-                    // was the pairing check: a message naming both paths
-                    // while failing for some other reason still passes.
-                    String body = deletionVectorFailureBody(
-                            failure,
-                            "misreferenced_dv_events/part-0.dv",
-                            s3("misreferenced_dv_events/part-0.parquet"));
-                    // The discriminator, asserted here rather than by the
-                    // helper: this path exists only inside the blob's bytes,
-                    // so nothing that has not decoded the vector can print
-                    // it. Everything above is printed by the pre-DV
-                    // connector too.
-                    assertThat(body).contains(MISREFERENCED_TARGET);
-                });
+                .isInstanceOfSatisfying(SQLException.class, failure -> assertWrongDataFile(
+                        failure,
+                        BUCKET,
+                        "misreferenced_dv_events/part-0.dv",
+                        "misreferenced_dv_events/part-0.parquet",
+                        MISREFERENCED_TARGET_KEY));
     }
 
     /**
@@ -865,133 +844,14 @@ class HoglakeTrinoIntegrationTest
                 "SELECT count(*) AS n FROM hoglake.analytics.mismatched_dv_events",
                 "SELECT id FROM hoglake.analytics.mismatched_dv_events")) {
             assertThatThrownBy(() -> query(sql))
-                    .isInstanceOf(SQLException.class)
-                    .satisfies(failure -> assertReportsDecodedCardinality(
-                            deletionVectorFailureBody(failure, "mismatched_dv_events/part-0.dv"),
+                    .as("Invalid deletion vector for query: %s", sql)
+                    .isInstanceOfSatisfying(SQLException.class, failure -> assertCardinalityMismatch(
+                            failure,
+                            BUCKET,
+                            "mismatched_dv_events/part-0.dv",
                             4,
                             3));
         }
-    }
-
-    /**
-     * The connector's own words for a rejected deletion vector, with the
-     * JDBC preamble removed.
-     *
-     * <p>This checks only paths hoglake itself registered: the vector's
-     * object key, and any other path the caller requires. No fork prose is
-     * matched, in either direction — not a required phrase, not an excluded
-     * one. Two earlier versions did both and both were wrong: an exclusion
-     * of the pre-DV refusal string, which would have evaporated silently on
-     * any reword of it, and a required {@code "deletion vector"}, which
-     * reds a correct image the day upstream writes {@code deletion-vector}
-     * — the spelling hoglake's own puffin blob type uses.
-     *
-     * <p>NOTHING here discriminates. The pre-DV connector refused every
-     * DV-bearing scan while reading nothing, and its refusal still named
-     * the deletion vector, the vector's path, the paired data file, and the
-     * catalog's declared {@code delete_count}. This method cannot tell that
-     * connector from one that validates.
-     *
-     * <p><b>So if you are adding a refusal test: this call is not enough.</b>
-     * The connector refuses more than the two cases asserted here (missing,
-     * truncated, bad checksum, wrong format, position past the row count),
-     * and a test written as a bare {@code deletionVectorFailureBody(failure,
-     * key)} with no further assertion passes on a pre-DV image — green,
-     * silent, and worthless. Assert, at your call site, some fact that only
-     * a connector which opened and decoded the file could state, and write
-     * down why it qualifies. A path carried inside the blob is the
-     * strongest kind available; a number is weaker (see
-     * {@link #assertStandaloneNumber}). An earlier structural guard here
-     * required callers to pass "evidence" but could only check the list was
-     * non-empty, which was theatre; this paragraph replaces it, and relies
-     * on you.
-     */
-    private static String deletionVectorFailureBody(
-            Throwable failure, String vectorKey, String... alsoNames)
-    {
-        String raw = String.valueOf(failure.getMessage());
-        // "Query failed (#20260917_045958_00029_y2vns): ". The trailing
-        // coordinator id is five characters of Trino base32 (a-z and 2-7)
-        // regenerated on every container start, so a digit matched inside
-        // it is luck, not an assertion — about one start in forty would
-        // satisfy a value check by itself. Asserted rather than
-        // best-effort: a silent no-op here restores that hazard, and the
-        // format belongs to trino-jdbc, which is pinned in build.gradle.kts
-        // and does get bumped.
-        Matcher preamble = JDBC_PREAMBLE.matcher(raw);
-        assertThat(preamble.find()).as("JDBC preamble in: %s", raw).isTrue();
-        String body = raw.substring(preamble.end());
-
-        assertThat(body).contains(vectorKey);
-        if (alsoNames.length > 0) {
-            assertThat(body).contains(alsoNames);
-        }
-        return body;
-    }
-
-    /**
-     * Asserts the message quotes BOTH the count the catalog declared and
-     * the different count the connector found in the bitmap.
-     *
-     * <p>What carries the discrimination is the pair, not either number:
-     * the pre-DV refusal prints exactly one number, the declared count it
-     * echoed without opening anything, so requiring two distinct numbers is
-     * what it cannot satisfy. That makes {@code declared != actual} the
-     * load-bearing precondition rather than a tidiness check — drop it and
-     * the two assertions collapse onto the one number the pre-DV connector
-     * already prints, and this test goes green against it.
-     *
-     * <p>This is role-BLIND: the parameters are named for the reader, but
-     * {@code (body, 4, 3)} and {@code (body, 3, 4)} are the same predicate,
-     * so a connector that reported the two counts the wrong way round would
-     * pass. Checking roles would mean matching the words around the numbers
-     * — upstream prose, which this harness does not pin.
-     */
-    private static void assertReportsDecodedCardinality(String body, long declared, long actual)
-    {
-        assertThat(actual)
-                .as("two equal counts collapse to the one number a pre-DV refusal prints")
-                .isNotEqualTo(declared);
-        assertStandaloneNumber(body, declared);
-        assertStandaloneNumber(body, actual);
-    }
-
-    /**
-     * Asserts a number appears on its own, rather than as digits inside
-     * some longer token.
-     *
-     * <p>The two sides are deliberately NOT symmetric, because they guard
-     * against opposite failures.
-     *
-     * <p>The lookbehind is wide — the whole class of token characters —
-     * because that is where every false ACCEPT has lived: the {@code 3} of
-     * {@code s3://} under one version, then 0 and 1 inside this suite's own
-     * {@code part-0.dv} and {@code part-1.parquet} under its replacement,
-     * which demanded only a non-alphanumeric predecessor.
-     *
-     * <p>The lookahead is narrow, because a wide one causes false REJECTS
-     * instead. Excluding {@code .} and {@code -} after the digit makes the
-     * assertion depend on the number being the last byte of an upstream
-     * sentence: a trailing full stop, or {@code 3/25}, would red a correct
-     * image — the brittleness this harness exists to avoid. It excludes
-     * letters and digits, so {@code 30} and {@code 3rd} still fail, plus a
-     * following {@code .} only when a digit follows it, so the {@code 3} of
-     * {@code 3.5} does not match while {@code deletes 3.} does.
-     *
-     * <p>Residual, accepted: this cannot tell the number it wants from a
-     * coincidental one elsewhere in the sentence ({@code offset=0},
-     * {@code split 3 of 4}, {@code format version 3}). It is unreachable
-     * against the frozen pre-DV messages, but it does make a number a
-     * weaker discriminator than a path — see
-     * {@link #assertReportsDecodedCardinality}.
-     */
-    private static void assertStandaloneNumber(String body, long value)
-    {
-        String tokenChar = "[0-9A-Za-z._/-]";
-        assertThat(body)
-                .as("%d standing alone in: %s", value, body)
-                .containsPattern(
-                        "(?<!" + tokenChar + ")" + value + "(?![0-9A-Za-z])(?!\\.[0-9])");
     }
 
     private static List<Map<String, Object>> query(String sql)
