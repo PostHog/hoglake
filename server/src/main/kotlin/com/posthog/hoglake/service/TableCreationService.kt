@@ -369,14 +369,16 @@ class TableCreationService(
                                 message = definition.message,
                             )
                         } catch (e: HoglakeException.AlreadyExists) {
-                            // A plain creation refused for a fold-equal table or
-                            // view (HOGLAKE_REFUSE_COLLIDING_NAMES on; counted by
+                            // A creation refused for a fold-equal table or view
+                            // (HOGLAKE_REFUSE_COLLIDING_NAMES on; counted by
                             // requireFree already) is the same durable answer as
                             // the exact target: thrown, it would roll back and
-                            // leave the receipt `prepared` until expiry. Nothing
-                            // is written before requireFree, so the transaction
-                            // is still usable.
-                            if (replacement != null) throw e
+                            // leave the receipt `prepared` until expiry. A
+                            // replacement too: its target is excluded by id,
+                            // so what refused it is a twin, and createTable
+                            // throws before it allocates a snapshot or retires
+                            // the target, so the transaction has written only
+                            // the receipt's files and the target stays live.
                             transition(h, cat.catalogId, operationId, "rejected", "target_exists")
                             return@operationTransaction load(h, cat.catalogId, operationId)
                         } catch (e: HoglakeException.Validation) {

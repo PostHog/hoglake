@@ -1551,28 +1551,111 @@ class HogliteNameCaseParityIntegrationTest {
     }
 
     /**
-     * With the flag on, a guarded replacement of `Events` while its twin
-     * `EVENTS` is live is refused by the staging, naming the twin, not the
-     * target. (The receipt is left `prepared` on both stores; not asserted.)
+     * Publishes [definition] twice with the same files: the second call is
+     * the client's retry, and must answer the receipt the first left.
+     */
+    private fun publishTwice(
+        ports: Ports,
+        cat: String,
+        definition: TableCreationDefinition,
+    ): List<Pair<String, String?>> {
+        val op = UUID.randomUUID()
+        val prepared = ports.creations.prepare(cat, op, definition)
+        val files = listOf(FileRegistration(prepared.writePath + "a.parquet", 10, 100, 50))
+        return (1..2).map { ports.creations.publish(cat, op, files).let { it.state to it.reason } }
+    }
+
+    /**
+     * A guarded replacement stages against relations fold-equal to its
+     * target, as any creation does; the target itself is excluded by id.
+     * With the flag on, a live twin `EVENTS` makes the replacement of
+     * `Events` the durable `rejected`/`target_exists` a plain creation gets,
+     * never a 409 that leaves the receipt `prepared`: the retry answers the
+     * same receipt, and nothing is applied. With it off the replacement
+     * commits. Counted once per publish that reached the staging (a retry of
+     * a settled receipt does not).
      */
     @ParameterizedTest(name = "{displayName} [{0}]")
     @EnumSource(Backend::class)
-    fun `a guarded replacement refused for a twin names the twin, not its target`(backend: Backend) {
+    fun `a guarded replacement of a legacy pair member is staged, durably rejected with the flag on`(
+        backend: Backend,
+    ) {
         select(backend)
         val cat = catalog()
         store.createNamespace(cat, "ns")
         val old = store.createTable(cat, "ns", "Events", listOf(col("id")))
-        store.createTable(cat, "ns", "EVENTS", listOf(col("id")))
-        val op = UUID.randomUUID()
-        val prepared =
-            refuse.creations.prepare(
-                cat,
-                op,
-                creation("Events", ReplacementTarget(old.tableUuid, head(cat))),
-            )
-        val files = listOf(FileRegistration(prepared.writePath + "a.parquet", 10, 100, 50))
-        assertThat(answer { refuse.creations.publish(cat, op, files) })
-            .isEqualTo(exists("table 'EVENTS' already exists in namespace 'ns'"))
+        val twin = store.createTable(cat, "ns", "EVENTS", listOf(col("id")))
+        val before = counted(cat, "table")
+        val replace = { creation("Events", ReplacementTarget(old.tableUuid, head(cat))) }
+        assertThat(publishTwice(refuse, cat, replace())).containsExactly(
+            "rejected" to "target_exists",
+            "rejected" to "target_exists",
+        )
         assertThat(store.getTable(cat, "ns", "Events").tableUuid).isEqualTo(old.tableUuid)
+        assertThat(store.getTable(cat, "ns", "EVENTS").tableUuid).isEqualTo(twin.tableUuid)
+        assertThat(tables(cat, "ns")).containsExactlyInAnyOrder("Events", "EVENTS")
+        assertThat(counted(cat, "table")).isEqualTo(before + 1)
+
+        assertThat(publishTwice(accept, cat, replace())).containsExactly("committed" to null, "committed" to null)
+        assertThat(store.getTable(cat, "ns", "Events").tableUuid).isNotEqualTo(old.tableUuid)
+        assertThat(store.getTable(cat, "ns", "EVENTS").tableUuid).isEqualTo(twin.tableUuid)
+        assertThat(tables(cat, "ns")).containsExactlyInAnyOrder("Events", "EVENTS")
+        assertThat(counted(cat, "table")).isEqualTo(before + 2)
+    }
+
+    /** The same for a target with a fold-equal view: one scope, counted as `table_view`. */
+    @ParameterizedTest(name = "{displayName} [{0}]")
+    @EnumSource(Backend::class)
+    fun `a guarded replacement whose target has a fold-equal view is staged, durably rejected with the flag on`(
+        backend: Backend,
+    ) {
+        select(backend)
+        val cat = catalog()
+        store.createNamespace(cat, "ns")
+        val old = store.createTable(cat, "ns", "Events", listOf(col("id")))
+        accept.views.create(cat, "ns", "EVENTS", "SELECT 1")
+        val before = listOf("table", "table_view").map { counted(cat, it) }
+        val replace = { creation("events", ReplacementTarget(old.tableUuid, head(cat))) }
+        assertThat(publishTwice(refuse, cat, replace())).containsExactly(
+            "rejected" to "target_exists",
+            "rejected" to "target_exists",
+        )
+        assertThat(store.getTable(cat, "ns", "Events").tableUuid).isEqualTo(old.tableUuid)
+        assertThat(tables(cat, "ns")).containsExactly("Events")
+        assertThat(views(cat, "ns")).containsExactly("EVENTS")
+        assertThat(listOf("table", "table_view").map { counted(cat, it) }).isEqualTo(listOf(before[0], before[1] + 1))
+
+        assertThat(publishTwice(accept, cat, replace())).containsExactly("committed" to null, "committed" to null)
+        assertThat(store.getTable(cat, "ns", "events").tableUuid).isNotEqualTo(old.tableUuid)
+        assertThat(tables(cat, "ns")).containsExactly("events")
+        assertThat(views(cat, "ns")).containsExactly("EVENTS")
+        assertThat(listOf("table", "table_view").map { counted(cat, it) }).isEqualTo(listOf(before[0], before[1] + 2))
+    }
+
+    /**
+     * Replace-if-absent reaches publish past a fold-equal VIEW (its prepare
+     * reads tables only), and is staged there like any creation.
+     */
+    @ParameterizedTest(name = "{displayName} [{0}]")
+    @EnumSource(Backend::class)
+    fun `a replace-if-absent fold-equal to a view is staged, durably rejected with the flag on`(backend: Backend) {
+        select(backend)
+        val cat = catalog()
+        store.createNamespace(cat, "ns")
+        accept.views.create(cat, "ns", "Daily", "SELECT 1")
+        val before = counted(cat, "table_view")
+        val absent = { creation("DAILY", ReplacementTarget(null, head(cat))) }
+        assertThat(publishTwice(refuse, cat, absent())).containsExactly(
+            "rejected" to "target_exists",
+            "rejected" to "target_exists",
+        )
+        assertThat(tables(cat, "ns")).isEmpty()
+        assertThat(views(cat, "ns")).containsExactly("Daily")
+        assertThat(counted(cat, "table_view")).isEqualTo(before + 1)
+
+        assertThat(publishTwice(accept, cat, absent())).containsExactly("committed" to null, "committed" to null)
+        assertThat(tables(cat, "ns")).containsExactly("DAILY")
+        assertThat(views(cat, "ns")).containsExactly("Daily")
+        assertThat(counted(cat, "table_view")).isEqualTo(before + 2)
     }
 }

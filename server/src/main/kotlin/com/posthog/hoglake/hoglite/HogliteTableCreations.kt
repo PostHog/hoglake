@@ -496,6 +496,8 @@ internal class HogliteTableCreations(
                 // excluded BY ID: it is dropped by the retire statements above,
                 // but a refusal's stored name is re-read after the rollback,
                 // when it is live again, and must name the sibling, not it.
+                // (Publish answers that refusal as `rejected`/`target_exists`,
+                // so the name reaches only the exception, as on PostgreSQL.)
                 val staged =
                     store.stageTableName(
                         catalog,
@@ -680,21 +682,19 @@ internal class HogliteTableCreations(
                             encodedFiles,
                             "target_exists",
                         ) { replay = true }
-                        // A plain creation's staged collision with the flag on
-                        // (a fold-equal table, or a view in any spelling;
-                        // counted by the staging): the same durable answer as
-                        // the exact target, as TableCreationService answers it.
-                        is HoglakeException.AlreadyExists ->
-                            if (replacement == null) {
-                                return@catalogOperation rejectDurably(
-                                    catalog,
-                                    operationId,
-                                    encodedFiles,
-                                    "target_exists",
-                                ) { replay = true }
-                            } else {
-                                throw e
-                            }
+                        // A creation's staged collision with the flag on (a
+                        // fold-equal table, or a view in any spelling; counted
+                        // by the staging): the same durable answer as the
+                        // exact target, as TableCreationService answers it.
+                        // A replacement too: hoglited rolled the whole
+                        // transaction back, retirement included, so the target
+                        // is live as before and only the receipt is written.
+                        is HoglakeException.AlreadyExists -> return@catalogOperation rejectDurably(
+                            catalog,
+                            operationId,
+                            encodedFiles,
+                            "target_exists",
+                        ) { replay = true }
                         else -> throw e
                     }
                 }
