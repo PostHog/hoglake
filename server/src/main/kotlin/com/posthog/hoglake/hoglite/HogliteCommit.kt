@@ -680,11 +680,16 @@ internal object HogliteCommit {
                             "SELECT t.dropped_snapshot, " +
                                 "(SELECT COUNT(*) FROM tables s JOIN table_versions w " +
                                 "ON w.table_id = s.id AND w.end_snapshot IS NULL " +
-                                "WHERE s.dropped_snapshot IS NULL AND w.namespace = ? COLLATE NOCASE " +
+                                // The RESOLVED namespace (the refused table's
+                                // own), then the name by fold within it: a
+                                // fold-equal table in a twin namespace is not
+                                // this table's successor.
+                                "WHERE s.dropped_snapshot IS NULL " +
+                                "AND w.namespace_id = (SELECT namespace_id FROM tables WHERE id = ?) " +
                                 "AND w.name = ? COLLATE NOCASE " +
                                 "AND s.table_uuid <> ?) " +
                                 "FROM tables t WHERE t.id = ?",
-                            t.namespace,
+                            t.tableId,
                             t.name,
                             expected.toString(),
                             t.tableId,

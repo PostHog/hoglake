@@ -2276,6 +2276,35 @@ class HogliteExtendedGuardRaceIntegrationTest {
     }
 
     @Test
+    fun `a table dropped during a guarded commit is table_dropped despite a fold-equal table in a twin namespace`() {
+        val c = freshCatalog()
+        store.createNamespace(c, "Ns")
+        store.createNamespace(c, "NS")
+        val t = store.createTable(c, "Ns", "t", listOf(ColumnDef("id", ColType.LONG)))
+        store.createTable(c, "NS", "T", listOf(ColumnDef("id", ColType.LONG)))
+        // Dropped between the plan and the write: the classification after the
+        // rollback must look for a successor in `Ns` only, not in its twin.
+        hooks +=
+            Hook({ m, p, b -> isTx(m, p, b) && "twin-ns.parquet" in b }, before = {
+                store.dropTable(c, "Ns", "t", null, "p", "p")
+            })
+        val request =
+            CommitRequest(
+                idempotencyKey = UUID.randomUUID(),
+                appends =
+                    listOf(
+                        TableAppend(
+                            "Ns",
+                            "t",
+                            listOf(FileRegistration("s3://hoglake-it/$c/data/twin-ns.parquet", 10, 100, 50)),
+                            expectedTableUuid = t.tableUuid,
+                        ),
+                    ),
+            )
+        assertThatThrownBy { pstore.commit(c, request) }.isInstanceOf(HoglakeException.TableDropped::class.java)
+    }
+
+    @Test
     fun `a replace-if-absent raced by a create in another spelling inside publish is target_changed`() {
         val c = freshCatalog()
         store.createNamespace(c, "ns")
