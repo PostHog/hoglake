@@ -318,13 +318,13 @@ acting on the wrong incarnation.
   decides nothing, on the server, in truffle or in the DuckDB
   extension. This covers truffle `INSERT`, pyhoglake, millrace,
   hedgerow and compaction outputs.
-- **Files without field ids bind by fold-equal name, on every reader.**
-  truffle already binds by id, then by exact name, then ignoring case
-  (`HoglakeParquetFields.bind`). The server binds an id-less field by
-  exact name only (`FooterStats.bindIndex`, which the hydrator and
-  `ParquetRewriter` share), so the two disagree about the same file
-  today. `bindIndex` gains truffle's last step: the one id-less sibling
-  fold-equal to the column.
+- **Files without field ids bind by fold-equal name, on the server and
+  in truffle.** truffle already binds by id, then by exact name, then
+  ignoring case (`HoglakeParquetFields.bind`). The server binds an
+  id-less field by exact name only (`FooterStats.bindIndex`, which the
+  hydrator and `ParquetRewriter` share), so the two disagree about the
+  same file today. `bindIndex` gains truffle's last step: the one
+  id-less sibling fold-equal to the column.
 - **An ambiguous fold match binds nothing.** Two id-less file siblings
   fold-equal to one column, or two live columns fold-equal to one file
   field, with no exact match: the hydrator records no stats for the
@@ -335,11 +335,19 @@ acting on the wrong incarnation.
 - **An exact spelling is never a fold candidate.** A file field spelled
   exactly like one column belongs to that column. With legacy columns
   `userid` and `UserId` and a file that holds only `UserId`, `userid`
-  is absent from the file, not ambiguous. The other readers differ for
-  such legacy shapes, as read from their sources and not run: truffle
-  refuses a file with two fold-equal fields and binds the first match
-  for two fold-equal columns, and the DuckDB extension binds the first
-  match in both.
+  is absent from the file, not ambiguous. truffle differs for such
+  legacy shapes, as read from its source and not run: it refuses a file
+  with two fold-equal fields and binds the first match for two
+  fold-equal columns.
+- **The DuckDB extension does not read an id-less file's values
+  today.** It asks DuckDB to map such a file by name
+  (`HoglakeMultiFileReader::CreateMapping`), but the table's columns
+  carry field-id identifiers, so no name matches and every column reads
+  as NULL, with no error. Measured against a live server on 2026-11-30,
+  for a footer name spelled exactly like the column and for one that
+  differs by case. This predates this design and needs its own fix;
+  until then the agreement between readers does not cover the
+  extension.
 - **Writers match their input to columns by exact name**, as now:
   pyhoglake's Arrow columns (`_align_table`), millrace's payload keys
   (`doc.get(column.name)`), hedgerow's projection. A payload key is
