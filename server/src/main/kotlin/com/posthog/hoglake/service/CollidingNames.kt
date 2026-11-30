@@ -130,7 +130,8 @@ class CollidingNames(val refuse: Boolean = false) {
         /**
          * 422: the live column [stored] holds the name among its siblings.
          * [where] places a struct field as the alter path does today
-         * (` in 'payload'`) and is empty at top level.
+         * (` of struct 'Payload'`, the parent in its STORED spelling) and
+         * is empty at top level.
          */
         fun columnExists(
             stored: String,
