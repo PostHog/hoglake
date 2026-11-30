@@ -81,6 +81,27 @@ class UploadServiceIntegrationTest {
         }
 
     @Test
+    fun `claim rejects percent-encoded traversal backslashes and whitespace in upload prefixes`() {
+        val catalog = catalog()
+        val root = catalogs.getCatalog(catalog).dataPath
+        val owner = UUID.randomUUID()
+        for (badPrefix in listOf(
+            "s3://bucket/other",
+            "$root/../victim",
+            "$root/%2e%2e/victim",
+            "$root/%2E%2E/victim",
+            "$root/sub%2fvictim",
+            "$root/sub%2Fvictim",
+            "$root/sub\\victim",
+            "$root/sub with space",
+        )) {
+            assertThatThrownBy { uploads.claim(catalog, UUID.randomUUID(), owner, badPrefix, "data") }
+                .describedAs(badPrefix)
+                .isInstanceOf(HoglakeException.Validation::class.java)
+        }
+    }
+
+    @Test
     fun `retained registered objects can be referenced again but never revived after expiry`() {
         val catalog = catalog()
         val owner = UUID.randomUUID()

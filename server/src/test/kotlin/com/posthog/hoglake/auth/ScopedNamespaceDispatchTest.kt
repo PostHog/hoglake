@@ -1487,4 +1487,132 @@ class ScopedNamespaceDispatchTest {
             )
             assertThat(legacy).isEmpty()
         }
+
+    @Test
+    fun `local-only commit rejects percent-encoded traversal backslashes and whitespace in file paths`() =
+        testApplication {
+            val cfg = config(withReadSession = true)
+            application { harness(cfg, readFixture = true) }
+            val writeJwt =
+                vectors["vectors"]
+                    .first { it["name"].asText() == "complete writable session" }["token"]
+                    .asText()
+            val commitUrl = "$LOCAL_ONLY_PREFIX/catalogs/example-catalog/namespaces/reports/tables/metrics/commit"
+
+            for (badPath in listOf(
+                "s3://example-customer/data/team_42/%2e%2e/team_43/x.parquet",
+                "s3://example-customer/data/team_42/%2E%2E/team_43/x.parquet",
+                "s3://example-customer/data/team_42/a%2fb.parquet",
+                "s3://example-customer/data/team_42/a%2Fb.parquet",
+                "s3://example-customer/data/team_42/a\\\\b.parquet",
+                "s3://example-customer/data/team_42/a b.parquet",
+            )) {
+                val resp =
+                    client.post(commitUrl) {
+                        header(HttpHeaders.Authorization, "Bearer $writeJwt")
+                        setBody(
+                            """{"table_uuid":"$tableUuid","base_snapshot_id":1,""" +
+                                """"add_files":[{"path":"$badPath","record_count":1,"file_size_bytes":10}]}""",
+                        )
+                    }
+                assertThat(resp.status).describedAs(badPath).isEqualTo(HttpStatusCode.Forbidden)
+                assertThat(resp.headers[LOCAL_ONLY_MARKER]).isEqualTo("true")
+            }
+            assertThat(requests).isEmpty()
+            assertThat(legacy).isEmpty()
+        }
+
+    @Test
+    fun `local-only forward routes strictly allowlist query parameters and reject smuggled params`() =
+        testApplication {
+            val cfg = config(withReadSession = true)
+            application { harness(cfg, readFixture = true) }
+            val readJwt = readVector["token"].asText()
+            val writeJwt =
+                vectors["vectors"]
+                    .first { it["name"].asText() == "complete writable session" }["token"]
+                    .asText()
+            val nsBase = "$LOCAL_ONLY_PREFIX/catalogs/example-catalog/namespaces"
+            val nsItem = "$nsBase/reports"
+            val tablesBase = "$nsItem/tables"
+            val tableItem = "$tablesBase/metrics"
+
+            // Invalid GET queries on list namespaces and list tables.
+            for (badUrl in listOf(
+                "$nsBase?",
+                "$nsBase?extra=1",
+                "$nsBase?after=",
+                "$nsBase?after=reports&extra=1",
+                "$nsBase?after=reports&after=other",
+                "$nsBase?after=..",
+                "$nsBase?after=reports%26extra=1",
+                "$tablesBase?",
+                "$tablesBase?extra=1",
+                "$tablesBase?after=",
+                "$tablesBase?after=metrics&extra=1",
+                "$tablesBase?after=metrics&after=other",
+                "$tablesBase?after=..",
+            )) {
+                val resp = client.get(badUrl) { header(HttpHeaders.Authorization, "Bearer $readJwt") }
+                assertThat(resp.status).describedAs("GET $badUrl").isEqualTo(HttpStatusCode.BadRequest)
+                assertThat(resp.headers[LOCAL_ONLY_MARKER]).isEqualTo("true")
+            }
+
+            // Invalid DELETE queries on drop namespace and drop table (smuggled params, duplicates, non-canonical).
+            for (badUrl in listOf(
+                "$nsItem?",
+                "$nsItem?extra=1",
+                "$nsItem?namespace_id=",
+                "$nsItem?namespace_id=0",
+                "$nsItem?namespace_id=-1",
+                "$nsItem?namespace_id=017",
+                "$nsItem?namespace_id=+17",
+                "$nsItem?namespace_id=abc",
+                "$nsItem?namespace_id=17&extra=1",
+                "$nsItem?namespace_id=17&namespace_id=17",
+                "$tableItem?",
+                "$tableItem?extra=1",
+                "$tableItem?table_uuid=",
+                "$tableItem?table_uuid=not-a-uuid",
+                "$tableItem?table_uuid=${tableUuid.uppercase()}",
+                "$tableItem?table_uuid=$tableUuid&extra=1",
+                "$tableItem?table_uuid=$tableUuid&table_uuid=$tableUuid",
+            )) {
+                val resp = client.delete(badUrl) { header(HttpHeaders.Authorization, "Bearer $writeJwt") }
+                assertThat(resp.status).describedAs("DELETE $badUrl").isEqualTo(HttpStatusCode.BadRequest)
+                assertThat(resp.headers[LOCAL_ONLY_MARKER]).isEqualTo("true")
+            }
+
+            assertThat(requests).isEmpty()
+
+            // Valid allowlisted queries forward cleanly.
+            body = """{"namespaces":[]}"""
+            assertThat(
+                client.get("$nsBase?after=reports") { header(HttpHeaders.Authorization, "Bearer $readJwt") }.status,
+            ).isEqualTo(HttpStatusCode.OK)
+            body = """{"namespace_id":17,"namespace":"reports","tables":[]}"""
+            assertThat(
+                client.get("$tablesBase?after=metrics") { header(HttpHeaders.Authorization, "Bearer $readJwt") }.status,
+            ).isEqualTo(HttpStatusCode.OK)
+            body = """{"snapshot_id":2}"""
+            assertThat(
+                client.delete("$nsItem?namespace_id=17") {
+                    header(HttpHeaders.Authorization, "Bearer $writeJwt")
+                }.status,
+            ).isEqualTo(HttpStatusCode.OK)
+            assertThat(
+                client.delete("$tableItem?table_uuid=$tableUuid") {
+                    header(HttpHeaders.Authorization, "Bearer $writeJwt")
+                }.status,
+            ).isEqualTo(HttpStatusCode.OK)
+
+            val metaPrefix = "/v1/t/fixture_3/metadata/v1/catalogs/example-catalog/namespaces"
+            assertThat(requests.map { it.first }).containsExactly(
+                "GET $metaPrefix?after=reports",
+                "GET $metaPrefix/reports/tables?after=metrics",
+                "DELETE $metaPrefix/reports?namespace_id=17",
+                "DELETE $metaPrefix/reports/tables/metrics?table_uuid=$tableUuid",
+            )
+            assertThat(legacy).isEmpty()
+        }
 }

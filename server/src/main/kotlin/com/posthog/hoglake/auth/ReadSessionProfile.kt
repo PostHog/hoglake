@@ -1,6 +1,7 @@
 package com.posthog.hoglake.auth
 
 import com.fasterxml.jackson.databind.JsonNode
+import com.posthog.hoglake.model.pathStaysUnder
 import com.posthog.hoglake.service.Identifiers
 import com.posthog.hoglake.service.ReservedNamespaces
 import com.posthog.hoglake.service.TeamNamespaces
@@ -422,9 +423,8 @@ internal class ReadSessionProfile(
             val bucket = remainder.substring(0, slash)
             val key = remainder.substring(slash + 1)
             if (!BUCKET.matches(bucket) || ".." in bucket) return null
-            if (key.isEmpty() || key.endsWith('/') || key.any(Char::isISOControl)) return null
+            if (!pathStaysUnder(path, "$S3_PREFIX$bucket/")) return null
             if (strictUtf8ByteLength(key, MAX_KEY_LENGTH) == null) return null
-            if (key.split('/').any { it.isEmpty() || it == "." || it == ".." }) return null
             return bucket to key
         }
 
