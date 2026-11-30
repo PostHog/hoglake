@@ -309,7 +309,12 @@ replacement names what the caller read, so its target resolves by fold
 at prepare and again at publish, and it stores the spelling it was
 asked for: replacing `Events` as `events` retires `Events` and creates
 `events`. Through truffle, which sends lowercase names, a `CREATE OR
-REPLACE` therefore lowercases the table's name. A namespace or a target
+REPLACE` therefore lowercases the table's name. A replacement is staged
+like any creation against the relations fold-equal to its name other
+than its target: the other member of a legacy pair, or a fold-equal
+view. With the flag off it commits and is counted; with it on the
+receipt is a durable `rejected`/`target_exists`, and nothing is applied:
+the target keeps its table uuid. A namespace or a target
 that has become ambiguous since prepare is a durable `rejected`, with
 `namespace_changed` or `target_changed`.
 
@@ -850,8 +855,13 @@ What the tree holds, by concern. Classes named `Hoglite*` under
   `HogliteIdentifierCaseIntegrationTest` cover the service layer of each
   store. There is no namespace or view rename in the API, so "rename"
   means tables and columns.
-- **Legacy pairs.** Made through the API with the flag off, which is
-  how a deployment gets them: exact wins, a fold-only lookup is
+- **Legacy pairs.** Made both ways. Through the API with the flag off,
+  which is how a deployment gets them (`NameCaseIntegrationTest`,
+  `HogliteIdentifierCaseIntegrationTest`,
+  `HogliteScopedNameCaseParityIntegrationTest`), and by SQL, a row
+  renamed in place, where a test must not depend on the flag-off create
+  (`HogliteNameCaseParityIntegrationTest`,
+  `CommitIdentifierCaseIntegrationTest`). They assert: exact wins, a fold-only lookup is
   `ambiguous_name` naming both, listings show both, and a refusal
   against the group names the exact spelling first, then by bytes.
 - **Id-less binding.** `ParquetRewriterTest` and `FooterStatsTest`

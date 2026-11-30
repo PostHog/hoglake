@@ -2634,7 +2634,11 @@ receipt is `rejected`/`target_exists` and names no relation), and it
 never answers `ambiguous_name`. A replacement names what the caller
 read, so its target resolves by fold at prepare and again at publish,
 and it stores the spelling it was asked for: replacing `Events` as
-`events` retires `Events` and creates `events`. A namespace or target
+`events` retires `Events` and creates `events`. A table or view other
+than its target that holds a fold-equal name is a staged collision for
+a replacement too: counted with the flag off, and with it on the
+receipt is `rejected`/`target_exists` and the target is left as it was.
+A namespace or target
 that turned ambiguous after prepare is a durable `rejected` with
 `namespace_changed` or `target_changed`. Column collisions in the
 definition are counted at prepare and again at publish.

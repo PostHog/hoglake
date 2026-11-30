@@ -131,7 +131,10 @@ info:
       `ambiguous_name`. A plain creation's existing target is the exact
       spelling only (`target_exists`); a fold-equal table or view is a
       staged collision. A replacement resolves its target by fold and
-      stores the spelling it was asked for.
+      stores the spelling it was asked for; a table or view other than
+      its target that holds a fold-equal name is a staged collision for
+      it too, and once the flag is on its receipt is `rejected` with
+      `target_exists`.
 servers:
   - url: /v1
 security:
@@ -4510,10 +4513,12 @@ components:
                  definition_invalid]
           description: >
             Why a `rejected` receipt cannot be published.
-            `target_exists`: a plain creation's name is taken, by the
-            exact spelling or, once `HOGLAKE_REFUSE_COLLIDING_NAMES` is on,
-            by a fold-equal table or view (see Identifier case); the
-            receipt does not name the relation. `target_changed` /
+            `target_exists`: the name is taken. For a plain creation, by
+            a live table in the exact spelling. For any creation, once
+            `HOGLAKE_REFUSE_COLLIDING_NAMES` is on, by a fold-equal live
+            table or view (see Identifier case), which for a replacement
+            means a relation other than its target. The receipt does not
+            name the relation. `target_changed` /
             `namespace_changed` include a target or namespace that has
             become ambiguous since prepare.
             `definition_invalid` means the definition was legal when it
