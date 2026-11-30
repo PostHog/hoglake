@@ -289,6 +289,45 @@ class HogliteScopedNameCaseParityIntegrationTest {
         }
     }
 
+    /**
+     * A scoped caller's own namespace, and a table in it, read through other
+     * ASCII spellings: the stored spellings answer on both stores. This is the
+     * store path. A Hoglite read session is the other path (the scoped read
+     * forwarded to hoglited with the session's own token), and the owner
+     * resolves its names; ScopedNamespaceDispatchTest pins what hoglake does
+     * with each answer it can give, because no live read-session harness
+     * exists (it needs an HTTPS object store and session credentials).
+     */
+    @ParameterizedTest(name = "{displayName} [{0}]")
+    @EnumSource(Backend::class)
+    fun `a scoped caller reads its namespace and table through other spellings and gets the stored ones`(
+        backend: Backend,
+    ) {
+        val lake = Lake(backend)
+        lake.contained("Team_42", 42)
+        lake.store.createTable(lake.cat, "Team_42", "Events", listOf(ColumnDef("v", ColType.LONG)))
+        val token = scoped(lake.cat)
+        serve(lake) {
+            for (ns in listOf("Team_42", "team_42", "TEAM_42")) {
+                for (t in listOf("Events", "events", "EVENTS")) {
+                    val read = namespace(lake, token, "$ns/tables/$t")
+                    assertThat(read.status.value).describedAs("%s.%s: %s", ns, t, read.bodyAsText()).isEqualTo(200)
+                    val tree = json.readTree(read.bodyAsText())
+                    assertThat(tree["namespace"].asText()).describedAs("%s.%s", ns, t).isEqualTo("Team_42")
+                    assertThat(tree["name"].asText()).describedAs("%s.%s", ns, t).isEqualTo("Events")
+                }
+                // A table that does not exist: both stores name it as it was asked for.
+                assertThat(answer(namespace(lake, token, "$ns/tables/Absent"))).describedAs(ns).isEqualTo(
+                    body(
+                        404,
+                        """{"error":"not_found",""" +
+                            """"detail":"table '$ns.Absent' in catalog '${lake.cat}' at snapshot 2"}""",
+                    ),
+                )
+            }
+        }
+    }
+
     @ParameterizedTest(name = "{displayName} [{0}]")
     @EnumSource(Backend::class)
     fun `a legacy pair is a missing namespace to a scoped caller and ambiguous_name to anyone else`(backend: Backend) {
