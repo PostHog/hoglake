@@ -460,6 +460,13 @@ object AuthPolicy {
         caller: Caller?,
         match: RouteMatch?,
     ): AuthDecision {
+        if (caller?.kind == Caller.Kind.OPERATOR_READ_ONLY) {
+            if (allowsReadOnlyOperator(match)) return AuthDecision.Allow
+            return AuthDecision.InsufficientScope(
+                match?.catalog ?: match?.pattern ?: "unmapped route",
+                match?.requirement?.scopeOrNull() ?: Scope.ADMIN,
+            )
+        }
         // Deny by default. An unlisted route is a bug in the table; it must never
         // be served as though its absence meant "no requirements".
         if (match == null) return AuthDecision.Unauthenticated("no authorization rule for this path")
@@ -512,6 +519,27 @@ object AuthPolicy {
             }
         }
     }
+
+    /** Only listed reads may run with a read-only operator token. */
+    internal fun allowsReadOnlyOperator(match: RouteMatch?): Boolean {
+        if (match == null) return false
+        if (match.method == HttpMethod.Post) {
+            return match.requirement == Requirement.READ &&
+                match.pattern == "/v1/catalogs/$CATALOG/namespaces/{namespace}/tables/{table}/partitions/lookup"
+        }
+        if (match.method != HttpMethod.Get) return false
+        return when (match.requirement) {
+            Requirement.PUBLIC -> true
+            // Reading a table creation can expire it.
+            Requirement.READ -> match.pattern != "/v1/catalogs/$CATALOG/table-creations/{operation}"
+            Requirement.AUTHENTICATED -> match.pattern == "/v1/catalogs"
+            Requirement.OPERATOR -> match.pattern in readOnlyOperatorRoutes
+            else -> false
+        }
+    }
+
+    private val readOnlyOperatorRoutes =
+        setOf("/metrics", "/v1/database/health", "/v1/maintenance/status", "/v1/maintenance/runs")
 
     /**
      * The routes a scoped caller may use, each narrowed by predicate. Every

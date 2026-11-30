@@ -205,9 +205,10 @@ private fun Application.installCallNamespaceGate(
                     return@intercept
                 }
             val mark = result?.containment
-            if (result != null && mark != null && caller != null &&
-                caller.mayUseContained(pending.catalog, mark.field, mark.value, null, pending.required)
-            ) {
+            val markAllowed =
+                mark == null ||
+                    caller?.mayUseContained(pending.catalog, mark.field, mark.value, null, pending.required) == true
+            if (result != null && caller != null && markAllowed) {
                 Metrics.authRequest(service.mode.wire, service.listener, "ok", service.clientClass(call))
                 call.respond(result)
             } else {
