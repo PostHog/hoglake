@@ -82,6 +82,38 @@ class LocalIssuer(
             operatorClaims(subject, clientName, ttlSeconds, org, catalog, placement, audience, clock(), tokenId()),
         )
 
+    /** A fleet-wide operator token with read access only. */
+    fun readOnlyOperator(
+        subject: String,
+        clientName: String,
+        ttlSeconds: Long,
+        dedicatedAudience: String,
+    ): String = sign(readOnlyOperatorClaims(subject, clientName, ttlSeconds, dedicatedAudience, clock(), tokenId()))
+
+    internal fun readOnlyOperatorClaims(
+        subject: String,
+        clientName: String,
+        ttlSeconds: Long,
+        audience: String,
+        issuedAt: Long,
+        jti: String,
+    ): ObjectNode {
+        val dedicated =
+            requireNotNull(ReadOnlyOperator.configuredAudience(audience, this.audience)) {
+                "${ReadOnlyOperator.AUDIENCE_ENV} is required for read-only operator tokens"
+            }
+        require(ttlSeconds > 0) { "ttl must be positive" }
+        return mapper.createObjectNode().apply {
+            put("iss", issuer)
+            put("aud", dedicated)
+            put("sub", subject)
+            put("jti", jti)
+            put("ten", ReadOnlyOperator.KIND)
+            put("cli", clientName)
+            times(this, issuedAt, ttlSeconds)
+        }
+    }
+
     /** The claims a tenant or scoped token carries, in the order the token carries them. */
     fun tenantClaims(
         subject: String,
