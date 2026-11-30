@@ -58,15 +58,18 @@ internal class ReadSessionProfile(
         requireSingleRead(claims.get("remote_schemas"), TeamNamespaces.FAMILY)
         val predicates = claims.get("prd")
         val teams = predicates?.get("team_id")
-        if (predicates?.isObject != true || predicates.size() != 1 || teams?.isObject != true || teams.size() != 1) {
-            invalid()
-        }
-        val team = teams.properties().single()
-        val expectedTeamScope = if (writable) "write" else "read"
-        if (!POSITIVE_INTEGER.matches(team.key) || team.key.toLongOrNull() == null ||
-            team.value.textValue() != expectedTeamScope
+        if (predicates?.isObject != true || predicates.size() != 1 || teams?.isObject != true ||
+            teams.size() !in 1..MAX_TEAMS
         ) {
             invalid()
+        }
+        val expectedTeamScope = if (writable) "write" else "read"
+        for (team in teams.properties()) {
+            if (!POSITIVE_INTEGER.matches(team.key) || team.key.toLongOrNull() == null ||
+                team.value.textValue() != expectedTeamScope
+            ) {
+                invalid()
+            }
         }
 
         val issued = seconds(claims, "iat")
@@ -247,6 +250,7 @@ internal class ReadSessionProfile(
 
         /** The four routes a remote schema relays (docs/auth-tenancy.md §6.5c). */
         private val RELAY_PATTERNS = setOf(NAMESPACE_PATTERN, TABLES_PATTERN, TABLE_PATTERN, SCAN_PATTERN)
+        internal const val MAX_TEAMS = 200
         private const val MAX_PROFILE_LENGTH = 256
         private const val S3_PREFIX = "s3://"
         private const val MAX_KEY_LENGTH = 1024
