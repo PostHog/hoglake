@@ -56,7 +56,7 @@ fun main(args: Array<String>) {
     // callers on HOGLAKE_PORT still migrate under `warn`. Same App, same
     // dispatcher and pools: it is a second door, not a second server.
     val publicServer =
-        cfg.publicPort.takeIf { it > 0 }?.let { publicPort ->
+        cfg.publicPort.takeIf { cfg.apiEnabled && it > 0 }?.let { publicPort ->
             embeddedServer(
                 Netty,
                 configure = {
@@ -114,6 +114,12 @@ fun main(args: Array<String>) {
         it.start(wait = false)
         log.info { "hoglake public listener on :${cfg.publicPort} (enforce, tenant tokens only)" }
     }
-    log.info { "hoglake listening on :${cfg.port}" }
+    log.info {
+        if (cfg.apiEnabled) {
+            "hoglake listening on :${cfg.port}"
+        } else {
+            "hoglake worker-only listener on :${cfg.port} (API routes disabled)"
+        }
+    }
     server.start(wait = true)
 }
