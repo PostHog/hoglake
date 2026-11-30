@@ -8,6 +8,7 @@ import com.posthog.hoglake.model.ScanFile
 import com.posthog.hoglake.model.TableInfo
 import com.posthog.hoglake.model.TableSummaryInfo
 import com.posthog.hoglake.service.Identifiers
+import com.posthog.hoglake.service.NameResolution
 import com.posthog.hoglake.service.ReservedNamespaces
 import com.posthog.hoglake.service.ScanService
 import com.posthog.hoglake.service.TeamNamespaces
@@ -80,6 +81,13 @@ data class ServedStream(
 
     /** Whether [name] is a published table's name in any ASCII case: no import of that name is shown. */
     fun reserves(name: String): Boolean = ReservedNamespaces.fold(name) in folded
+
+    /**
+     * The one of [tables] that [name] names, compared after the ASCII fold as
+     * every table name is (docs/identifier-case.md), or null. [tables] differ
+     * in more than case, so there is at most one.
+     */
+    fun published(name: String): String? = tables.firstOrNull { Identifiers.foldEquals(it, name) }
 }
 
 /**
@@ -124,7 +132,8 @@ class ServedNamespaceReader(
     /**
      * The stored namespace without its containment. A head read is the one
      * single-namespace lookup; only a pinned read lists the namespaces of that
-     * snapshot.
+     * snapshot, and resolves [namespace] among them as the head read does, by
+     * fold ([NameResolution]).
      */
     fun namespace(
         snapshot: Long?,
@@ -134,8 +143,11 @@ class ServedNamespaceReader(
             if (snapshot == null && atTimestamp == null) {
                 store.getNamespace(sourceCatalog, namespace)
             } else {
-                store.listNamespaces(sourceCatalog, snapshot, atTimestamp).firstOrNull { it.name == namespace }
-                    ?: throw HoglakeException.NotFound("namespace")
+                NameResolution.among(
+                    "namespace",
+                    namespace,
+                    store.listNamespaces(sourceCatalog, snapshot, atTimestamp),
+                ) { it.name } ?: throw HoglakeException.NotFound("namespace")
             }.copy(containment = null)
         }
 
@@ -164,13 +176,11 @@ class ServedNamespaceReader(
         totals: Boolean = true,
     ): TableInfo =
         translated(tableMissing(table)) {
-            val half = streamFor(table)
-            if (half == null) {
-                store.getTable(sourceCatalog, namespace, table, snapshot, atTimestamp, totals)
-            } else {
-                // The served name, never the stream's own namespace.
-                half.service.streamTable(half, table, snapshot, atTimestamp).copy(namespace = namespace)
-            }
+            val (half, published) =
+                streamFor(table)
+                    ?: return@translated store.getTable(sourceCatalog, namespace, table, snapshot, atTimestamp, totals)
+            // The served name, never the stream's own namespace.
+            half.service.streamTable(half, published, snapshot, atTimestamp).copy(namespace = namespace)
         }
 
     fun scan(
@@ -181,24 +191,30 @@ class ServedNamespaceReader(
         splitOffsets: Boolean,
     ): List<ScanFile> =
         translated(tableMissing(table)) {
-            val half = streamFor(table)
-            if (half == null) {
-                store.planScan(sourceCatalog, namespace, table, snapshot, atTimestamp, columnStats, splitOffsets)
-            } else {
-                half.service.streamScan(half, table, snapshot, atTimestamp, columnStats, splitOffsets)
-            }
+            val (half, published) =
+                streamFor(table)
+                    ?: return@translated store.planScan(
+                        sourceCatalog,
+                        namespace,
+                        table,
+                        snapshot,
+                        atTimestamp,
+                        columnStats,
+                        splitOffsets,
+                    )
+            half.service.streamScan(half, published, snapshot, atTimestamp, columnStats, splitOffsets)
         }
 
     /**
-     * The stream half when it publishes [table]; null for an import. A case
-     * variant of a published name is neither: an engine that folds names
-     * would show it as the stream table, so it is missing.
+     * The stream half and the published name [table] names, when [table] is
+     * one in any ASCII case; null for an import. Every table name resolves by
+     * fold (docs/identifier-case.md), so a case variant of a published name
+     * is that stream table: an import of that name is never shown
+     * ([ServedStream.reserves]), and the variant is not an import either.
      */
-    private fun streamFor(table: String): StreamHalf? {
+    private fun streamFor(table: String): Pair<StreamHalf, String>? {
         val half = stream ?: return null
-        if (half.stream.publishes(table)) return half
-        if (half.stream.reserves(table)) throw HoglakeException.NotFound("table")
-        return null
+        return half.stream.published(table)?.let { half to it }
     }
 
     private fun tableMissing(table: String) = "table '$namespace.$table' in catalog '$pathCatalog'"
@@ -207,7 +223,10 @@ class ServedNamespaceReader(
      * The store words its refusals in the source catalog's terms: its name, the
      * head range, the expiry floor. An admitted caller gets the same statuses
      * in the path catalog's terms, with none of those, and none of the stream
-     * catalog's or the stream namespace's names either.
+     * catalog's or the stream namespace's names either. A name that resolves
+     * to a legacy pair is missing too: the 422 `ambiguous_name` names the
+     * source's stored spellings, and a served reader is a scoped caller,
+     * which ambiguity answers 404 (docs/identifier-case.md, "Errors").
      */
     private fun <T> translated(
         missing: String,
@@ -216,6 +235,8 @@ class ServedNamespaceReader(
         try {
             read()
         } catch (_: HoglakeException.NotFound) {
+            throw HoglakeException.NotFound(missing)
+        } catch (_: HoglakeException.AmbiguousName) {
             throw HoglakeException.NotFound(missing)
         } catch (_: HoglakeException.Expired) {
             throw HoglakeException.Expired("the requested snapshot is below the expiry floor of catalog '$pathCatalog'")

@@ -386,6 +386,53 @@ class ServedNamespacesIntegrationTest {
     }
 
     @Test
+    fun `a source namespace stored in another case is served under its stored name, at head and pinned`() {
+        // Names resolve by fold (docs/identifier-case.md): the canonical `team_60` finds `Team_60`, whose mark
+        // proves the team, at head and in the pinned listing alike.
+        catalogs.createNamespace(source, "Team_60")
+        catalogs.setNamespaceContainment(source, "Team_60", NamespaceContainment("team_id", 60, orgA))
+        val token = scoped(prd = """{"team_id":{"60":"read"}}""")
+        val path = "/v1/catalogs/$cust/namespaces/team_60"
+        // MUTATION: pick the pinned namespace by exact name and the pinned reads are a 404.
+        for (pin in listOf("", "?snapshot=${head()}", "?at_timestamp=${java.time.Instant.now().plusSeconds(3600)}")) {
+            val response = send("GET", "$path$pin", token)
+            assertThat(response.statusCode()).describedAs("%s: %s", pin, response.body()).isEqualTo(200)
+            assertThat(mapper.readTree(response.body())["name"].asText()).describedAs(pin).isEqualTo("Team_60")
+        }
+    }
+
+    @Test
+    fun `a legacy pair behind a served name is the 404 of a missing namespace or table, never the 422`() {
+        // Neither spelling is the canonical `team_61`, so it names an ambiguous pair in the source catalog.
+        catalogs.createNamespace(source, "Team_61")
+        catalogs.setNamespaceContainment(source, "Team_61", NamespaceContainment("team_id", 61, orgA))
+        catalogs.createNamespace(source, "TEAM_61")
+        val team61 = scoped(prd = """{"team_id":{"61":"read"}}""")
+        // MUTATION: let the caller rule's lookup throw AmbiguousName and these are the 422 naming both.
+        for (suffix in listOf("", "/tables", "/tables/t", "/tables/t/scan")) {
+            val path = "/v1/catalogs/$cust/namespaces/team_61"
+            assertMissingNamespace(send("GET", "$path$suffix", team61), "team_61$suffix", path)
+        }
+        // The namespace resolves, and `visits` names a pair of its tables.
+        catalogs.createNamespace(source, "team_62")
+        catalogs.setNamespaceContainment(source, "team_62", NamespaceContainment("team_id", 62, orgA))
+        for (table in listOf("Visits", "VISITS")) {
+            catalogs.createTable(source, "team_62", table, listOf(ColumnDef("v", ColType.LONG)))
+        }
+        val team62 = scoped(prd = """{"team_id":{"62":"read"}}""")
+        val tables = "/v1/catalogs/$cust/namespaces/team_62/tables"
+        // MUTATION: drop the reader's translation of AmbiguousName and these are the 422 naming the source's tables.
+        for (suffix in listOf("", "/scan")) {
+            val response = send("GET", "$tables/visits$suffix", team62)
+            assertThat(response.statusCode()).describedAs("%s: %s", suffix, response.body()).isEqualTo(404)
+            assertThat(mapper.readTree(response.body())).describedAs(suffix).isEqualTo(
+                mapper.readTree("""{"error":"not_found","detail":"table 'team_62.visits' in catalog '$cust'"}"""),
+            )
+        }
+        assertThat(send("GET", "$tables/Visits", team62).statusCode()).isEqualTo(200)
+    }
+
+    @Test
     fun `the served namespace carries no id, and a pinned read works`() {
         val head = head()
         assertThat(send("GET", ns, scoped()).body()).doesNotContain("namespace_id")
