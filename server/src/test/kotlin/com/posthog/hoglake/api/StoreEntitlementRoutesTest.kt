@@ -12,6 +12,7 @@ import com.posthog.hoglake.auth.installNamespaceGate
 import com.posthog.hoglake.configureHoglakeWire
 import com.posthog.hoglake.model.HoglakeException
 import com.posthog.hoglake.model.NamespaceContainment
+import com.posthog.hoglake.model.NamespaceInfo
 import com.posthog.hoglake.store.CatalogStore
 import com.posthog.hoglake.store.CatalogStoreSelector
 import io.ktor.client.request.header
@@ -131,7 +132,15 @@ class StoreEntitlementRoutesTest {
                     ) { 1_700_000_100L }
                 installAuth(AuthService(mode, verifier))
                 // Every namespace is the scoped caller's own (team 42), so it reaches the scoped routes.
-                installNamespaceGate(dataPath = { "s3://bucket/alpha" }) { _, _ -> NamespaceContainment("team_id", 42) }
+                installNamespaceGate(
+                    dataPath = { "s3://bucket/alpha" },
+                    containedNamespace = {
+                            _,
+                            namespace,
+                        ->
+                        NamespaceInfo(1, namespace, NamespaceContainment("team_id", 42))
+                    },
+                ) { _, _ -> NamespaceContainment("team_id", 42) }
                 install(ContentNegotiation) { jackson { configureHoglakeWire() } }
                 install(StatusPages) { installErrorMapping() }
                 routing {

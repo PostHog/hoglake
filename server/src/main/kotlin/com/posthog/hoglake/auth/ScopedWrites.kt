@@ -37,8 +37,7 @@ internal class ScopedLookups(
     val containment: (call: ApplicationCall, catalog: String, namespace: String) -> NamespaceContainment?,
     val dataPath: (call: ApplicationCall, catalog: String) -> String?,
     /** [containment] with the stored name the namespace resolved to: what an upload claim's prefix must spell. */
-    val containedNamespace: (call: ApplicationCall, catalog: String, namespace: String) ->
-    NamespaceInfo? = { _, _, _ -> null },
+    val containedNamespace: (call: ApplicationCall, catalog: String, namespace: String) -> NamespaceInfo?,
     /** The namespace contained for `field = value` and its containment, for an org-marked claim's prefix. */
     val containedFor: (call: ApplicationCall, catalog: String, field: String, value: Long) ->
     Pair<String, NamespaceContainment>? = { _, _, _, _ -> null },

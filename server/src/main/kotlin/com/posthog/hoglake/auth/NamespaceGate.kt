@@ -65,11 +65,18 @@ internal val PendingNamespaceKey = AttributeKey<AuthDecision.ByNamespace>("Hogla
 fun Application.installNamespaceGate(
     /** The catalog's data_path, null when it is missing: a scoped upload claim's check (ScopedWrites.kt). */
     dataPath: (catalog: String) -> String? = { null },
+    /**
+     * The contained namespace a name resolves to, with its stored name: what a
+     * scoped upload claim's prefix must spell. No default: one that answered
+     * null would let a claim's segment through unchecked (scopedClaimNamespace).
+     */
+    containedNamespace: (catalog: String, namespace: String) -> NamespaceInfo?,
     containment: (catalog: String, namespace: String) -> NamespaceContainment?,
 ) {
     installCallNamespaceGate(
         dataPath = { _, catalog -> dataPath(catalog) },
         containment = { _, catalog, namespace -> containment(catalog, namespace) },
+        containedNamespace = { _, catalog, namespace -> containedNamespace(catalog, namespace) },
     )
 }
 
@@ -148,7 +155,7 @@ fun Application.installNamespaceGate(selector: CatalogStoreSelector) {
 private fun Application.installCallNamespaceGate(
     dataPath: (ApplicationCall, String) -> String?,
     containment: (ApplicationCall, String, String) -> NamespaceContainment?,
-    containedNamespace: (ApplicationCall, String, String) -> NamespaceInfo? = { _, _, _ -> null },
+    containedNamespace: (ApplicationCall, String, String) -> NamespaceInfo?,
     containedFor: (
         ApplicationCall,
         String,

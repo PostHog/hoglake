@@ -7,6 +7,7 @@ import com.posthog.hoglake.auth.JwtVerifier
 import com.posthog.hoglake.auth.StaticSigningKeys
 import com.posthog.hoglake.auth.TestTokens
 import com.posthog.hoglake.auth.installAuth
+import com.posthog.hoglake.auth.scopedClaimRefusal
 import com.posthog.hoglake.configureHoglakeWire
 import com.posthog.hoglake.model.CommitRequest
 import com.posthog.hoglake.model.HoglakeException
@@ -637,6 +638,24 @@ class BoundStoreTest {
             entry(99L, null),
             entry(5L, null),
         )
+    }
+
+    @Test
+    fun `an upload claim must spell the stored name of its namespace, which the lookup answers`() {
+        // The caller's `mine` is stored as `Mine`: a lookup of either spelling resolves it.
+        val stores = RecordingStores(contained, stored = mapOf("mine" to "Mine"))
+        val id = UUID(0, 1)
+        var refused: Throwable? = null
+        request(AuthMode.ENFORCE, scoped(), stores) { views ->
+            val uploads = views.view<UploadBackend>()
+            // MUTATION: drop the stored-name comparison (scopedClaimNamespace) and this is claimed.
+            refused = runCatching { uploads.claim("alpha", id, id, "$DATA_PATH/data/mine/", "data") }.exceptionOrNull()
+            uploads.claim("alpha", id, id, "$DATA_PATH/data/Mine/", "data")
+        }
+        assertThat(refused).isInstanceOf(HoglakeException.Forbidden::class.java)
+            .hasMessage(scopedClaimRefusal(DATA_PATH))
+        assertThat(stores.calls.filter { it.name == "UploadBackend.claim" }.map { it.arguments[3] })
+            .containsExactly("$DATA_PATH/data/Mine/")
     }
 
     @Test

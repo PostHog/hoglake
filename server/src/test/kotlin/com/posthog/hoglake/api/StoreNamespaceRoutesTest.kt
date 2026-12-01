@@ -297,7 +297,10 @@ class StoreNamespaceRoutesTest {
                 // Stands for a lookup that counts its own refusal, as the store's view does (auth/StoreGrant.kt);
                 // the server's own wiring does not reach this today.
                 intercept(ApplicationCallPipeline.Plugins) { call.attributes.put(RefusalCountedKey, Unit) }
-                installNamespaceGate(containment = { _, _ -> throw HoglakeException.NotFound("catalog 'alpha'") })
+                installNamespaceGate(
+                    containedNamespace = { _, _ -> throw HoglakeException.NotFound("catalog 'alpha'") },
+                    containment = { _, _ -> throw HoglakeException.NotFound("catalog 'alpha'") },
+                )
                 install(ContentNegotiation) { jackson { configureHoglakeWire() } }
                 install(StatusPages) { installErrorMapping() }
                 routing { get("/v1/catalogs/{catalog}/namespaces/{namespace}") { call.respondText("served") } }
