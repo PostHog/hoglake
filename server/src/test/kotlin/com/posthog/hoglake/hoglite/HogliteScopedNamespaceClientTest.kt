@@ -870,6 +870,148 @@ class HogliteScopedNamespaceClientTest {
         }
     }
 
+    @Test
+    fun `cold-pin POST replays on 421 and pinned-owner POST failure does not retry`() {
+        val ownerMethods = ConcurrentLinkedQueue<String>()
+        val ownerBodies = ConcurrentLinkedQueue<String>()
+        val owner =
+            serve { ex ->
+                ownerMethods.add(ex.requestMethod)
+                ownerBodies.add(String(ex.requestBody.readAllBytes()))
+                reply(ex, """{"name":"staging","namespace_id":21,"containment":null}""".toByteArray(), status = 201)
+            }
+        val ownerPort = owner.address.port
+        val standardHits = AtomicInteger()
+        val standard =
+            serve { ex ->
+                standardHits.incrementAndGet()
+                reply(ex, """{"error":"not owner","owner":"localhost"}""".toByteArray(), status = 421)
+            }
+        HogliteClient(
+            standardUrl = url(standard),
+            ownerUrlPattern = "http://{owner}:$ownerPort",
+            connectTimeoutMs = 200,
+            readTimeoutMs = 500,
+        ).use { base ->
+            val client = base.forRequest(TOKEN)
+            val payload = """{"name":"staging"}"""
+            // Cold-pin POST gets 421 from standard service and replays identically to the named owner.
+            val created =
+                client.forwardScopedMetadata(
+                    method = "POST",
+                    tenant = "tenant_post",
+                    catalog = "lake",
+                    subpath = "/namespaces",
+                    query = null,
+                    requestBody = payload.toByteArray(),
+                )
+            assertThat(created.statusCode).isEqualTo(201)
+            assertThat(standardHits.get()).isEqualTo(1)
+            assertThat(ownerMethods).containsExactly("POST")
+            assertThat(ownerBodies).containsExactly(payload)
+
+            // Owner pod stops: pinned-owner POST fails ambiguously, clears pin, and must NOT retry to standard.
+            owner.stop(0)
+            assertThatThrownBy {
+                client.forwardScopedMetadata(
+                    method = "POST",
+                    tenant = "tenant_post",
+                    catalog = "lake",
+                    subpath = "/namespaces",
+                    query = null,
+                    requestBody = payload.toByteArray(),
+                )
+            }.isExactlyInstanceOf(HoglakeException.BackendUnavailable::class.java)
+            assertThat(standardHits.get()).isEqualTo(1)
+        }
+    }
+
+    @Test
+    fun `whale 421 pins direct whale owner pod when whaleOwnerUrlPattern is configured`() {
+        val whaleOwnerHits = AtomicInteger()
+        val whaleOwner =
+            serve { ex ->
+                whaleOwnerHits.incrementAndGet()
+                reply(ex, validBody().toByteArray())
+            }
+        val whaleServiceHits = AtomicInteger()
+        val whaleService =
+            serve { ex ->
+                whaleServiceHits.incrementAndGet()
+                reply(ex, """{"error":"not owner","owner":"localhost","class":"whale"}""".toByteArray(), status = 421)
+            }
+        val standard =
+            serve { ex ->
+                reply(ex, """{"error":"not owner","class":"whale"}""".toByteArray(), status = 421)
+            }
+        HogliteClient(
+            standardUrl = url(standard),
+            whaleUrl = url(whaleService),
+            whaleOwnerUrlPattern = "http://{owner}:${whaleOwner.address.port}",
+        ).use { base ->
+            val client = base.forRequest(TOKEN)
+            val ns = client.readScopedNamespace("tenant_whale_multi", "lake", "reports")
+            assertThat(ns?.name).isEqualTo("reports")
+            assertThat(whaleServiceHits.get()).isEqualTo(1)
+            assertThat(whaleOwnerHits.get()).isEqualTo(1)
+        }
+    }
+
+    @Test
+    fun `interrupted scoped GET keeps healthy owner pin and does not retry`() {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val ownerHits = AtomicInteger()
+        val owner =
+            serve { ex ->
+                val n = ownerHits.incrementAndGet()
+                if (n == 2) {
+                    entered.countDown()
+                    release.await(5, TimeUnit.SECONDS)
+                }
+                reply(ex, validBody().toByteArray())
+            }
+        val standardHits = AtomicInteger()
+        val standard =
+            serve { ex ->
+                standardHits.incrementAndGet()
+                reply(ex, """{"error":"not owner","owner":"localhost"}""".toByteArray(), status = 421)
+            }
+        try {
+            HogliteClient(
+                standardUrl = url(standard),
+                ownerUrlPattern = "http://{owner}:${owner.address.port}",
+                readTimeoutMs = 2_000,
+            ).use { base ->
+                val client = base.forRequest(TOKEN)
+                assertThat(client.readScopedNamespace("tenant_int", "lake", "reports")?.name).isEqualTo("reports")
+                assertThat(standardHits.get()).isEqualTo(1)
+
+                val err = AtomicReference<Throwable?>()
+                val worker =
+                    Thread {
+                        try {
+                            client.readScopedNamespace("tenant_int", "lake", "reports")
+                        } catch (t: Throwable) {
+                            err.set(t)
+                        }
+                    }
+                worker.start()
+                assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue()
+                worker.interrupt()
+                worker.join(5_000)
+                assertThat(err.get()).isExactlyInstanceOf(HoglakeException.BackendUnavailable::class.java)
+                // Pin was NOT evicted and standard service was NOT hit again.
+                assertThat(standardHits.get()).isEqualTo(1)
+                release.countDown()
+                assertThat(client.readScopedNamespace("tenant_int", "lake", "reports")?.name).isEqualTo("reports")
+                assertThat(standardHits.get()).isEqualTo(1)
+            }
+        } finally {
+            release.countDown()
+        }
+    }
+
     /** A compact token whose only claim is [exp]; the client reads it, nothing verifies it. */
     private fun tokenExpiring(exp: Long): String = tokenWith("""{"exp":$exp}""")
 

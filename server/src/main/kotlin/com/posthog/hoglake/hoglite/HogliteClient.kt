@@ -308,6 +308,7 @@ class HogliteClient(
     private val standardUrl: String,
     private val whaleUrl: String = "",
     private val ownerUrlPattern: String = "",
+    private val whaleOwnerUrlPattern: String = "",
     private val connectTimeoutMs: Long = 2_000,
     private val readTimeoutMs: Long = 5_000,
     private val commitTimeoutMs: Long = 10_000,
@@ -359,8 +360,8 @@ class HogliteClient(
         /** The tenant is whale-class: its owner lives in the whale pool. */
         data object Whale : Route()
 
-        /** The tenant's owner pod, addressed directly (standard pool only). */
-        data class Owner(val url: String) : Route()
+        /** The tenant's owner pod, addressed directly in its pool. */
+        data class Owner(val url: String, val pool: Pool = Pool.STANDARD) : Route()
     }
 
     private val tenantRoutes: ConcurrentHashMap<String, Route> = shared?.tenantRoutes ?: ConcurrentHashMap()
@@ -422,7 +423,7 @@ class HogliteClient(
     /** Bind immutable request authority. Share transport, routing pins, breakers and the bulkhead. */
     internal fun forRequest(token: String?): HogliteClient =
         HogliteClient(
-            standardUrl, whaleUrl, ownerUrlPattern, connectTimeoutMs, readTimeoutMs,
+            standardUrl, whaleUrl, ownerUrlPattern, whaleOwnerUrlPattern, connectTimeoutMs, readTimeoutMs,
             commitTimeoutMs, retryBudgetMs, circuitFailureThreshold, circuitOpenMs,
             sleeper, shared = shared ?: this, bearerToken = token, maxConcurrentCalls = maxConcurrentCalls,
         )
@@ -561,10 +562,13 @@ class HogliteClient(
         block: (baseUrl: String, timeoutMs: Long) -> T,
     ): T =
         scopedRead(what, capped = capped) { budgetMs ->
-            val deadline = System.nanoTime() + budgetMs * 1_000_000
+            // Enforce the single 5s scoped ceiling once across all re-routes and retries.
+            val totalBudgetMs = minOf(HogliteScopedNamespaceRead.BUDGET_MS, budgetMs)
+            val deadline = System.nanoTime() + totalBudgetMs * 1_000_000
             var reroutes = 0
             var retriedStalePin = false
             while (true) {
+                if (Thread.currentThread().isInterrupted) throw onUnavailable()
                 val pin = tenantRoutes[tenant]
                 val (_, baseUrl) = routeFor(pin)
                 val remainingMs = (deadline - System.nanoTime()) / 1_000_000
@@ -579,8 +583,9 @@ class HogliteClient(
                     }
                     reroutes++
                 } catch (e: HoglakeException.BackendUnavailable) {
+                    if (Thread.currentThread().isInterrupted) throw e
                     if (pin is Route.Owner) {
-                        tenantRoutes.remove(tenant, pin)
+                        clearStaleOwnerPin(tenant, pin)
                         if (retryOnStalePin && !retriedStalePin) {
                             retriedStalePin = true
                             continue
@@ -592,6 +597,17 @@ class HogliteClient(
             @Suppress("UNREACHABLE_CODE")
             throw onUnavailable()
         }
+
+    private fun clearStaleOwnerPin(
+        tenant: String,
+        pin: Route.Owner,
+    ) {
+        if (pin.pool == Pool.WHALE) {
+            tenantRoutes.replace(tenant, pin, Route.Whale)
+        } else {
+            tenantRoutes.remove(tenant, pin)
+        }
+    }
 
     /**
      * Run one typed scoped read, [read] given its timeout: under a
@@ -1378,7 +1394,7 @@ class HogliteClient(
                     // request's cap cut short is the request's, not the
                     // pool's, and says nothing either (class KDoc).
                     if (pin is Route.Owner) {
-                        tenantRoutes.remove(tenant, pin)
+                        clearStaleOwnerPin(tenant, pin)
                     } else if (!(cutShort && timedOut(e))) {
                         breaker.onFailure()
                     }
@@ -1456,7 +1472,7 @@ class HogliteClient(
         when (pin) {
             null -> Pool.STANDARD to standardUrl
             is Route.Whale -> Pool.WHALE to (whaleUrl.ifBlank { standardUrl })
-            is Route.Owner -> Pool.STANDARD to pin.url
+            is Route.Owner -> pin.pool to pin.url
         }
 
     /** Apply a 421 hint to the tenant's pin; returns the owner the hint named, if any. */
@@ -1478,13 +1494,16 @@ class HogliteClient(
             return null
         }
         when {
+            hintClass == "whale" && !owner.isNullOrBlank() && whaleOwnerUrlPattern.isNotBlank() -> {
+                tenantRoutes[tenant] = Route.Owner(whaleOwnerUrlPattern.replace("{owner}", owner), Pool.WHALE)
+            }
             hintClass == "whale" -> tenantRoutes[tenant] = Route.Whale
             // Owner-direct routing needs the chart's headless-name pattern;
             // without it the service proxy is the route and no pin is kept.
             !owner.isNullOrBlank() && ownerUrlPattern.isNotBlank() -> {
                 // Per-boot ids carry a ".nonce" suffix; the stable pod name
                 // is what the headless service resolves.
-                tenantRoutes[tenant] = Route.Owner(ownerUrlPattern.replace("{owner}", owner))
+                tenantRoutes[tenant] = Route.Owner(ownerUrlPattern.replace("{owner}", owner), Pool.STANDARD)
             }
             else -> tenantRoutes.remove(tenant)
         }
@@ -1764,6 +1783,7 @@ class HogliteClient(
                 standardUrl = backend.url,
                 whaleUrl = backend.whaleUrl,
                 ownerUrlPattern = backend.ownerUrlPattern,
+                whaleOwnerUrlPattern = backend.whaleOwnerUrlPattern,
                 connectTimeoutMs = backend.connectTimeoutMs,
                 readTimeoutMs = backend.readTimeoutMs,
                 commitTimeoutMs = backend.commitTimeoutMs,

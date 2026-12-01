@@ -2414,9 +2414,9 @@ private fun readBackends(
         require(entry.isObject) { "backend entry must be an object" }
         val keys =
             setOf(
-                "id", "kind", "url", "whale_url", "owner_url_pattern", "connect_timeout_ms", "read_timeout_ms",
-                "commit_timeout_ms", "retry_budget_ms", "circuit_failure_threshold", "circuit_open_ms",
-                "max_concurrent_calls",
+                "id", "kind", "url", "whale_url", "owner_url_pattern", "whale_owner_url_pattern",
+                "connect_timeout_ms", "read_timeout_ms", "commit_timeout_ms", "retry_budget_ms",
+                "circuit_failure_threshold", "circuit_open_ms", "max_concurrent_calls",
             )
         require(entry.properties().all { it.key in keys }) { "backend entry has unknown fields" }
 
@@ -2463,6 +2463,14 @@ private fun readBackends(
                 "owner_url_pattern must be an http(s) URL without credentials"
             }
         }
+        val whaleOwner = text("whale_owner_url_pattern", "")
+        require(whaleOwner.isEmpty() || "{owner}" in whaleOwner) { "whale_owner_url_pattern must contain {owner}" }
+        if (whaleOwner.isNotEmpty()) {
+            val uri = URI(whaleOwner.replace("{owner}", "owner"))
+            require(uri.scheme in setOf("http", "https") && !uri.host.isNullOrEmpty() && uri.userInfo == null) {
+                "whale_owner_url_pattern must be an http(s) URL without credentials"
+            }
+        }
         val threshold = positive("circuit_failure_threshold", 10)
         require(threshold <= Int.MAX_VALUE) { "circuit_failure_threshold is too large" }
         val concurrentCalls = positive("max_concurrent_calls", defaultMaxConcurrentCalls.toLong())
@@ -2473,6 +2481,7 @@ private fun readBackends(
                 url = url("url"),
                 whaleUrl = url("whale_url", ""),
                 ownerUrlPattern = owner,
+                whaleOwnerUrlPattern = whaleOwner,
                 connectTimeoutMs = positive("connect_timeout_ms", 2000),
                 readTimeoutMs = positive("read_timeout_ms", 5000),
                 commitTimeoutMs = positive("commit_timeout_ms", 10000),

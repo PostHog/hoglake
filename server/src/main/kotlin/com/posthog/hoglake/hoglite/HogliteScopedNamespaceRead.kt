@@ -60,7 +60,7 @@ internal object HogliteScopedNamespaceRead {
     private const val MAX_TABLE_RESPONSE_BYTES = 256 * 1024
     private const val MAX_SCAN_RESPONSE_BYTES = 1024 * 1024
     private const val MAX_SCAN_FILES = 1000
-    private const val BUDGET_MS = 5_000L
+    internal const val BUDGET_MS = 5_000L
     private val compactToken = Regex("[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+")
     private val namespaceJson = mapper(maxNestingDepth = 2)
     private val tableJson = mapper(maxNestingDepth = 64)
