@@ -404,7 +404,8 @@ def main() -> None:
             })
 
         idless_schema = pa.schema([pa.field(n, pa.int64()) for n in ("id", "userid", "absent")])
-        idless_tables = ("idless", "idless_ambig", "idless_widen", "idless_type", "idless_dup", "idless_dml")
+        idless_tables = ("idless", "idless_ambig", "idless_widen", "idless_type", "idless_dup", "idless_dml",
+                         "idless_alltypes", "idless_uuid_bytes")
         for name in idless_tables:
             try:
                 id_ns.table(name).drop(author="duckdb-client-tests", message="drop test fixture")
@@ -437,6 +438,34 @@ def main() -> None:
         # the reads above stay as registered on a rerun
         id_ns.create_table("idless_dml", idless_schema)
         register_raw("idless_dml", ["id", "UserId"], {}, [(1, 10), (2, 20), (3, 30)])
+        # every type the extension maps, each field written with the Arrow
+        # type pyhoglake writes for its column (types.coltype_to_arrow) and
+        # spelled in another case; the second file holds the other forms
+        # a correct writer produces and the server accepts: a json-annotated
+        # string and a uuid as a bare 16-byte fixed field (pyarrow < 20)
+        import datetime as _dt
+        import decimal as _dec
+        all_types = [
+            ("b", pa.bool_(), True), ("i", pa.int32(), -7), ("l", pa.int64(), -(2**40)),
+            ("f", pa.float32(), 1.5), ("d", pa.float64(), 2.25), ("s", pa.string(), "héllo"),
+            ("bin", pa.binary(), b"\x00\x01"), ("dt", pa.date32(), _dt.date(2026, 12, 1)),
+            ("tm", pa.time64("us"), _dt.time(1, 2, 3, 4)),
+            ("ts", pa.timestamp("us"), _dt.datetime(2026, 12, 1, 1, 2, 3, 4)),
+            ("tstz", pa.timestamp("us", tz="UTC"),
+             _dt.datetime(2026, 12, 1, 1, 2, 3, 4, tzinfo=_dt.timezone.utc)),
+            ("u", pa.uuid(), _uuid.UUID("12345678-1234-5678-1234-567812345678").bytes),
+            ("dec", pa.decimal128(18, 4), _dec.Decimal("12345678.1234")),
+        ]
+        id_ns.create_table("idless_alltypes", pa.schema(
+            [pa.field("id", pa.int64())] + [pa.field(n, t) for n, t, _ in all_types]))
+        register_raw("idless_alltypes", ["id"] + [(n.upper(), t) for n, t, _ in all_types], {},
+                     [tuple([1] + [v for _, _, v in all_types])])
+        register_raw("idless_alltypes", ["id", ("S", pa.json_()), ("U", pa.binary(16))], {},
+                     [(2, '{"a":1}', _uuid.UUID("87654321-4321-8765-4321-876543218765").bytes)])
+        # a uuid as variable-length bytes: the server's compaction refuses it
+        id_ns.create_table("idless_uuid_bytes", pa.schema([pa.field("id", pa.int64()), pa.field("u", pa.uuid())]))
+        register_raw("idless_uuid_bytes", ["id", ("u", pa.binary())], {},
+                     [(1, _uuid.UUID("12345678-1234-5678-1234-567812345678").bytes)])
         # Every table here holds fewer files than the compose stack's
         # HOGLAKE_COMPACTION_MIN_INPUT_FILES (5), so the maintenance loop
         # never rewrites them; hoglake_idless.test checks idless's count.

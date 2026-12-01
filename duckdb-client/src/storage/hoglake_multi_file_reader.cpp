@@ -106,18 +106,28 @@ ReaderInitializeType HoglakeMultiFileReader::InitializeReader(MultiFileReaderDat
 //! earlier sibling's ignoring case (`USERID` beside `UserId` reads as
 //! `USERID_1`), and that pair is exactly what the fold below has to see, so
 //! the names come from the reader's parsed footer (data members only: no
-//! parquet-extension symbol is linked).
-static vector<string> FooterFieldNames(const string &file, BaseFileReader &reader) {
+//! parquet-extension symbol is linked). `fixed16` says the field is a
+//! FIXED_LEN_BYTE_ARRAY of 16 bytes, which DuckDB reads as BLOB unless it
+//! carries the UUID annotation.
+struct FooterField {
+	string name;
+	bool fixed16;
+};
+
+static vector<FooterField> FooterFields(const string &file, BaseFileReader &reader) {
 	if (reader.GetReaderType() != "Parquet") {
 		throw IOException("hoglake: data file \"%s\" is read by a %s reader, not parquet", file,
 		                  reader.GetReaderType());
 	}
 	// the field tree, flattened depth first under one root
 	auto &schema = static_cast<ParquetReader &>(reader).metadata->metadata->schema;
-	vector<string> names;
+	vector<FooterField> names;
 	idx_t next = 1;
 	while (next < schema.size() && names.size() < NumericCast<idx_t>(schema[0].num_children)) {
-		names.push_back(schema[next].name);
+		auto &top = schema[next];
+		names.push_back({top.name, !top.__isset.num_children && top.__isset.type &&
+		                               top.type == duckdb_parquet::Type::FIXED_LEN_BYTE_ARRAY &&
+		                               top.__isset.type_length && top.type_length == 16});
 		idx_t pending = 1;
 		while (pending > 0 && next < schema.size()) {
 			auto &element = schema[next++];
@@ -136,12 +146,20 @@ static vector<string> FooterFieldNames(const string &file, BaseFileReader &reade
 }
 
 //! Whether a field read as `field` may serve a column of type `column`
-//! without changing a value: the same type, or a widening the server's
+//! without changing a value: the same type, or a conversion the server's
 //! compaction also accepts (ParquetRewriter.copyMode: int32 into long, a
 //! float into double, a decimal of the same scale and no more precision;
 //! a parquet int8/int16/uint8/uint16 is an int32 there). The mapper casts
 //! whatever it is given, so a double under a long would read 1.5 as 2.
-static bool IdlessFieldFits(const LogicalType &field, const LogicalType &column) {
+//! Two forms whose DuckDB type differs from the column's are kept because
+//! the cast keeps every value: a JSON-annotated field under `string` (DuckDB's
+//! JSON is VARCHAR under an alias, the bytes are the same), and an
+//! unannotated FIXED_LEN_BYTE_ARRAY(16) under `uuid` (read as BLOB; the cast
+//! takes the 16 bytes big-endian, as the UUID annotation does, and pyarrow
+//! before 20 writes a uuid column this way). An unannotated variable-length
+//! BYTE_ARRAY is NOT kept under either: BLOB::VARCHAR escapes every byte
+//! outside printable ASCII (`é` reads as `\xC3\xA9`).
+static bool IdlessFieldFits(const LogicalType &field, bool fixed16, const LogicalType &column) {
 	if (field == column) {
 		return true;
 	}
@@ -163,6 +181,10 @@ static bool IdlessFieldFits(const LogicalType &field, const LogicalType &column)
 		return small_int() || field.id() == LogicalTypeId::INTEGER || field.id() == LogicalTypeId::UINTEGER;
 	case LogicalTypeId::DOUBLE:
 		return field.id() == LogicalTypeId::FLOAT;
+	case LogicalTypeId::VARCHAR:
+		return field.id() == LogicalTypeId::VARCHAR;
+	case LogicalTypeId::UUID:
+		return field.id() == LogicalTypeId::BLOB && fixed16;
 	case LogicalTypeId::DECIMAL:
 		return field.id() == LogicalTypeId::DECIMAL && DecimalType::GetScale(field) == DecimalType::GetScale(column) &&
 		       DecimalType::GetWidth(field) <= DecimalType::GetWidth(column);
@@ -187,7 +209,7 @@ static bool IdlessFieldFits(const LogicalType &field, const LogicalType &column)
 //! (Two columns fold-equal to one field cannot occur here: a table with
 //! fold-equal columns is refused when it is bound, CacheTableInternal.)
 static void BindIdlessFields(const string &file, vector<MultiFileColumnDefinition> &local_columns,
-                             const vector<string> &field_names,
+                             const vector<FooterField> &fields,
                              const vector<MultiFileColumnDefinition> &global_columns) {
 	unordered_set<int32_t> carried;
 	vector<idx_t> idless;
@@ -207,9 +229,9 @@ static void BindIdlessFields(const string &file, vector<MultiFileColumnDefinitio
 		auto &column_name = column.name.GetIdentifierName();
 		vector<idx_t> exact, folded;
 		for (auto i : idless) {
-			if (field_names[i] == column_name) {
+			if (fields[i].name == column_name) {
 				exact.push_back(i);
-			} else if (StringUtil::CIEquals(field_names[i], column_name)) {
+			} else if (StringUtil::CIEquals(fields[i].name, column_name)) {
 				// CIEquals folds ASCII A-Z only, which is the fold
 				folded.push_back(i);
 			}
@@ -225,7 +247,7 @@ static void BindIdlessFields(const string &file, vector<MultiFileColumnDefinitio
 		if (candidates.size() > 1) {
 			vector<string> names;
 			for (auto i : candidates) {
-				names.push_back("\"" + field_names[i] + "\"");
+				names.push_back("\"" + fields[i].name + "\"");
 			}
 			throw InvalidInputException(
 			    "hoglake: data file \"%s\" has no field ids for its fields %s, which all match column \"%s\" when "
@@ -235,12 +257,12 @@ static void BindIdlessFields(const string &file, vector<MultiFileColumnDefinitio
 		}
 		if (!candidates.empty()) {
 			auto &field = local_columns[candidates[0]];
-			if (!IdlessFieldFits(field.type, column.type)) {
+			if (!IdlessFieldFits(field.type, fields[candidates[0]].fixed16, column.type)) {
 				throw InvalidInputException(
 				    "hoglake: data file \"%s\" has no field id for its field \"%s\" (%s), which matches column \"%s\" "
 				    "(%s) by name; reading it would convert its values, so the file cannot be read. Rewrite the file "
 				    "with the column's type or with field ids",
-				    file, field_names[candidates[0]], field.type.ToString(), column_name, column.type.ToString());
+				    file, fields[candidates[0]].name, field.type.ToString(), column_name, column.type.ToString());
 			}
 			assigned[candidates[0]] = Value::INTEGER(field_id);
 		}
@@ -261,7 +283,7 @@ ReaderInitializeType HoglakeMultiFileReader::CreateMapping(
 	                          [](const MultiFileColumnDefinition &column) { return column.identifier.IsNull(); });
 	if (idless) {
 		auto &file = reader_data.file_to_be_opened.path;
-		BindIdlessFields(file, reader.columns, FooterFieldNames(file, reader), global_columns);
+		BindIdlessFields(file, reader.columns, FooterFields(file, reader), global_columns);
 	}
 	return MultiFileReader::CreateMapping(context, reader_data, global_columns, global_column_ids, filters,
 	                                      multi_file_list, bind_data, virtual_columns);

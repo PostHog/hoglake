@@ -358,17 +358,39 @@ conflict checks, and the fixture-created ambiguous pairs.
      only after folding, refuse the file, naming the file, the column and
      the fields. They are never read as NULL and never as the first
      match;
-   - an id-less field binds only when its type is the column's or one
-     the server's compaction also accepts without changing a value
-     (`ParquetRewriter.copyMode`: a parquet int32, including the int8,
-     int16, uint8 and uint16 it carries, under `int` or `long`; an
-     unsigned int32 under `long`; `float` under `double`; a decimal of
-     the same scale and no more precision). Any other type refuses the
-     file, naming the file, the field, the column and both types: the
-     mapper would otherwise cast, and a `double` 1.5 under a `long`
-     would read as 2. A field bound BY ID is cast as before, without
-     this check (a float64 2.5 under a `long` by id reads as 2), because
-     its id is the writer's statement that it holds the column;
+   - an id-less field binds only when the type DuckDB reads it as is the
+     column's, or a conversion that keeps every value
+     (`IdlessFieldFits`): a parquet int32, including the int8, int16,
+     uint8 and uint16 it carries, under `int` or `long`; an unsigned
+     int32 under `long`; `float` under `double`; a decimal of the same
+     scale and no more precision; a JSON-annotated field under `string`
+     (DuckDB's JSON is VARCHAR under an alias); an unannotated
+     FIXED_LEN_BYTE_ARRAY(16) under `uuid` (pyarrow before 20 writes a
+     uuid that way). Any other type refuses the file, naming the file,
+     the field, the column and both types: the mapper would otherwise
+     cast, and a `double` 1.5 under a `long` would read as 2. Every
+     column type in the form pyhoglake writes it reads
+     (`idless_alltypes`). The rule compares DuckDB types where the
+     server's compaction (`ParquetRewriter.copyMode`) compares parquet
+     ones, and they differ:
+     - refused here, accepted by the server, because DuckDB's cast
+       changes the value: an unannotated BYTE_ARRAY under `string`
+       (BLOB::VARCHAR escapes non-ASCII bytes, `é` reads as
+       `\xC3\xA9`); a STRING-annotated field under `binary`
+       (VARCHAR::BLOB parses escapes, `a\x41` reads as `aA`); a timestamp
+       adjusted to UTC under `timestamp`, and one not adjusted under
+       `timestamptz` (the cast depends on the session time zone when ICU
+       is loaded);
+     - accepted here, refused by the server, without changing a value:
+       MILLIS timestamps under `timestamp` or `timestamptz`, which DuckDB
+       reads as microseconds;
+     - refused by both: NANOS under `timestamp` (the cast rounds);
+       a variable-length BYTE_ARRAY under `uuid`.
+     Not tested: a `time` adjusted to UTC (pyarrow writes it not
+     adjusted). A field bound BY ID is still cast without this check (a
+     float64 2.5 under a `long` by id reads as 2): PostHog/hoglake#770
+     applies the same rule to fields with ids, and would meet the same
+     pairings on every file;
    - a column no field matches reads NULL, like a column added after the
      file was written.
 
