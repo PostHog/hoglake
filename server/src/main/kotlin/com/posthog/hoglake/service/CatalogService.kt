@@ -1028,10 +1028,11 @@ class CatalogService(
         val ns = requireNamespace(h, cat, namespace)
         // A replacement retires the table [name] resolves to, so that table
         // has to be the one the request read. By fold, as every lookup is.
-        if (replacementTableId != null &&
-            TableRepo.findLive(h, cat.catalogId, ns.namespaceId, name)?.tableId != replacementTableId
-        ) {
-            throw CollidingNames.tableExists(name, ns.name)
+        if (replacementTableId != null) {
+            val live = TableRepo.findLive(h, cat.catalogId, ns.namespaceId, name)
+            // The stored spelling of what holds the name; the request's only
+            // when nothing does, the target having gone.
+            if (live?.tableId != replacementTableId) throw CollidingNames.tableExists(live?.name ?: name, ns.name)
         }
         RelationNames.requireFree(
             h,

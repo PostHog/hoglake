@@ -337,4 +337,29 @@ class NameCaseIntegrationTest {
         catalogs.createNamespace(cat, "Team_6", containment = NamespaceContainment("team_id", 6))
         assertThat(catalogs.liveContainment(cat, "TEAM_6")).isEqualTo(NamespaceContainment("team_id", 6))
     }
+
+    @Test
+    fun `a replacement whose name resolves to another table names that table's stored spelling`() {
+        val cat = catalog()
+        catalogs.createNamespace(cat, "ns")
+        catalogs.createTable(cat, "ns", "Events", cols("id"))
+        val other = catalogs.createTable(cat, "ns", "Other", cols("id"))
+        // Unreachable from publish, which compares the same lookup first;
+        // driven here directly, as an older replica's receipt could.
+        assertThatThrownBy {
+            db.jdbi.inTransaction<Unit, Exception> { h ->
+                catalogs.createTable(
+                    h,
+                    cat,
+                    "NS",
+                    "events",
+                    cols("id"),
+                    replacementTableId = other.tableId,
+                    author = "a",
+                    message = "m",
+                )
+            }
+        }.isInstanceOf(HoglakeException.AlreadyExists::class.java)
+            .hasMessage("table 'Events' already exists in namespace 'ns'")
+    }
 }

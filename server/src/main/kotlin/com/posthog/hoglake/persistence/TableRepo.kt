@@ -332,7 +332,7 @@ object TableRepo {
      * statement reads the namespace's version rows through
      * `hog_table_version_namespace` and filters, before and after the
      * fold alike; folding changes the filter and not the plan
-     * (`NameFoldedLookupPlanIntegrationTest` measures both).
+     * (`V38FoldedNameIndexMigrationIntegrationTest` measures both).
      */
     internal val FIND_AT_SQL =
         """
