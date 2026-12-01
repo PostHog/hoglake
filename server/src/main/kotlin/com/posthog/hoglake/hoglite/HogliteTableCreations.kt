@@ -5,6 +5,7 @@ import com.fasterxml.jackson.module.kotlin.readValue
 import com.posthog.hoglake.model.Containment
 import com.posthog.hoglake.model.FileRegistration
 import com.posthog.hoglake.model.HoglakeException
+import com.posthog.hoglake.model.NamespaceInfo
 import com.posthog.hoglake.model.initialColumns
 import com.posthog.hoglake.model.pathStaysUnder
 import com.posthog.hoglake.model.validateFooterSize
@@ -12,6 +13,7 @@ import com.posthog.hoglake.observability.Audit
 import com.posthog.hoglake.observability.Metrics
 import com.posthog.hoglake.service.AlterService
 import com.posthog.hoglake.service.Identifiers
+import com.posthog.hoglake.service.NameResolution
 import com.posthog.hoglake.service.TableCreation
 import com.posthog.hoglake.service.TableCreationBackend
 import com.posthog.hoglake.service.TableCreationDefinition
@@ -86,13 +88,21 @@ internal class HogliteTableCreations(
                 AlterService.validateSortFields(cols, definition.sortFields)
                 Identifiers.validate("namespace", definition.namespace)
                 val ns = store.liveNamespace(catalog, definition.namespace)
+                // Sibling columns that differ only by case, and `_hog` in
+                // another case, staged at PREPARE against the namespace (the
+                // table has no id yet). Publish re-validates exact rules only,
+                // so one creation is counted once.
+                com.posthog.hoglake.service.ColumnTrees.validate(
+                    definition.columns,
+                    colliding = store.collidingNames.at(catalog, ns.namespaceId),
+                )
                 definition.replacement?.let {
                     if (it.expectedTableUuid != null) requireOperationMetadata(definition.author, definition.message)
                     if (it.readSnapshot < meta.earliestSnapshotId || it.readSnapshot > meta.head) {
                         throw HoglakeException.CommitConflict("replacement read snapshot is not retained")
                     }
                     val target =
-                        tableAtOrNull(catalog, ns.namespaceId, definition.namespace, definition.name, it.readSnapshot)
+                        tableAtOrNull(catalog, ns, definition.namespace, definition.name, it.readSnapshot)
                     if (target?.tableUuid != it.expectedTableUuid) {
                         throw HoglakeException.CommitConflict("replacement target does not match read snapshot")
                     }
@@ -220,30 +230,73 @@ internal class HogliteTableCreations(
                     it.validateFooterSize(required = true)
                 }
                 val definition = operation.definition
-                val ns =
-                    store.queryCatalog(
-                        catalog,
-                        "SELECT id FROM namespaces WHERE name = ? AND dropped_snapshot IS NULL",
-                        definition.namespace,
-                    ).firstRow()?.get(0)?.asLong()
+                // The namespace resolves by fold to its stored name, which the
+                // new rows carry and the containment check compares.
+                // A lookup that has turned ambiguous since prepare (a twin
+                // created in another case) is a durable rejection, never a 422
+                // that rolls back and leaves the receipt `prepared` until expiry:
+                // `namespace_changed` here, `target_changed` for the target.
+                var nsAmbiguous = false
+                val nsInfo =
+                    try {
+                        store.resolveNamespace(
+                            definition.namespace,
+                            store.queryCatalog(
+                                catalog,
+                                HogliteNames.LIVE_NAMESPACE_CANDIDATES,
+                                *HogliteNames.nameArgs(definition.namespace).toTypedArray(),
+                            ).rows,
+                        )
+                    } catch (e: HoglakeException.AmbiguousName) {
+                        nsAmbiguous = true
+                        null
+                    }
+                val ns = nsInfo?.namespaceId
                 val originalNamespace =
                     store.queryCatalog(
                         catalog,
                         "SELECT namespace_id FROM table_creations WHERE operation = ?",
                         operationId.toString(),
                     ).firstRow()!![0].asLong()
-                val target =
-                    ns?.let {
-                        store.queryCatalog(
-                            catalog,
-                            "SELECT t.id, t.table_uuid FROM tables t JOIN table_versions v ON v.table_id = t.id " +
-                                "WHERE v.namespace_id = ? AND v.name = ? AND v.end_snapshot IS NULL " +
-                                "AND t.dropped_snapshot IS NULL",
-                            it,
-                            definition.name,
-                        ).firstRow()
-                    }
                 val replacement = definition.replacement
+                // A replacement (guarded or replace-if-absent) names what the
+                // caller read, so its target resolves by fold ([NameResolution])
+                // like any lookup: replacing `events` retires `Events`, as
+                // TableCreationService's TableRepo.findLive does. A plain
+                // creation is TAKING the name: only the exact spelling is the
+                // existing target (`target_exists`); another spelling, a legacy
+                // pair included, is a fold collision, staged in the transaction
+                // below as CatalogStore.createTable stages it.
+                var targetAmbiguous = false
+                val target =
+                    nsInfo?.let {
+                        val rows =
+                            store.queryCatalog(
+                                catalog,
+                                "SELECT t.id, t.table_uuid, t.name FROM tables t " +
+                                    "WHERE t.namespace = ? AND t.name = ? COLLATE NOCASE " +
+                                    "AND t.dropped_snapshot IS NULL " +
+                                    "ORDER BY t.name = ? DESC, t.name LIMIT ${NameResolution.CANDIDATE_LIMIT}",
+                                it.name,
+                                definition.name,
+                                definition.name,
+                            ).rows
+                        if (replacement != null) {
+                            try {
+                                NameResolution.resolve(
+                                    "table",
+                                    definition.name,
+                                    rows,
+                                    NameResolution.inNamespace(it.name),
+                                ) { r -> r[2].asString() }
+                            } catch (e: HoglakeException.AmbiguousName) {
+                                targetAmbiguous = true
+                                null
+                            }
+                        } else {
+                            rows.firstOrNull { r -> r[2].asString() == definition.name }
+                        }
+                    }
                 val targetModified =
                     replacement != null && target != null &&
                         store.queryCatalog(
@@ -261,8 +314,8 @@ internal class HogliteTableCreations(
                     )
                 val rejectReason =
                     when {
-                        ns == null || ns != originalNamespace -> "namespace_changed"
-                        targetChanged -> "target_changed"
+                        nsAmbiguous || ns == null || ns != originalNamespace -> "namespace_changed"
+                        targetAmbiguous || targetChanged -> "target_changed"
                         replacement == null && target != null -> "target_exists"
                         else -> null
                     }
@@ -302,7 +355,9 @@ internal class HogliteTableCreations(
                 val maxFieldId = cols.flatMap { it.selfAndDescendants() }.maxOf { it.fieldId }
                 val newIdSql = "(SELECT next_table_id - 1 FROM meta WHERE id = 1)"
                 val tx = HogliteTx()
-                guardContainment(catalog, tx, meta.dataPath, definition.namespace, definition.name, files)
+                // The stored namespace name: containment compares path prefixes as bytes.
+                val storedNamespace = checkNotNull(nsInfo) { "a publish past the reject branch has its namespace" }.name
+                guardContainment(catalog, tx, meta.dataPath, storedNamespace, definition.name, files)
                 tx.affectOne(
                     "UPDATE table_creations SET files_json = ? WHERE operation = ? AND $preparedAndLive",
                     encodedFiles,
@@ -334,23 +389,31 @@ internal class HogliteTableCreations(
                         // and (preflight) still is. Nothing is retired; a table
                         // that appeared since is a changed target, as the
                         // preflight would have answered.
+                        // By fold, as the preflight resolves the target.
+                        // Through `tables`' head name (a live table's head name
+                        // is its live version's), keyed on the stored namespace:
+                        // one search of tables_live_name_nocase, and one
+                        // namespace's live tables on a tenant without it.
                         tx.expectZero(
-                            "SELECT COUNT(*) FROM tables t JOIN table_versions v ON v.table_id = t.id " +
-                                "WHERE v.namespace_id = ? AND v.name = ? AND v.end_snapshot IS NULL " +
-                                "AND t.dropped_snapshot IS NULL",
-                            originalNamespace,
+                            "SELECT COUNT(*) FROM tables t " +
+                                "WHERE t.namespace = ? AND t.name = ? COLLATE NOCASE AND t.dropped_snapshot IS NULL " +
+                                "AND t.namespace_id = ?",
+                            storedNamespace,
                             definition.name,
+                            originalNamespace,
                         ) { targetChangedRace }
                     } else {
                         // The guarded target must still be the live incarnation,
                         // and nothing but compaction may have touched it since
                         // the read. The preflight proved target's uuid matches.
+                        // By the resolved target's id: the target may be spelled
+                        // otherwise than the definition (it resolved by fold).
                         tx.expectOne(
                             "SELECT COUNT(*) FROM tables t JOIN table_versions v ON v.table_id = t.id " +
-                                "WHERE v.namespace_id = ? AND v.name = ? AND v.end_snapshot IS NULL " +
+                                "WHERE t.id = ? AND v.namespace_id = ? AND v.end_snapshot IS NULL " +
                                 "AND t.dropped_snapshot IS NULL AND t.table_uuid = ?",
+                            checkNotNull(target) { "a matched replacement target is live" }[0].asLong(),
                             originalNamespace,
-                            definition.name,
                             expectedUuid.toString(),
                         ) { targetChangedRace }
                         tx.expectZero(
@@ -433,6 +496,22 @@ internal class HogliteTableCreations(
                         oldId,
                     )
                 }
+                // Fold collisions of the name being taken: a live table in
+                // another spelling, a live view in any. A replaced target is
+                // excluded BY ID: it is dropped by the retire statements above,
+                // but a refusal's stored name is re-read after the rollback,
+                // when it is live again, and must name the sibling, not it.
+                // (Publish answers that refusal as `rejected`/`target_exists`,
+                // so the name reaches only the exception, as on PostgreSQL.)
+                val staged =
+                    store.stageTableName(
+                        catalog,
+                        tx,
+                        originalNamespace,
+                        storedNamespace,
+                        definition.name,
+                        selfId = retired,
+                    )
                 tx.affectOne(
                     "UPDATE meta SET next_table_id = next_table_id + 1 WHERE id = 1",
                 ) { HoglakeException.NotFound("catalog '$catalog'") }
@@ -441,7 +520,7 @@ internal class HogliteTableCreations(
                         "next_field_id, created_snapshot) " +
                         "VALUES ($newIdSql, ?, ?, ?, ?, ?, ?, ${HogliteSchema.HEAD_SQL})",
                     originalNamespace,
-                    definition.namespace,
+                    storedNamespace,
                     definition.name,
                     operation.tableUuid.toString(),
                     retired,
@@ -467,7 +546,7 @@ internal class HogliteTableCreations(
                     "INSERT INTO table_versions(table_id, namespace_id, namespace, name, comment, properties_json, " +
                         "begin_snapshot) VALUES ($newIdSql, ?, ?, ?, ?, ?, ${HogliteSchema.HEAD_SQL})",
                     originalNamespace,
-                    definition.namespace,
+                    storedNamespace,
                     definition.name,
                     definition.comment,
                     mapper.writeValueAsString(definition.properties),
@@ -580,7 +659,7 @@ internal class HogliteTableCreations(
                     operationId.toString(),
                 ) { throw PublishRace(store.loadCreationOrThrow(catalog, operationId)) }
                 try {
-                    store.runTx(catalog, HogliteCatalogStore.freshTxid("publish"), null, tx)
+                    staged(store.runTx(catalog, HogliteCatalogStore.freshTxid("publish"), null, tx))
                 } catch (race: PublishRace) {
                     replay = true
                     if (race.receipt.state != "aborted") requireSameFiles(catalog, operationId, encodedFiles)
@@ -603,6 +682,19 @@ internal class HogliteTableCreations(
                             "target_changed",
                         ) { replay = true }
                         targetExistsRace -> return@catalogOperation rejectDurably(
+                            catalog,
+                            operationId,
+                            encodedFiles,
+                            "target_exists",
+                        ) { replay = true }
+                        // A creation's staged collision with the flag on (a
+                        // fold-equal table, or a view in any spelling; counted
+                        // by the staging): the same durable answer as the
+                        // exact target, as TableCreationService answers it.
+                        // A replacement too: hoglited rolled the whole
+                        // transaction back, retirement included, so the target
+                        // is live as before and only the receipt is written.
+                        is HoglakeException.AlreadyExists -> return@catalogOperation rejectDurably(
                             catalog,
                             operationId,
                             encodedFiles,
@@ -775,13 +867,13 @@ internal class HogliteTableCreations(
 
     private fun tableAtOrNull(
         catalog: String,
-        namespaceId: Long,
+        ns: NamespaceInfo,
         namespace: String,
         table: String,
         at: Long,
     ): HogliteCatalogStore.TableRow? =
         try {
-            store.tableAt(catalog, namespaceId, namespace, table, at)
+            store.tableAt(catalog, ns.namespaceId, namespace, table, at, ns.name)
         } catch (e: HoglakeException.NotFound) {
             null
         }

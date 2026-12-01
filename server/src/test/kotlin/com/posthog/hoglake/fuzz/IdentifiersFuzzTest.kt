@@ -3,7 +3,9 @@ package com.posthog.hoglake.fuzz
 import com.code_intelligence.jazzer.api.FuzzedDataProvider
 import com.code_intelligence.jazzer.junit.FuzzTest
 import com.posthog.hoglake.model.HoglakeException
+import com.posthog.hoglake.service.CollidingNames
 import com.posthog.hoglake.service.Identifiers
+import com.posthog.hoglake.service.NameResolution
 
 /**
  * Fuzz target (docs/fuzzing.md layer 4, target e): the identifier allowlists —
@@ -18,6 +20,20 @@ import com.posthog.hoglake.service.Identifiers
  *  - both regex decisions are STABLE (same input, same answer) and agree
  *    with a straight character-walk reference of the documented policy —
  *    a divergence means the regex does something the doc does not say.
+ *
+ * And the case fold (docs/identifier-case.md), each decision against a
+ * reference written here and not shared with the code under test:
+ *  - [Identifiers.fold] is an ASCII-only lowercase: `A`-`Z` and nothing
+ *    else, so the Kelvin sign and `İ` come back unchanged;
+ *  - [Identifiers.foldEquals] is symmetric and is equality of the folds;
+ *  - [Identifiers.validateColumn] with a refusing site refuses exactly the
+ *    names the pattern refuses and the names whose fold starts `_hog`;
+ *  - [NameResolution.among] resolves to the exact spelling when it is
+ *    among the fold-equal siblings, to the one sibling when there is one,
+ *    and refuses with [HoglakeException.AmbiguousName] otherwise.
+ * The input is split on `/` for those last three: the first piece is the
+ * requested name and the rest are the siblings, so the fuzzer chooses
+ * both. The input shape is the one the seeds already have.
  *
  * The RequestId shape regex is private to the plugin by design; the
  * harness reads it reflectively rather than widening main-source
@@ -44,7 +60,65 @@ class IdentifiersFuzzTest {
         check(requestIdAccepted == referenceRequestIdPolicy(name)) {
             "RequestId shape disagrees with the documented policy for ${name.toDebug()}"
         }
+
+        checkFold(name)
     }
+
+    private fun checkFold(input: String) {
+        val pieces = input.split('/')
+        val requested = pieces.first()
+        val siblings = pieces.drop(1)
+
+        for (piece in pieces) {
+            check(Identifiers.fold(piece) == asciiFold(piece)) { "fold is not ASCII-only for ${piece.toDebug()}" }
+            val refused = columnRefusal(piece)
+            val expected = !referenceIdentifierPolicy(piece) || asciiFold(piece).startsWith("_hog")
+            check(refused == expected) {
+                "validateColumn ${if (refused) "refused" else "accepted"} ${piece.toDebug()}, the reference does not"
+            }
+        }
+        for (other in siblings) {
+            val ab = Identifiers.foldEquals(requested, other)
+            check(ab == Identifiers.foldEquals(other, requested)) { "foldEquals is not symmetric" }
+            check(ab == (asciiFold(requested) == asciiFold(other))) {
+                "foldEquals disagrees with equality of ASCII folds for ${requested.toDebug()} / ${other.toDebug()}"
+            }
+        }
+
+        val matching = siblings.filter { asciiFold(it) == asciiFold(requested) }
+        val resolved =
+            try {
+                NameResolution.among("table", requested, siblings) { it }
+            } catch (e: HoglakeException.AmbiguousName) {
+                check(matching.none { it == requested } && matching.size > 1) {
+                    "ambiguous_name for ${requested.toDebug()} with ${matching.size} fold-equal siblings"
+                }
+                return
+            }
+        val expected =
+            when {
+                matching.any { it == requested } -> requested
+                matching.size == 1 -> matching.single()
+                matching.isEmpty() -> null
+                else -> error("resolved ${resolved?.toDebug()} among ${matching.size} siblings, none exact")
+            }
+        check(resolved == expected) {
+            "resolved ${resolved?.toDebug()} for ${requested.toDebug()}, the reference says ${expected?.toDebug()}"
+        }
+    }
+
+    /** True when [Identifiers.validateColumn] refuses [name] at a site with the flag on. */
+    private fun columnRefusal(name: String): Boolean =
+        try {
+            Identifiers.validateColumn(name, colliding = REFUSING.at("fuzz", 1))
+            false
+        } catch (e: HoglakeException.Validation) {
+            true
+        }
+
+    /** The fold, restated: ASCII `A`-`Z` to `a`-`z`, every other char as it is. */
+    private fun asciiFold(s: String): String =
+        String(CharArray(s.length) { i -> s[i].let { if (it in 'A'..'Z') it + 32 else it } })
 
     /** null = accepted; message = the typed refusal. Any other throwable propagates as a finding. */
     private fun validationError(name: String): String? =
@@ -77,6 +151,8 @@ class IdentifiersFuzzTest {
         take(64).map { if (it.code in 32..126) it else "\\u%04x".format(it.code) }.joinToString("")
 
     private companion object {
+        val REFUSING = CollidingNames(refuse = true)
+
         /** The plugin's private REQUEST_ID_SHAPE, read reflectively (see class doc). */
         val REQUEST_ID_SHAPE: Regex =
             Class.forName("com.posthog.hoglake.observability.RequestIdKt")

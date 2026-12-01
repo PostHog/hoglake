@@ -855,6 +855,116 @@ class HoglakeTrinoIntegrationTest
     }
 
     /**
+     * Names are case-preserving and case-insensitive
+     * (docs/identifier-case.md): a namespace, table and columns created in
+     * mixed case through the REST API are read through Trino, which
+     * lowercases every name it sends. Before the server resolved names
+     * after folding ASCII case the table was listed and could not be
+     * queried.
+     *
+     * <p>The sample file carries no field ids (Hardwood writes none), so the
+     * connector binds its lowercase footer names to these columns by name,
+     * through its case-insensitive fallback; the row values prove the
+     * binding. The server's own id-less binding (hydrator, compaction) is
+     * not exercised here: the commit ships inline stats.
+     *
+     * <p>The listing and DESCRIBE assertions would pass against a server that
+     * compares names exactly, because the connector lowercases both; the
+     * query and the INSERT are what discriminate. The INSERT's registered
+     * paths are the one assertion on the write path.
+     */
+    @Test
+    void mixedCaseNamesAreReadThroughTrinoInLowercase()
+            throws Exception
+    {
+        post("/v1/catalogs/lake/namespaces", "{\"name\": \"MixedCase\"}", 201);
+        JsonNode created = JSON.readTree(post("/v1/catalogs/lake/namespaces/MixedCase/tables",
+                """
+                {
+                  "name": "Events",
+                  "columns": [
+                    {"name": "Id", "type": "long", "nullable": false},
+                    {"name": "Score", "type": "double"},
+                    {"name": "Name", "type": "string"},
+                    {"name": "Ts", "type": "timestamptz"}
+                  ]
+                }
+                """,
+                201));
+        assertThat(created.get("name").asText()).isEqualTo("Events");
+        assertThat(created.get("namespace").asText()).isEqualTo("MixedCase");
+        commitMixedCaseAppend();
+
+        assertThat(query("SHOW SCHEMAS FROM hoglake"))
+                .extracting(row -> row.get("Schema"))
+                .contains("mixedcase");
+        assertThat(query("DESCRIBE hoglake.mixedcase.events"))
+                .extracting(row -> row.get("Column"))
+                .containsExactly("id", "score", "name", "ts");
+        List<Map<String, Object>> rows = query("""
+                SELECT id, name, score
+                FROM hoglake.mixedcase.events
+                ORDER BY id
+                """);
+        assertThat(rows).hasSize(ROWS);
+        for (int i = 0; i < ROWS; i++) {
+            Map<String, Object> row = rows.get(i);
+            assertThat(row.get("id")).isEqualTo((long) i);
+            assertThat(row.get("name")).isEqualTo(i == 13 ? null : String.format("row-%02d", i));
+            assertThat(row.get("score")).isEqualTo(i % 5 == 0 ? null : i * 1.5);
+        }
+
+        // The write path. Trino sends `mixedcase.events`; a connector that
+        // built its directory from those names would write under
+        // data/mixedcase/events/, beside the table's own files and invisible
+        // to anything reading by prefix. The connector takes the stored
+        // names from the table answer (PostHog/truffle#245), so every file
+        // hoglake registered for the table is under the stored spelling.
+        try (Connection connection = connect();
+                Statement statement = connection.createStatement()) {
+            statement.executeUpdate("INSERT INTO hoglake.mixedcase.events (id, name, score) VALUES (100, 'via-trino', 2.5)");
+        }
+        List<String> paths = new ArrayList<>();
+        for (JsonNode file : JSON.readTree(get("/v1/catalogs/lake/namespaces/MixedCase/tables/Events/files"))) {
+            paths.add(file.get("path").asText());
+        }
+        assertThat(paths).as("files registered for MixedCase.Events").hasSize(2)
+                .allSatisfy(path -> assertThat(path).startsWith(s3("data/MixedCase/Events/")));
+        assertThat(query("SELECT name, score FROM hoglake.mixedcase.events WHERE id = 100"))
+                .containsExactly(Map.of("name", "via-trino", "score", 2.5));
+    }
+
+    /** The sample parquet under the stored names' prefix, committed to MixedCase.Events. */
+    private static void commitMixedCaseAppend()
+            throws Exception
+    {
+        byte[] parquet = TestParquet.writeSampleParquet();
+        String key = "data/MixedCase/Events/part-0.parquet";
+        uploadObject(key, parquet);
+        post("/v1/catalogs/lake/commit",
+                """
+                {
+                  "appends": [{
+                    "namespace": "MixedCase", "table": "Events",
+                    "files": [{
+                      "path": "%s",
+                      "record_count": %d,
+                      "file_size_bytes": %d,
+                      "column_stats": [
+                        {"field_id": 1, "value_count": 25, "null_count": 0},
+                        {"field_id": 2, "value_count": 25, "null_count": 5},
+                        {"field_id": 3, "value_count": 25, "null_count": 1},
+                        {"field_id": 4, "value_count": 25, "null_count": 0}
+                      ]
+                    }]
+                  }],
+                  "author": "trino-integration-test"
+                }
+                """.formatted(s3(key), ROWS, parquet.length),
+                200);
+    }
+
+    /**
      * A file without field ids whose footer spells a column in another case
      * than the catalog — the Trino import path's shape: the table is
      * created with Trino's lowercased {@code userid} over source files that

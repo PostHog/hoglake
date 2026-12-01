@@ -214,6 +214,9 @@ class ScopedNamespaceDispatchTest {
                 check(!guardLegacy) { "legacy store must not run: ${method.name}" }
                 when (method.name) {
                     "liveContainment" -> NamespaceContainment("team_id", 42)
+                    "liveContainedNamespace" ->
+                        NamespaceInfo(99, args!![1] as String, NamespaceContainment("team_id", 42))
+                    "namespaceIdAt" -> 99L
                     "getNamespace" -> NamespaceInfo(99, args!![1] as String, NamespaceContainment("team_id", 42))
                     "getTable" ->
                         TableInfo(
@@ -963,6 +966,86 @@ class ScopedNamespaceDispatchTest {
             val count = registry.find("hoglake_auth_requests_total").tag("outcome", "not_entitled").counter()
             assertThat(count?.count()).isEqualTo(2.0)
             assertThat(requests).hasSize(2)
+            assertThat(legacy).isEmpty()
+        }
+
+    /**
+     * Names are compared after an ASCII fold (docs/identifier-case.md), and on
+     * this path the owner resolves them: hoglake forwards the spelling asked
+     * for with the session's own token, which reaches no lookup but the
+     * owner's. hoglited 588542c8 matches `COLLATE BINARY`
+     * (`scoped_namespace.go`, `scopedNamespaceSQL`), so another spelling is
+     * its `not_found`, which must be the answer for a name that does not
+     * exist. An owner that resolves by fold echoes the STORED spelling, which
+     * is the answer and is carried forward; only a name the request does not
+     * fold to is a backend fault.
+     */
+    @Test
+    fun `a read session takes the owner's stored spelling and answers another spelling it misses as a missing name`() =
+        testApplication {
+            val cfg = config(withReadSession = true)
+            application { harness(cfg, readFixture = true) }
+            val jwt = readVector["token"].asText()
+
+            suspend fun get(path: String) =
+                client.get(path) { header(HttpHeaders.Authorization, "Bearer $jwt") }
+                    .let { it.status.value to it.bodyAsText() }
+            val upper = "/v1/catalogs/example-catalog/namespaces/REPORTS"
+            val absent = "/v1/catalogs/example-catalog/namespaces/absent"
+            val unavailable = 503
+
+            // Today's owner: another spelling is its miss, and the miss of a name that does not exist.
+            status = 404
+            body = """{"code":"not_found"}"""
+            for ((asked, missing) in listOf(
+                upper to absent,
+                "$upper/tables/METRICS" to "$absent/tables/metrics",
+                "$upper/tables/METRICS/scan?snapshot=5&table_uuid=$tableUuid" to
+                    "$absent/tables/metrics/scan?snapshot=5&table_uuid=$tableUuid",
+            )) {
+                val answer = get(asked)
+                assertThat(answer.first).describedAs(asked).isEqualTo(404)
+                assertThat(answer).describedAs(asked).isEqualTo(get(missing))
+            }
+            // The spelling asked for is what reaches the owner: hoglake guesses no other.
+            assertThat(requests.map { it.first }).contains(
+                "GET /v1/t/fixture_3/metadata/v1/catalogs/example-catalog/namespaces/REPORTS",
+                "GET /v1/t/fixture_3/metadata/v1/catalogs/example-catalog/namespaces/REPORTS/tables/METRICS",
+            )
+
+            // An owner that resolves by fold: its stored spelling is the answer, never a 503.
+            // MUTATION: compare either name exactly (decodeNamespace, readScopedNamespace) and this is the 503.
+            status = 200
+            body = success
+            val namespace = get(upper)
+            assertThat(namespace.first).describedAs(namespace.second).isEqualTo(200)
+            assertThat(mapper.readTree(namespace.second)["name"].asText()).isEqualTo("reports")
+            // MUTATION: compare either name exactly (decodeTable) and this is the 503; take the
+            // requested spellings into the TableDto and these read REPORTS and METRICS.
+            body = tableSuccess
+            val table = get("$upper/tables/METRICS")
+            assertThat(table.first).describedAs(table.second).isEqualTo(200)
+            assertThat(mapper.readTree(table.second)["namespace"].asText()).isEqualTo("reports")
+            assertThat(mapper.readTree(table.second)["name"].asText()).isEqualTo("metrics")
+            // MUTATION: compare the namespace exactly (decodeScan) and this is the 503.
+            body = scanSuccess
+            val scan = get("$upper/tables/METRICS/scan?snapshot=5&table_uuid=$tableUuid")
+            assertThat(scan.first).describedAs(scan.second).isEqualTo(200)
+            assertThat(mapper.readTree(scan.second)[0]["data_file"]["path"].asText())
+                .isEqualTo("s3://example-customer/tables/data.parquet")
+
+            // A name the request does not fold to is still the owner answering for something else.
+            // MUTATION: accept any echoed name in decodeTable or decodeScan and that one is admitted (the
+            // namespace decoder's is HogliteScopedNamespaceClientTest's; readScopedNamespace's repeats it).
+            body = success.replace("\"name\":\"reports\"", "\"name\":\"reportz\"")
+            assertThat(get(upper).first).isEqualTo(unavailable)
+            body = tableSuccess.replace("\"namespace\": \"reports\"", "\"namespace\": \"reportz\"")
+            assertThat(get("$upper/tables/METRICS").first).isEqualTo(unavailable)
+            body = tableSuccess.replace("\"name\": \"metrics\"", "\"name\": \"metricz\"")
+            assertThat(get("$upper/tables/METRICS").first).isEqualTo(unavailable)
+            body = scanSuccess.replace("\"namespace\": \"reports\"", "\"namespace\": \"reportz\"")
+            assertThat(get("$upper/tables/METRICS/scan?snapshot=5&table_uuid=$tableUuid").first)
+                .isEqualTo(unavailable)
             assertThat(legacy).isEmpty()
         }
 

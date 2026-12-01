@@ -10,6 +10,8 @@ import com.posthog.hoglake.model.HoglakeException
 import com.posthog.hoglake.model.MaintenanceTask
 import com.posthog.hoglake.model.MaintenanceTrigger
 import com.posthog.hoglake.model.NamespaceContainment
+import com.posthog.hoglake.service.Identifiers
+import com.posthog.hoglake.service.NameResolution
 import com.sun.net.httpserver.HttpExchange
 import com.sun.net.httpserver.HttpServer
 import org.assertj.core.api.Assertions.assertThat
@@ -68,6 +70,11 @@ class HogliteCatalogStoreTest {
         var raceHits = 0L
 
         fun live(name: String) = namespaces.firstOrNull { it.name == name && !it.dropped }
+
+        /** The live namespaces fold-equal to [name], exact spelling first, then by bytes: the store's candidate read. */
+        fun candidates(name: String) =
+            namespaces.filter { !it.dropped && Identifiers.foldEquals(it.name, name) }
+                .sortedWith(compareBy<Ns>({ it.name != name }, { it.name })).take(NameResolution.CANDIDATE_LIMIT)
 
         fun byId(id: Long) = namespaces.first { it.id == id }
     }
@@ -202,20 +209,18 @@ class HogliteCatalogStoreTest {
             sql == HogliteCatalogStore.FOREIGN_KEYS_PROBE_SQL -> result(listOf(foreignKeys))
             sql.startsWith("SELECT name, data_path,") -> if (t.name == null) result() else result(metaRow(t))
             sql == HogliteCatalogStore.STORAGE_USAGE_SQL -> result(usage)
-            sql.startsWith("SELECT id, name, contained_field, contained_value FROM namespaces WHERE name = ?") ->
-                t.live(args!![0].asText())?.let { result(nsRow(it)) } ?: result()
+            sql == HogliteNames.LIVE_NAMESPACE_CANDIDATES ->
+                result(*t.candidates(args!![0].asText()).map { nsRow(it) }.toTypedArray())
             sql.startsWith("SELECT id, name, contained_field, contained_value FROM namespaces WHERE dropped") ->
                 result(*t.namespaces.filter { !it.dropped }.sortedBy { it.name }.map { nsRow(it) }.toTypedArray())
-            sql.startsWith("SELECT contained_field, contained_value FROM namespaces WHERE name = ?") ->
-                t.live(args!![0].asText())?.let { result(listOf(it.field, it.value)) } ?: result()
             sql.startsWith("SELECT contained_field, contained_value FROM namespaces WHERE id = ?") ->
                 t.byId(args!![0].asLong()).let { result(listOf(it.field, it.value)) }
             sql.startsWith("SELECT (SELECT next_file_id") -> result(listOf(1, 0, 0))
             sql.startsWith("SELECT (SELECT COUNT(*) FROM table_versions") ->
-                result(listOf(if (t.live(args!![0].asText())?.id in t.held) 1 else 0))
-            sql.startsWith("SELECT COUNT(*) FROM namespaces WHERE name = ? AND id <> (") -> {
-                val live = t.live(args!![0].asText())
-                result(listOf(t.namespaces.count { it.name == args[0].asText() && it !== live }))
+                result(listOf(if (t.candidates(args!![0].asText()).firstOrNull()?.id in t.held) 1 else 0))
+            sql.startsWith("SELECT COUNT(*) FROM namespaces WHERE name = ? COLLATE NOCASE AND id <> (") -> {
+                val live = t.candidates(args!![0].asText()).firstOrNull()
+                result(listOf(t.namespaces.count { Identifiers.foldEquals(it.name, args[0].asText()) && it !== live }))
             }
             sql.contains("instr(path, '%') > 0 ORDER BY path") -> {
                 val table = sql.substringAfter("FROM ").substringBefore(" ")
@@ -266,8 +271,10 @@ class HogliteCatalogStoreTest {
                 if (args!![0].asLong() in t.held) 1 else 0
             sql.startsWith("SELECT COUNT(*) FROM tables WHERE namespace_id = ?") ->
                 if (args!![0].asLong() in t.liveTables) 1 else 0
-            sql == "SELECT COUNT(*) FROM namespaces WHERE name = ? AND id <> ?" ->
-                t.namespaces.count { it.name == args!![0].asText() && it.id != args[1].asLong() }.toLong()
+            sql == "SELECT COUNT(*) FROM namespaces WHERE name = ? COLLATE NOCASE AND id <> ?" ->
+                t.namespaces.count {
+                    Identifiers.foldEquals(it.name, args!![0].asText()) && it.id != args[1].asLong()
+                }.toLong()
             sql.startsWith("SELECT (SELECT COUNT(*) FROM files WHERE path >= ?") -> t.raceHits
             sql.startsWith("SELECT COUNT(*) FROM namespaces WHERE contained_field = ?") ->
                 t.namespaces.count {

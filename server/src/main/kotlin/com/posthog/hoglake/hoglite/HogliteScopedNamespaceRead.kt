@@ -14,6 +14,7 @@ import com.posthog.hoglake.api.NamespaceDto
 import com.posthog.hoglake.api.ScanFileDto
 import com.posthog.hoglake.api.TableDto
 import com.posthog.hoglake.model.HoglakeException
+import com.posthog.hoglake.service.Identifiers
 import java.io.ByteArrayOutputStream
 import java.net.URI
 import java.net.http.HttpClient
@@ -408,7 +409,8 @@ internal object HogliteScopedNamespaceRead {
         }
         if (status != 200 || !root.hasExactly("namespace_id", "name", "containment")) throw unavailable()
         val name = root["name"]
-        if (!name.isTextual || name.textValue() != namespace) throw unavailable()
+        // By fold: an owner that resolves case echoes the stored spelling, which is the answer.
+        if (!name.isTextual || !Identifiers.foldEquals(name.textValue(), namespace)) throw unavailable()
         val mark = root["containment"]
         val containment =
             if (mark.isNull) {
@@ -460,7 +462,9 @@ internal object HogliteScopedNamespaceRead {
         }
         val namespaceId = root["namespace_id"].positiveLong(::tableUnavailable)
         val returnedNamespace = root["namespace"]
-        if (!returnedNamespace.isTextual || returnedNamespace.textValue() != namespace) throw tableUnavailable()
+        if (!returnedNamespace.isTextual || !Identifiers.foldEquals(returnedNamespace.textValue(), namespace)) {
+            throw tableUnavailable()
+        }
         val mark = root["containment"]
         val containment =
             if (mark.isNull) {
@@ -475,7 +479,9 @@ internal object HogliteScopedNamespaceRead {
         val tableId = root["table_id"].positiveLong(::tableUnavailable)
         val tableUuid = root["table_uuid"].canonicalUuid(::tableUnavailable)
         val returnedName = root["name"]
-        if (!returnedName.isTextual || returnedName.textValue() != table) throw tableUnavailable()
+        if (!returnedName.isTextual || !Identifiers.foldEquals(returnedName.textValue(), table)) {
+            throw tableUnavailable()
+        }
         val readSnapshotId = root["read_snapshot_id"].nonNegativeLong(::tableUnavailable)
         val columnsNode = root["columns"]
         if (!columnsNode.isArray || columnsNode.size() == 0) throw tableUnavailable()
@@ -487,8 +493,9 @@ internal object HogliteScopedNamespaceRead {
                 containment = containment,
                 table =
                     TableDto(
-                        name = table,
-                        namespace = namespace,
+                        // The owner's stored spellings, which a fold-resolving owner may echo for another one.
+                        name = returnedName.textValue(),
+                        namespace = returnedNamespace.textValue(),
                         tableUuid = tableUuid,
                         columns = columns,
                         readSnapshotId = readSnapshotId,
@@ -559,7 +566,9 @@ internal object HogliteScopedNamespaceRead {
         }
         root["namespace_id"].positiveLong(::scanUnavailable)
         val returnedNamespace = root["namespace"]
-        if (!returnedNamespace.isTextual || returnedNamespace.textValue() != namespace) throw scanUnavailable()
+        if (!returnedNamespace.isTextual || !Identifiers.foldEquals(returnedNamespace.textValue(), namespace)) {
+            throw scanUnavailable()
+        }
         if (root["table_uuid"].canonicalUuid(::scanUnavailable) != tableUuid) throw scanUnavailable()
         if (root["read_snapshot_id"].nonNegativeLong(::scanUnavailable) != snapshot) throw scanUnavailable()
         val filesNode = root["files"]

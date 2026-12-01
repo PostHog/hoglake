@@ -144,7 +144,7 @@ class AuthPluginTest {
             testApplication {
                 application {
                     installAuth(scopedService(AuthMode.WARN))
-                    installNamespaceGate { _, _ -> null }
+                    installNamespaceGate(containedNamespace = { _, _ -> null }) { _, _ -> null }
                     install(ContentNegotiation) { jackson { configureHoglakeWire() } }
                     routing {
                         get("/v1/catalogs/{catalog}") { call.respondText("catalog") }
@@ -191,7 +191,8 @@ class AuthPluginTest {
         testApplication {
             application {
                 installAuth(scopedService(AuthMode.WARN))
-                installNamespaceGate { _, ns ->
+                // No upload claim reaches these routes, so the claim lookup answers nothing.
+                installNamespaceGate(containedNamespace = { _, _ -> null }) { _, ns ->
                     when (ns) {
                         "team_42" -> com.posthog.hoglake.model.NamespaceContainment("team_id", 42)
                         "team_9" -> com.posthog.hoglake.model.NamespaceContainment("team_id", 9)

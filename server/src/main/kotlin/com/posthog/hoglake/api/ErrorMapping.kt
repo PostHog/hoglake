@@ -58,6 +58,8 @@ private val log = KotlinLogging.logger("com.posthog.hoglake.api.ErrorMapping")
  *                          caller must not have to parse prose to learn
  *                          that
  * - Validation          -> 422
+ * - AmbiguousName       -> 422 `ambiguous_name`: a name two legacy
+ *                          siblings answer, neither spelled as requested
  * - ObjectPrefixViolation -> 422 `object_prefix_violation`, carrying
  *                          `tables` and `retry: re-prepare`: a file the
  *                          table's object-prefix layout does not admit
@@ -131,6 +133,11 @@ internal fun errorBody(cause: HoglakeException): Pair<HttpStatusCode, ApiErrorDt
                 apiError("partition_lookup_unavailable", cause).copy(reason = cause.reason)
         is HoglakeException.NotFound -> HttpStatusCode.NotFound to apiError("not_found", cause)
         is HoglakeException.AlreadyExists -> HttpStatusCode.Conflict to apiError("already_exists", cause)
+        // 422, not 404 and not `validation`: two legacy siblings answer
+        // the name and neither is spelled as requested, so retrying
+        // cannot help and creating the name would make a third.
+        is HoglakeException.AmbiguousName ->
+            HttpStatusCode.UnprocessableEntity to apiError("ambiguous_name", cause)
         is HoglakeException.ReconciliationRequired ->
             HttpStatusCode.Conflict to apiError("reconciliation_required", cause)
         is HoglakeException.OffsetRegression -> HttpStatusCode.Conflict to apiError("offset_regression", cause)

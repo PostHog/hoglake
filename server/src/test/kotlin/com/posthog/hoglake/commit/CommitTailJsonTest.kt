@@ -41,10 +41,12 @@ class CommitTailJsonTest {
         val tables =
             CommitTail.readSetMapper.readValue<List<CommitTail.ResolvedTable>>(
                 """
-                [{"ord":1,"table_id":7,"table_uuid":"$uuid","spec_id":2,"field_count":2,"next_row_id":0,
+                [{"ord":1,"namespace_id":1,"namespace":"ns","table_id":7,"name":"a",
+                  "table_uuid":"$uuid","spec_id":2,"field_count":2,"next_row_id":0,
                   "prefix_field_id":1,"prefix_field_name":"team_id","prefix_col_type":"long",
                   "prefix_key_indexes":[1]},
-                 {"ord":2,"table_id":8,"table_uuid":"$uuid","spec_id":null,"field_count":null,"next_row_id":null,
+                 {"ord":2,"namespace_id":1,"namespace":"ns","table_id":8,"name":"b",
+                  "table_uuid":"$uuid","spec_id":null,"field_count":null,"next_row_id":null,
                   "prefix_field_id":null,"prefix_field_name":null,"prefix_col_type":null,
                   "prefix_key_indexes":null}]
                 """.trimIndent(),

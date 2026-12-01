@@ -178,6 +178,175 @@ def test_namespace_lookup(client, httpx_mock):
         cat.namespace("missing")
 
 
+# -- identifier case (docs/identifier-case.md): names come from answers ------
+
+
+def test_namespace_lookup_takes_the_stored_name_from_the_answer(client, httpx_mock):
+    # The listing has no exact `analytics`; a server that resolves names
+    # after folding ASCII case answers GET .../namespaces/analytics with
+    # the stored `Analytics`, and every later URL is built from that.
+    cat = _catalog(client, httpx_mock)
+    httpx_mock.add_response(
+        method="GET",
+        url=f"{BASE}/v1/catalogs/cat/namespaces",
+        json=[{"name": "Analytics", "namespace_id": 1}],
+    )
+    httpx_mock.add_response(
+        method="GET",
+        url=f"{BASE}/v1/catalogs/cat/namespaces/analytics",
+        json={"name": "Analytics", "namespace_id": 1},
+    )
+    ns = cat.namespace("analytics")
+    assert ns.name == "Analytics"
+    assert ns.remote is False
+    httpx_mock.add_response(
+        method="GET",
+        url=f"{BASE}/v1/catalogs/cat/namespaces/Analytics/tables",
+        json=[],
+    )
+    assert ns.list_tables() == []
+
+
+def test_a_view_answered_under_the_stored_namespace_drops_through_it(
+    client, httpx_mock
+):
+    from pyhoglake.client import Namespace
+
+    cat = _catalog(client, httpx_mock)
+    view = {
+        "name": "Daily",
+        "namespace": "Ns1",
+        "view_uuid": "6d1c2f34-0000-4000-8000-000000000001",
+        "sql": "SELECT 1",
+        "dialect": "trino",
+    }
+    httpx_mock.add_response(
+        method="GET",
+        url=f"{BASE}/v1/catalogs/cat/namespaces/ns1/views/daily",
+        json=view,
+    )
+    v = Namespace(cat, "ns1", remote=False).view("daily")
+    httpx_mock.add_response(
+        method="DELETE",
+        url=re.compile(rf"{BASE}/v1/catalogs/cat/namespaces/Ns1/views/Daily\?.*"),
+        json={"snapshot_id": 7, "schema_version": 3},
+    )
+    v.drop(author="a", message="m")
+
+
+def test_ambiguous_name_is_its_own_validation_error(client, httpx_mock):
+    from pyhoglake import AmbiguousNameError
+
+    cat = _catalog(client, httpx_mock)
+    httpx_mock.add_response(
+        method="GET",
+        url=f"{BASE}/v1/catalogs/cat/namespaces/ns1/tables/events",
+        json={
+            "error": "ambiguous_name",
+            "detail": "table name 'events' is ambiguous in namespace 'ns1': it "
+            "matches 'Events' and 'EVENTS', which differ only by case",
+        },
+        status_code=422,
+    )
+    from pyhoglake.client import Namespace
+
+    with pytest.raises(AmbiguousNameError) as err:
+        Namespace(cat, "ns1", remote=False).table("events")
+    # A ValidationError, never a NotFoundError: a caller that creates on
+    # 404 must not create a third fold-equal name.
+    assert isinstance(err.value, ValidationError)
+    assert not isinstance(err.value, NotFoundError)
+    assert err.value.status_code == 422
+    assert "'Events' and 'EVENTS'" in (err.value.detail or "")
+
+
+def test_an_answer_for_another_name_is_refused(client, httpx_mock):
+    # The stored name is adopted only when it is the requested one after
+    # folding: anything else answers another object, and building paths
+    # from it would write there.
+    cat = _catalog(client, httpx_mock)
+    httpx_mock.add_response(
+        method="GET", url=f"{BASE}/v1/catalogs/cat/namespaces", json=[]
+    )
+    httpx_mock.add_response(
+        method="GET",
+        url=f"{BASE}/v1/catalogs/cat/namespaces/analytics",
+        json={"name": "billing", "namespace_id": 1},
+    )
+    with pytest.raises(MalformedResponseError, match="'billing'"):
+        cat.namespace("analytics")
+    from pyhoglake.client import Namespace
+
+    httpx_mock.add_response(
+        method="GET",
+        url=f"{BASE}/v1/catalogs/cat/namespaces/ns1/tables/events",
+        json=dict(TABLE_WIRE, namespace="ns2"),
+    )
+    with pytest.raises(MalformedResponseError, match="'ns2'"):
+        Namespace(cat, "ns1", remote=False).table("events")
+
+    # A table or view answered under another name is refused too, on a
+    # lookup and on a create: adopting it would commit to `billing` and
+    # upload under data/ns1/billing/.
+    ns = Namespace(cat, "ns1", remote=False)
+    view_wire = {
+        "name": "billing",
+        "namespace": "ns1",
+        "view_uuid": "9d2a2c40-58c8-45f2-8b39-8a8f5a4d9a01",
+        "dialect": "trino",
+        "sql": "SELECT 1",
+    }
+    httpx_mock.add_response(
+        method="GET",
+        url=f"{BASE}/v1/catalogs/cat/namespaces/ns1/tables/events",
+        json=dict(TABLE_WIRE, name="billing"),
+    )
+    with pytest.raises(MalformedResponseError, match="'billing'"):
+        ns.table("events")
+    httpx_mock.add_response(
+        method="POST",
+        url=f"{BASE}/v1/catalogs/cat/namespaces/ns1/tables",
+        json=dict(TABLE_WIRE, name="billing"),
+        status_code=201,
+    )
+    with pytest.raises(MalformedResponseError, match="'billing'"):
+        ns.create_table("events", pa.schema([pa.field("id", pa.int64())]))
+    httpx_mock.add_response(
+        method="GET",
+        url=f"{BASE}/v1/catalogs/cat/namespaces/ns1/views/v1",
+        json=view_wire,
+    )
+    with pytest.raises(MalformedResponseError, match="'billing'"):
+        ns.view("v1")
+    httpx_mock.add_response(
+        method="POST",
+        url=f"{BASE}/v1/catalogs/cat/namespaces/ns1/views",
+        json=view_wire,
+        status_code=201,
+    )
+    with pytest.raises(MalformedResponseError, match="'billing'"):
+        ns.create_view("v1", "SELECT 1")
+
+    # Fold-equal is the same name: adopted, in the stored spelling.
+    httpx_mock.add_response(
+        method="GET",
+        url=f"{BASE}/v1/catalogs/cat/namespaces/ns1/tables/EVENTS",
+        json=TABLE_WIRE,
+    )
+    t = ns.table("EVENTS")
+    assert t.name == "events"
+    # A head re-read adopts its answer as the table's shape, so it is held
+    # to the same rule.
+    httpx_mock.add_response(
+        method="GET",
+        url=f"{BASE}/v1/catalogs/cat/namespaces/ns1/tables/events",
+        json=dict(TABLE_WIRE, name="billing"),
+    )
+    with pytest.raises(MalformedResponseError, match="'billing'"):
+        t.info()
+    assert t.name == "events"
+
+
 def test_list_namespaces(client, httpx_mock):
     cat = _catalog(client, httpx_mock)
     httpx_mock.add_response(
@@ -269,10 +438,12 @@ def test_create_table_body_shape_for_nested_columns(client, httpx_mock):
     cat = _catalog(client, httpx_mock)
     from pyhoglake.client import Namespace
 
+    # The answer names the table created: a create answered under another
+    # name is refused (test_an_answer_for_another_name_is_refused).
     httpx_mock.add_response(
         method="POST",
         url=f"{BASE}/v1/catalogs/cat/namespaces/ns1/tables",
-        json=TABLE_WIRE,
+        json=dict(TABLE_WIRE, name="nested"),
         status_code=201,
     )
     schema = pa.schema(

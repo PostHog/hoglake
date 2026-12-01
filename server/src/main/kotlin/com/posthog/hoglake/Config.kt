@@ -1195,6 +1195,29 @@ data class Config(
     val refuseBlindPartitionedAppends: Boolean =
         boolEnv("HOGLAKE_REFUSE_BLIND_PARTITIONED_APPENDS", false),
     /**
+     * Refuse a request that would create a name colliding with a live
+     * sibling after ASCII case folding (HOGLAKE_REFUSE_COLLIDING_NAMES,
+     * default **false**). The rule is docs/identifier-case.md,
+     * "Uniqueness": no two live sibling namespaces, tables, views or
+     * columns are fold-equal, a table and a view of one namespace are
+     * siblings, and the `_hog` column prefix is reserved in any case.
+     *
+     * STAGED, as AGENT.md's scale doctrine requires of a new refusal on a
+     * path deployed writers use. While this is false the request is
+     * accepted, counted in `hoglake_colliding_names_total{catalog,kind}`
+     * and logged at WARN once per catalog, kind and resolved parent per
+     * pod (the parent named by its kind and id), quoting the
+     * refusal it will get. Exact duplicates are refused as before; the
+     * flag governs only what the fold adds.
+     *
+     * WHEN TO FLIP IT: per environment, once the counter has stayed at
+     * zero. It is one flag for both backends (`CollidingNames`), and
+     * resolution does not depend on it: a lookup resolves by fold
+     * whatever this says.
+     */
+    val refuseCollidingNames: Boolean =
+        boolEnv("HOGLAKE_REFUSE_COLLIDING_NAMES", false),
+    /**
      * Compaction sweep interval; default 0 = OFF for now (the manual
      * /maintenance/compact trigger still works). Rate-awareness is by
      * construction: tiny bites (see the batch knobs), never a storm.
