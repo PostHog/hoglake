@@ -3,6 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import { Link, Outlet, useParams } from "react-router-dom";
 import { checkHealth, getInstanceInfo } from "../api/client";
 import { AuthStatus, SignInPanel } from "./Auth";
+import { proxyAuthEnabled } from "../lib/auth";
 import { formatBytes, formatCompactCount, formatCount } from "../lib/format";
 import {
   applyColorTheme,
@@ -283,6 +284,7 @@ function Footer() {
 
 export function Layout() {
   useInstanceAppearance();
+  const managed = proxyAuthEnabled();
   return (
     <div className="app">
       <header className="topbar">
@@ -299,13 +301,13 @@ export function Layout() {
           <a href="/openapi.yaml" target="_blank" rel="noreferrer">
             openapi.yaml
           </a>
-          <AuthStatus />
+          {!managed && <AuthStatus />}
           <ThemeToggle />
           <ColorThemePicker />
           <HealthIndicator />
         </div>
       </header>
-      <SignInPanel />
+      {!managed && <SignInPanel />}
       <Breadcrumbs />
       <main className="content">
         <Outlet />

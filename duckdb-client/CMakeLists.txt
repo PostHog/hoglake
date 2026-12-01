@@ -15,6 +15,11 @@ include_directories(src/include)
 # yyjson (wire codec; compiled into duckdb core).
 include_directories(${CMAKE_CURRENT_LIST_DIR}/duckdb/third_party/httplib)
 include_directories(${CMAKE_CURRENT_LIST_DIR}/duckdb/third_party/yyjson/include)
+# the parquet reader's parsed footer (data members only, no parquet-extension
+# symbols): the original spellings of fields it renamed on a case collision
+include_directories(${CMAKE_CURRENT_LIST_DIR}/duckdb/extension/parquet/include)
+include_directories(${CMAKE_CURRENT_LIST_DIR}/duckdb/third_party/parquet)
+include_directories(${CMAKE_CURRENT_LIST_DIR}/duckdb/third_party/thrift)
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
   add_compile_options(-Wreturn-std-move)

@@ -100,12 +100,24 @@ class TableCreationService(
                 catalogs.validateTableDefinition(definition.name, definition.columns)
                 AlterService(
                     jdbi,
+                    catalogs.collidingNames,
                 ).validatePartitionFields(initialColumns(definition.columns), definition.partitionFields)
-                AlterService(jdbi).validateSortFields(initialColumns(definition.columns), definition.sortFields)
+                AlterService(jdbi, catalogs.collidingNames).validateSortFields(
+                    initialColumns(definition.columns),
+                    definition.sortFields,
+                )
                 Identifiers.validate("namespace", definition.namespace)
                 val ns =
                     NamespaceRepo.findLiveByName(h, cat.catalogId, definition.namespace)
                         ?: throw HoglakeException.NotFound("namespace '${definition.namespace}'")
+                // The definition's fold collisions, staged here so a refusal
+                // comes before a receipt exists; publish (createTable) stages
+                // them again, so with the flag off one atomic creation counts
+                // twice in hoglake_colliding_names_total.
+                ColumnTrees.validate(
+                    definition.columns,
+                    colliding = catalogs.collidingNames.at(cat.name, ns.namespaceId),
+                )
                 definition.replacement?.let {
                     if (it.expectedTableUuid != null) requireOperationMetadata(definition.author, definition.message)
                     if (it.readSnapshot < cat.earliestSnapshotId || it.readSnapshot > cat.headSnapshotId) {
@@ -122,7 +134,7 @@ class TableCreationService(
                     // CatalogService.createTable is the backstop.
                     if (target != null && LayoutRepo.live(h, cat.catalogId, listOf(target.tableId)).isNotEmpty()) {
                         throw HoglakeException.Validation(
-                            "cannot replace table '${definition.namespace}.${definition.name}': it has the " +
+                            "cannot replace table '${ns.name}.${target.name}': it has the " +
                                 "object-prefix layout (object_prefix_field), which a replacement would not carry " +
                                 "over; drop the table and create it instead",
                         )
@@ -238,7 +250,17 @@ class TableCreationService(
                 )
                     .bind("files", encoded).bind("catalog", cat.catalogId).bind("operation", operationId).execute()
                 val definition = operation.definition
-                val ns = NamespaceRepo.findLiveByName(h, cat.catalogId, definition.namespace)
+                // A lookup that has turned ambiguous since prepare (a twin
+                // created in another case) is a durable rejection, never a 422
+                // that rolls back and leaves the receipt `prepared` until
+                // expiry: `namespace_changed` here, `target_changed` below.
+                val ns =
+                    try {
+                        NamespaceRepo.findLiveByName(h, cat.catalogId, definition.namespace)
+                    } catch (e: HoglakeException.AmbiguousName) {
+                        transition(h, cat.catalogId, operationId, "rejected", "namespace_changed")
+                        return@operationTransaction load(h, cat.catalogId, operationId)
+                    }
                 val originalNamespace =
                     h.createQuery(
                         """
@@ -247,8 +269,31 @@ class TableCreationService(
                     """,
                     )
                         .bind("catalog", cat.catalogId).bind("operation", operationId).mapTo(Long::class.java).one()
-                val target = ns?.let { TableRepo.findLive(h, cat.catalogId, it.namespaceId, definition.name) }
                 val replacement = definition.replacement
+                // A replacement names what the caller read, so its target
+                // resolves by fold like any lookup. A plain creation is TAKING
+                // the name: only the exact spelling is an existing target
+                // (`target_exists`), and a fold-equal table or view is the
+                // creation's own collision, staged by createTable's
+                // RelationNames.requireFree as on POST /tables
+                // (docs/identifier-case.md, rollout step 3). Never
+                // `ambiguous_name`: a legacy pair is just a collision here.
+                // Same statement either way (liveFoldEqual, LIMIT 2).
+                var targetAmbiguous = false
+                val target =
+                    ns?.let {
+                        if (replacement != null) {
+                            try {
+                                TableRepo.findLive(h, cat.catalogId, it.namespaceId, definition.name)
+                            } catch (e: HoglakeException.AmbiguousName) {
+                                targetAmbiguous = true
+                                null
+                            }
+                        } else {
+                            TableRepo.liveFoldEqual(h, cat.catalogId, it.namespaceId, definition.name)
+                                .firstOrNull { t -> t.name == definition.name }
+                        }
+                    }
                 // Any recorded change to the target since the guarded
                 // snapshot rejects the replacement — EXCEPT
                 // 'table_compacted'. Compaction rewrites which files back
@@ -281,7 +326,7 @@ class TableCreationService(
                     )
                 if (ns == null || ns.namespaceId != originalNamespace) {
                     transition(h, cat.catalogId, operationId, "rejected", "namespace_changed")
-                } else if (targetChanged) {
+                } else if (targetAmbiguous || targetChanged) {
                     transition(h, cat.catalogId, operationId, "rejected", "target_changed")
                 } else if (replacement == null && target != null) {
                     transition(h, cat.catalogId, operationId, "rejected", "target_exists")
@@ -323,6 +368,19 @@ class TableCreationService(
                                 author = definition.author,
                                 message = definition.message,
                             )
+                        } catch (e: HoglakeException.AlreadyExists) {
+                            // A creation refused for a fold-equal table or view
+                            // (HOGLAKE_REFUSE_COLLIDING_NAMES on; counted by
+                            // requireFree already) is the same durable answer as
+                            // the exact target: thrown, it would roll back and
+                            // leave the receipt `prepared` until expiry. A
+                            // replacement too: its target is excluded by id,
+                            // so what refused it is a twin, and createTable
+                            // throws before it allocates a snapshot or retires
+                            // the target, so the transaction has written only
+                            // the receipt's files and the target stays live.
+                            transition(h, cat.catalogId, operationId, "rejected", "target_exists")
+                            return@operationTransaction load(h, cat.catalogId, operationId)
                         } catch (e: HoglakeException.Validation) {
                             log.warn {
                                 "table creation $operationId in $catalog was prepared with a " +
@@ -338,8 +396,11 @@ class TableCreationService(
                         h,
                         cat.catalogId,
                         cat.dataPath,
-                        definition.namespace,
-                        definition.name,
+                        // The STORED names: the commit path's prefix checks
+                        // spell paths with them, and the definition may name
+                        // the namespace in another case.
+                        table.namespace,
+                        table.name,
                         table.tableId,
                         published.headSnapshotId,
                         files,

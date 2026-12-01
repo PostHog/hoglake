@@ -58,6 +58,8 @@ private val log = KotlinLogging.logger("com.posthog.hoglake.api.ErrorMapping")
  *                          caller must not have to parse prose to learn
  *                          that
  * - Validation          -> 422
+ * - AmbiguousName       -> 422 `ambiguous_name`: a name two legacy
+ *                          siblings answer, neither spelled as requested
  * - ObjectPrefixViolation -> 422 `object_prefix_violation`, carrying
  *                          `tables` and `retry: re-prepare`: a file the
  *                          table's object-prefix layout does not admit
@@ -68,6 +70,14 @@ private val log = KotlinLogging.logger("com.posthog.hoglake.api.ErrorMapping")
  * - Expired             -> 410
  * - CommitQueueTimeout  -> 503 + Retry-After (retryable backpressure,
  *                          never a generic 500)
+ * - BackendRefusedAuthority -> 403 `backend_refused_authority`, no
+ *                          WWW-Authenticate (hoglite refused a token
+ *                          hoglake accepted; a re-mint is refused again)
+ * - BackendUnavailable  -> 503 `backend_unavailable` + Retry-After; a
+ *                          BackendTokenNotYetValid's `retryAfterSeconds`
+ *                          (hoglite refused a token issued ahead of the
+ *                          clock: the same token, retried once hoglite's
+ *                          clock admits it)
  * - CommitOutcomeUnknown -> 503 `commit_outcome_unknown`, + Retry-After
  *                          only when the write's blind replay converges
  *                          (`replaySafe`): a keyless commit, an
@@ -130,6 +140,11 @@ internal fun errorBody(cause: HoglakeException): Pair<HttpStatusCode, ApiErrorDt
                 apiError("partition_lookup_unavailable", cause).copy(reason = cause.reason)
         is HoglakeException.NotFound -> HttpStatusCode.NotFound to apiError("not_found", cause)
         is HoglakeException.AlreadyExists -> HttpStatusCode.Conflict to apiError("already_exists", cause)
+        // 422, not 404 and not `validation`: two legacy siblings answer
+        // the name and neither is spelled as requested, so retrying
+        // cannot help and creating the name would make a third.
+        is HoglakeException.AmbiguousName ->
+            HttpStatusCode.UnprocessableEntity to apiError("ambiguous_name", cause)
         is HoglakeException.ReconciliationRequired ->
             HttpStatusCode.Conflict to apiError("reconciliation_required", cause)
         is HoglakeException.OffsetRegression -> HttpStatusCode.Conflict to apiError("offset_regression", cause)
@@ -195,7 +210,12 @@ internal fun errorBody(cause: HoglakeException): Pair<HttpStatusCode, ApiErrorDt
         // signed with the wrong key" without parsing prose.
         is HoglakeException.Unauthenticated ->
             HttpStatusCode.Unauthorized to ApiErrorDto(error = cause.reason, detail = cause.message)
+        // BEFORE Forbidden, which it is: its own code, so a client and an
+        // operator can tell the backend's verifier from hoglake's scopes.
+        is HoglakeException.BackendRefusedAuthority ->
+            HttpStatusCode.Forbidden to apiError("backend_refused_authority", cause)
         is HoglakeException.Forbidden -> HttpStatusCode.Forbidden to apiError("forbidden", cause)
+        is HoglakeException.InsufficientScope -> HttpStatusCode.Forbidden to apiError("insufficient_scope", cause)
         is HoglakeException.Expired -> HttpStatusCode.Gone to apiError("expired", cause)
         // Explicit backpressure: the commit queued too long on the catalog
         // lock. Clients back off and retry; the Retry-After header is
@@ -330,7 +350,10 @@ private suspend fun ApplicationCall.respondHoglakeFailure(cause: HoglakeExceptio
             else -> false
         }
     if (invitesRetry) {
-        response.headers.append(HttpHeaders.RetryAfter, RETRY_AFTER_SECONDS)
+        // A token hoglite refused as issued ahead of its clock passes after
+        // a known delay; every other 503 backs off a beat.
+        val retryAfter = (cause as? HoglakeException.BackendTokenNotYetValid)?.retryAfterSeconds
+        response.headers.append(HttpHeaders.RetryAfter, retryAfter?.toString() ?: RETRY_AFTER_SECONDS)
     }
     if (cause is HoglakeException.Unauthenticated) {
         response.headers.append(HttpHeaders.WWWAuthenticate, bearerChallenge(cause))

@@ -1,0 +1,2 @@
+{"ops":[{"op":"rename_table","new_name":"EVENTS"},
+                       {"op":"rename_column","from":"userid","to":"UserID"}]}

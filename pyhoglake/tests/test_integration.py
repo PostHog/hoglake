@@ -19,6 +19,7 @@ from conftest import S3_ACCESS_KEY, S3_ENDPOINT, S3_SECRET_KEY
 
 from pyhoglake import (
     AlreadyExistsError,
+    AmbiguousNameError,
     CatalogHasLiveNamespacesError,
     DroppedCatalog,
     HoglakeClient,
@@ -26,6 +27,7 @@ from pyhoglake import (
     ObjectPrefixViolationError,
     OffsetRegressionError,
     S3Config,
+    ValidationError,
     ops,
     parquet_write_options,
     variant,
@@ -917,6 +919,68 @@ def test_views(catalog, ns):
     assert res.snapshot_id > 0
     with pytest.raises(NotFoundError):
         ns.view("v_events")
+
+
+# -- identifier case (docs/identifier-case.md) -------------------------------
+#
+# Need a server that resolves names after folding ASCII case. Against one
+# that compares names exactly, the first lookup in another spelling is a
+# 404 (NotFoundError), which is the failure these show until it ships.
+
+
+def test_names_resolve_by_fold_and_answer_the_stored_spelling(catalog):
+    assert "case-insensitive-names-v1" in catalog.info.capabilities
+    catalog.create_namespace("CaseNs").create_table(
+        "Events",
+        pa.schema([pa.field("UserId", pa.int64()), pa.field("Kind", pa.string())]),
+    )
+
+    # Another spelling finds each object, and the handle carries the
+    # stored names that every later URL, commit and path is built from.
+    ns = catalog.namespace("casens")
+    assert ns.name == "CaseNs"
+    table = ns.table("EVENTS")
+    assert (table.namespace, table.name) == ("CaseNs", "Events")
+    assert [c.name for c in table.columns] == ["UserId", "Kind"]
+
+    table.append(pa.table({"UserId": [1, 2], "Kind": ["a", "b"]}))
+    (data_file,) = table.files()
+    assert f"/{RUN_ID}/data/CaseNs/Events/" in data_file.path
+    assert _info_at_head(catalog, table).record_count == 2
+
+    # Arrow columns still match exactly; the refusal names the pair.
+    with pytest.raises(ValidationError, match="'userid' for table column 'UserId'"):
+        table.append(pa.table({"userid": [3], "Kind": ["c"]}))
+
+    ns.create_view("Daily", "SELECT 1")
+    assert catalog.namespace("CASENS").view("daily").name == "Daily"
+
+    # A destructive request through another spelling reaches the same
+    # object (the design's "Resolution").
+    catalog.namespace("CASENS").table("events").drop(
+        author="pyhoglake-tests", message="drop test fixture"
+    )
+    with pytest.raises(NotFoundError):
+        ns.table("Events")
+
+
+def test_a_fold_equal_pair_resolves_exactly_and_is_ambiguous_otherwise(catalog):
+    # A pair that differs only by case: the server accepts the second
+    # create while HOGLAKE_REFUSE_COLLIDING_NAMES is off (its default,
+    # and what the live stack runs), as it accepted every legacy pair.
+    ns = catalog.create_namespace("PairNs")
+    schema = pa.schema([pa.field("x", pa.int64())])
+    ns.create_table("Dup", schema)
+    ns.create_table("DUP", schema)
+
+    assert ns.table("Dup").name == "Dup"
+    assert ns.table("DUP").name == "DUP"
+    with pytest.raises(AmbiguousNameError) as err:
+        ns.table("dup")
+    assert err.value.status_code == 422
+    assert "'Dup'" in (err.value.detail or "")
+    assert "'DUP'" in (err.value.detail or "")
+    assert {"Dup", "DUP"} <= {t.name for t in ns.list_tables()}
 
 
 def test_expire_and_cleanup(client):

@@ -441,7 +441,7 @@ string HoglakeApiClient::TravelQuery(const HoglakeTravel &travel) {
 }
 
 //! A 401 is retried ONCE with a freshly minted token, which is safe for
-//! writes too: hoglake decides authentication before any handler runs, so a
+//! writes too: hoglake answers 401 only before any catalog work starts, so a
 //! 401 means the request did nothing. A fixed TOKEN cannot be refreshed, so
 //! its 401 is final.
 HoglakeApiClient::Response HoglakeApiClient::TryRequest(const string &method, const string &path,
@@ -733,7 +733,18 @@ unique_ptr<HoglakeNamespaceInfo> HoglakeApiClient::TryGetNamespace(const string 
 		ThrowFor(response, "GET namespace \"" + ns + "\"");
 	}
 	JsonDoc doc(response.body);
-	return make_uniq<HoglakeNamespaceInfo>(ParseNamespaceInfo(ParseObjectResponse(doc, "GET namespace")));
+	auto info = make_uniq<HoglakeNamespaceInfo>(ParseNamespaceInfo(ParseObjectResponse(doc, "GET namespace")));
+	// a server that resolves case answers the STORED spelling, and the
+	// caller builds paths and commit names from it (DESIGN.md "Identifier
+	// case"). Adopt it only when it is the name we asked for after
+	// folding ASCII case (CIEquals is exactly that fold); anything else
+	// is some other namespace, never something to write into
+	if (!StringUtil::CIEquals(info->name, ns)) {
+		throw IOException("hoglake: GET namespace \"%s\" answered namespace \"%s\", which is not the requested name "
+		                  "ignoring case; refusing to use it",
+		                  ns, info->name);
+	}
+	return info;
 }
 
 void HoglakeApiClient::CreateNamespace(const string &name) {

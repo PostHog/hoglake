@@ -1,0 +1,2 @@
+{"namespace":"Sales","name":"Events","columns":[{"name":"UserId","type":"long"},
+                       {"name":"userid","type":"long"},{"name":"_HOG_ROW_ID","type":"long"}]}

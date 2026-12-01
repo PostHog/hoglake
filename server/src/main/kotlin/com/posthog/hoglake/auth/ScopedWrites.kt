@@ -3,6 +3,7 @@ package com.posthog.hoglake.auth
 import com.posthog.hoglake.model.Containment
 import com.posthog.hoglake.model.HoglakeException
 import com.posthog.hoglake.model.NamespaceContainment
+import com.posthog.hoglake.model.NamespaceInfo
 import com.posthog.hoglake.observability.Metrics
 import io.ktor.server.application.ApplicationCall
 import io.ktor.server.request.httpMethod
@@ -10,13 +11,33 @@ import io.ktor.server.request.path
 import io.ktor.util.AttributeKey
 
 /**
+ * A namespace lookup made for a scoped caller, with a name that resolves to
+ * a legacy pair (two live namespaces fold-equal to it, neither spelled as
+ * asked) answered as a missing namespace. The 422 `ambiguous_name` names
+ * both stored namespaces, and a scoped caller must not learn what exists
+ * outside its own (docs/identifier-case.md, "Errors"); it gets the 404 a
+ * namespace that does not exist gets. Only for a scoped caller: anyone else
+ * keeps the 422, which tells it to spell one of them exactly.
+ */
+internal inline fun <T> scopedLookup(read: () -> T?): T? =
+    try {
+        read()
+    } catch (_: HoglakeException.AmbiguousName) {
+        null
+    }
+
+/**
  * What a handler needs to hold a scoped caller to its namespaces: the
  * namespace's live containment (as the gate reads it) and the catalog's
- * data_path, null when the catalog is missing.
+ * data_path, null when the catalog is missing. Every lookup here is made for
+ * a scoped caller only, through its view of the store, which answers a name
+ * that resolves to a legacy pair as a missing namespace ([scopedLookup]).
  */
 internal class ScopedLookups(
     val containment: (call: ApplicationCall, catalog: String, namespace: String) -> NamespaceContainment?,
     val dataPath: (call: ApplicationCall, catalog: String) -> String?,
+    /** [containment] with the stored name the namespace resolved to: what an upload claim's prefix must spell. */
+    val containedNamespace: (call: ApplicationCall, catalog: String, namespace: String) -> NamespaceInfo?,
     /** The namespace contained for `field = value` and its containment, for an org-marked claim's prefix. */
     val containedFor: (call: ApplicationCall, catalog: String, field: String, value: Long) ->
     Pair<String, NamespaceContainment>? = { _, _, _, _ -> null },
@@ -136,15 +157,24 @@ internal fun ApplicationCall.requireScopedNamespaces(
  * for a namespace without an org mark, `org_id=<org>/<field>=<value>/` for
  * the namespace [owner] finds for that pair when its org mark is `<org>`.
  * An org-marked namespace's `data/<namespace>/` is not its prefix.
+ *
+ * [named] resolves the segment as every lookup does, by fold, to the stored
+ * name and containment of the namespace it names, or null. A prefix is bytes
+ * (docs/identifier-case.md, "Authorization"), so the segment must spell that
+ * stored name exactly: `data/team_5/` is not the prefix of a namespace stored
+ * as `Team_5`, and a claim there spells none. A segment [named] does not
+ * find is returned as it is, for the namespace check to answer as it answers
+ * a missing namespace.
  */
 internal fun scopedClaimNamespace(
     dataPath: String,
     path: String,
-    containment: (namespace: String) -> NamespaceContainment?,
+    named: (namespace: String) -> NamespaceInfo?,
     owner: (field: String, value: Long) -> Pair<String, NamespaceContainment>?,
 ): String? {
-    Containment.rawSegment(dataPath, path)?.let { namespace ->
-        return namespace.takeIf { containment(it)?.org == null }
+    Containment.rawSegment(dataPath, path)?.let { segment ->
+        val ns = named(segment) ?: return segment
+        return segment.takeIf { ns.name == segment && ns.containment?.org == null }
     }
     val head = Containment.literalHiveHead(dataPath, path) ?: return null
     val (namespace, held) = owner(head.field, head.value) ?: return null
@@ -189,7 +219,7 @@ internal fun ApplicationCall.requireScopedUploadPrefix(
         scopedClaimNamespace(
             dataPath,
             path,
-            containment = { lookups?.containment?.invoke(this, catalog, it) },
+            named = { lookups?.containedNamespace?.invoke(this, catalog, it) },
             owner = { field, value -> lookups?.containedFor?.invoke(this, catalog, field, value) },
         )
     if (namespace == null) {

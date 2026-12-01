@@ -1588,6 +1588,27 @@ class NestedCampaignRegressionTest {
         assertThat(findings.map { "${it.kind}: ${it.detail}" }).isEmpty()
     }
 
+    @Test
+    fun `agreement seeds bind id-less fields by fold at every level and refuse the ambiguous ones`(
+        @TempDir tmp: Path,
+    ) {
+        // Fold binding (docs/identifier-case.md §Ingestion and file
+        // registration), replayed through the entry the soak runs.
+        //  - 3: an id-less field spelled with a Kelvin sign, which only
+        //    truffle's Unicode case mapping binds; with that phase dropped,
+        //    the rewrite accepted what it must refuse.
+        //  - 960: two id-less fields fold-equal to one column; bound to the
+        //    first candidate, the rewrite accepted what it must refuse.
+        //  - 120 and 278: an id-less, respelled file (the Trino import
+        //    shape) whose fold-bound leaf sits in a list's struct element
+        //    (120) or a map's struct value (278); with the fold dropped,
+        //    the rewrite wrote it as nulls.
+        for (seed in listOf(3L, 120L, 278L, 960L)) {
+            val findings = NestedFuzzSoak.runSeed("agreement", seed, tmp)
+            assertThat(findings.map { "${it.kind}: ${it.detail}" }).describedAs("seed %d", seed).isEmpty()
+        }
+    }
+
     // ---- helpers ---------------------------------------------------------
 
     private fun intLE(v: Int): ByteArray = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(v).array()

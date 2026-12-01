@@ -44,7 +44,8 @@ import java.util.concurrent.atomic.AtomicReference
  * catalog recreated under the name. The relay can also let a DDL's
  * answer through and then fail every read after it, so a DDL that read
  * its answer after the commit would fail for a read that spent its retry
- * budget, or answer one chosen engine request with a fixed status.
+ * budget, or answer one chosen engine request with a fixed status, or
+ * apply a tenant DELETE, lose its answer, and refuse the retry.
  */
 @Tag("integration")
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
@@ -66,7 +67,26 @@ class HogliteWriteReplayIntegrationTest {
         private val downAfter: AtomicReference<String?>,
         private val down: AtomicBoolean,
         private val refuse: AtomicReference<Pair<Regex, Int>?>,
+        private val afterLostDelete: AtomicReference<Int?>,
     ) {
+        /**
+         * Runs [write] with its first tenant DELETE applied and its answer
+         * lost (a 504 `outcome_unknown`, which the client retries), every
+         * later DELETE answered [status] and not forwarded, and returns
+         * what [write] threw.
+         */
+        fun losingDelete(
+            status: Int,
+            write: () -> Unit,
+        ): Throwable? {
+            afterLostDelete.set(status)
+            try {
+                return catchThrowable(write)
+            } finally {
+                afterLostDelete.set(null)
+            }
+        }
+
         /**
          * Runs [write] with every engine request whose `METHOD path`
          * matches [request] answered [status] by the relay, never
@@ -160,6 +180,8 @@ class HogliteWriteReplayIntegrationTest {
         val downAfter = AtomicReference<String?>(null)
         val down = AtomicBoolean(false)
         val refuse = AtomicReference<Pair<Regex, Int>?>(null)
+        val afterLostDelete = AtomicReference<Int?>(null)
+        val deleteLost = AtomicBoolean(false)
         val upstream = HttpClient.newHttpClient()
         val relay = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
         relay.createContext("/") { ex ->
@@ -178,16 +200,34 @@ class HogliteWriteReplayIntegrationTest {
                 ex.responseBody.use { it.write(bytes) }
                 return@createContext
             }
-            val txid = if (raw.isEmpty()) "" else json.readTree(raw)["txid"]?.asText().orEmpty()
-            val prefix = lose.get()
-            val losing = prefix != null && txid.startsWith("$prefix:") && lose.compareAndSet(prefix, null)
-            val answer =
+
+            fun forward(): HttpResponse<ByteArray> =
                 upstream.send(
                     HttpRequest.newBuilder(URI.create(running.url() + ex.requestURI))
                         .header("Content-Type", "application/json")
                         .method(ex.requestMethod, HttpRequest.BodyPublishers.ofByteArray(raw)).build(),
                     HttpResponse.BodyHandlers.ofByteArray(),
                 )
+            val afterLost = afterLostDelete.get()
+            if (afterLost != null && ex.requestMethod == "DELETE") {
+                // The first DELETE applies and its answer is lost; the
+                // client's retry meets the refusal, never the engine.
+                val lost = deleteLost.compareAndSet(false, true)
+                if (lost) check(forward().statusCode() == 200) { "the lost delete must have applied" }
+                val bytes =
+                    if (lost) {
+                        "{\"code\":\"outcome_unknown\",\"error\":\"lost applied delete\"}"
+                    } else {
+                        "{\"error\":\"refused by the relay\"}"
+                    }.toByteArray()
+                ex.sendResponseHeaders(if (lost) 504 else afterLost, bytes.size.toLong())
+                ex.responseBody.use { it.write(bytes) }
+                return@createContext
+            }
+            val txid = if (raw.isEmpty()) "" else json.readTree(raw)["txid"]?.asText().orEmpty()
+            val prefix = lose.get()
+            val losing = prefix != null && txid.startsWith("$prefix:") && lose.compareAndSet(prefix, null)
+            val answer = forward()
             // The ambiguity is injected AFTER the apply: an unlabelled 422,
             // which HogliteClient reads as an outcome it cannot know (a
             // 504 would be retried under the same txid and answered from
@@ -213,7 +253,7 @@ class HogliteWriteReplayIntegrationTest {
         try {
             val catalog = HogliteConformanceEngine.uniqueName("replay")
             store.createCatalog(catalog, "s3://hoglake-it/$catalog")
-            body(Fixture(store, catalog, lose, downAfter, down, refuse))
+            body(Fixture(store, catalog, lose, downAfter, down, refuse, afterLostDelete))
         } finally {
             client.close()
             relay.stop(0)
@@ -467,7 +507,11 @@ class HogliteWriteReplayIntegrationTest {
             assertThat(unknown.replaySafe).isFalse()
             assertThat(unknown.message).contains("Do not retry it blindly", unknown.txid)
             // The read the DDL detail advises does not show the fence; the detail names what does.
-            assertThat(unknown.message).contains("(it is being dropped), sending DELETE again finishes the drop")
+            assertThat(unknown.message)
+                .contains(
+                    "a namespace create (a write that reaches the catalog's fence) now answers 404 'being dropped'",
+                )
+                .contains("sending DELETE again finishes the drop")
             assertThat(unknown.cause).isInstanceOf(HoglakeException.CommitOutcomeUnknown::class.java)
             // Fenced, not dropped: the release and delete never ran.
             assertThat(f.store.getCatalog(c2).name).isEqualTo(c2)
@@ -536,11 +580,65 @@ class HogliteWriteReplayIntegrationTest {
             assertThat(unknown.replay).isEqualTo(WriteReplay.DDL)
             assertThat(unknown.message).contains("the catalog is fenced", "sending DELETE again finishes the drop")
             assertThat(unknown.cause).isInstanceOf(cause)
-            // Fenced: a write is refused as being dropped, and DELETE again finishes the drop.
+            // Fenced: a namespace create is refused as being dropped, and DELETE again finishes the drop.
             assertThatThrownBy { f.store.createNamespace(c2, "late") }
                 .isInstanceOf(HoglakeException.NotFound::class.java)
                 .hasMessageContaining("being dropped")
             f.store.dropCatalog(c2, "test", "drop")
             assertThatThrownBy { f.store.getCatalog(c2) }.isInstanceOf(HoglakeException.NotFound::class.java)
+        }
+
+    /**
+     * A tenant DELETE that applied but lost its answer is retried by the
+     * client, and the retry meets a 401 or 403 (a token that lapsed in
+     * between). The tenant is gone, so the drop must not read as "still
+     * fenced, send DELETE again with valid authority": that DELETE could
+     * drop a catalog recreated under the name. It is the unknown outcome,
+     * with no Retry-After, and its detail says the catalog may be gone and
+     * tells the original from a replacement by a namespace create (a 404
+     * "being dropped" on the original), not by data_path, which a
+     * replacement can share. The detail's probe is then followed against
+     * a replacement: it creates the namespace, a second probe answers
+     * 409 (also a replacement), and a DELETE of the catalog is refused
+     * as not empty until the probe is dropped.
+     */
+    @ParameterizedTest
+    @ValueSource(ints = [401, 403])
+    fun `an authority refusal after a lost tenant DELETE answer is the drop's unknown outcome`(status: Int) =
+        fixture { f ->
+            val c2 = HogliteConformanceEngine.uniqueName("replay")
+            f.store.createCatalog(c2, "s3://hoglake-it/$c2", "test", "create")
+
+            val thrown = f.losingDelete(status) { f.store.dropCatalog(c2, "test", "drop") }
+            assertThat(thrown).isExactlyInstanceOf(HoglakeException.CommitOutcomeUnknown::class.java)
+            val unknown = thrown as HoglakeException.CommitOutcomeUnknown
+            assertThat(unknown.txid).startsWith("drop-fence:")
+            assertThat(unknown.replay).isEqualTo(WriteReplay.DDL)
+            assertThat(unknown.replaySafe).isFalse()
+            assertThat(unknown.applied).isTrue()
+            assertThat(unknown.message)
+                .contains(
+                    "may have applied",
+                    "POST a namespace create",
+                    "only a 404 whose detail says 'being dropped'",
+                    "Any other answer",
+                    "do not send DELETE for the catalog",
+                )
+                .doesNotContain("data_path")
+                .doesNotContain("with valid authority", "while it stays fenced")
+            assertThat(unknown.cause).isInstanceOf(HogliteDeleteOutcomeUnknown::class.java)
+            // The first DELETE applied: the catalog is gone, as the detail's GET would show.
+            assertThatThrownBy { f.store.getCatalog(c2) }.isInstanceOf(HoglakeException.NotFound::class.java)
+
+            // A replacement under the name accepts the probe, and is then not empty.
+            f.store.createCatalog(c2, "s3://hoglake-it/$c2", "test", "recreate")
+            f.store.createNamespace(c2, "probe")
+            // A second probe on the replacement answers 409, not 404 "being dropped": still a replacement.
+            assertThatThrownBy { f.store.createNamespace(c2, "probe") }
+                .isInstanceOf(HoglakeException.AlreadyExists::class.java)
+            assertThatThrownBy { f.store.dropCatalog(c2, "test", "drop") }
+                .isInstanceOf(HoglakeException.CatalogNotEmpty::class.java)
+            f.store.dropNamespace(c2, "probe", null, "test", "drop", false)
+            f.store.dropCatalog(c2, "test", "drop")
         }
 }

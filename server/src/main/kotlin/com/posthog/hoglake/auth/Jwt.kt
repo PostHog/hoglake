@@ -158,6 +158,27 @@ internal object Jwt {
                 )
             }
 
+    /** Inspect a bounded payload for refusal only. This check does not verify a token. */
+    fun declaresReadOnlyOperator(
+        token: String,
+        dedicatedAudience: String?,
+    ): Boolean {
+        val start = token.indexOf('.') + 1
+        if (start !in 2..65_536) return false
+        val end = token.indexOf('.', start).let { if (it < 0) token.length else it }
+        // Inspect oversized profile tokens too. The strict path still refuses them.
+        if (end - start !in 1..65_536) return false
+        return try {
+            val claims = readJson(decodeSegment(token.substring(start, end), "payload"), "payload")
+            if (claims.get("ten")?.textValue() == ReadOnlyOperator.KIND) return true
+            if (dedicatedAudience == null) return false
+            val aud = claims.get("aud") ?: return false
+            aud.textValue() == dedicatedAudience || (aud.isArray && aud.any { it.textValue() == dedicatedAudience })
+        } catch (_: JwtViolation) {
+            false
+        }
+    }
+
     /** A compact JWS is `header.payload.signature`; nothing else is accepted. */
     fun parse(token: String): ParsedJws {
         val parts = token.trim().split('.')
