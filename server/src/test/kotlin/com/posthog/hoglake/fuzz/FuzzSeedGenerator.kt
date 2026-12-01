@@ -275,6 +275,11 @@ object FuzzSeedGenerator {
                 "case_reserved_prefix" to "_HOG_row_id",
                 "case_kelvin" to "\u212Aelvin",
                 "case_dotted_capital_i" to "TEAM_\u0130",
+                // Split on `/` by the target: a requested name, then siblings.
+                "case_resolve_exact" to "Events/EVENTS/Events/events",
+                "case_resolve_single" to "events/EVENTS/other",
+                "case_resolve_ambiguous" to "eVeNtS/EVENTS/Events",
+                "case_resolve_kelvin" to "kelvin/\u212Aelvin",
             )
         for ((name, value) in samples) {
             write(out, name, value.toByteArray(Charsets.UTF_8))
