@@ -133,6 +133,42 @@ class CatalogService(
                 throw HoglakeException.Validation("data_path must not contain '.' or '..' segments")
             }
         }
+
+        /**
+         * Refuse a new catalog at [dataPath] whose prefix overlaps
+         * [existing]'s in either direction: equal, nested under it, or a
+         * parent of it. Prefixes are compared whole, ending in `/`, so the
+         * trailing-slash form is the same prefix and a sibling that shares a
+         * string prefix (`.../base` and `.../base2`) stays legal.
+         *
+         * One predicate for both stores: [createCatalog] runs it over the
+         * PostgreSQL catalogs and the hoglite store over the catalogs its
+         * selector can see (HogliteCatalogStore.createCatalog), so the two
+         * refuse the same overlaps with the same 422. The message quotes
+         * neither path whole ([Identifiers.cap]); [HoglakeException.Validation.overlaps]
+         * names the other catalog, so a caller whose token does not name it
+         * reads [HoglakeException.Validation.redacted] instead (StoreGrant.createRefusal).
+         */
+        internal fun refuseDataPathOverlap(
+            dataPath: String,
+            existing: CatalogInfo,
+        ) {
+            val newPrefix = dataPath.trimEnd('/') + "/"
+            val theirPrefix = existing.dataPath.trimEnd('/') + "/"
+            if (newPrefix.startsWith(theirPrefix) || theirPrefix.startsWith(newPrefix)) {
+                throw HoglakeException.Validation(
+                    detail =
+                        "data_path '${Identifiers.cap(dataPath)}' overlaps catalog " +
+                            "'${existing.name}' (data_path " +
+                            "'${Identifiers.cap(existing.dataPath)}'); " +
+                            "catalog data_paths must be disjoint",
+                    overlaps = existing.name,
+                    redacted =
+                        "data_path '${Identifiers.cap(dataPath)}' overlaps another catalog's; " +
+                            "catalog data_paths must be disjoint",
+                )
+            }
+        }
     }
 
     // ---- catalogs --------------------------------------------------------
@@ -159,30 +195,20 @@ class CatalogService(
                 // let catalog A's drain physically delete an object
                 // catalog B still references (invariant 4, made global
                 // here at the only place overlap can be introduced).
-                // Runs inside the insert transaction; the hog_catalog
-                // name-unique insert serializes concurrent creates enough
-                // for this dev-era check.
-                val newPrefix = dataPath.trimEnd('/') + "/"
+                // Runs inside the insert transaction, as a plain read: it
+                // takes no lock and hog_catalog is unique on name, not
+                // prefix, so two concurrent creates with different names
+                // can both pass it (docs/auth-tenancy.md §1.3; operators
+                // serialize such creates). This list is PostgreSQL's own:
+                // a hoglite catalog is not in it, and the hoglite store
+                // checks its creates against this list in turn (#666).
                 CatalogRepo.listAll(h).forEach { existing ->
                     // Same-name recreate falls through to the insert's
                     // unique constraint -> AlreadyExists (409), the
                     // canonical duplicate answer; overlap 422s are for
                     // OTHER catalogs' prefixes.
                     if (existing.name == name) return@forEach
-                    val theirPrefix = existing.dataPath.trimEnd('/') + "/"
-                    if (newPrefix.startsWith(theirPrefix) || theirPrefix.startsWith(newPrefix)) {
-                        throw HoglakeException.Validation(
-                            detail =
-                                "data_path '${Identifiers.cap(dataPath)}' overlaps catalog " +
-                                    "'${existing.name}' (data_path " +
-                                    "'${Identifiers.cap(existing.dataPath)}'); " +
-                                    "catalog data_paths must be disjoint",
-                            overlaps = existing.name,
-                            redacted =
-                                "data_path '${Identifiers.cap(dataPath)}' overlaps another catalog's; " +
-                                    "catalog data_paths must be disjoint",
-                        )
-                    }
+                    refuseDataPathOverlap(dataPath, existing)
                 }
                 val info = CatalogRepo.insert(h, name, dataPath)
                 // Snapshot 0: the empty catalog at schema_version 0, no changes.
@@ -213,6 +239,25 @@ class CatalogService(
         jdbi.withHandleUnchecked { h ->
             val all = CatalogRepo.listAll(h)
             if (visible == null) all else all.filter { it.name in visible }
+        }
+
+    /**
+     * Every catalog, read on a connection whose socket reads time out after
+     * [networkTimeoutMs]: for a caller that must answer while PostgreSQL may
+     * have stopped responding, the hoglite create's data_path check
+     * (CatalogStoreSelector). The pool's acquisition timeout bounds only
+     * getting a connection, and `statement_timeout` is enforced by the
+     * server, so neither bounds a read on a connection whose peer went
+     * silent; this does. PgJDBC answers a read that times out with SQLSTATE
+     * 08006 and closes the connection, and Hikari, which records the timeout
+     * as it does any session change, evicts it or restores the pool's own
+     * timeout when it is returned (CatalogServiceIntegrationTest checks the
+     * restore).
+     */
+    fun listCatalogsWithin(networkTimeoutMs: Int): List<CatalogInfo> =
+        jdbi.withHandleUnchecked { h ->
+            h.connection.setNetworkTimeout({ it.run() }, networkTimeoutMs)
+            CatalogRepo.listAll(h)
         }
 
     /**

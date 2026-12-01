@@ -437,6 +437,62 @@ class HogliteCatalogStoreTest {
     }
 
     @Test
+    fun `create refuses a data_path overlapping another backend's catalog before any request`() {
+        // The selector's view of the other backend: one PostgreSQL catalog.
+        val peers = listOf(CatalogInfo(7, "pg", "s3://bucket/pg", 0, 0))
+        val checked = HogliteCatalogStore(client, { "t-$it-1" }, peerCatalogs = { peers })
+
+        // Equal, trailing-slash, nested-under and parent-of, as the
+        // PostgreSQL check refuses them (CatalogServiceIntegrationTest).
+        for (bad in listOf("s3://bucket/pg", "s3://bucket/pg/", "s3://bucket/pg/deeper", "s3://bucket")) {
+            assertThat(catchThrowable { checked.createCatalog("wh", bad, null, null) })
+                .`as`(bad)
+                .isInstanceOf(HoglakeException.Validation::class.java)
+                .hasMessageContaining("overlaps catalog 'pg'")
+        }
+        // A same-name catalog on the other backend is another catalog, not a recreate.
+        assertThat(catchThrowable { checked.createCatalog("pg", "s3://bucket/pg", null, null) })
+            .isInstanceOf(HoglakeException.Validation::class.java)
+            .hasMessageContaining("overlaps catalog 'pg'")
+        // Refused before the tenant PUT: no tenant to clean up.
+        assertThat(requests).isEmpty()
+        assertThat(tenants).isEmpty()
+
+        // The string-prefix sibling stays legal.
+        assertThat(checked.createCatalog("wh", "s3://bucket/pg2", null, null).dataPath).isEqualTo("s3://bucket/pg2")
+        assertThat(tenants.keys).containsExactly("t-wh-1")
+    }
+
+    @Test
+    fun `with a data_path template the placement is checked first and the overlap check still runs`() {
+        // HOGLAKE_HOGLITE_DATA_PATH_TEMPLATE keeps hoglite placements apart,
+        // not off a PostgreSQL catalog under the same prefix.
+        val reads = AtomicInteger()
+        val peers = listOf(CatalogInfo(7, "pg", "s3://warehouse", 0, 0))
+        val checked =
+            HogliteCatalogStore(
+                client,
+                { "t-$it-1" },
+                peerCatalogs = { peers.also { reads.incrementAndGet() } },
+                dataPathTemplate = "s3://warehouse/{catalog}",
+            )
+
+        // A misplaced create is the template's 422, and reads no peers.
+        assertThat(catchThrowable { checked.createCatalog("wh", "s3://elsewhere/wh", null, null) })
+            .isInstanceOf(HoglakeException.Validation::class.java)
+            .hasMessageContaining("HOGLAKE_HOGLITE_DATA_PATH_TEMPLATE")
+        assertThat(reads.get()).isZero()
+
+        // Its own placement, nested under the PostgreSQL catalog, is the overlap 422.
+        assertThat(catchThrowable { checked.createCatalog("wh", "s3://warehouse/wh", null, null) })
+            .isInstanceOf(HoglakeException.Validation::class.java)
+            .hasMessageContaining("overlaps catalog 'pg'")
+        assertThat(reads.get()).isOne()
+        assertThat(requests).isEmpty()
+        assertThat(tenants).isEmpty()
+    }
+
+    @Test
     fun `create accepts a numeric-leading name as Postgres does since V13`() {
         val name = "0e9b1c52-7f3a-4d6e-9a41-2b8c5d7e1f60"
 
@@ -824,6 +880,51 @@ class HogliteCatalogStoreTest {
             assertThat(requests.count { it == "POST /v1/t/t-wh-1/query" })
                 .describedAs("the enforcement probe and the post-commit read both reached the engine")
                 .isEqualTo(2)
+        } finally {
+            engine.stop(0)
+        }
+    }
+
+    @Test
+    fun `a create reads the other backend's catalogs before it takes its bulkhead permit`() {
+        // The peer read waits on PostgreSQL (its pool, a lazy open, a 5 s
+        // socket bound), so it must not hold a permit of this backend
+        // while it does: a rival request is served during it, and the
+        // create then takes the permit for its engine calls.
+        //
+        // MUTATION: move the `peerCatalogs()` overlap check back inside
+        // `catalogOperation` and the read sees a permit held, and the
+        // rival is refused.
+        seed("t-rival-1", "rival")
+        val engine = concurrentServer()
+        try {
+            val gated =
+                HogliteClient(
+                    "http://127.0.0.1:${engine.address.port}",
+                    retryBudgetMs = 10_000,
+                    maxConcurrentCalls = 1,
+                    sleeper = {},
+                )
+            var heldDuringRead = -1
+            var rival: Throwable? = IllegalStateException("never read")
+            lateinit var checked: HogliteCatalogStore
+            checked =
+                HogliteCatalogStore(
+                    gated,
+                    { "t-$it-1" },
+                    peerCatalogs = {
+                        heldDuringRead = gated.callsInFlight
+                        rival = underRequest(admission()) { catchThrowable { checked.getCatalog("rival") } }
+                        listOf(CatalogInfo(7, "pg", "s3://bucket/pg", 0, 0))
+                    },
+                )
+
+            val created = underRequest { checked.createCatalog("wh", "s3://bucket/wh", null, null) }
+
+            assertThat(heldDuringRead).describedAs("permits held during the peer read").isZero()
+            assertThat(rival).describedAs("a rival during the peer read is served").isNull()
+            assertThat(created.name).isEqualTo("wh")
+            assertThat(gated.callsInFlight).isZero()
         } finally {
             engine.stop(0)
         }
