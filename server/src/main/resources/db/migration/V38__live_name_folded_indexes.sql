@@ -63,8 +63,45 @@
 -- hung: check `pg_stat_activity` for a running sweep before promoting.
 --
 -- `IF NOT EXISTS`, so an operator may build any of the three by hand
--- first and this file becomes a no-op for it.
+-- first and this file becomes a no-op for it, BUT ONLY FOR AN INDEX THAT
+-- IS THE ONE THIS FILE BUILDS. `IF NOT EXISTS` matches on the NAME alone,
+-- so two hand builds would otherwise pass for it and leave every folded
+-- lookup filtering, with nothing to say so: an INVALID index, which is
+-- what a cancelled or failed `CREATE INDEX CONCURRENTLY` leaves behind
+-- (AGENT.md, the CIC rule), and a valid one over another expression, such
+-- as `lower(name)` without `COLLATE "C"`, which no lookup's predicate
+-- matches. The DO block below drops either before the create. It compares
+-- `pg_get_indexdef` with the schema qualifier removed against the text
+-- PostgreSQL 18 prints for this file's own statements; a server that
+-- prints a correct index differently only costs one rebuild here.
+-- Plain DROP INDEX takes ACCESS EXCLUSIVE on the table, so it runs inside
+-- the 5 s window, like the builds.
 SET LOCAL lock_timeout = '5s';
+
+DO $$
+DECLARE
+    expected text[][] := ARRAY[
+        ['hog_namespace_live_name_folded',
+         'CREATE INDEX hog_namespace_live_name_folded ON hog_namespace USING btree (catalog_id, lower((name COLLATE "C"))) WHERE (NOT dropped)'],
+        ['hog_table_version_live_name_folded',
+         'CREATE INDEX hog_table_version_live_name_folded ON hog_table_version USING btree (catalog_id, namespace_id, lower((name COLLATE "C"))) WHERE (end_snapshot IS NULL)'],
+        ['hog_view_live_name_folded',
+         'CREATE INDEX hog_view_live_name_folded ON hog_view USING btree (catalog_id, namespace_id, lower((name COLLATE "C"))) WHERE (end_snapshot IS NULL)']];
+    pair text[];
+BEGIN
+    FOREACH pair SLICE 1 IN ARRAY expected LOOP
+        IF EXISTS (
+            SELECT 1 FROM pg_index i
+            JOIN pg_class c ON c.oid = i.indexrelid
+            WHERE c.relname = pair[1]
+              AND c.relnamespace = to_regnamespace(current_schema())
+              AND (NOT i.indisvalid
+                   OR regexp_replace(pg_get_indexdef(i.indexrelid), ' ON [^ ]+\.', ' ON ') <> pair[2])
+        ) THEN
+            EXECUTE format('DROP INDEX %I', pair[1]);
+        END IF;
+    END LOOP;
+END $$;
 
 CREATE INDEX IF NOT EXISTS hog_namespace_live_name_folded
     ON hog_namespace (catalog_id, lower(name COLLATE "C"))

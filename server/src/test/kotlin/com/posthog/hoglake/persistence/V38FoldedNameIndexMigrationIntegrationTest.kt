@@ -376,4 +376,116 @@ class V38FoldedNameIndexMigrationIntegrationTest {
                 "rows=$versionRows",
         )
     }
+
+    // ---- an index of the same name that is not the one V38 builds ------------
+
+    /**
+     * `CREATE INDEX IF NOT EXISTS` matches on the NAME alone, and V38's
+     * header invites an operator to build its indexes by hand first. Two
+     * hand builds this file must not accept as its own:
+     *
+     *  - an INVALID index, which is what a failed concurrent build leaves.
+     *    Made here deterministically: a UNIQUE concurrent build over a
+     *    legacy fold-equal pair fails on the pair and leaves its index
+     *    behind, INVALID, under V38's name;
+     *  - a VALID index over another expression, `lower(name)` without
+     *    `COLLATE "C"`, which no folded lookup's predicate matches.
+     *
+     * Either one made V38 a silent no-op: every folded lookup filtered,
+     * and nothing said so.
+     */
+    @Test
+    fun `V38 replaces an invalid or differently built index of its name, and the lookups probe it`() {
+        val fresh = PgTestSupport.freshDatabaseAt("37", productionSession = true)
+        try {
+            val (catalog, namespace) =
+                fresh.jdbi.withHandleUnchecked { h ->
+                    val c =
+                        h.createQuery(
+                            "INSERT INTO hog_catalog (name, data_path, last_snapshot_id) " +
+                                "VALUES ('v38-hand', 's3://v38/hand', 10) RETURNING catalog_id",
+                        ).mapTo(Long::class.java).one()
+                    h.execute("INSERT INTO hog_namespace (catalog_id, namespace_id, name) VALUES (?, 1, 'ns')", c)
+                    h.execute(
+                        "INSERT INTO hog_namespace (catalog_id, namespace_id, name) " +
+                            "SELECT ?, g, 'NS' || g FROM generate_series(2, 2000) g",
+                        c,
+                    )
+                    h.execute(
+                        "INSERT INTO hog_table (catalog_id, table_id, created_snapshot) " +
+                            "SELECT ?, g, 1 FROM generate_series(1, 20000) g",
+                        c,
+                    )
+                    // Tables 1 and 2 are a legacy pair, `Events` and `EVENTS`.
+                    h.execute(
+                        "INSERT INTO hog_table_version (catalog_id, table_id, begin_snapshot, namespace_id, name) " +
+                            "SELECT ?, g, 1, 1, CASE g WHEN 1 THEN 'Events' WHEN 2 THEN 'EVENTS' ELSE 't_' || g END " +
+                            "FROM generate_series(1, 20000) g",
+                        c,
+                    )
+                    c to 1L
+                }
+            fresh.jdbi.useHandleUnchecked { h ->
+                val failed =
+                    runCatching {
+                        h.execute(
+                            "CREATE UNIQUE INDEX CONCURRENTLY $TABLE_INDEX ON hog_table_version " +
+                                "(catalog_id, namespace_id, lower(name COLLATE \"C\")) WHERE end_snapshot IS NULL",
+                        )
+                    }
+                check(failed.isFailure) { "the unique build over a fold-equal pair should have failed" }
+                h.execute(
+                    "CREATE INDEX $NAMESPACE_INDEX ON hog_namespace (catalog_id, lower(name)) WHERE NOT dropped",
+                )
+            }
+
+            fun state(name: String): Pair<Boolean, String> =
+                fresh.jdbi.withHandleUnchecked { h ->
+                    h.createQuery(
+                        "SELECT i.indisvalid, pg_get_indexdef(i.indexrelid) FROM pg_index i " +
+                            "JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname = :n",
+                    ).bind("n", name).map { rs, _ -> rs.getBoolean(1) to rs.getString(2) }.one()
+                }
+            assertThat(state(TABLE_INDEX).first).describedAs("the failed build is left INVALID").isFalse()
+            assertThat(state(NAMESPACE_INDEX).second).doesNotContain("COLLATE")
+
+            Database.migrate(fresh.dataSource)
+            fresh.jdbi.useHandleUnchecked { h ->
+                for (t in listOf("hog_namespace", "hog_table", "hog_table_version")) h.execute("VACUUM (ANALYZE) $t")
+            }
+
+            for (name in listOf(TABLE_INDEX, NAMESPACE_INDEX)) {
+                val (valid, def) = state(name)
+                assertThat(valid).describedAs("%s valid after V38", name).isTrue()
+                assertThat(def).describedAs(name).contains("lower((name COLLATE \"C\"))").doesNotContain("UNIQUE")
+            }
+
+            fun plan(
+                sql: String,
+                binds: Map<String, Any>,
+            ): String =
+                fresh.jdbi.withHandleUnchecked { h ->
+                    h.begin()
+                    try {
+                        h.execute("SET LOCAL max_parallel_workers_per_gather = 0")
+                        val q = h.createQuery("EXPLAIN (COSTS false) $sql")
+                        binds.forEach { (k, v) -> q.bind(k, v) }
+                        q.mapTo(String::class.java).list().joinToString("\n")
+                    } finally {
+                        h.rollback()
+                    }
+                }
+            val tablePlan =
+                plan(
+                    TableRepo.FIND_LIVE_SQL,
+                    mapOf("catalogId" to catalog, "namespaceId" to namespace, "name" to "T_1500"),
+                )
+            assertThat(tablePlan).contains("Index Scan using $TABLE_INDEX")
+            val namespacePlan = plan(NamespaceRepo.FIND_LIVE_SQL, mapOf("catalogId" to catalog, "name" to "ns1500"))
+            // A plain or a bitmap scan of it: either is the index probed.
+            assertThat(namespacePlan).containsPattern("(Index Scan using|Bitmap Index Scan on) $NAMESPACE_INDEX")
+        } finally {
+            fresh.close()
+        }
+    }
 }
