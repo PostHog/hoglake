@@ -141,7 +141,7 @@ class BoundOperatorProvisioningIntegrationTest {
                         .header("Content-Type", "application/json")
                         .POST(
                             HttpRequest.BodyPublishers.ofString(
-                                """{"name":"console-rw","data_path":"s3://bucket/console-rw"}""",
+                                """{"name":"console-rw","data_path":"s3://console-rw-bucket/console-rw"}""",
                             ),
                         )
                         .build(),
@@ -172,7 +172,7 @@ class BoundOperatorProvisioningIntegrationTest {
                         .header("Content-Type", "application/json")
                         .POST(
                             HttpRequest.BodyPublishers.ofString(
-                                """{"name":"events","columns":[{"name":"id","type":"int64","nullable":false}]}""",
+                                """{"name":"events","columns":[{"name":"id","type":"long","nullable":false}]}""",
                             ),
                         )
                         .build(),
@@ -192,6 +192,20 @@ class BoundOperatorProvisioningIntegrationTest {
                     HttpResponse.BodyHandlers.ofString(),
                 )
             assertThat(expire.statusCode()).isEqualTo(200)
+
+            val deleted =
+                http.send(
+                    HttpRequest.newBuilder(
+                        URI.create("http://127.0.0.1:$port/v1/catalogs/console-rw"),
+                    )
+                        .header("Authorization", "Bearer $readWrite")
+                        .header("X-Hoglake-Auth-Profile", "operator_read_write")
+                        .DELETE()
+                        .build(),
+                    HttpResponse.BodyHandlers.ofString(),
+                )
+            assertThat(deleted.statusCode()).isEqualTo(204)
+            assertThat(exists("console-rw")).isFalse()
         }
     }
 
