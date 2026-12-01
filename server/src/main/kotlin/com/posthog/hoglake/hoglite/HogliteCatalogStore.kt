@@ -129,6 +129,10 @@ class HogliteCatalogStore(
     private val operatorAuthority: Boolean = true,
     internal val expiryPurgePage: Int = com.posthog.hoglake.service.ExpiryService.PURGE_PAGE,
     internal val expiryPurgeBudgetMs: Long = com.posthog.hoglake.service.ExpiryService.PURGE_BUDGET_MS,
+    internal val retirementBatch: Int = HogliteRetirement.DEFAULT_BATCH,
+    internal val retirementQueueCeiling: Long = HogliteRetirement.DEFAULT_QUEUE_CEILING,
+    /** Where retirement runs resume; the selector shares one per backend across request-scoped stores. */
+    internal val retirementCursors: HogliteRetirementCursors = HogliteRetirementCursors(),
     /**
      * HOGLAKE_HOGLITE_DATA_PATH_TEMPLATE, or null: every catalog's `data_path`, `{catalog}` its name.
      * [createCatalog] refuses any other, and [HogliteHydrator] reads footers only under it (#675).
@@ -1876,9 +1880,10 @@ class HogliteCatalogStore(
                 )
             }
             // THE WHOLE DROP is the mark: file rows stay live on the dropped
-            // table and RetirementService ends + queues them in paced batches
-            // once the drop sinks under the expiry floor (hoglake #193:
-            // ending 3M file rows under the commit lock was an outage).
+            // table and HogliteRetirement, run after each successful manual
+            // expiry (#674), ends + queues them in batches once the drop sinks
+            // under the expiry floor (hoglake #193: ending 3M file rows under
+            // the commit lock was an outage).
             val tx = HogliteTx()
             tx.expectOne(
                 "SELECT COUNT(*) FROM tables WHERE id = ? AND dropped_snapshot IS NULL",
@@ -3511,7 +3516,10 @@ class HogliteCatalogStore(
     }
 
     /**
-     * Record each outcome after the run. Ledger failures never replace the task outcome.
+     * Record each outcome after the run. Ledger failures never replace the task outcome, except a token
+     * that lapsed at the ledger write ([HoglakeException.CommitOutcomeUnknown.tokenLapsed], #680): it
+     * fails a run that succeeded, so the request answers 503, not 200, and takes the place of a failed
+     * run's own failure, which it carries as suppressed: every route maps the exception it is thrown.
      *
      * The run is ONE catalog operation, so a manual sweep (`POST
      * .../maintenance/compact` and its kin, on the request thread) holds
@@ -3530,38 +3538,48 @@ class HogliteCatalogStore(
     ): T =
         catalogOperation(catalog) {
             val startedAt = java.time.Instant.now()
-            try {
-                val result = body()
-                recordRun(
-                    catalog,
-                    task,
-                    trigger,
-                    startedAt,
-                    java.time.Instant.now(),
-                    com.posthog.hoglake.model.MaintenanceRunStatus.OK,
-                    null,
-                    result,
-                )
-                return result
-            } catch (e: Throwable) {
-                recordRun(
-                    catalog,
-                    task,
-                    trigger,
-                    startedAt,
-                    java.time.Instant.now(),
-                    com.posthog.hoglake.model.MaintenanceRunStatus.FAILED,
-                    // Never null (the ledger's CHECK ties `error` to a failed
-                    // status), capped, from the root cause: MaintenanceRunStore's rule.
-                    com.posthog.hoglake.persistence.MaintenanceRunStore.errorText(e),
-                    (e as? com.posthog.hoglake.persistence.PartialResult)?.partial,
-                )
-                throw e
-            }
+            val result =
+                try {
+                    body()
+                } catch (e: Throwable) {
+                    recordRun(
+                        catalog,
+                        task,
+                        trigger,
+                        startedAt,
+                        java.time.Instant.now(),
+                        com.posthog.hoglake.model.MaintenanceRunStatus.FAILED,
+                        // Never null (the ledger's CHECK ties `error` to a failed
+                        // status), capped, from the root cause: MaintenanceRunStore's rule.
+                        com.posthog.hoglake.persistence.MaintenanceRunStore.errorText(e),
+                        (e as? com.posthog.hoglake.persistence.PartialResult)?.partial,
+                    )?.let { lapse ->
+                        // A run that failed by the lapse already answers it. Any other failure gives way:
+                        // a route maps the exception it is thrown, and only the lapse says the request
+                        // partly ran (#680). The run's own failure rides it, for the log.
+                        if (!(e is HoglakeException.CommitOutcomeUnknown && e.tokenLapsed)) {
+                            lapse.addSuppressed(e)
+                            throw lapse
+                        }
+                    }
+                    throw e
+                }
+            recordRun(
+                catalog,
+                task,
+                trigger,
+                startedAt,
+                java.time.Instant.now(),
+                com.posthog.hoglake.model.MaintenanceRunStatus.OK,
+                null,
+                result,
+            )?.let { throw it }
+            result
         }
 
     private val ledgerJson = com.posthog.hoglake.wireObjectMapper()
 
+    /** Write one ledger row, best-effort: logs a failure and returns it only when it is a token lapse. */
     private fun recordRun(
         catalog: String,
         task: com.posthog.hoglake.model.MaintenanceTask,
@@ -3571,11 +3589,11 @@ class HogliteCatalogStore(
         status: com.posthog.hoglake.model.MaintenanceRunStatus,
         error: String?,
         result: Any?,
-    ) {
+    ): HoglakeException.CommitOutcomeUnknown? {
         val binding = operationBindings.get()?.get(catalog)
         val taskMissing = binding?.missing
         try {
-            runCatching {
+            return runCatching {
                 val tx = HogliteTx()
                 tx.add(
                     "INSERT INTO maintenance_runs(task, run_trigger, started_at, finished_at, status, error, " +
@@ -3592,10 +3610,11 @@ class HogliteCatalogStore(
                     result?.let { ledgerJson.writeValueAsString(it) },
                 )
                 runTx(catalog, freshTxid("ledger"), null, tx)
-            }.onFailure { e ->
+            }.exceptionOrNull()?.let { e ->
                 io.github.oshai.kotlinlogging.KotlinLogging.logger {}
                     .warn(e) { "maintenance ledger: failed to record $task run for catalog '$catalog'" }
-            }
+                e as? HoglakeException.CommitOutcomeUnknown
+            }?.takeIf { it.tokenLapsed }
         } finally {
             // Keep the tenant binding and any task-level absence. Do not retain absence found only by the ledger.
             binding?.missing = taskMissing
@@ -3614,8 +3633,12 @@ class HogliteCatalogStore(
     internal val alters: HogliteAlters by lazy { HogliteAlters(this) }
     internal val views: HogliteViews by lazy { HogliteViews(this) }
     internal val options: HogliteOptions by lazy { HogliteOptions(this) }
-    internal val expiry: HogliteExpiry by lazy { HogliteExpiry(this, expiryPurgePage, expiryPurgeBudgetMs) }
-    internal val retirement: HogliteRetirement by lazy { HogliteRetirement(this) }
+    internal val expiry: HogliteExpiry by lazy {
+        HogliteExpiry(this, expiryPurgePage, expiryPurgeBudgetMs, retirement)
+    }
+    internal val retirement: HogliteRetirement by lazy {
+        HogliteRetirement(this, retirementBatch, retirementQueueCeiling, cursors = retirementCursors)
+    }
     internal val hydratorMaintenance: HogliteHydrator by lazy { HogliteHydrator(this) }
 
     /**
@@ -4044,5 +4067,22 @@ class HogliteCatalogStore(
         internal const val FENCE_STATEMENTS = 2
 
         internal fun freshTxid(prefix: String): String = "$prefix:${UUID.randomUUID()}"
+
+        /**
+         * A token lapse ([HoglakeException.CommitOutcomeUnknown.tokenLapsed]) among [e]'s causes and
+         * suppressed exceptions, where a wrapped partial result or [recorded]'s ledger write attaches one.
+         */
+        internal fun tokenLapse(e: Throwable): HoglakeException.CommitOutcomeUnknown? {
+            val seen = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<Throwable, Boolean>())
+            val pending = ArrayDeque(listOf(e))
+            while (pending.isNotEmpty() && seen.size < 32) {
+                val next = pending.removeFirst()
+                if (!seen.add(next)) continue
+                if (next is HoglakeException.CommitOutcomeUnknown && next.tokenLapsed) return next
+                next.cause?.let(pending::addLast)
+                pending.addAll(next.suppressed)
+            }
+            return null
+        }
     }
 }

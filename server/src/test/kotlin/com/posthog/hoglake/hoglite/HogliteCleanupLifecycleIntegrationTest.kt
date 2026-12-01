@@ -982,6 +982,48 @@ class HogliteCleanupLifecycleIntegrationTest {
         }
     }
 
+    /**
+     * The purges applied, then the token lapses at the run's own ledger row:
+     * the request partly ran, so the run answers 503 `commit_outcome_unknown`
+     * (#680), whether it succeeded or failed in hygiene (the ledger purge's
+     * foreign-key refusal), whose failure the lapse carries.
+     */
+    @ParameterizedTest
+    @ValueSource(booleans = [false, true])
+    fun `a token that lapses at the run's ledger row answers commit_outcome_unknown`(failLedger: Boolean) =
+        fixture(
+            rule = { txid ->
+                val refused = "{\"code\":\"refused\",\"error\":\"request not authorized\"}"
+                if (txid.startsWith("ledger:")) 401 to refused else null
+            },
+            requestBound = true,
+        ) { store, cat, _ ->
+            seed(store, cat)
+            if (failLedger) {
+                holdLedger(store, cat)
+            }
+            attempts.clear()
+            val failure = catchThrowable { cleanup(store, cat) }
+            assertThat(attempts.map { it.txid.substringBefore(':') }).contains("ledger")
+            // MUTATION: rethrow the hygiene failure with the lapse suppressed, as before, and the route
+            // answers that failure's 500.
+            assertThat(failure).isInstanceOf(HoglakeException.CommitOutcomeUnknown::class.java)
+            failure as HoglakeException.CommitOutcomeUnknown
+            assertThat(failure.tokenLapsed).isTrue()
+            assertThat(failure.applied).isTrue()
+            assertThat(failure.txid).startsWith("cleanup-")
+            assertThat(com.posthog.hoglake.api.errorBody(failure).let { (status, body) -> status to body.error })
+                .isEqualTo(HttpStatusCode.ServiceUnavailable to "commit_outcome_unknown")
+            if (failLedger) {
+                assertThat(failure.suppressed).singleElement().satisfies({
+                    assertThat(it).hasMessageContaining("FOREIGN KEY constraint failed")
+                })
+            } else {
+                assertThat(failure.suppressed).isEmpty()
+            }
+            assertThat(rows(store, cat, "SELECT idempotency_key FROM receipts").flatten()).containsExactly("keep")
+        }
+
     @Test
     fun `independent receipt purge retains snapshot retention floor and reports actual count`() =
         fixture { store, cat, _ ->

@@ -2089,11 +2089,15 @@ data class RetirementResult(
     /** hog_delete_file rows deleted — DVs, superseded ones included. */
     val dvsRetired: Long,
     /**
-     * Paths queued into hog_file_removal with reason `table_drop_gc`:
-     * [rowsRetired] + [dvsRetired], since every deleted row queues its
-     * path exactly once. Carried separately because it is what the
-     * cleanup drain has to absorb, and the two must agree — a gap
-     * between them is an object that lost its only reference.
+     * Paths queued into hog_file_removal with reason `table_drop_gc`.
+     * Carried separately because it is what the cleanup drain has to
+     * absorb. On PostgreSQL it is [rowsRetired] + [dvsRetired], since
+     * every deleted row queues its path exactly once. On Hoglite each
+     * distinct path is queued once, by the batch that removes its last
+     * reference (no other file, deletion vector or active upload), so a
+     * shared object (one puffin file of several vectors, a path two
+     * tables registered) leaves it below the sum, and that gap is not a
+     * leak.
      */
     val pathsQueued: Long,
     /** Batch transactions that committed. */

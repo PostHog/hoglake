@@ -44,7 +44,8 @@ import io.github.oshai.kotlinlogging.KotlinLogging
  * (HOGLAKE_HOGLITE_MAX_FOOTER_BYTES) and both reads to `file_size_bytes`. Stats or split offsets over the scan's per-file
  * limit ([HogliteCatalogStore.SCAN_MAX_ROW_JSON_BYTES]) are not stored, since a scan asking for them
  * would refuse the file. The sweep records its own `hydrator` run, with the files it resolved before a
- * failure; its failure is logged and does not fail the requeue, which has already committed. Without
+ * failure; its failure is logged and does not fail the requeue, which has already committed, except a
+ * token lapse (below). Without
  * [objects] (the store's own instance) the requeue runs alone.
  *
  * Each file is one transaction, after its object-store reads. Both outcomes are fenced on the file
@@ -68,6 +69,9 @@ import io.github.oshai.kotlinlogging.KotlinLogging
  * any file is claimed, so a refusal fails the run once instead of every file's GET. With neither (an
  * `ambient` or `static` provider and no template) the requeue runs alone. A sweep that does not run
  * records a failed `hydrator` run saying why ([SweepSkipped]), so `GET /maintenance/status` shows it.
+ * The requeue has committed by then, so a failed sweep is logged and the request still answers its
+ * count, except a token that lapsed in the sweep or at its ledger row
+ * ([HoglakeException.CommitOutcomeUnknown.tokenLapsed], #680), which answers 503.
  */
 internal class HogliteHydrator(
     private val store: HogliteCatalogStore,
@@ -150,11 +154,19 @@ internal class HogliteHydrator(
         if (objects != null) {
             try {
                 hydratePending(catalog, scope, MaintenanceTrigger.MANUAL, after)
-            } catch (e: SweepSkipped) {
-                log.warn { "rehydrate of catalog '$catalog' requeued only: ${e.message}" }
             } catch (e: Exception) {
                 if (e is InterruptedException) Thread.currentThread().interrupt()
-                log.error(e) { "hydration after rehydrate failed for catalog '$catalog'" }
+                // The requeue committed: a lapse in the sweep or at its ledger row answers 503, not a 200
+                // that hides it (#680), also when a skip or a partial sweep carries it.
+                HogliteCatalogStore.tokenLapse(e)?.let { lapse ->
+                    if (lapse !== e) log.warn(e) { "hydration after rehydrate failed for catalog '$catalog'" }
+                    throw lapse
+                }
+                if (e is SweepSkipped) {
+                    log.warn { "rehydrate of catalog '$catalog' requeued only: ${e.message}" }
+                } else {
+                    log.error(e) { "hydration after rehydrate failed for catalog '$catalog'" }
+                }
             }
         }
         return result

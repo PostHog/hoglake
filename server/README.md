@@ -796,7 +796,8 @@ the token's placement. Each call runs one bounded sweep for that catalog.
 The operation advances the retention floor, purges expired metadata,
 and queues ended files in the removal ledger. It does not delete objects.
 `HOGLAKE_EXPIRY_PURGE_PAGE` and `HOGLAKE_EXPIRY_PURGE_BUDGET_MS` bound the
-purge. PostgreSQL keeps its background sweeps. Hoglite has no background
+purge; on Hoglite the purge starts no page after 10 s whatever the budget, to leave
+the retirement that follows its window. PostgreSQL keeps its background sweeps. Hoglite has no background
 sweep, catalog registry, or loop lease.
 
 The lineage is **recorded, not derived**: V14 adds
@@ -2992,7 +2993,9 @@ The catalog reports on itself instead of waiting for ops SQL:
   whole-object read under `HOGLAKE_HYDRATOR_MAX_WHOLE_OBJECT_BYTES`, and that read stops one byte
   past `file_size_bytes`, so an object longer than its registration is marked `failed` instead of
   landing on the heap. The sweep records its own `hydrator` run,
-  with what it resolved before any failure; its failure is logged and does not fail the requeue.
+  with what it resolved before any failure; its failure is logged and does not fail the requeue,
+  except a token that lapses in the sweep or at its ledger row, which answers 503
+  `commit_outcome_unknown` (#680): the requeue has committed.
   Call it again to drain a larger backlog (`pending_files` in `GET /maintenance/status`, which
   reports the Hoglite hydrator with no loop: manual only).
   The tenant can rewrite both `files.path` and `meta.data_path` (#668), so the sweep reads only
@@ -3010,9 +3013,35 @@ The catalog reports on itself instead of waiting for ops SQL:
   backends are configured with neither. A session that cannot be had mid-sweep is different: the
   sweep has run, and stops with that file still `pending` and not counted as claimed; the failed
   run records what the sweep resolved before it as a partial result.
-  Hoglite retirement is available through the backend seam for trusted placement.
-  It has no HTTP trigger or background driver.
-  Each retirement batch queues current vector and data paths before it deletes their rows.
+  Hoglite retirement has no route or loop of its own: each successful manual expiry runs it
+  (`POST /maintenance/expire`), recorded as its own `retirement` run, after the floor that sweep advanced.
+  The response waits for it, so it starts no batch later than twice the expiry purge budget after the request
+  arrived, capped at 20 s whatever the budget, except one batch it owes each run, even under a zero purge
+  budget, provided its reads leave it time before the run's work calls end, 2 s past the window or its start.
+  A batch that commits no rows (a stuck table) does not pay it: the run tries the next table, starting
+  none after the first owed batch more than 1 s past the window or its own start, and the next run on the pod
+  resumes at the table this one stopped at, wrapping around. The sweep's purge starts no page after 10 s
+  whatever `HOGLAKE_EXPIRY_PURGE_BUDGET_MS` says, so a standing purge backlog leaves retirement its window. Its backend calls, backlog count and ledger write end
+  within 3 s of the window, or of its own start if the sweep ran longer. A sweep that ends more than 22 s after
+  arrival skips retirement (a warning and a `retirement` audit event with outcome `skipped_late`, no ledger
+  row), so retirement never ends past 25 s after arrival, inside pyhoglake's 30 s read timeout; the expiry
+  phase itself has no such bound. The next expiry continues a backlog. It takes
+  `HOGLAKE_RETIREMENT_QUEUE_CEILING` and `HOGLAKE_RETIREMENT_BATCH`,
+  the batch capped at 1,000 rows (one Hoglite transaction). The ceiling is measured against the queue as the
+  expiry found it: the rows its purge just queued do not count, or at a low ceiling a standing purge backlog
+  would fill the queue ahead of every retirement run.
+  With a Hoglite backend configured, boot refuses either one below 1: no interval turns this hand-off off.
+  A retirement failure is logged and recorded as a failed `retirement` run, and does not fail the expiry response,
+  except a token that lapses during it, its backlog count and ledger write included: that answers 503
+  `commit_outcome_unknown`, as in the sweep
+  ([docs/auth.md](../docs/auth.md#backends-that-verify-the-token-themselves)).
+  Each retirement batch queues current vector and data paths before it deletes their rows, each path once
+  and only when no other file, vector or active upload still references it: a path queued while another
+  dropped table's row held it would stay undrained, and at the queue ceiling block that row's own retirement.
+  So Hoglite's `paths_queued` counts distinct paths and may be below `rows_retired + dvs_retired`; on
+  PostgreSQL it is that sum, since every deleted row queues its path. PostgreSQL does not check references
+  yet: a shared path is queued while another row still holds it, cleanup leaves it undrained as
+  `still_referenced`, and it counts toward the queue ceiling until that row is retired too.
   Candidate and victim reads use bounded keyset pages.
 - **`GET /stats/partitions`** (`service/PartitionStatsService.kt`) —
   leaf partitions ranked by compaction debt: `debt_score` is the

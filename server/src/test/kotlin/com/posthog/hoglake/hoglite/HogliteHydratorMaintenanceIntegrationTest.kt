@@ -932,6 +932,66 @@ class HogliteHydratorMaintenanceIntegrationTest {
         assertThat(hydrator().hydratePending(c, null).failed).isEqualTo(1)
     }
 
+    /**
+     * The rehydrate's requeue commits before its sweep runs, so a token that lapses in the sweep or at the
+     * sweep's ledger row ends a request that partly ran: it answers 503, not a 200 with the requeue count
+     * (#680). [refused] picks the request the engine refuses with 401; [hydrated] is what file 1 ends as.
+     * [offPlacement] moves the catalog's data_path off its template placement, so the sweep is skipped.
+     */
+    private fun lapseAfterRequeue(
+        refused: (String) -> Boolean,
+        hydrated: String,
+        offPlacement: Boolean = false,
+    ) {
+        val c = pendingCatalog()
+        append(c, "t", real(c, "f", listOf(1)))
+        if (offPlacement) write(c, "UPDATE meta SET data_path = 's3://hoglake-it/victim-$c' WHERE id = 1")
+        HogliteInterposer(engine.url()).use { proxy ->
+            // Request-bound, so the client knows the requeue applied when the 401 arrives.
+            val bound = HogliteCatalogStore(proxy.client.forRequest(null), HogliteConformanceEngine.TENANTS)
+            val hook =
+                proxy.refuse(
+                    { m, p, b -> HogliteInterposer.isWriteTx(m, p, b) && refused(b) },
+                    401,
+                    """{"code":"refused","error":"request not authorized"}""",
+                )
+            assertThatThrownBy { hydrator(on = bound).rehydrateFailed(c) }
+                .isInstanceOfSatisfying(HoglakeException.CommitOutcomeUnknown::class.java) {
+                    assertThat(it.tokenLapsed).isTrue()
+                    assertThat(it.applied).isTrue()
+                }
+            assertThat(hook.fired).isTrue()
+        }
+        assertThat(fileRow(c, 1)[0]).isEqualTo(hydrated)
+    }
+
+    @Test
+    fun `a token lapse at the sweep's ledger row after a requeue fails the request`() {
+        var ledgerRows = 0
+        // The first `hydrator` row is the requeue's own; the second is the sweep's.
+        // MUTATION: log every sweep failure after the requeue, as before, and the request answers 200.
+        lapseAfterRequeue({ "INSERT INTO maintenance_runs" in it && ++ledgerRows == 2 }, hydrated = "provided")
+    }
+
+    @Test
+    fun `a token lapse inside the sweep after a requeue fails the request`() {
+        // The sweep wraps it with what it claimed, and the failed run's ledger row records that.
+        // MUTATION: look only at the thrown exception, not its causes, and the request answers 200.
+        lapseAfterRequeue({ "stats_state = 'provided'" in it }, hydrated = "pending")
+    }
+
+    @Test
+    fun `a token lapse at a skipped sweep's ledger row after a requeue fails the request`() {
+        var ledgerRows = 0
+        // The skip's failed `hydrator` row lapses, and the lapse takes the skip's place.
+        // MUTATION: drop the lapse at a failed run's ledger row, as before, and the request answers 200.
+        lapseAfterRequeue(
+            { "INSERT INTO maintenance_runs" in it && ++ledgerRows == 2 },
+            hydrated = "pending",
+            offPlacement = true,
+        )
+    }
+
     @Test
     fun `a sweep stopped by the engine records what it committed`() {
         val c = pendingCatalog()
