@@ -20,6 +20,7 @@ import { formatSeconds } from "../components/maintenance";
 import { SkeletonBlock, SkeletonRows } from "../components/Skeleton";
 import { SnapshotId } from "../components/SnapshotId";
 import { ChangeBadge, RemoteBadge } from "../components/badges";
+import { proxyAuthEnabled } from "../lib/auth";
 import { formatTime } from "../lib/format";
 import { identifierError } from "../lib/names";
 
@@ -195,7 +196,7 @@ function NamespacesPanel({ catalog }: { catalog: string }) {
           )}
         </table>
       )}
-      <CreateNamespaceForm catalog={catalog} />
+      {!proxyAuthEnabled() && <CreateNamespaceForm catalog={catalog} />}
     </section>
   );
 }

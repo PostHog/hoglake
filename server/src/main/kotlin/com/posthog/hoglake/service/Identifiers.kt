@@ -44,6 +44,57 @@ object Identifiers {
     private val regex = Regex(PATTERN)
 
     /**
+     * [name] with ASCII `A`-`Z` lowered and nothing else changed: the fold
+     * every identifier comparison uses (docs/identifier-case.md, "The
+     * fold"). Namespace, table, view and column names are compared after
+     * folding and stored as written.
+     *
+     * NOT `lowercase()`: Kotlin's maps the Kelvin sign (U+212A) to `k` and
+     * `ſ` (U+017F) to `s`, so a request for either would resolve to an
+     * ASCII name. Defined on any string, because a lookup folds a name
+     * before anything has validated it; on a name [PATTERN] admits it
+     * agrees with PostgreSQL's `lower(name COLLATE "C")`, SQLite's
+     * `NOCASE` and Java's `toLowerCase(ENGLISH)`, which is what lets the
+     * two stores and the engines in front of them resolve one name to one
+     * object. `pyhoglake/tests/vectors/identifier_case_vectors.json` holds
+     * every implementation to the same answers.
+     *
+     * `VariantShredding` folds with the JDK's `lowercase()` on purpose and
+     * does not use this: it compares JSON keys, which may be any Unicode,
+     * as the engine's Parquet reader does.
+     */
+    fun fold(name: String): String {
+        var i = 0
+        while (i < name.length && name[i] !in 'A'..'Z') i++
+        // Most names are already lowercase; they come back as the same instance.
+        if (i == name.length) return name
+        return buildString(name.length) {
+            append(name, 0, i)
+            for (j in i until name.length) {
+                val c = name[j]
+                append(if (c in 'A'..'Z') c + ('a' - 'A') else c)
+            }
+        }
+    }
+
+    /** Whether [a] and [b] are the same name after [fold]: equal apart from the case of ASCII letters. */
+    fun foldEquals(
+        a: String,
+        b: String,
+    ): Boolean {
+        if (a.length != b.length) return false
+        for (i in a.indices) {
+            val x = a[i]
+            val y = b[i]
+            if (x == y) continue
+            val fx = if (x in 'A'..'Z') x + ('a' - 'A') else x
+            val fy = if (y in 'A'..'Z') y + ('a' - 'A') else y
+            if (fx != fy) return false
+        }
+        return true
+    }
+
+    /**
      * An UNVALIDATED caller fragment, capped for an error message.
      *
      * THE one place this is defined, because it is needed wherever a
@@ -89,18 +140,30 @@ object Identifiers {
      * plus the [RESERVED_COLUMN_PREFIX] refusal. [qualified] is the
      * dotted path for the message (the bare name for a top-level
      * column), so a rejected struct field says where it is.
+     *
+     * The prefix is reserved IN ANY CASE: an engine that lowercases
+     * footer names reads `_HOG_ROW_ID` as compaction's `_hog_row_id`. The
+     * exact prefix is refused outright, as it always was. Another case of
+     * it is a new refusal on a path deployed writers use, so it is staged
+     * through [colliding] ([CollidingNames]); with no site it is accepted,
+     * as before the fold.
      */
     fun validateColumn(
         name: String,
         qualified: String = name,
+        colliding: CollidingNames.Site? = null,
     ) {
         validate("column", name)
-        if (name.startsWith(RESERVED_COLUMN_PREFIX)) {
-            throw HoglakeException.Validation(
-                "column name '$qualified' uses the reserved prefix " +
-                    "'$RESERVED_COLUMN_PREFIX': names starting with it belong to hoglake's own " +
-                    "physical columns (compaction's _hog_row_id)",
-            )
+        if (name.startsWith(RESERVED_COLUMN_PREFIX)) throw reservedPrefix(qualified)
+        if (colliding != null && fold(name).startsWith(RESERVED_COLUMN_PREFIX)) {
+            colliding.found(CollidingNames.Kind.RESERVED_COLUMN) { reservedPrefix(qualified) }
         }
     }
+
+    private fun reservedPrefix(qualified: String) =
+        HoglakeException.Validation(
+            "column name '$qualified' uses the reserved prefix " +
+                "'$RESERVED_COLUMN_PREFIX': names starting with it belong to hoglake's own " +
+                "physical columns (compaction's _hog_row_id)",
+        )
 }

@@ -150,6 +150,10 @@ object Audit {
     fun failureOutcome(e: Throwable): String =
         when (e.partialHoglakeCause() ?: e) {
             is HoglakeException.CommitOutcomeUnknown -> "commit_outcome_unknown"
+            // A caller's clock or hoglake's skew, not the database failing to
+            // answer: its own outcome, though the wire code is backend_unavailable.
+            // Before BackendUnavailable: it is one.
+            is HoglakeException.BackendTokenNotYetValid -> "backend_token_not_yet_valid"
             is HoglakeException.BackendUnavailable -> "backend_unavailable"
             is HoglakeException.BackendResultTooLarge -> "backend_result_too_large"
             is HoglakeException.BackendQueryTimeout -> "backend_query_timeout"
@@ -194,13 +198,17 @@ object Audit {
             is HoglakeException.IdlessFilesPresent,
             -> "refused"
             is HoglakeException.NotFound -> "not_found"
+            // NotFound's sibling: the name resolved to two legacy objects
+            // instead of none. A refusal of what the caller named, so it
+            // must not fall to "error".
+            is HoglakeException.AmbiguousName -> "ambiguous_name"
             // Authentication and authorization refusals are their own
             // outcomes, not "error". A 401 next to a 500 in the trail is
             // indistinguishable from a server fault, and the question
             // whoever reads it after a stuck writer has is exactly "was
             // this caller turned away, or did we break".
             is HoglakeException.Unauthenticated -> "unauthenticated"
-            is HoglakeException.Forbidden -> "forbidden"
+            is HoglakeException.Forbidden, is HoglakeException.InsufficientScope -> "forbidden"
             else -> "error"
         }
 }

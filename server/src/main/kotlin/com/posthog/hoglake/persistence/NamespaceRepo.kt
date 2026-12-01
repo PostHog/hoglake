@@ -4,6 +4,7 @@ import com.posthog.hoglake.model.CatalogInfo
 import com.posthog.hoglake.model.HoglakeException
 import com.posthog.hoglake.model.NamespaceContainment
 import com.posthog.hoglake.model.NamespaceInfo
+import com.posthog.hoglake.service.NameResolution
 import org.jdbi.v3.core.Handle
 import org.jdbi.v3.core.statement.UnableToExecuteStatementException
 
@@ -65,26 +66,44 @@ object NamespaceRepo {
             .map(::namespaceRow)
             .list()
 
-    /** [listAt]'s rule for one name. */
+    /**
+     * [listAt]'s rule for one name, resolved by fold
+     * ([NameResolution]): the namespaces visible at [snapshot] whose names
+     * are fold-equal to [name], the exact spelling first. Throws
+     * [HoglakeException.AmbiguousName] for two fold-equal namespaces and
+     * neither exact, which only a pair from before the rule can produce.
+     */
     fun findAt(
         handle: Handle,
         catalogId: Long,
         name: String,
         snapshot: Long,
     ): NamespaceInfo? =
-        handle.createQuery(
-            """
+        NameResolution.resolve(
+            "namespace",
+            name,
+            handle.createQuery(FIND_AT_SQL)
+                .bind("catalogId", catalogId)
+                .bind("name", name)
+                .bind("snapshot", snapshot)
+                .map(::namespaceRow)
+                .list(),
+        ) { it.name }
+
+    /**
+     * [findAt]'s statement, `internal` so the plan test EXPLAINs it. A
+     * read at a snapshot has no name index (a dropped namespace's row
+     * is not in the live indexes), so the fold changes this statement's
+     * filter and not its plan: it reads the catalog's namespaces through
+     * the primary key, one LATERAL probe each, as [LIST_AT_SQL] does.
+     */
+    internal val FIND_AT_SQL =
+        """
             SELECT n.namespace_id, n.name, n.contained_field, n.contained_value, n.contained_org
             $VISIBLE_FROM
-            WHERE n.catalog_id = :catalogId AND n.name = :name AND $VISIBLE_WHERE
-            """,
-        )
-            .bind("catalogId", catalogId)
-            .bind("name", name)
-            .bind("snapshot", snapshot)
-            .map(::namespaceRow)
-            .findOne()
-            .orElse(null)
+            WHERE n.catalog_id = :catalogId AND ${folded("n.name")} AND $VISIBLE_WHERE
+            ${exactFirst("n.name")}
+        """
 
     /**
      * [listAt]'s statement, `internal` so the plan test EXPLAINs the SQL
@@ -128,22 +147,63 @@ object NamespaceRepo {
     // bool_or over no rows is NULL, hence IS NOT TRUE / IS TRUE.
     private const val VISIBLE_WHERE = "c.created_after IS NOT TRUE AND (NOT n.dropped OR c.dropped_after IS TRUE)"
 
+    /**
+     * The folded name predicate on [column], bound to `:name`: the
+     * expression the V38 indexes are built on, verbatim, so the planner
+     * can match it. `COLLATE "C"` on both sides, because `lower()` under
+     * another collation is locale-aware and only ASCII `A`-`Z` may fold
+     * ([com.posthog.hoglake.service.Identifiers.fold]). Functions, not
+     * vals: the statements that use them are initialized above them.
+     */
+    internal fun folded(column: String): String =
+        "lower($column COLLATE \"C\") = lower(CAST(:name AS text) COLLATE \"C\")"
+
+    /**
+     * [NameResolution]'s order and limit: the row spelled exactly as
+     * `:name` first, then by the name's bytes, so both stores read the
+     * same candidates of a larger group.
+     */
+    internal fun exactFirst(column: String): String =
+        "ORDER BY ($column = :name) DESC, $column COLLATE \"C\" LIMIT ${NameResolution.CANDIDATE_LIMIT}"
+
+    /**
+     * The live namespace [name] names, resolved by fold ([NameResolution]):
+     * `events` finds `Events`. Throws [HoglakeException.AmbiguousName] for
+     * two live fold-equal namespaces and neither exact.
+     *
+     * Not an existence check for a create: a create refuses only an EXACT
+     * duplicate outright and stages a fold-equal one, so it reads
+     * [liveFoldEqual] instead.
+     */
     fun findLiveByName(
         handle: Handle,
         catalogId: Long,
         name: String,
-    ): NamespaceInfo? =
-        handle.createQuery(
-            """
-            SELECT namespace_id, name, contained_field, contained_value, contained_org FROM hog_namespace
-            WHERE catalog_id = :catalogId AND name = :name AND NOT dropped
-            """,
-        )
+    ): NamespaceInfo? = NameResolution.resolve("namespace", name, liveFoldEqual(handle, catalogId, name)) { it.name }
+
+    /**
+     * Up to [NameResolution.CANDIDATE_LIMIT] live namespaces whose names
+     * are fold-equal to [name], the one spelled exactly as [name] first,
+     * then by the name's bytes. One probe of `hog_namespace_live_name_folded`.
+     */
+    fun liveFoldEqual(
+        handle: Handle,
+        catalogId: Long,
+        name: String,
+    ): List<NamespaceInfo> =
+        handle.createQuery(FIND_LIVE_SQL)
             .bind("catalogId", catalogId)
             .bind("name", name)
             .map(::namespaceRow)
-            .findOne()
-            .orElse(null)
+            .list()
+
+    /** [liveFoldEqual]'s statement, `internal` so the plan test EXPLAINs the SQL production runs. */
+    internal val FIND_LIVE_SQL =
+        """
+            SELECT namespace_id, name, contained_field, contained_value, contained_org FROM hog_namespace
+            WHERE catalog_id = :catalogId AND ${folded("name")} AND NOT dropped
+            ${exactFirst("name")}
+        """
 
     /**
      * The namespace a READ of [cat] resolves [name] to, or NotFound. A

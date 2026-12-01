@@ -17,11 +17,14 @@ import com.posthog.hoglake.model.canPromoteTo
 import com.posthog.hoglake.observability.Audit
 import com.posthog.hoglake.service.AlterBackend
 import com.posthog.hoglake.service.AlterService
+import com.posthog.hoglake.service.CollidingNames
 import com.posthog.hoglake.service.ColumnTrees
 import com.posthog.hoglake.service.Identifiers
+import com.posthog.hoglake.service.NameResolution
 import com.posthog.hoglake.service.TableMetadata
 import com.posthog.hoglake.service.VariantShredding
 import com.posthog.hoglake.stats.IcebergSingleValue
+import java.util.Base64
 import java.util.UUID
 
 // Only runTx may return these exact rollback markers; never classify prose/status as them.
@@ -92,8 +95,8 @@ internal class HogliteAlters(
                         original = target
                     } else if (target != first) {
                         throw HoglakeException.TableRecreated(
-                            "table '$namespace.$table' was recreated under the alter; re-read and retry",
-                            table = "$namespace.$table",
+                            "table '${ns.name}.${t.name}' was recreated under the alter; re-read and retry",
+                            table = "${ns.name}.${t.name}",
                             expectedTableUuid = first.third,
                             currentTableUuid = t.tableUuid,
                         )
@@ -107,9 +110,9 @@ internal class HogliteAlters(
                     // later DDL trips the fence.
                     if (expectedTableUuid != null && t.tableUuid != expectedTableUuid) {
                         throw HoglakeException.TableRecreated(
-                            "table '$namespace.$table' no longer has the expected UUID: it was " +
+                            "table '${ns.name}.${t.name}' no longer has the expected UUID: it was " +
                                 "recreated; re-read it before retrying",
-                            table = "$namespace.$table",
+                            table = "${ns.name}.${t.name}",
                             expectedTableUuid = expectedTableUuid,
                             currentTableUuid = t.tableUuid,
                         )
@@ -124,9 +127,9 @@ internal class HogliteAlters(
                         if (ddlChangedSince(catalog, t.tableId, readSnapshot)) {
                             throw HoglakeException.DdlSinceReadSnapshot(
                                 "concurrent DDL since snapshot $readSnapshot on table(s): " +
-                                    "$namespace.$table; re-read the table and re-issue the alter, " +
+                                    "${ns.name}.${t.name}; re-read the table and re-issue the alter, " +
                                     "replaying this request cannot succeed",
-                                tables = listOf("$namespace.$table"),
+                                tables = listOf("${ns.name}.${t.name}"),
                                 readSnapshot = readSnapshot,
                             )
                         }
@@ -136,6 +139,7 @@ internal class HogliteAlters(
                     val state =
                         TableState(
                             cols = store.columnsAt(catalog, t.tableId, meta.head),
+                            namespace = ns.name,
                             name = t.name,
                             comment = t.comment,
                             properties = t.properties,
@@ -188,7 +192,7 @@ internal class HogliteAlters(
                         return@catalogOperation TableInfo(
                             tableId = t.tableId,
                             tableUuid = t.tableUuid,
-                            namespace = namespace,
+                            namespace = ns.name,
                             name = state.name,
                             comment = state.comment,
                             properties = state.properties,
@@ -214,8 +218,8 @@ internal class HogliteAlters(
                         t.tableUuid.toString(),
                     ) {
                         HoglakeException.TableRecreated(
-                            "table '$namespace.$table' was recreated under the alter",
-                            table = "$namespace.$table",
+                            "table '${ns.name}.${t.name}' was recreated under the alter",
+                            table = "${ns.name}.${t.name}",
                             expectedTableUuid = t.tableUuid,
                             currentTableUuid = t.tableUuid,
                         )
@@ -228,9 +232,9 @@ internal class HogliteAlters(
                             readSnapshot,
                         ) {
                             HoglakeException.DdlSinceReadSnapshot(
-                                "concurrent DDL since snapshot $readSnapshot on table(s): $namespace.$table; " +
+                                "concurrent DDL since snapshot $readSnapshot on table(s): ${ns.name}.${t.name}; " +
                                     "re-read the table and re-issue the alter",
-                                tables = listOf("$namespace.$table"),
+                                tables = listOf("${ns.name}.${t.name}"),
                                 readSnapshot = readSnapshot,
                             )
                         }
@@ -280,17 +284,9 @@ internal class HogliteAlters(
                     // fence: a blind append planned against the old schema fails
                     // its fence and replans rather than landing stale.
                     tx.add("UPDATE tables SET schema_version = schema_version + 1 WHERE id = ?", t.tableId)
-                    for (op in ops) applyOp(catalog, tx, t, ns.namespaceId, namespace, state, op, plannedNextFieldId)
-                    // One guarded write per file, after every promotion has patched the shared plan.
-                    for ((fileId, rewrite) in state.statsRewrites) {
-                        if (!rewrite.touched) continue
-                        tx.affectOne(
-                            "UPDATE files SET stats_json = ? WHERE id = ? AND stats_json = ?",
-                            store.json.writeValueAsString(rewrite.stats),
-                            fileId,
-                            rewrite.originalJson,
-                        ) { HoglakeException.CommitConflict("file stats changed under the alter") }
-                    }
+                    for (op in ops) applyOp(catalog, tx, t, ns.namespaceId, ns.name, state, op, plannedNextFieldId)
+                    // After every promotion has patched the shared plan.
+                    patchWidenedBounds(tx, state)
 
                     val readback = tx.add(HogliteSql.READBACK_DDL)
                     val results =
@@ -304,7 +300,7 @@ internal class HogliteAlters(
                                     fileSetReplans++
                                 e === ALTER_SCHEMA_CHANGED || e === ALTER_FILE_SET_CHANGED ->
                                     throw HoglakeException.CommitConflict(
-                                        "table $namespace.$table changed under the alter; re-read and retry",
+                                        "table ${ns.name}.${t.name} changed under the alter; re-read and retry",
                                     )
                                 else -> throw e
                             }
@@ -314,6 +310,7 @@ internal class HogliteAlters(
                             continue
                         }
                     // Decoding and postcommit reads are deliberately OUTSIDE the catch.
+                    state.staged.forEach { it(results) }
                     val snapshotId = results[readback].firstRow()!![0].asLong()
 
                     // STAYS EXACT, like the Postgres path (#232): the snapshot this
@@ -333,7 +330,7 @@ internal class HogliteAlters(
                     return@catalogOperation TableInfo(
                         tableId = t.tableId,
                         tableUuid = t.tableUuid,
-                        namespace = namespace,
+                        namespace = ns.name,
                         name = state.name,
                         comment = state.comment,
                         properties = state.properties,
@@ -379,6 +376,8 @@ internal class HogliteAlters(
 
     private class TableState(
         var cols: List<Column>,
+        /** The namespace's STORED name. */
+        val namespace: String,
         var name: String,
         var comment: String?,
         var properties: Map<String, String>,
@@ -395,13 +394,31 @@ internal class HogliteAlters(
         var specInsertedHere: Boolean = false,
         var statsLoaded: Boolean = false,
         val statsRewrites: MutableMap<Long, StatsRewrite> = linkedMapOf(),
-    )
+        /**
+         * What this plan found colliding by fold, reported once its
+         * transaction has committed (with the flag off; with it on the
+         * collision has already thrown). A replan builds a new state, so
+         * a rejected plan reports nothing.
+         */
+        val staged: MutableList<(List<HogliteQueryResult>) -> Unit> = mutableListOf(),
+    ) {
+        /** [NameResolution]'s `where` for this table's columns, in stored names. */
+        val where: String get() = NameResolution.inTable(namespace, name)
+    }
 
-    private class StatsRewrite(val originalJson: String, var stats: List<ColumnStats>, var touched: Boolean = false)
+    /** [stats] starts as [original]; a widened entry is a copy, every other entry the same instance. */
+    private class StatsRewrite(
+        val originalJson: String,
+        val original: List<ColumnStats>,
+        var stats: List<ColumnStats> = original,
+        var touched: Boolean = false,
+    )
 
     private class Located(
         val column: Column,
         val parent: Column?,
+        /** The column's dotted path in STORED spellings, whatever the request spelled. */
+        val storedPath: String = column.def.name,
     )
 
     private fun applyOp(
@@ -419,7 +436,7 @@ internal class HogliteAlters(
             is AlterOp.DropColumn -> dropColumn(tx, t, state, op)
             is AlterOp.RenameColumn -> renameColumn(catalog, tx, t, state, op)
             is AlterOp.PromoteColumn -> promoteColumn(catalog, tx, t, state, op)
-            is AlterOp.RenameTable -> renameTable(tx, t, namespaceId, namespaceName, state, op)
+            is AlterOp.RenameTable -> renameTable(catalog, tx, t, namespaceId, namespaceName, state, op)
             is AlterOp.SetPartitionSpec -> setPartitionSpec(tx, t, state, op)
             is AlterOp.SetSortOrder -> setSortOrder(tx, t, state, op)
             is AlterOp.SetObjectPrefixField -> setObjectPrefixField(catalog, tx, t, state, op)
@@ -467,18 +484,26 @@ internal class HogliteAlters(
         op: AlterOp.AddColumn,
         plannedNextFieldId: LongArray,
     ) {
-        val parent = op.parent?.let { requireStructParent(state, it) }
+        // The parent resolves by fold, segment by segment, and the refusals
+        // name it by its STORED path.
+        val located = op.parent?.let { requireStructParentLocated(state, it) }
+        val parent = located?.column
         val siblings = parent?.children ?: state.cols
-        val where = if (parent == null) "" else " of struct '${op.parent}'"
+        val where = if (located == null) "" else " of struct '${located.storedPath}'"
         if (siblings.any { it.def.name == op.def.name }) {
             throw HoglakeException.Validation(
                 "column '${Identifiers.cap(op.def.name)}'$where already exists",
             )
         }
+        val site = store.collidingNames.at(catalog, t.tableId, CollidingNames.Parent.TABLE)
+        siblings.firstOrNull { Identifiers.foldEquals(it.def.name, op.def.name) }?.let { other ->
+            stageColumn(site, state) { CollidingNames.columnExists(other.def.name, where) }
+        }
         ColumnTrees.validate(
             listOf(op.def),
             depthOffset = parent?.let { depthOf(state, it) } ?: 0,
             existingNodes = state.cols.allNodes().size,
+            colliding = site,
         )
         requireAddedSubtreeNullable(op)
         requireFieldIds(catalog, tx, t, "cannot add column '${op.def.name}'")
@@ -608,7 +633,8 @@ internal class HogliteAlters(
         state: TableState,
         op: AlterOp.RenameColumn,
     ) {
-        Identifiers.validateColumn(op.to)
+        val site = store.collidingNames.at(catalog, t.tableId, CollidingNames.Parent.TABLE)
+        Identifiers.validateColumn(op.to, colliding = site)
         val located = requireColumn(state, op.from)
         val col = located.column
         // The field's NAME is in every file's path (`<name>=<value>/`).
@@ -619,9 +645,15 @@ internal class HogliteAlters(
             )
         }
         val siblings = located.parent?.children ?: state.cols
+        val where = located.parent?.let { " of struct '${it.def.name}'" } ?: ""
         if (siblings.any { it.def.name == op.to }) {
-            val where = located.parent?.let { " of struct '${it.def.name}'" } ?: ""
             throw HoglakeException.Validation("column '${op.to}'$where already exists")
+        }
+        // A sibling in another spelling is staged. The column itself is
+        // excluded BY FIELD ID, so a rename that changes only its own case
+        // is legal.
+        siblings.firstOrNull { it.fieldId != col.fieldId && Identifiers.foldEquals(it.def.name, op.to) }?.let { other ->
+            stageColumn(site, state) { CollidingNames.columnExists(other.def.name, where) }
         }
         // The field-id contract guard: files whose parquet schema
         // carries no field ids bind columns by NAME; renaming while any
@@ -667,9 +699,11 @@ internal class HogliteAlters(
      * (AlterService.reencodeStatsOnPromote): stored bounds for the
      * column were written in the OLD type's 4-byte encoding; readers
      * decode bounds under the LIVE type. The stored stats are the file
-     * row's JSON column-stats list, so the re-encode is read-patch-write
-     * per file, guarded on the old content. All promotions share one plan and
-     * one rewrite per file; a table-scoped fence detects files added after the read.
+     * row's JSON column-stats list, so the re-encode reads every file's
+     * list and [patchWidenedBounds] writes back only the changed bounds,
+     * guarded on their old values. All promotions share one plan; a
+     * table-scoped fence detects files added after the read, and a
+     * stat-less count fence files hydrated after it.
      */
     private fun reencodeStatsOnPromote(
         catalog: String,
@@ -708,6 +742,21 @@ internal class HogliteAlters(
                 "SELECT COUNT(*) FROM files WHERE table_id = ? AND begin_snapshot > ?",
                 tableId,
                 pinned[1].asLong(),
+            ) { ALTER_FILE_SET_CHANGED }
+            // Hydration gives an EXISTING live file its stats (#675), which the fence above
+            // cannot see. It is the only move out of this count (requeue moves failed to
+            // pending, both inside it), so a hydration between this read and the commit
+            // lowers it and forces a fresh plan that re-encodes the file; an ended file
+            // lowers it too, which only costs a replan. `+table_id` keeps the planner on
+            // files_live_stats, so the cost is the catalog's stat-less backlog, not the
+            // table's retained manifest.
+            val statless =
+                "SELECT COUNT(*) FROM files WHERE stats_state IN ('pending', 'failed') " +
+                    "AND end_snapshot IS NULL AND +table_id = ?"
+            tx.expectScalar(
+                store.queryCatalog(catalog, statless, tableId).firstRow()!![0].asLong(),
+                statless,
+                tableId,
             ) { ALTER_FILE_SET_CHANGED }
             // Reuse files_listing's complete ordering, including ended rows. The
             // pinned allocator ceiling excludes later appends; the fence forces
@@ -772,6 +821,106 @@ internal class HogliteAlters(
         }
     }
 
+    /**
+     * Write the widened bounds as patches to the stored stats, not as
+     * whole `stats_json` rewrites: hoglited caps a `/tx` body at 64 MiB,
+     * and a rewrite sent each touched file's stats twice, as the value and
+     * as its guard, so a wide table's promote could never fit (#684). Like
+     * PostgreSQL's UPDATE of the bound columns, only the bounds change.
+     *
+     * A file's patch is `[file id]` followed, per widened entry, by
+     * `[entry index, field id, old lower, new lower, old upper, new
+     * upper]`, the bounds as stored (base64) text. Every widened entry of
+     * a file goes in one `json_set`, so SQLite writes the file's stats
+     * once, not once per promoted column; past [BOUND_ENTRIES_PER_WRITE]
+     * entries the rest go in a later write of the same file. A statement
+     * takes patches with the same entry count, up to
+     * [BOUND_PATCHES_PER_STATEMENT] entries, as one JSON argument and must
+     * update one row per patch: a file whose entry moved, or whose bound
+     * changed, since the read rolls the alter back. A concurrent change to
+     * the entry's other stats (null count, sizes) is kept, not a conflict:
+     * the widened bound depends only on the old one, which the guard pins.
+     * UPDATE ... FROM applies one source row per target row, so a file's
+     * later writes go in later statements.
+     *
+     * Every patch still goes in the alter's one transaction, at about 75
+     * bytes per widened stats entry on the wire, so an alter tops out around
+     * 800k-850k of them (files times promoted columns): past that the tx
+     * body is over the cap and [HogliteClient.tx] refuses it with
+     * Validation on every attempt. Spreading the patches across
+     * transactions under the file fence is not done; the read holds every
+     * file's stats in heap, which bounds the same catalogs.
+     */
+    private fun patchWidenedBounds(
+        tx: HogliteTx,
+        state: TableState,
+    ) {
+        // Keyed by (the file's nth write, entries per write): one SQL shape
+        // each, and no file twice in one statement.
+        val writes = linkedMapOf<Pair<Int, Int>, MutableList<List<Any?>>>()
+        for ((fileId, rewrite) in state.statsRewrites) {
+            if (!rewrite.touched) continue
+            val stored = store.json.readTree(rewrite.originalJson)
+            val widened = rewrite.stats.indices.filter { rewrite.stats[it] !== rewrite.original[it] }
+            widened.chunked(BOUND_ENTRIES_PER_WRITE).forEachIndexed { nth, entries ->
+                writes.getOrPut(nth to entries.size) { mutableListOf() }.add(
+                    buildList {
+                        add(fileId)
+                        for (i in entries) {
+                            val stat = rewrite.stats[i]
+                            add(i)
+                            add(stat.fieldId)
+                            add(stored.path(i).path("lowerBound").textValue())
+                            add(stat.lowerBound?.let(BASE64::encodeToString))
+                            add(stored.path(i).path("upperBound").textValue())
+                            add(stat.upperBound?.let(BASE64::encodeToString))
+                        }
+                    },
+                )
+            }
+        }
+        for ((key, patches) in writes) {
+            val entries = key.second
+            val sql = patchBoundsSql(entries)
+            for (batch in patches.chunked(maxOf(1, BOUND_PATCHES_PER_STATEMENT / entries))) {
+                tx.affectExactly(batch.size.toLong(), sql, store.json.writeValueAsString(batch)) {
+                    HoglakeException.CommitConflict("file stats changed under the alter")
+                }
+            }
+        }
+    }
+
+    /**
+     * [patchWidenedBounds]'s statement for patches of [entries] widened
+     * entries each; `?` is the JSON array of patches.
+     */
+    private fun patchBoundsSql(entries: Int): String {
+        val range = 0 until entries
+        val columns =
+            range.joinToString("") { e ->
+                val at = 1 + 6 * e
+                ", '$[' || json_extract(value, '$[$at]') || ']' AS at$e" +
+                    ", json_extract(value, '$[${at + 1}]') AS field_id$e" +
+                    ", json_extract(value, '$[${at + 2}]') AS old_lower$e" +
+                    ", json_extract(value, '$[${at + 3}]') AS new_lower$e" +
+                    ", json_extract(value, '$[${at + 4}]') AS old_upper$e" +
+                    ", json_extract(value, '$[${at + 5}]') AS new_upper$e"
+            }
+        val sets =
+            range.joinToString(", ") { e ->
+                "p.at$e || '.lowerBound', p.new_lower$e, p.at$e || '.upperBound', p.new_upper$e"
+            }
+        val guards =
+            range.joinToString("") { e ->
+                " AND json_extract(stats_json, p.at$e || '.fieldId') = p.field_id$e" +
+                    " AND json_extract(stats_json, p.at$e || '.lowerBound') IS p.old_lower$e" +
+                    " AND json_extract(stats_json, p.at$e || '.upperBound') IS p.old_upper$e"
+            }
+        return "UPDATE files SET stats_json = json_set(stats_json, $sets) " +
+            "FROM (SELECT json_extract(value, '$[0]') AS id$columns FROM json_each(?)) AS p " +
+            "WHERE files.id = p.id$guards"
+    }
+
     private fun rewriteMetadata(
         tx: HogliteTx,
         t: HogliteCatalogStore.TableRow,
@@ -783,6 +932,7 @@ internal class HogliteAlters(
     }
 
     private fun renameTable(
+        catalog: String,
         tx: HogliteTx,
         t: HogliteCatalogStore.TableRow,
         namespaceId: Long,
@@ -806,11 +956,11 @@ internal class HogliteAlters(
             namespaceId,
             op.newName,
             t.tableId,
-        ) {
-            HoglakeException.AlreadyExists(
-                "table '${op.newName}' already exists in namespace '$namespaceName'",
-            )
-        }
+        ) { CollidingNames.tableExists(op.newName, namespaceName) }
+        // Another spelling of a live table, and a live view in any
+        // spelling, are staged. The table itself is excluded by ID, so a
+        // rename that changes only its own case is legal.
+        state.staged += store.stageTableName(catalog, tx, namespaceId, namespaceName, op.newName, selfId = t.tableId)
         endOrDeleteVersionRow(tx, t.tableId)
         insertVersion(tx, t.tableId, namespaceId, namespaceName, op.newName, state.comment, state.properties)
         // The identity row's namespace/name are the head cache.
@@ -1113,6 +1263,20 @@ internal class HogliteAlters(
         }
     }
 
+    /**
+     * Stage a column fold collision found in memory against the live
+     * columns read at the plan head (which the schema fence pins): thrown
+     * now with the flag on, reported once the alter commits with it off.
+     */
+    private fun stageColumn(
+        site: CollidingNames.Site,
+        state: TableState,
+        refusal: () -> HoglakeException,
+    ) {
+        if (store.collidingNames.refuse) site.found(CollidingNames.Kind.COLUMN, refusal)
+        state.staged += { site.found(CollidingNames.Kind.COLUMN, refusal) }
+    }
+
     // ---- the pure forest walkers (AlterService's, one copy each) ---------
 
     private fun requireColumn(
@@ -1129,6 +1293,7 @@ internal class HogliteAlters(
         var siblings = state.cols
         var parent: Column? = null
         var current: Column? = null
+        val stored = mutableListOf<String>()
         for ((i, segment) in segments.withIndex()) {
             if (i > 0) {
                 val container =
@@ -1145,8 +1310,10 @@ internal class HogliteAlters(
                         "the catalog is inconsistent and this ALTER will not guess",
                 )
             }
+            // By fold (docs/identifier-case.md, "Resolution"): the exact
+            // spelling, else the one fold-equal sibling, else ambiguous.
             current =
-                candidates.singleOrNull()
+                NameResolution.among("column", segment, siblings, state.where) { it.def.name }
                     ?: throw HoglakeException.Validation(
                         if (i == 0) {
                             "column '$shown' does not exist"
@@ -1156,8 +1323,9 @@ internal class HogliteAlters(
                                 "'${Identifiers.cap(segment)}'"
                         },
                     )
+            stored += current.def.name
         }
-        return Located(current!!, parent)
+        return Located(current!!, parent, stored.joinToString("."))
     }
 
     /** AlterService.resolveVariantShredding: the addressed column and its new `type_params`, or the refusal. */
@@ -1185,13 +1353,13 @@ internal class HogliteAlters(
         return VariantShredding.same(located.column.def.typeParams, op.shredding)
     }
 
-    private fun requireStructParent(
+    private fun requireStructParentLocated(
         state: TableState,
         path: String,
-    ): Column {
+    ): Located {
         val located = requireColumn(state, path)
         assertStructInterior(located.column, path, path)
-        return located.column
+        return located
     }
 
     private fun assertStructInterior(
@@ -1233,6 +1401,18 @@ internal class HogliteAlters(
         }
 
     private companion object {
+        /** Jackson's encoding of a ByteArray, which is how `stats_json` stores a bound. */
+        val BASE64: Base64.Encoder = Base64.getEncoder()
+
+        /** Widened entries per statement: a few hundred KB of argument, well under hoglited's caps. */
+        const val BOUND_PATCHES_PER_STATEMENT = 5000
+
+        /**
+         * Widened entries per write of one file: `json_set` then takes 101
+         * arguments, under SQLite's default 127-argument function cap.
+         */
+        const val BOUND_ENTRIES_PER_WRITE = 25
+
         /** setObjectPrefixField's emptiness probe: live data files plus live deletion vectors. */
         const val TABLE_LIVE_OBJECTS_SQL =
             "SELECT (SELECT COUNT(*) FROM files WHERE table_id = ? AND end_snapshot IS NULL) + " +

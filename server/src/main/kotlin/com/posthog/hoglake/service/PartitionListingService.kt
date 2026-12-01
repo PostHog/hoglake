@@ -193,7 +193,7 @@ class PartitionListingService(
         filters.firstOrNull { it.keyIndex < 0 || it.keyIndex >= arity }?.let {
             throw HoglakeException.Validation(
                 "partition key_index ${it.keyIndex} is out of range for table " +
-                    "'$namespace.$table' ($arity partition keys)",
+                    "'${ns.name}.${t.name}' ($arity partition keys)",
             )
         }
 
@@ -233,7 +233,7 @@ class PartitionListingService(
             // who followed that advice would get the identical refusal
             // forever. Point at the endpoint that CAN answer instead.
             throw HoglakeException.Validation(
-                "table '$namespace.$table' has more than $MAX_GROUPS sampled partition groups; " +
+                "table '${ns.name}.${t.name}' has more than $MAX_GROUPS sampled partition groups; " +
                     "this listing decodes, sorts and pages them in memory and refuses above that. " +
                     "A 'filter' does not help (it is applied after the read). Use " +
                     "GET /v1/catalogs/{catalog}/stats/partitions for the catalog-wide ranking.",

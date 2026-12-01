@@ -6,8 +6,12 @@ import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
 import com.posthog.hoglake.auth.AuthMode
 import com.posthog.hoglake.auth.JwtVerifier
 import com.posthog.hoglake.auth.RESERVED_CLIENT_CLASSES
+import com.posthog.hoglake.auth.ReadOnlyOperator
 import com.posthog.hoglake.auth.ReadSessionProfile
 import com.posthog.hoglake.hoglite.HogliteBackend
+import com.posthog.hoglake.hoglite.HogliteClient
+import com.posthog.hoglake.hoglite.HogliteHydrator
+import com.posthog.hoglake.hydrator.FooterFetch
 import com.posthog.hoglake.service.OperatorTeamNamespaces
 import com.posthog.hoglake.service.ReservedNamespaces
 import com.posthog.hoglake.service.TeamNamespaces
@@ -39,16 +43,33 @@ class SecretString(
 }
 
 private val servedNamespacesLog = KotlinLogging.logger {}
+private val hogliteHydrationLog = KotlinLogging.logger {}
+
+/** Boot warnings about the hoglite bulkhead, under [Config]'s own name so a test can listen for them. */
+private val bulkheadLog = KotlinLogging.logger(Config::class.java.name)
 
 /** Process configuration, with an optional backend allowlist file. */
 data class Config(
     /**
      * Optional JSON file: {"backends": [{"id": UUID, "kind": "hoglite", "url": HTTP_URL}]}.
      * Optional keys: whale_url, owner_url_pattern, connect_timeout_ms, read_timeout_ms,
-     * commit_timeout_ms, retry_budget_ms, circuit_failure_threshold, circuit_open_ms.
+     * commit_timeout_ms, retry_budget_ms, circuit_failure_threshold, circuit_open_ms,
+     * max_concurrent_calls (the backend's bulkhead on the request threads, #679; the
+     * default is [defaultHogliteConcurrentCalls]).
      * Entries contain endpoints, never credentials. Each id must be unique and canonical.
      */
     val backendsFile: String = env("HOGLAKE_BACKENDS_FILE", ""),
+    /**
+     * The least lifetime, in seconds, a token must have left at hoglite
+     * (its `exp` plus hoglite's leeway) for a hoglite request on a
+     * long-running route: a maintenance run, a catalog drop, an upload
+     * sweep. hoglite verifies the forwarded token on every call, so one
+     * that lapses midway fails the request after some of its
+     * transactions applied (#680). Refused as 401 `token_expired` before
+     * any backend call; 0 disables the check. PostgreSQL checks the token
+     * once, when the request starts, and is unaffected.
+     */
+    val hogliteMinTokenLifetimeSeconds: Long = env("HOGLAKE_HOGLITE_MIN_TOKEN_LIFETIME_SECONDS", "300").toLong(),
     /**
      * Profile identifier for dedicated read-session JWT verification.
      * Empty disables dedicated read sessions.
@@ -163,6 +184,16 @@ data class Config(
      */
     val servedNamespacesFile: String = env("HOGLAKE_SERVED_NAMESPACES_FILE", ""),
     val port: Int = env("HOGLAKE_PORT", "8080").toInt(),
+    /**
+     * Whether to mount the HTTP catalog, mutation, maintenance, admin, and debug
+     * API routes on [port]. Default `true` for backwards compatibility.
+     *
+     * Set `false` on worker-only deployments (compaction, cleanup, expiry,
+     * hydrator, retirement, reindex) so the HTTP listener exposes only liveness
+     * and readiness probes (`/livez`, `/healthz`) plus `/metrics` (on [port] when
+     * [metricsPort] is 0, or on [metricsPort] when set).
+     */
+    val apiEnabled: Boolean = boolEnv("HOGLAKE_API_ENABLED", true),
     /**
      * The infra listener's port (docs/auth-tenancy.md §6.7): `GET /metrics`
      * and nothing else, with no auth plugin. 0 = no infra listener; the
@@ -382,6 +413,8 @@ data class Config(
      * that legitimately talks to whichever instance its catalog lives on.
      */
     val authAudience: String = env("HOGLAKE_AUTH_AUDIENCE", "hoglake"),
+    /** Opt in to a dedicated audience for read-only operator tokens on this instance. */
+    val authReadOnlyOperatorAudience: String = env(ReadOnlyOperator.AUDIENCE_ENV, ""),
     /**
      * A JWKS document on local disk — the in-cluster source.
      *
@@ -490,6 +523,33 @@ data class Config(
      */
     val hydratorMaxWholeObjectBytes: Long =
         env("HOGLAKE_HYDRATOR_MAX_WHOLE_OBJECT_BYTES", "${256L * 1024 * 1024}").toLong(),
+    /**
+     * Cap on the Hoglite rehydrate sweep's footer tail read (a
+     * registration's `footer_size`, #675): a larger `footer_size` is not
+     * usable, and the file takes the whole-object read under
+     * [hydratorMaxWholeObjectBytes]. A Hoglite tenant registers and can
+     * rewrite its own sizes (#668), and without the cap a `footer_size`
+     * near `file_size_bytes` pulls the whole object through the tail.
+     * Default 64 MiB. The PostgreSQL hydrator has no footer cap.
+     */
+    val hogliteMaxFooterBytes: Long =
+        env("HOGLAKE_HOGLITE_MAX_FOOTER_BYTES", "${HogliteHydrator.DEFAULT_MAX_FOOTER_BYTES}").toLong(),
+    /**
+     * The operator's `data_path` for every Hoglite catalog, `{catalog}`
+     * replaced by the catalog's name (`s3://warehouse/{catalog}`): the
+     * prefix a Hoglite rehydrate's footer reads are confined to (#675).
+     * A tenant can rewrite its own `meta.data_path` (#668), so that row
+     * cannot say where the server's storage identity may read. Set, it is
+     * enforced: a Hoglite catalog create with any other `data_path` is a
+     * 422, and a catalog whose `data_path` is not its placement (created
+     * before the template) is not swept. Empty,
+     * the default: under the `broker` provider the read uses the
+     * catalog's own broker session, which a rewritten `data_path` cannot
+     * widen; under `ambient` or `static` a Hoglite rehydrate requeues,
+     * reads no footers, and records a failed `hydrator` run saying why
+     * (and boot warns when Hoglite backends are configured that way).
+     */
+    val hogliteDataPathTemplate: String = env("HOGLAKE_HOGLITE_DATA_PATH_TEMPLATE", ""),
     /**
      * statement_timeout for ONE catalog's claim inside the hydrator
      * sweep (#269). A claim is `limit` rows off one range of
@@ -1135,6 +1195,29 @@ data class Config(
     val refuseBlindPartitionedAppends: Boolean =
         boolEnv("HOGLAKE_REFUSE_BLIND_PARTITIONED_APPENDS", false),
     /**
+     * Refuse a request that would create a name colliding with a live
+     * sibling after ASCII case folding (HOGLAKE_REFUSE_COLLIDING_NAMES,
+     * default **false**). The rule is docs/identifier-case.md,
+     * "Uniqueness": no two live sibling namespaces, tables, views or
+     * columns are fold-equal, a table and a view of one namespace are
+     * siblings, and the `_hog` column prefix is reserved in any case.
+     *
+     * STAGED, as AGENT.md's scale doctrine requires of a new refusal on a
+     * path deployed writers use. While this is false the request is
+     * accepted, counted in `hoglake_colliding_names_total{catalog,kind}`
+     * and logged at WARN once per catalog, kind and resolved parent per
+     * pod (the parent named by its kind and id), quoting the
+     * refusal it will get. Exact duplicates are refused as before; the
+     * flag governs only what the fold adds.
+     *
+     * WHEN TO FLIP IT: per environment, once the counter has stayed at
+     * zero. It is one flag for both backends (`CollidingNames`), and
+     * resolution does not depend on it: a lookup resolves by fold
+     * whatever this says.
+     */
+    val refuseCollidingNames: Boolean =
+        boolEnv("HOGLAKE_REFUSE_COLLIDING_NAMES", false),
+    /**
      * Compaction sweep interval; default 0 = OFF for now (the manual
      * /maintenance/compact trigger still works). Rate-awareness is by
      * construction: tiny bites (see the batch knobs), never a storm.
@@ -1507,7 +1590,42 @@ data class Config(
     val maintenanceSummaryBatch: Int = env("HOGLAKE_MAINTENANCE_SUMMARY_BATCH", "10000").toInt(),
     val maintenanceSummaryRefreshSeconds: Long = env("HOGLAKE_MAINTENANCE_SUMMARY_REFRESH_SECONDS", "60").toLong(),
 ) {
-    val hogliteBackends: Map<UUID, HogliteBackend> = readBackends(backendsFile)
+    /**
+     * Whether a PostgreSQL backend is part of this process: the default
+     * one (`App` opens [jdbcUrl] at boot whenever [defaultBackend] is
+     * `postgres`, and every request no backend id routes elsewhere is
+     * served from it), or a routed one named by [postgresBackendId]. A
+     * hoglite-only deployment says so with `HOGLAKE_DEFAULT_BACKEND=none`
+     * and no PostgreSQL id; on the env defaults PostgreSQL IS served, and
+     * the bulkhead has something to shield. Declared before
+     * [defaultHogliteConcurrentCalls], which reads it.
+     */
+    val servesPostgres: Boolean = defaultBackend == "postgres" || postgresBackendId.isNotEmpty()
+
+    /**
+     * A hoglite backend's `max_concurrent_calls` when its entry does not
+     * say: the bulkhead that keeps a slow tenant or an owner failover
+     * from taking every request thread away from the PostgreSQL
+     * catalogs (#679).
+     *
+     * Half of [requestThreads] (at least one) while this process
+     * [servesPostgres], so under a full hoglite stall the other half
+     * still serves PostgreSQL; the whole dispatcher when nothing but
+     * hoglite is served, because then there is nothing to bulkhead
+     * against and a smaller cap would be capacity given up for no one.
+     * It is a per-backend cap, so two hoglite backends may together hold
+     * more than half — the isolation this buys is between a hoglite
+     * backend and everything else, not between hoglite backends, and an
+     * operator who needs the latter sets the key. A cap that, with the
+     * request the bulkhead lets wait for a permit
+     * (`HogliteClient.BULKHEAD_MAX_WAITERS`), leaves PostgreSQL no thread
+     * (one or two request threads, or a key within one of
+     * [requestThreads]) boots, with a warning: see `init`.
+     */
+    val defaultHogliteConcurrentCalls: Int =
+        if (servesPostgres) maxOf(1, requestThreads / 2) else maxOf(1, requestThreads)
+
+    val hogliteBackends: Map<UUID, HogliteBackend> = readBackends(backendsFile, defaultHogliteConcurrentCalls)
 
     /** [authSessionProfile] resolved: true for `on`. */
     val authSessionProfileEnabled: Boolean = authSessionProfile.trim().lowercase() == "on"
@@ -1579,6 +1697,19 @@ data class Config(
         }
 
     init {
+        ReadOnlyOperator.configuredAudience(authReadOnlyOperatorAudience, authAudience, storageBrokerAudience)
+        require(hogliteDataPathTemplate.isEmpty() || HogliteHydrator.isDataPathTemplate(hogliteDataPathTemplate)) {
+            "HOGLAKE_HOGLITE_DATA_PATH_TEMPLATE must be an s3:// URI containing ${HogliteHydrator.CATALOG}"
+        }
+        if (hogliteBackends.isNotEmpty() && hogliteDataPathTemplate.isEmpty() &&
+            effectiveStorageProvider != StorageProviderKind.BROKER
+        ) {
+            hogliteHydrationLog.warn {
+                "Hoglite backends are configured with HOGLAKE_STORAGE_PROVIDER=${effectiveStorageProvider.wire} and " +
+                    "no HOGLAKE_HOGLITE_DATA_PATH_TEMPLATE: a Hoglite rehydrate only requeues, and pending files " +
+                    "never get column stats (#675). Set the template to hydrate them."
+            }
+        }
         require(readSessionRelay.trim().lowercase() in setOf("on", "off")) {
             "HOGLAKE_READ_SESSION_RELAY must be on or off"
         }
@@ -1758,8 +1889,43 @@ data class Config(
                     "'${authMode.trim()}'): unset it, or set the mode"
             }
         }
+        require(hogliteMinTokenLifetimeSeconds >= 0) {
+            "HOGLAKE_HOGLITE_MIN_TOKEN_LIFETIME_SECONDS=$hogliteMinTokenLifetimeSeconds must not be negative " +
+                "(0 disables the check)"
+        }
         require(postgresBackendId.isEmpty() || canonicalBackendId(postgresBackendId) !in hogliteBackends) {
             "HOGLAKE_POSTGRES_BACKEND_ID duplicates a hoglite backend id"
+        }
+        // A bulkhead as wide as the dispatcher shields nothing, and one
+        // wider than it is the dispatcher's bound wearing another name.
+        // Neither is refused — a hoglite-only pod, or a developer with
+        // one request thread, is correct that way — but a pod that also
+        // serves PostgreSQL is told what it has not got (#679). The
+        // requests the bulkhead lets wait for a permit hold threads too,
+        // so beside PostgreSQL it is the cap plus those that must leave
+        // one over.
+        val waiters = HogliteClient.BULKHEAD_MAX_WAITERS
+        for (backend in hogliteBackends.values) {
+            val cap = backend.maxConcurrentCalls
+            if (cap > requestThreads || (servesPostgres && cap + waiters >= requestThreads)) {
+                bulkheadLog.warn {
+                    "hoglite backend ${backend.id}: max_concurrent_calls=$cap " +
+                        when {
+                            cap > requestThreads -> "is above"
+                            cap == requestThreads -> "is the whole of"
+                            else -> "plus the $waiters request it lets wait for a permit is the whole of"
+                        } +
+                        " HOGLAKE_REQUEST_THREADS=$requestThreads, so the dispatcher is the bound and the " +
+                        "bulkhead shields nothing" +
+                        if (servesPostgres) {
+                            ": a hoglite stall can still hold every request thread and the PostgreSQL catalogs " +
+                                "with it; raise HOGLAKE_REQUEST_THREADS (with HOGLAKE_DB_POOL_SIZE) or set the " +
+                                "key more than $waiters below it (the default is half)"
+                        } else {
+                            ""
+                        }
+                }
+            }
         }
         checkRemovedEnv(System::getenv)
         // THE SPILL DIRECTORY IS CHECKED AT BOOT, and only where the
@@ -1775,6 +1941,9 @@ data class Config(
         require(compactionSpillBytes >= 1) {
             "HOGLAKE_COMPACTION_SPILL_BYTES=$compactionSpillBytes must be at least 1 (the default is " +
                 "${com.posthog.hoglake.compaction.CompactionConfig.DEFAULT_SPILL_BYTES})"
+        }
+        require(hogliteMaxFooterBytes in 1..FooterFetch.MAX_FOOTER_BYTES) {
+            "HOGLAKE_HOGLITE_MAX_FOOTER_BYTES=$hogliteMaxFooterBytes must be in 1..${FooterFetch.MAX_FOOTER_BYTES}"
         }
         require(hydratorMinFileBytes >= 0) {
             "HOGLAKE_HYDRATOR_MIN_FILE_BYTES=$hydratorMinFileBytes must not be negative (0 writes stats " +
@@ -1863,6 +2032,9 @@ data class Config(
         }
         require(metricsPort == 0 || (metricsPort in 1..65535 && metricsPort != port)) {
             "HOGLAKE_METRICS_PORT=$metricsPort must be 0 (off) or a port other than HOGLAKE_PORT=$port"
+        }
+        require(publicPort == 0 || apiEnabled) {
+            "HOGLAKE_PUBLIC_PORT=$publicPort cannot be enabled when HOGLAKE_API_ENABLED=false"
         }
         require(publicPort == 0 || (publicPort in 1..65535 && publicPort != port && publicPort != metricsPort)) {
             "HOGLAKE_PUBLIC_PORT=$publicPort must be 0 (off) or a port other than HOGLAKE_PORT=$port " +
@@ -2248,7 +2420,10 @@ private fun canonicalBackendId(value: String): UUID {
     return id
 }
 
-private fun readBackends(file: String): Map<UUID, HogliteBackend> {
+private fun readBackends(
+    file: String,
+    defaultMaxConcurrentCalls: Int,
+): Map<UUID, HogliteBackend> {
     if (file.isBlank()) return emptyMap()
     val json = jacksonObjectMapper().enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
     val root = Files.newBufferedReader(Path.of(file)).use { json.readTree(it) }
@@ -2262,8 +2437,9 @@ private fun readBackends(file: String): Map<UUID, HogliteBackend> {
         require(entry.isObject) { "backend entry must be an object" }
         val keys =
             setOf(
-                "id", "kind", "url", "whale_url", "owner_url_pattern", "connect_timeout_ms", "read_timeout_ms",
-                "commit_timeout_ms", "retry_budget_ms", "circuit_failure_threshold", "circuit_open_ms",
+                "id", "kind", "url", "whale_url", "owner_url_pattern", "whale_owner_url_pattern",
+                "connect_timeout_ms", "read_timeout_ms", "commit_timeout_ms", "retry_budget_ms",
+                "circuit_failure_threshold", "circuit_open_ms", "max_concurrent_calls",
             )
         require(entry.properties().all { it.key in keys }) { "backend entry has unknown fields" }
 
@@ -2310,20 +2486,32 @@ private fun readBackends(file: String): Map<UUID, HogliteBackend> {
                 "owner_url_pattern must be an http(s) URL without credentials"
             }
         }
+        val whaleOwner = text("whale_owner_url_pattern", "")
+        require(whaleOwner.isEmpty() || "{owner}" in whaleOwner) { "whale_owner_url_pattern must contain {owner}" }
+        if (whaleOwner.isNotEmpty()) {
+            val uri = URI(whaleOwner.replace("{owner}", "owner"))
+            require(uri.scheme in setOf("http", "https") && !uri.host.isNullOrEmpty() && uri.userInfo == null) {
+                "whale_owner_url_pattern must be an http(s) URL without credentials"
+            }
+        }
         val threshold = positive("circuit_failure_threshold", 10)
         require(threshold <= Int.MAX_VALUE) { "circuit_failure_threshold is too large" }
+        val concurrentCalls = positive("max_concurrent_calls", defaultMaxConcurrentCalls.toLong())
+        require(concurrentCalls <= Int.MAX_VALUE) { "max_concurrent_calls is too large" }
         result[id] =
             HogliteBackend(
                 id = id,
                 url = url("url"),
                 whaleUrl = url("whale_url", ""),
                 ownerUrlPattern = owner,
+                whaleOwnerUrlPattern = whaleOwner,
                 connectTimeoutMs = positive("connect_timeout_ms", 2000),
                 readTimeoutMs = positive("read_timeout_ms", 5000),
                 commitTimeoutMs = positive("commit_timeout_ms", 10000),
                 retryBudgetMs = positive("retry_budget_ms", 8000),
                 circuitFailureThreshold = threshold.toInt(),
                 circuitOpenMs = positive("circuit_open_ms", 5000),
+                maxConcurrentCalls = concurrentCalls.toInt(),
             )
     }
     return result

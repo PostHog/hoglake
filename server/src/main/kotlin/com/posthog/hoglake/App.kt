@@ -113,8 +113,11 @@ class App private constructor(
      */
     val auth: com.posthog.hoglake.auth.AuthService by lazy { com.posthog.hoglake.auth.AuthService.fromConfig(cfg) }
 
+    /** HOGLAKE_REFUSE_COLLIDING_NAMES, shared by every service that creates a name. */
+    private val collidingNames = com.posthog.hoglake.service.CollidingNames(cfg.refuseCollidingNames)
+
     private val catalogService by lazy {
-        CatalogService(jdbi)
+        CatalogService(jdbi, collidingNames)
     }
 
     private val commitService by lazy {
@@ -126,7 +129,7 @@ class App private constructor(
     }
 
     private val alterService by lazy {
-        AlterService(jdbi)
+        AlterService(jdbi, collidingNames)
     }
 
     private val scanService by lazy {
@@ -176,7 +179,7 @@ class App private constructor(
     }
 
     private val viewService by lazy {
-        ViewService(jdbi)
+        ViewService(jdbi, collidingNames)
     }
 
     private val tableCreationService by lazy {
@@ -516,7 +519,7 @@ class App private constructor(
         // variable — not with a fleet-wide 401 (see [auth]).
         app.installAuth(
             auth,
-            cfg.readSession?.let {
+            cfg.readSession.takeIf { cfg.apiEnabled }?.let {
                 when {
                     // A warning API listener never verifies a read session (Config allows it only on a Host).
                     !auth.tenantOnly ->
@@ -539,18 +542,20 @@ class App private constructor(
             },
         )
 
-        // Then, and once: every handler installed below this line runs
-        // its blocking database/object-store work on requestDispatcher
-        // rather than on the Netty event loop. The probe paths are
-        // bypassed, the queue wait is stamped and measured, and a
-        // request that queued past the commit admission bound is shed
-        // with the typed 503 before it borrows a connection
-        // (api/BlockingDispatch.kt).
-        app.installBlockingDispatch(requestDispatcher, cfg.commitLockTimeoutMs)
-        // A scoped caller's namespace check, on the dispatcher and before
-        // routing: the half of authorization that needs the database
-        // (auth/NamespaceGate.kt).
-        app.installNamespaceGate(catalogSelector)
+        if (cfg.apiEnabled) {
+            // Then, and once: every handler installed below this line runs
+            // its blocking database/object-store work on requestDispatcher
+            // rather than on the Netty event loop. The probe paths are
+            // bypassed, the queue wait is stamped and measured, and a
+            // request that queued past the commit admission bound is shed
+            // with the typed 503 before it borrows a connection
+            // (api/BlockingDispatch.kt).
+            app.installBlockingDispatch(requestDispatcher, cfg.commitLockTimeoutMs)
+            // A scoped caller's namespace check, on the dispatcher and before
+            // routing: the half of authorization that needs the database
+            // (auth/NamespaceGate.kt).
+            app.installNamespaceGate(catalogSelector)
+        }
         app.install(ContentNegotiation) {
             // One definition, shared with the tests that pin this
             // behaviour (api/WireJson.kt).
@@ -576,11 +581,15 @@ class App private constructor(
             // (HOGLAKE_METRICS_PORT, observability/MetricsListener.kt,
             // docs/auth-tenancy.md §6.7), which serves the same registry
             // with no auth plugin on a port the Service does not expose.
-            get("/metrics") {
-                call.respondText(
-                    this@App.meterRegistry.scrape(),
-                    ContentType.parse("text/plain; version=0.0.4; charset=utf-8"),
-                )
+            // In worker-only mode (`HOGLAKE_API_ENABLED=false`) mount `/metrics`
+            // here only when no separate `HOGLAKE_METRICS_PORT` is configured.
+            if (cfg.apiEnabled || cfg.metricsPort == 0) {
+                get("/metrics") {
+                    call.respondText(
+                        this@App.meterRegistry.scrape(),
+                        ContentType.parse("text/plain; version=0.0.4; charset=utf-8"),
+                    )
+                }
             }
             // Process liveness only — never touches the database.
             get("/livez") {
@@ -606,23 +615,26 @@ class App private constructor(
                     call.respondText("db unreachable", status = HttpStatusCode.ServiceUnavailable)
                 }
             }
-            get("/openapi.yaml") {
-                val spec = javaClass.getResource("/openapi/hoglake.yaml")!!.readText()
-                call.respondText(spec, ContentType.parse("application/yaml"))
-            }
-            // The local issuer's public key (HOGLAKE_AUTH_MODE=local), the
-            // way any issuer publishes one. Read from the API listener's
-            // service on purpose: the public listener's copy is the same key,
-            // and a key is the one thing both doors may hand out.
-            get("/.well-known/jwks.json") {
-                val jwks = this@App.auth.localJwks
-                if (jwks == null) {
-                    call.respondText("not found", status = HttpStatusCode.NotFound)
-                } else {
-                    call.respondText(jwks, ContentType.Application.Json)
+            if (cfg.apiEnabled) {
+                get("/openapi.yaml") {
+                    val spec = javaClass.getResource("/openapi/hoglake.yaml")!!.readText()
+                    call.respondText(spec, ContentType.parse("application/yaml"))
+                }
+                // The local issuer's public key (HOGLAKE_AUTH_MODE=local), the
+                // way any issuer publishes one. Read from the API listener's
+                // service on purpose: the public listener's copy is the same key,
+                // and a key is the one thing both doors may hand out.
+                get("/.well-known/jwks.json") {
+                    val jwks = this@App.auth.localJwks
+                    if (jwks == null) {
+                        call.respondText("not found", status = HttpStatusCode.NotFound)
+                    } else {
+                        call.respondText(jwks, ContentType.Application.Json)
+                    }
                 }
             }
         }
+        if (!cfg.apiEnabled) return
         app.installApiRoutes(
             catalogSelector,
             cfg.instanceName,

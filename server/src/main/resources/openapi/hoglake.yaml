@@ -36,7 +36,8 @@ info:
     Invalid shapes, unknown routing keys, and multiple catalogs return 401
     `invalid_token`. Hoglite listings include only the routed catalog.
 
-    Hoglite supports catalog options, manual expiry, manual cleanup, and manual requeue.
+    Hoglite supports catalog options, manual expiry, manual cleanup, and manual requeue,
+    which also hydrates pending files.
     Retirement runs before expiry; there is no public retirement trigger.
     Other maintenance operations and publications return 501 `not_supported_on_backend`.
     Engine result limits return 422 `backend_result_too_large`; query deadlines
@@ -59,9 +60,22 @@ info:
     - **401** (`error`: `invalid_request`, `invalid_token`,
       `token_expired`, `invalid_signature`, …) with a
       `WWW-Authenticate: Bearer error="…"` challenge: no credential, or
-      one that does not verify. Renew and retry.
+      one that does not verify. Renew and retry. On a Hoglite catalog,
+      the long-running routes (maintenance expire, cleanup, compact and
+      rehydrate, the catalog drop, the upload sweep) also answer
+      `token_expired` for a token with less lifetime left than the
+      operation needs (`HOGLAKE_HOGLITE_MIN_TOKEN_LIFETIME_SECONDS`,
+      default 300), before anything runs.
     - **403** `forbidden`: the credential verifies and the catalog is
       the caller's own, but it is short of the scope this route needs.
+    - **403** `backend_refused_authority`: hoglake verified the credential,
+      but a backend that verifies it itself (Hoglite) refused it under a
+      stricter rule (docs/auth.md). A new token with the same claims is
+      refused again, so there is no bearer challenge; do not re-mint.
+      When the token's `iat` or `nbf` is more than 60 s (hoglite's fixed
+      leeway) ahead of hoglite's clock, the refusal passes with time
+      instead: **503** `backend_unavailable`, with no bearer challenge.
+      Retry the same token after `Retry-After`.
     - **404** — NOT 403 — for a catalog the caller is not entitled to.
       This is deliberate: a 403 would confirm the catalog exists and
       turn an org id the caller was never given into an enumeration
@@ -80,6 +94,67 @@ info:
 
     Malformed bodies/params and unknown request fields are 400
     bad_request; semantic failures are 422.
+
+    ## Identifier case
+
+    Namespace, table, view and column names are STORED AS WRITTEN and
+    COMPARED AFTER FOLDING ASCII CASE (capability
+    `case-insensitive-names-v1`; a server without it compares names
+    exactly). The fold lowers `A`-`Z` and changes nothing else. Catalog
+    names are lowercase by their own pattern. Property keys, consumer
+    names, object paths, partition values and keys inside VARIANT, JSON
+    and MAP values are not names and are compared exactly.
+
+    - A name in a path or a body finds the object whose stored name is
+      fold-equal to it: `GET .../tables/events` reads the table created
+      as `Events`, and `DELETE .../tables/events` drops it.
+    - Every response carries the STORED spelling in `name` and
+      `namespace`, whatever the request spelled, except three answers
+      that carry the name of the path instead: a served namespace
+      answers with the served `team_<id>` (its `name`, and its tables'
+      `namespace`), a stream table with the served namespace and its
+      published name, and a remote schema with the mount's local alias
+      in `namespace`. Build object paths
+      (`<data_path>/data/<namespace>/<table>/`) from the response, never
+      from the request: paths are compared as bytes, and where a prefix
+      is enforced (an object-prefix table, a contained namespace) a file
+      under another spelling is refused.
+    - Among live siblings no two names may be fold-equal: namespaces of
+      a catalog, tables and views of a namespace (ONE scope: a table
+      and a view cannot share a name, even spelled the same), columns of
+      one parent. Creating such a name, or renaming a table or column
+      into one, is 409 `already_exists` (namespace, table, view) or 422
+      `validation` (column), naming the stored spelling; a rename that
+      changes only the case of the object itself is allowed. (There is
+      no namespace or view rename.) The `_hog` column prefix is
+      reserved in any case. These refusals are staged: until the server sets
+      `HOGLAKE_REFUSE_COLLIDING_NAMES` such a request is accepted and
+      counted. A name that is an exact duplicate is refused regardless.
+    - A catalog may hold siblings that were fold-equal before the rule
+      (`Events` beside `EVENTS`). The exact spelling of either always
+      resolves to it. Any other spelling is 422 `ambiguous_name`, whose
+      `detail` names both. Listings show both.
+    - A scoped caller is never told a name is ambiguous: for its
+      namespace on a namespace-gated route, in a write body or on an
+      upload claim it gets the 404 a missing namespace gets, status and
+      body. Comparing answers across spellings can still reveal that a
+      fold-equal twin exists, and its spelling. An upload
+      claim's `data/<segment>/` must spell the stored namespace name
+      byte for byte; another spelling of the caller's own namespace is
+      403.
+    - Atomic table creation (`/table-creations`) never answers
+      `ambiguous_name`. A plain creation's existing target is the exact
+      spelling only (`target_exists`); a fold-equal table or view is a
+      staged collision. A replacement resolves its target by fold and
+      stores the spelling it was asked for; a table or view other than
+      its target that holds a fold-equal name is a staged collision for
+      it too, and once the flag is on its receipt is `rejected` with
+      `target_exists`.
+    - The capability is advertised for every catalog, and three places
+      still match names exactly: a Hoglite read session's scoped reads,
+      the served `team_<id>` path (only that canonical lowercase name is
+      served; the source lookup behind it folds), and a remote schema
+      whose host runs a build without the rule.
 servers:
   - url: /v1
 security:
@@ -195,7 +270,9 @@ paths:
         "422":
           description: >-
             Validation failure (bad name, blank data_path, or a reserved
-            name: a canonical lowercase UUID followed by `-events`)
+            name: a canonical lowercase UUID followed by `-events`). On a
+            hoglite backend with HOGLAKE_HOGLITE_DATA_PATH_TEMPLATE set, a
+            data_path other than the template with the catalog's name.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/ApiError" }
@@ -231,15 +308,31 @@ paths:
         no abandoned upload that is unscheduled or still inside its claim's
         expiry window (a late PUT can land until then). The body's
         `reason` names the FIRST failing precondition in that order, which
-        is the order to resolve them in; `detail` names every failing one.
-        On success the catalog row is deleted and its history goes with
-        it: there is no snapshot to record `author`/`message` on, so the
-        audit event `catalog_drop` is the record. Objects under the
+        is the order to resolve them in; on PostgreSQL, `detail` names
+        every failing one. On success the catalog row is deleted and its
+        history goes with it: there is no snapshot to record
+        `author`/`message` on, so on PostgreSQL the audit event
+        `catalog_drop` is the record. Objects under the
         returned `data_path` are not deleted; by the preconditions none of
         them is an object the catalog still tracked. The name is free
         afterwards, and a catalog created under it starts a new snapshot
         clock at 0. No operation receipt: do not retry an unknown outcome
         blindly — a 404 on retry may mean the first attempt succeeded.
+        A Hoglite catalog drop is not one transaction: the preconditions
+        and a write fence commit together, then the tenant is released
+        and deleted. Its 409 `detail` names only the first failing
+        precondition (the one `reason` names), and it emits no
+        `catalog_drop` audit event. It needs an `operator` token (403
+        otherwise, before anything is fenced). If it fails after the fence and the original
+        catalog is still fenced (still readable, writes get 404 "being
+        dropped"), retrying the DELETE completes the drop; a retry from a
+        replica whose clock is behind may answer 409 catalog_not_empty
+        (`active_compaction_claims` or `abandoned_uploads_unsettled`)
+        until its clock passes the expiry the first attempt saw. The
+        unknown-outcome warning still holds: a drop whose response was
+        lost may already have deleted the tenant, and if an empty catalog
+        was created under the same name and routing since, a retry drops
+        that catalog instead.
       parameters:
         - { $ref: "#/components/parameters/operationAuthor" }
         - { $ref: "#/components/parameters/operationMessage" }
@@ -250,6 +343,18 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/DroppedCatalog" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403":
+          description: >-
+            The credential verifies and the catalog is the caller's own,
+            but it does not hold `admin`; or, on a Hoglite catalog, it is
+            not an `operator` token (a `tenant` token with `admin` is
+            refused too, because hoglite deletes a tenant only for an
+            operator). Answered before anything is fenced. Error
+            `forbidden`. A catalog the caller is NOT entitled to is 404.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ApiError" }
         "404": { $ref: "#/components/responses/NotFound" }
         "409":
           description: >
@@ -383,9 +488,11 @@ paths:
               schema: { $ref: "#/components/schemas/Namespace" }
         "403":
           description: >-
-            A non-operator creating a `containment` mark, or a namespace named
-            `team_<digits>` (any case, any leading zeros) in a catalog listed in
-            `HOGLAKE_OPERATOR_TEAM_NAMESPACE_CATALOGS`. Error `forbidden`.
+            A caller without operator access cannot set a `containment` mark.
+            With auth enabled, creating `team_<digits>` in a catalog listed in
+            `HOGLAKE_OPERATOR_TEAM_NAMESPACE_CATALOGS` requires a verified operator token.
+            The name matches in any case, with or without leading zeros.
+            Error `forbidden`.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/ApiError" }
@@ -417,6 +524,8 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Namespace" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
         "404": { $ref: "#/components/responses/NotFound" }
         "503": { $ref: "#/components/responses/BackendUnavailable" }
         "422": { $ref: "#/components/responses/BackendQueryRefused" }
@@ -659,6 +768,8 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/ApiError" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
         "404": { $ref: "#/components/responses/NotFound" }
         "410": { $ref: "#/components/responses/Gone" }
         "503": { $ref: "#/components/responses/BackendUnavailable" }
@@ -883,11 +994,14 @@ paths:
             plan carries no statistics and costs no statistics read — the
             right default for a consumer that cannot prune (an unfiltered
             scan). `split_offsets` attaches DataFile.split_offsets to
-            every file that has them; it adds no statement to the plan
-            (the offsets live on the file row) but does add up to one
-            array per file to the response, so it too is opt-in. The two
-            combine freely: `include=column_stats,split_offsets` returns
-            both.
+            every file that has them; on PostgreSQL it adds no statement
+            to the plan (the offsets live on the file row); on a Hoglite
+            catalog it adds statements only for files whose stored list
+            is over 64 KiB, which are read outside their page, one
+            statement per batch of up to 16 MiB of them. It does add up
+            to one array per file to the response, so it too is opt-in.
+            The two combine freely: `include=column_stats,split_offsets`
+            returns both.
 
             Values may be comma-separated in one occurrence, or spread
             over repeated occurrences, or both: every occurrence is read
@@ -952,6 +1066,8 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/ApiError" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
         "404": { $ref: "#/components/responses/NotFound" }
         "410": { $ref: "#/components/responses/Gone" }
         "422":
@@ -978,6 +1094,49 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/ApiError" }
+        "503": { $ref: "#/components/responses/BackendUnavailable" }
+
+  /local-only/catalogs/{catalog}/namespaces:
+    get:
+      operationId: listLocalOnlyNamespaces
+      summary: Dedicated session only. List local namespaces owned by the session's team.
+      parameters:
+        - { $ref: "#/components/parameters/catalog" }
+        - in: query
+          name: after
+          required: false
+          schema: { type: string }
+      responses:
+        "200":
+          description: Paginated team-owned local namespaces
+          headers:
+            X-Hoglake-Local-Only: { $ref: "#/components/headers/LocalOnlyMarker" }
+        "400": { $ref: "#/components/responses/LocalOnlyBadRequest" }
+        "401": { $ref: "#/components/responses/LocalOnlyUnauthenticated" }
+        "403": { $ref: "#/components/responses/LocalOnlyForbidden" }
+        "404": { $ref: "#/components/responses/LocalOnlyNotFound" }
+        "405": { $ref: "#/components/responses/LocalOnlyMethodNotAllowed" }
+        "422": { $ref: "#/components/responses/LocalOnlyInvalidRoute" }
+        "501": { $ref: "#/components/responses/LocalOnlyNotConfigured" }
+        "503": { $ref: "#/components/responses/BackendUnavailable" }
+    post:
+      operationId: createLocalOnlyNamespace
+      summary: Writable dedicated session only. Create a non-reserved team-owned local namespace.
+      parameters:
+        - { $ref: "#/components/parameters/catalog" }
+      responses:
+        "201":
+          description: Created namespace
+          headers:
+            X-Hoglake-Local-Only: { $ref: "#/components/headers/LocalOnlyMarker" }
+        "400": { $ref: "#/components/responses/LocalOnlyBadRequest" }
+        "401": { $ref: "#/components/responses/LocalOnlyUnauthenticated" }
+        "403": { $ref: "#/components/responses/LocalOnlyForbidden" }
+        "404": { $ref: "#/components/responses/LocalOnlyNotFound" }
+        "405": { $ref: "#/components/responses/LocalOnlyMethodNotAllowed" }
+        "409": { description: Namespace already exists }
+        "422": { $ref: "#/components/responses/LocalOnlyInvalidRoute" }
+        "501": { $ref: "#/components/responses/LocalOnlyNotConfigured" }
         "503": { $ref: "#/components/responses/BackendUnavailable" }
 
   /local-only/catalogs/{catalog}/namespaces/{namespace}:
@@ -1008,8 +1167,78 @@ paths:
               schema: { $ref: "#/components/schemas/Namespace" }
         "400": { $ref: "#/components/responses/LocalOnlyBadRequest" }
         "401": { $ref: "#/components/responses/LocalOnlyUnauthenticated" }
+        "403": { $ref: "#/components/responses/LocalOnlyForbidden" }
         "404": { $ref: "#/components/responses/LocalOnlyNotFound" }
         "405": { $ref: "#/components/responses/LocalOnlyMethodNotAllowed" }
+        "422": { $ref: "#/components/responses/LocalOnlyInvalidRoute" }
+        "501": { $ref: "#/components/responses/LocalOnlyNotConfigured" }
+        "503": { $ref: "#/components/responses/BackendUnavailable" }
+    delete:
+      operationId: dropLocalOnlyNamespace
+      summary: Writable dedicated session only. Drop an empty team-owned local namespace.
+      parameters:
+        - { $ref: "#/components/parameters/catalog" }
+        - { $ref: "#/components/parameters/namespace" }
+        - in: query
+          name: namespace_id
+          required: false
+          schema: { type: integer, format: int64, minimum: 1 }
+      responses:
+        "200":
+          description: Dropped namespace snapshot
+          headers:
+            X-Hoglake-Local-Only: { $ref: "#/components/headers/LocalOnlyMarker" }
+        "400": { $ref: "#/components/responses/LocalOnlyBadRequest" }
+        "401": { $ref: "#/components/responses/LocalOnlyUnauthenticated" }
+        "403": { $ref: "#/components/responses/LocalOnlyForbidden" }
+        "404": { $ref: "#/components/responses/LocalOnlyNotFound" }
+        "405": { $ref: "#/components/responses/LocalOnlyMethodNotAllowed" }
+        "409": { description: Namespace non-empty or identity mismatch }
+        "422": { $ref: "#/components/responses/LocalOnlyInvalidRoute" }
+        "501": { $ref: "#/components/responses/LocalOnlyNotConfigured" }
+        "503": { $ref: "#/components/responses/BackendUnavailable" }
+
+  /local-only/catalogs/{catalog}/namespaces/{namespace}/tables:
+    get:
+      operationId: listLocalOnlyTables
+      summary: Dedicated session only. List live tables in a team-owned local namespace.
+      parameters:
+        - { $ref: "#/components/parameters/catalog" }
+        - { $ref: "#/components/parameters/namespace" }
+        - in: query
+          name: after
+          required: false
+          schema: { type: string }
+      responses:
+        "200":
+          description: Paginated live tables
+          headers:
+            X-Hoglake-Local-Only: { $ref: "#/components/headers/LocalOnlyMarker" }
+        "400": { $ref: "#/components/responses/LocalOnlyBadRequest" }
+        "401": { $ref: "#/components/responses/LocalOnlyUnauthenticated" }
+        "403": { $ref: "#/components/responses/LocalOnlyForbidden" }
+        "404": { $ref: "#/components/responses/LocalOnlyNotFound" }
+        "405": { $ref: "#/components/responses/LocalOnlyMethodNotAllowed" }
+        "422": { $ref: "#/components/responses/LocalOnlyInvalidRoute" }
+        "501": { $ref: "#/components/responses/LocalOnlyNotConfigured" }
+        "503": { $ref: "#/components/responses/BackendUnavailable" }
+    post:
+      operationId: createLocalOnlyTable
+      summary: Writable dedicated session only. Create a table in a team-owned local namespace.
+      parameters:
+        - { $ref: "#/components/parameters/catalog" }
+        - { $ref: "#/components/parameters/namespace" }
+      responses:
+        "201":
+          description: Created table
+          headers:
+            X-Hoglake-Local-Only: { $ref: "#/components/headers/LocalOnlyMarker" }
+        "400": { $ref: "#/components/responses/LocalOnlyBadRequest" }
+        "401": { $ref: "#/components/responses/LocalOnlyUnauthenticated" }
+        "403": { $ref: "#/components/responses/LocalOnlyForbidden" }
+        "404": { $ref: "#/components/responses/LocalOnlyNotFound" }
+        "405": { $ref: "#/components/responses/LocalOnlyMethodNotAllowed" }
+        "409": { description: Table already exists }
         "422": { $ref: "#/components/responses/LocalOnlyInvalidRoute" }
         "501": { $ref: "#/components/responses/LocalOnlyNotConfigured" }
         "503": { $ref: "#/components/responses/BackendUnavailable" }
@@ -1043,6 +1272,54 @@ paths:
         "403": { $ref: "#/components/responses/LocalOnlyForbidden" }
         "404": { $ref: "#/components/responses/LocalOnlyNotFound" }
         "405": { $ref: "#/components/responses/LocalOnlyMethodNotAllowed" }
+        "422": { $ref: "#/components/responses/LocalOnlyInvalidRoute" }
+        "501": { $ref: "#/components/responses/LocalOnlyNotConfigured" }
+        "503": { $ref: "#/components/responses/BackendUnavailable" }
+    delete:
+      operationId: dropLocalOnlyTable
+      summary: Writable dedicated session only. Drop a table in a team-owned local namespace.
+      parameters:
+        - { $ref: "#/components/parameters/catalog" }
+        - { $ref: "#/components/parameters/namespace" }
+        - { $ref: "#/components/parameters/table" }
+        - in: query
+          name: table_uuid
+          required: false
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: Dropped table snapshot
+          headers:
+            X-Hoglake-Local-Only: { $ref: "#/components/headers/LocalOnlyMarker" }
+        "400": { $ref: "#/components/responses/LocalOnlyBadRequest" }
+        "401": { $ref: "#/components/responses/LocalOnlyUnauthenticated" }
+        "403": { $ref: "#/components/responses/LocalOnlyForbidden" }
+        "404": { $ref: "#/components/responses/LocalOnlyNotFound" }
+        "405": { $ref: "#/components/responses/LocalOnlyMethodNotAllowed" }
+        "409": { description: Table identity mismatch }
+        "422": { $ref: "#/components/responses/LocalOnlyInvalidRoute" }
+        "501": { $ref: "#/components/responses/LocalOnlyNotConfigured" }
+        "503": { $ref: "#/components/responses/BackendUnavailable" }
+
+  /local-only/catalogs/{catalog}/namespaces/{namespace}/tables/{table}/commit:
+    post:
+      operationId: commitLocalOnlyTable
+      summary: Writable dedicated session only. Commit data files or deletion vectors to a local table.
+      parameters:
+        - { $ref: "#/components/parameters/catalog" }
+        - { $ref: "#/components/parameters/namespace" }
+        - { $ref: "#/components/parameters/table" }
+      responses:
+        "200":
+          description: Committed snapshot
+          headers:
+            X-Hoglake-Local-Only: { $ref: "#/components/headers/LocalOnlyMarker" }
+        "400": { $ref: "#/components/responses/LocalOnlyBadRequest" }
+        "401": { $ref: "#/components/responses/LocalOnlyUnauthenticated" }
+        "403": { $ref: "#/components/responses/LocalOnlyForbidden" }
+        "404": { $ref: "#/components/responses/LocalOnlyNotFound" }
+        "405": { $ref: "#/components/responses/LocalOnlyMethodNotAllowed" }
+        "409": { description: Stale snapshot or table UUID conflict }
         "422": { $ref: "#/components/responses/LocalOnlyInvalidRoute" }
         "501": { $ref: "#/components/responses/LocalOnlyNotConfigured" }
         "503": { $ref: "#/components/responses/BackendUnavailable" }
@@ -1548,8 +1825,10 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/ExpiryResult" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
         "404": { $ref: "#/components/responses/NotFound" }
         "501": { $ref: "#/components/responses/NotSupportedOnBackend" }
+        "503": { $ref: "#/components/responses/BackendUnavailable" }
 
   /catalogs/{catalog}/maintenance/compact:
     post:
@@ -1586,8 +1865,10 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/CompactionResult" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
         "404": { $ref: "#/components/responses/NotFound" }
         "501": { $ref: "#/components/responses/NotSupportedOnBackend" }
+        "503": { $ref: "#/components/responses/BackendUnavailable" }
 
   /catalogs/{catalog}/maintenance/rehydrate:
     post:
@@ -1603,10 +1884,24 @@ paths:
         leave files 'pending' and retry on their own.
       description: >
         PostgreSQL and hoglite support this manual requeue operation.
-        The operation changes metadata only. It does not read object data.
-        The hoglite backend does not start a hydration sweep.
-        One transaction updates all matching failed live files.
-        The operation excludes ended files and dropped tables.
+        One transaction updates all matching failed live files. The
+        operation excludes ended files and dropped tables. On PostgreSQL
+        it changes metadata only; the background hydrator sweep reads
+        the footers. Hoglite has no hydrator loop, so after the requeue
+        a hoglite catalog runs one bounded hydration sweep over the same
+        scope: up to 1,000 live 'pending' files (including files
+        committed without column stats), started within 10 s, from after
+        the highest file id the requeue found 'failed'. The footer reads
+        stay under HOGLAKE_HOGLITE_DATA_PATH_TEMPLATE, or under the
+        catalog's broker session; with neither, with a catalog whose
+        data_path is not its template placement, or with a broker
+        refusing the catalog's session before the sweep, the hoglite
+        requeue does not sweep and records a failed hydrator run saying
+        why. The reads are held to each file's registered sizes, the
+        footer tail to HOGLAKE_HOGLITE_MAX_FOOTER_BYTES. The sweep is
+        recorded as its own hydrator run in the maintenance ledger; its
+        failure does not fail this response. Call again to drain a
+        larger backlog.
       parameters:
         - { $ref: "#/components/parameters/catalog" }
         - name: namespace
@@ -1625,6 +1920,7 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/RehydrateResult" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
         "404": { $ref: "#/components/responses/NotFound" }
         "422":
           description: namespace/table supplied without the other
@@ -1664,6 +1960,7 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/CleanupResult" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
         "404": { $ref: "#/components/responses/NotFound" }
         "503": { $ref: "#/components/responses/BackendUnavailable" }
 
@@ -2742,6 +3039,7 @@ paths:
           content:
             application/json:
               schema: { type: object, properties: { scheduled: { type: integer } } }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
         "422": { description: Limit outside allowed range }
         "503": { $ref: "#/components/responses/BackendUnavailable" }
 
@@ -3875,7 +4173,9 @@ components:
     LocalOnlyUnauthenticated:
       description: >
         No dedicated read token, or one that the dedicated read verifier
-        refuses. Never absence.
+        refuses. Never absence. Also `token_expired` when the owner refused
+        a token whose `exp` has passed by hoglake's clock, or by more than
+        hoglite's 60 s by the refusal's `Date` (docs/auth.md).
       headers:
         X-Hoglake-Local-Only: { $ref: "#/components/headers/LocalOnlyMarker" }
         WWW-Authenticate:
@@ -3884,7 +4184,11 @@ components:
         application/json:
           schema: { $ref: "#/components/schemas/ApiError" }
     LocalOnlyForbidden:
-      description: The owner refused the read, or a returned path is outside the storage grants.
+      description: >
+        The owner refused the read, or a returned path is outside the
+        storage grants. `backend_refused_authority`: the owner's verifier
+        refused a token hoglake accepted (docs/auth.md); a new token with
+        the same claims is refused again.
       headers:
         X-Hoglake-Local-Only: { $ref: "#/components/headers/LocalOnlyMarker" }
       content:
@@ -3926,6 +4230,14 @@ components:
         `not_yet_valid`, `invalid_signature`, `unknown_signing_key`,
         `invalid_audience`, `invalid_issuer`, `unsupported_algorithm`, `unknown_backend`),
         and the same value appears in the `WWW-Authenticate` challenge.
+        Hoglite verifies the forwarded token on every backend call, so on
+        a Hoglite catalog a long-running route (maintenance expire,
+        cleanup, compact and rehydrate, the catalog drop, the upload
+        sweep) answers `token_expired`, before any backend call, for a
+        token with less than the configured minimum left
+        (`HOGLAKE_HOGLITE_MIN_TOKEN_LIFETIME_SECONDS`, default 300 s,
+        counting Hoglite's 60 s leeway past `exp`). Nothing ran: a fresh
+        token fixes it.
       headers:
         WWW-Authenticate:
           schema: { type: string }
@@ -3938,6 +4250,9 @@ components:
         The credential verifies and the catalog is the caller's own, but it
         does not hold the scope this route requires. A catalog the caller is
         NOT entitled to is 404, never 403 — a 403 would confirm it exists.
+        `backend_refused_authority`: a Hoglite backend refused a verified,
+        unexpired token under its own stricter rules (docs/auth.md); a new
+        token with the same claims is refused again. No WWW-Authenticate.
       content:
         application/json:
           schema: { $ref: "#/components/schemas/ApiError" }
@@ -4002,6 +4317,19 @@ components:
         containment verification may return containment_unverified. Both are retryable.
         A retry without a key can apply the commit a second
         time, as after a lost COMMIT acknowledgement on PostgreSQL.
+        A Hoglite backend that refused a verified token whose `iat` or `nbf`
+        is more than 60 s ahead of the backend's clock also answers
+        `backend_unavailable`: it admits the same token once its clock
+        catches up, so retry that token after Retry-After and do not
+        re-mint (docs/auth.md).
+        On Hoglite, which verifies the request's token on every backend
+        call, a token that expires after one of the request's writes
+        applied answers `commit_outcome_unknown` naming that write, not
+        401 `token_expired`: the request partly applied. A maintenance run
+        answers it too, never 200 with a failure count. Only an operation
+        that takes an `idempotency_key` is exactly-once on a retry with the
+        same key; otherwise, the maintenance runs, the catalog drop and the
+        upload sweep included, re-read the catalog's state before a retry.
       headers:
         Retry-After:
           description: Seconds to back off before retrying.
@@ -4055,7 +4383,14 @@ components:
       type: object
       required: [error]
       properties:
-        error: { type: string }
+        error:
+          type: string
+          description: >
+            The machine-readable code; switch on it, never on `detail`.
+            `ambiguous_name` (422) is a lookup that two stored names
+            answer and neither is spelled as requested (see Identifier
+            case): spell one of the names in `detail` exactly. A scoped
+            caller gets 404 in its place.
         detail: { type: string }
         tables:
           type: array
@@ -4121,7 +4456,7 @@ components:
       properties:
         name: { type: string }
         data_path: { type: string }
-        capabilities: { type: array, items: { type: string }, description: "Includes atomic-table-creation-v1, idempotent-append-v1, idempotent-delete-v1, idempotent-mutation-v1, guarded-table-lifecycle-v1, atomic-table-replacement-v1 guarded-schema-evolution-v1 recursive-write-schema-v1 atomic-partitioned-table-creation-v1 atomic-sorted-table-creation-v1 and versioned-table-metadata-v1 and claimed-uploads-v1 and atomic-dml-transactions-v1 and object-prefix-layout-v1 and mutable-variant-shredding-v1 and atomic-partition-replacement-v1 and org-marked-containment-v1 when supported. Each gates a write." }
+        capabilities: { type: array, items: { type: string }, description: "Includes atomic-table-creation-v1, idempotent-append-v1, idempotent-delete-v1, idempotent-mutation-v1, guarded-table-lifecycle-v1, atomic-table-replacement-v1 guarded-schema-evolution-v1 recursive-write-schema-v1 atomic-partitioned-table-creation-v1 atomic-sorted-table-creation-v1 and versioned-table-metadata-v1 and claimed-uploads-v1 and atomic-dml-transactions-v1 and object-prefix-layout-v1 and mutable-variant-shredding-v1 and atomic-partition-replacement-v1 and org-marked-containment-v1 when supported. Each of those gates a write. case-insensitive-names-v1 gates none: it says names resolve after folding ASCII case and responses carry the stored spelling (see Identifier case)." }
         head_snapshot_id: { type: integer, format: int64 }
         schema_version: { type: integer, format: int64 }
         earliest_snapshot_time:
@@ -4251,6 +4586,14 @@ components:
                  definition_invalid]
           description: >
             Why a `rejected` receipt cannot be published.
+            `target_exists`: the name is taken. For a plain creation, by
+            a live table in the exact spelling. For any creation, once
+            `HOGLAKE_REFUSE_COLLIDING_NAMES` is on, by a fold-equal live
+            table or view (see Identifier case), which for a replacement
+            means a relation other than its target. The receipt does not
+            name the relation. `target_changed` /
+            `namespace_changed` include a target or namespace that has
+            become ambiguous since prepare.
             `definition_invalid` means the definition was legal when it
             was PREPARED and is not any more — a rule tightened between
             prepare and publish. The receipt is terminal: prepare a new
@@ -4291,7 +4634,9 @@ components:
           description: >
             Identifier policy (shared by namespace/table/view/column
             names): letter or underscore start, then letters, digits,
-            underscore, hyphen; max 128 chars.
+            underscore, hyphen; max 128 chars. Stored as written and
+            compared after folding ASCII case (see Identifier case), so
+            no two sibling columns may differ only by case.
 
             COLUMN names carry one rule the others do not: the `_hog`
             prefix is RESERVED, at every nesting level, for hoglake's own
@@ -6149,6 +6494,16 @@ components:
             hoglake_compaction_variant_layout_mismatch_total counts apart
             (a group whose inputs hold several layouts is rewritten per
             layout instead, and is not counted here).
+
+            Also groups holding an input in which a column has to bind
+            by name (its file field carries no field id) and the name is
+            ambiguous: two id-less file fields, or two live columns,
+            that differ only by ASCII case, with none spelled exactly
+            (`UserId` and `USERID` for column `userid`). The rewrite
+            refuses such an input and never null-fills the column. Like
+            the rest of this counter it clears only when the schema or
+            the file set changes: a colliding column is dropped, or the
+            file leaves the table.
         invalid_data:
           type: integer
           format: int64
@@ -6934,8 +7289,8 @@ components:
             The RESPONDING PROCESS's configured cadence (0 = the loop is
             off in this process; manual triggers still work — which is
             how the API workload runs compaction). Absent only for a
-            task with no loop at all, of which there are none in the
-            task list. A
+            task with no loop at all: on a hoglite catalog, the hydrator
+            (rehydrate runs its sweep) and reindex. A
             deployment may run a task's loop in a pod other than the one
             serving the API, so this must not be read as "the task is
             not running" — use `loop`.
@@ -6944,9 +7299,9 @@ components:
             - { $ref: "#/components/schemas/LoopObservation" }
             - { type: object, nullable: true, enum: [null] }
           description: >
-            Always included; null when the task has no loop at all — no
-            task in the list is in that position, so null now means an
-            older server that had one. A MISSING key means an older server
+            Always included; null when the task has no loop at all: on a
+            hoglite catalog, the hydrator (rehydrate runs its sweep, so it
+            is manual only) and reindex. A MISSING key means an older server
             that does not report the field at all, which is not the same
             claim.
         last_run:

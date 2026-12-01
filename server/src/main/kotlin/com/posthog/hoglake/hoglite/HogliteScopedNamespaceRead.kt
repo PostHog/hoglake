@@ -14,6 +14,7 @@ import com.posthog.hoglake.api.NamespaceDto
 import com.posthog.hoglake.api.ScanFileDto
 import com.posthog.hoglake.api.TableDto
 import com.posthog.hoglake.model.HoglakeException
+import com.posthog.hoglake.service.Identifiers
 import java.io.ByteArrayOutputStream
 import java.net.URI
 import java.net.http.HttpClient
@@ -42,8 +43,14 @@ internal sealed interface ScopedReadOutcome<out T> {
 internal data class ScopedTableResult(
     val namespaceId: Long,
     val tableId: Long,
-    val containment: NamespaceContainmentDto,
+    val containment: NamespaceContainmentDto?,
     val table: TableDto,
+)
+
+/** Raw JSON response from a forwarded typed Hoglite metadata operation. */
+internal data class ScopedForwardResult(
+    val statusCode: Int,
+    val body: String,
 )
 
 /** Bounded codec and transport for typed Hoglite metadata operations. */
@@ -54,7 +61,7 @@ internal object HogliteScopedNamespaceRead {
     private const val MAX_TABLE_RESPONSE_BYTES = 256 * 1024
     private const val MAX_SCAN_RESPONSE_BYTES = 1024 * 1024
     private const val MAX_SCAN_FILES = 1000
-    private const val BUDGET_MS = 5_000L
+    internal const val BUDGET_MS = 5_000L
     private val compactToken = Regex("[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+")
     private val namespaceJson = mapper(maxNestingDepth = 2)
     private val tableJson = mapper(maxNestingDepth = 64)
@@ -93,6 +100,43 @@ internal object HogliteScopedNamespaceRead {
 
     fun scanUnavailable() = HoglakeException.BackendUnavailable("hoglite scoped scan read unavailable")
 
+    fun metadataUnavailable() = HoglakeException.BackendUnavailable("hoglite scoped metadata operation unavailable")
+
+    fun forwardMetadata(
+        http: HttpClient,
+        standardUrl: String,
+        token: String,
+        method: String,
+        tenant: String,
+        catalog: String,
+        subpath: String,
+        query: String?,
+        requestBody: ByteArray?,
+        timeoutMs: Long,
+        onUnauthorized: (backendClockSeconds: Long?) -> HoglakeException,
+    ): ScopedForwardResult {
+        val fullPath =
+            "/v1/t/${segment(tenant, ::metadataUnavailable)}/metadata/v1/catalogs/" +
+                "${segment(catalog, ::metadataUnavailable)}$subpath"
+        return execute(
+            http = http,
+            standardUrl = standardUrl,
+            token = token,
+            path = fullPath,
+            query = query,
+            timeoutMs = timeoutMs,
+            maxResponseBytes = MAX_TABLE_RESPONSE_BYTES,
+            acceptedStatuses = setOf(200, 201, 400, 401, 403, 404, 409),
+            onUnavailable = ::metadataUnavailable,
+            onUnauthorized = onUnauthorized,
+            method = method,
+            requestBody = requestBody,
+        ) { status, body ->
+            val node = decodeUtf8(body, tableJson)
+            ScopedForwardResult(status, tableJson.writeValueAsString(node))
+        }
+    }
+
     fun read(
         http: HttpClient,
         standardUrl: String,
@@ -101,6 +145,7 @@ internal object HogliteScopedNamespaceRead {
         catalog: String,
         namespace: String,
         timeoutMs: Long,
+        onUnauthorized: (backendClockSeconds: Long?) -> HoglakeException,
     ): NamespaceDto? =
         execute(
             http = http,
@@ -112,8 +157,9 @@ internal object HogliteScopedNamespaceRead {
             query = null,
             timeoutMs = timeoutMs,
             maxResponseBytes = MAX_NAMESPACE_RESPONSE_BYTES,
-            acceptedStatuses = setOf(200, 404),
+            acceptedStatuses = setOf(200, 401, 404),
             onUnavailable = ::unavailable,
+            onUnauthorized = onUnauthorized,
         ) { status, body ->
             decodeNamespace(status, body, namespace)
         }
@@ -127,6 +173,7 @@ internal object HogliteScopedNamespaceRead {
         namespace: String,
         table: String,
         timeoutMs: Long,
+        onUnauthorized: (backendClockSeconds: Long?) -> HoglakeException,
     ): ScopedReadOutcome<ScopedTableResult> =
         execute(
             http = http,
@@ -139,8 +186,9 @@ internal object HogliteScopedNamespaceRead {
             query = null,
             timeoutMs = timeoutMs,
             maxResponseBytes = MAX_TABLE_RESPONSE_BYTES,
-            acceptedStatuses = setOf(200, 403, 404),
+            acceptedStatuses = setOf(200, 401, 403, 404),
             onUnavailable = ::tableUnavailable,
+            onUnauthorized = onUnauthorized,
         ) { status, body ->
             decodeTable(status, body, namespace, table)
         }
@@ -156,6 +204,7 @@ internal object HogliteScopedNamespaceRead {
         snapshot: Long,
         tableUuid: UUID,
         timeoutMs: Long,
+        onUnauthorized: (backendClockSeconds: Long?) -> HoglakeException,
     ): ScopedReadOutcome<List<ScanFileDto>> {
         if (snapshot < 0) throw scanUnavailable()
         val query = "snapshot=$snapshot&table_uuid=$tableUuid"
@@ -170,8 +219,9 @@ internal object HogliteScopedNamespaceRead {
             query = query,
             timeoutMs = timeoutMs,
             maxResponseBytes = MAX_SCAN_RESPONSE_BYTES,
-            acceptedStatuses = setOf(200, 403, 404),
+            acceptedStatuses = setOf(200, 401, 403, 404),
             onUnavailable = ::scanUnavailable,
+            onUnauthorized = onUnauthorized,
         ) { status, body ->
             decodeScan(status, body, namespace, tableUuid, snapshot)
         }
@@ -187,6 +237,9 @@ internal object HogliteScopedNamespaceRead {
         maxResponseBytes: Int,
         acceptedStatuses: Set<Int>,
         onUnavailable: () -> HoglakeException.BackendUnavailable,
+        onUnauthorized: (backendClockSeconds: Long?) -> HoglakeException,
+        method: String = "GET",
+        requestBody: ByteArray? = null,
         decode: (Int, Body) -> T,
     ): T {
         val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(minOf(BUDGET_MS, timeoutMs))
@@ -206,26 +259,42 @@ internal object HogliteScopedNamespaceRead {
                 throw onUnavailable()
             }
             val remaining = remaining(deadline, onUnavailable)
-            val request =
+            val reqBuilder =
                 HttpRequest.newBuilder(uri)
                     .timeout(Duration.ofNanos(remaining))
                     .header("Authorization", "Bearer $token")
                     .header("Accept", "application/json")
-                    .GET()
-                    .build()
+            val request =
+                when (method) {
+                    "GET" -> reqBuilder.GET().build()
+                    "DELETE" -> reqBuilder.DELETE().build()
+                    "POST" ->
+                        reqBuilder
+                            .header("Content-Type", "application/json")
+                            .POST(HttpRequest.BodyPublishers.ofByteArray(requestBody ?: ByteArray(0)))
+                            .build()
+                    else -> throw onUnavailable()
+                }
             val responseFuture =
                 http.sendAsync(request) { info ->
+                    val status = info.statusCode()
+                    val limit =
+                        if (status == 421) {
+                            minOf(maxResponseBytes, MAX_NAMESPACE_RESPONSE_BYTES)
+                        } else {
+                            maxResponseBytes
+                        }
                     val lengths = info.headers().allValues("Content-Length")
                     val length = lengths.singleOrNull()?.toLongOrNull()
                     val unsupported =
-                        info.statusCode() !in acceptedStatuses ||
+                        (status !in acceptedStatuses && status != 421) ||
                             (
                                 lengths.isNotEmpty() &&
-                                    (lengths.size != 1 || length == null || length !in 0..maxResponseBytes.toLong())
+                                    (lengths.size != 1 || length == null || length !in 0..limit.toLong())
                             )
                     BoundedBodySubscriber(
                         rejected = unsupported,
-                        maxBytes = maxResponseBytes,
+                        maxBytes = limit,
                         initialBytes = length?.toInt() ?: 0,
                         onUnavailable = onUnavailable,
                     ).also { subscriber.set(it) }
@@ -233,12 +302,26 @@ internal object HogliteScopedNamespaceRead {
             pending = responseFuture
             val response = responseFuture.get(remaining(deadline, onUnavailable), TimeUnit.NANOSECONDS)
             remaining(deadline, onUnavailable)
+            if (response.statusCode() == 401) {
+                // Only hoglite's exact refusal object; anything else under a 401 stays unavailable.
+                if (!decodeUtf8(response.body(), namespaceJson).hasCode("unauthorized")) throw onUnavailable()
+                throw Unauthorized(HogliteClient.backendClock(response.headers()))
+            }
+            if (response.statusCode() == 421) {
+                throw Misdirected(response.body().bytes)
+            }
             val result = decode(response.statusCode(), response.body())
             remaining(deadline, onUnavailable)
             return result
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
             throw onUnavailable()
+        } catch (e: Unauthorized) {
+            // Not an outage: onUnauthorized answers it from the token and hoglite's clock (#681).
+            // An outage's 503 would retry a refusal that no delay ends.
+            throw onUnauthorized(e.backendClockSeconds)
+        } catch (e: Misdirected) {
+            throw e
         } catch (_: Exception) {
             // Never retain a peer body, a target, or a credential in the exception chain.
             throw onUnavailable()
@@ -247,6 +330,16 @@ internal object HogliteScopedNamespaceRead {
             pending?.cancel(true)
         }
     }
+
+    /** hoglite's own verifier refused the forwarded token; carries only its `Date`, as epoch seconds. */
+    private class Unauthorized(
+        val backendClockSeconds: Long?,
+    ) : RuntimeException(null, null, false, false)
+
+    /** A non-owner hoglite replica returned 421 with a routing hint body for [HogliteClient.repin]. */
+    internal class Misdirected(
+        val body: ByteArray,
+    ) : RuntimeException(null, null, false, false)
 
     private fun remaining(
         deadline: Long,
@@ -316,15 +409,25 @@ internal object HogliteScopedNamespaceRead {
         }
         if (status != 200 || !root.hasExactly("namespace_id", "name", "containment")) throw unavailable()
         val name = root["name"]
-        if (!name.isTextual || name.textValue() != namespace) throw unavailable()
+        // By fold: an owner that resolves case echoes the stored spelling, which is the answer.
+        if (!name.isTextual || !Identifiers.foldEquals(name.textValue(), namespace)) throw unavailable()
         val mark = root["containment"]
-        if (!mark.hasExactly("field", "value") || !mark["field"].isTextual || mark["field"].textValue().isEmpty()) {
-            throw unavailable()
-        }
+        val containment =
+            if (mark.isNull) {
+                null
+            } else {
+                if (!mark.hasExactly("field", "value") ||
+                    !mark["field"].isTextual ||
+                    mark["field"].textValue().isEmpty()
+                ) {
+                    throw unavailable()
+                }
+                NamespaceContainmentDto(mark["field"].textValue(), mark["value"].positiveLong(::unavailable))
+            }
         return NamespaceDto(
             name = name.textValue(),
             namespaceId = root["namespace_id"].positiveLong(::unavailable),
-            containment = NamespaceContainmentDto(mark["field"].textValue(), mark["value"].positiveLong(::unavailable)),
+            containment = containment,
         )
     }
 
@@ -359,18 +462,26 @@ internal object HogliteScopedNamespaceRead {
         }
         val namespaceId = root["namespace_id"].positiveLong(::tableUnavailable)
         val returnedNamespace = root["namespace"]
-        if (!returnedNamespace.isTextual || returnedNamespace.textValue() != namespace) throw tableUnavailable()
+        if (!returnedNamespace.isTextual || !Identifiers.foldEquals(returnedNamespace.textValue(), namespace)) {
+            throw tableUnavailable()
+        }
         val mark = root["containment"]
-        if (!mark.hasExactly("field", "value")) throw tableUnavailable()
         val containment =
-            NamespaceContainmentDto(
-                field = mark["field"].nonEmptyText(::tableUnavailable),
-                value = mark["value"].positiveLong(::tableUnavailable),
-            )
+            if (mark.isNull) {
+                null
+            } else {
+                if (!mark.hasExactly("field", "value")) throw tableUnavailable()
+                NamespaceContainmentDto(
+                    field = mark["field"].nonEmptyText(::tableUnavailable),
+                    value = mark["value"].positiveLong(::tableUnavailable),
+                )
+            }
         val tableId = root["table_id"].positiveLong(::tableUnavailable)
         val tableUuid = root["table_uuid"].canonicalUuid(::tableUnavailable)
         val returnedName = root["name"]
-        if (!returnedName.isTextual || returnedName.textValue() != table) throw tableUnavailable()
+        if (!returnedName.isTextual || !Identifiers.foldEquals(returnedName.textValue(), table)) {
+            throw tableUnavailable()
+        }
         val readSnapshotId = root["read_snapshot_id"].nonNegativeLong(::tableUnavailable)
         val columnsNode = root["columns"]
         if (!columnsNode.isArray || columnsNode.size() == 0) throw tableUnavailable()
@@ -382,8 +493,9 @@ internal object HogliteScopedNamespaceRead {
                 containment = containment,
                 table =
                     TableDto(
-                        name = table,
-                        namespace = namespace,
+                        // The owner's stored spellings, which a fold-resolving owner may echo for another one.
+                        name = returnedName.textValue(),
+                        namespace = returnedNamespace.textValue(),
                         tableUuid = tableUuid,
                         columns = columns,
                         readSnapshotId = readSnapshotId,
@@ -454,7 +566,9 @@ internal object HogliteScopedNamespaceRead {
         }
         root["namespace_id"].positiveLong(::scanUnavailable)
         val returnedNamespace = root["namespace"]
-        if (!returnedNamespace.isTextual || returnedNamespace.textValue() != namespace) throw scanUnavailable()
+        if (!returnedNamespace.isTextual || !Identifiers.foldEquals(returnedNamespace.textValue(), namespace)) {
+            throw scanUnavailable()
+        }
         if (root["table_uuid"].canonicalUuid(::scanUnavailable) != tableUuid) throw scanUnavailable()
         if (root["read_snapshot_id"].nonNegativeLong(::scanUnavailable) != snapshot) throw scanUnavailable()
         val filesNode = root["files"]

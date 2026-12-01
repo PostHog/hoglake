@@ -32,17 +32,28 @@ import io.ktor.server.testing.testApplication
 import org.assertj.core.api.Assertions.assertThat
 import org.jdbi.v3.core.Jdbi
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.Timeout
 import org.junit.jupiter.api.io.TempDir
+import java.io.ByteArrayOutputStream
+import java.io.DataInputStream
+import java.io.DataOutputStream
 import java.lang.reflect.Proxy
+import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.net.ServerSocket
+import java.net.Socket
 import java.nio.file.Files
 import java.nio.file.Path
 import java.security.interfaces.ECPublicKey
 import java.sql.Connection
 import java.sql.SQLException
 import java.sql.SQLTransientConnectionException
+import java.time.Duration
 import java.util.UUID
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.concurrent.thread
 
 /**
  * A create routed to hoglite checks its data_path against the PostgreSQL
@@ -51,7 +62,8 @@ import java.util.concurrent.atomic.AtomicInteger
  * request. The list is the configured PostgreSQL backend's, default or
  * lazily opened; a server with no PostgreSQL backend has none to check,
  * and one whose lazy open fails, or whose PostgreSQL stops answering after
- * it opened, answers the retryable 503 rather than create unchecked.
+ * it opened (refusing connections, dropping them, or going silent on one),
+ * answers the retryable 503 rather than create unchecked.
  */
 class CatalogCreateBackendOverlapTest {
     @TempDir
@@ -86,7 +98,12 @@ class CatalogCreateBackendOverlapTest {
             for (bad in overlapping) {
                 val response = create(bad)
                 assertThat(response.status).describedAs(bad).isEqualTo(HttpStatusCode.UnprocessableEntity)
-                assertThat(response.bodyAsText()).describedAs(bad).contains("overlaps catalog 'pg-lake'")
+                // StoreGrant.createRefusal, as on a PostgreSQL create (#708): a
+                // routed token names one catalog, so the other is not named.
+                assertThat(response.bodyAsText())
+                    .describedAs(bad)
+                    .contains("overlaps another catalog's; catalog data_paths must be disjoint")
+                    .doesNotContain("pg-lake")
             }
             assertThat(engineCalls.get()).describedAs("no tenant PUT for a refused create").isZero()
 
@@ -105,7 +122,7 @@ class CatalogCreateBackendOverlapTest {
             // has opened the backend, so the create opens it and reads them.
             val response = create("s3://bucket/shared/deeper")
             assertThat(response.status).isEqualTo(HttpStatusCode.UnprocessableEntity)
-            assertThat(response.bodyAsText()).contains("overlaps catalog 'pg-lake'")
+            assertThat(response.bodyAsText()).contains("overlaps another catalog's")
             assertThat(engineCalls.get()).describedAs("no tenant PUT for a refused create").isZero()
         }
 
@@ -173,6 +190,107 @@ class CatalogCreateBackendOverlapTest {
         }
     }
 
+    @Test
+    @Timeout(value = 60, unit = TimeUnit.SECONDS, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    fun `a PostgreSQL read that stops answering fails the create closed within the read timeout`() {
+        // The connection opens, then PostgreSQL never answers the statement: a
+        // borrowed socket that neither the pool's acquisition timeout nor the
+        // server's statement_timeout bounds. The real driver over a real socket.
+        val asked = AtomicBoolean()
+        silentPostgres(asked).use { pg ->
+            val url =
+                "jdbc:postgresql://127.0.0.1:${pg.localPort}/lake" +
+                    "?sslmode=disable&gssEncMode=disable&assumeMinServerVersion=16&loginTimeout=10"
+            val jdbi = Jdbi.create(url, "hoglake", "hoglake")
+            val store =
+                PostgresCatalogStore(
+                    { CatalogService(jdbi) },
+                    { error("no commit after a failed read") },
+                    { error("no scan after a failed read") },
+                )
+            withServer("postgres", postgres = { store }, peerReadTimeoutMs = 500) { engineCalls, create ->
+                val started = System.nanoTime()
+                val response = create("s3://bucket/anything")
+                val elapsed = Duration.ofNanos(System.nanoTime() - started)
+                assertThat(asked.get()).describedAs("the statement reached the silent server").isTrue()
+                assertThat(response.status).isEqualTo(HttpStatusCode.ServiceUnavailable)
+                assertThat(response.bodyAsText()).contains("backend_unavailable")
+                assertThat(response.headers[HttpHeaders.RetryAfter]).isNotNull()
+                assertThat(elapsed).describedAs("bounded by the read timeout").isLessThan(Duration.ofSeconds(10))
+                assertThat(engineCalls.get()).describedAs("no tenant PUT for an unchecked create").isZero()
+            }
+        }
+    }
+
+    /**
+     * A PostgreSQL that completes the startup handshake, refusing SSL and GSS
+     * encryption and sending AuthenticationOk, the parameters PgJDBC reads and
+     * ReadyForQuery, then reads every statement and answers none. [asked] is
+     * set once a connection sends anything after the handshake.
+     */
+    private fun silentPostgres(asked: AtomicBoolean): ServerSocket {
+        val server = ServerSocket(0, 50, InetAddress.getLoopbackAddress())
+        thread(isDaemon = true) {
+            while (true) {
+                val socket = runCatching { server.accept() }.getOrNull() ?: break
+                thread(isDaemon = true) { socket.use { handshakeThenListen(it, asked) } }
+            }
+        }
+        return server
+    }
+
+    private fun handshakeThenListen(
+        socket: Socket,
+        asked: AtomicBoolean,
+    ) {
+        val input = DataInputStream(socket.getInputStream())
+        val output = DataOutputStream(socket.getOutputStream())
+        while (true) {
+            val length = input.readInt()
+            val code = input.readInt()
+            input.skipNBytes(length - 8L)
+            if (code != SSL_REQUEST && code != GSS_ENC_REQUEST) break
+            output.write('N'.code)
+            output.flush()
+        }
+        output.message('R') { writeInt(0) }
+        val parameters =
+            mapOf(
+                "server_version" to "16.0",
+                "client_encoding" to "UTF8",
+                "DateStyle" to "ISO, MDY",
+                "integer_datetimes" to "on",
+                "standard_conforming_strings" to "on",
+                "TimeZone" to "UTC",
+            )
+        for ((name, value) in parameters) {
+            output.message('S') {
+                write(name.toByteArray() + 0)
+                write(value.toByteArray() + 0)
+            }
+        }
+        output.message('K') {
+            writeInt(1)
+            writeInt(1)
+        }
+        output.message('Z') { write('I'.code) }
+        output.flush()
+        runCatching {
+            while (input.read() >= 0) asked.set(true)
+        }
+    }
+
+    /** One backend message: its type byte, its length (self-inclusive), its body. */
+    private fun DataOutputStream.message(
+        type: Char,
+        body: DataOutputStream.() -> Unit,
+    ) {
+        val bytes = ByteArrayOutputStream().also { DataOutputStream(it).body() }.toByteArray()
+        write(type.code)
+        writeInt(bytes.size + 4)
+        write(bytes)
+    }
+
     /**
      * A PostgreSQL store over a Jdbi whose connection source throws [open],
      * or whose connections open and then throw [statement] from every
@@ -217,13 +335,16 @@ class CatalogCreateBackendOverlapTest {
      * The API over a probe engine, on a server whose default backend is
      * [default], whose PostgreSQL backend, if not the default, is
      * [postgresBackendId] (none when empty), and whose PostgreSQL store is
-     * [postgres] (the one-catalog store by default); [body] gets the engine's
-     * request count and a routed create of catalog `lake` at a data_path.
+     * [postgres] (the one-catalog store by default), read for the check with
+     * [peerReadTimeoutMs] as its socket read timeout; [body] gets the
+     * engine's request count and a routed create of catalog `lake` at a
+     * data_path.
      */
     private fun withServer(
         default: String,
         postgresBackendId: String = "",
         postgres: (Config) -> CatalogStore = { this.postgres },
+        peerReadTimeoutMs: Int = 5_000,
         body: suspend (AtomicInteger, suspend (String) -> HttpResponse) -> Unit,
     ) {
         val engineCalls = AtomicInteger()
@@ -275,7 +396,7 @@ class CatalogCreateBackendOverlapTest {
                     )
                     install(ContentNegotiation) { jackson { configureHoglakeWire() } }
                     install(StatusPages) { installErrorMapping() }
-                    installApiRoutes(CatalogStoreSelector(postgres(cfg), cfg))
+                    installApiRoutes(CatalogStoreSelector(postgres(cfg), cfg, peerReadTimeoutMs = peerReadTimeoutMs))
                 }
                 body(engineCalls) { dataPath ->
                     client.post("/v1/catalogs") {
@@ -288,5 +409,11 @@ class CatalogCreateBackendOverlapTest {
         } finally {
             server.stop(0)
         }
+    }
+
+    private companion object {
+        /** The SSLRequest and GSSENCRequest codes, sent where a startup message's protocol version goes. */
+        const val SSL_REQUEST = 80877103
+        const val GSS_ENC_REQUEST = 80877104
     }
 }

@@ -103,39 +103,54 @@ This is the single most important existing building block:
   prefix-overlaps **any** existing catalog's, in both directions, because
   cleanup's drain-time liveness check is per-catalog — two catalogs sharing a
   prefix would let A's drain physically delete an object B still references.
+  The check is a plain read of `hog_catalog` inside the insert's transaction:
+  it takes no lock, and the unique constraint is on the catalog's name, not
+  its prefix, so under the default isolation two concurrent PostgreSQL creates
+  with different names can both see no overlap and both commit. It catches
+  overlap with catalogs already visible when the create reads; operators
+  serialize concurrent PostgreSQL creates whose prefixes could overlap.
   A create routed to Hoglite (`HogliteCatalogStore.createCatalog`) runs the
   same check against the PostgreSQL catalogs of the same server (#666), before
   the tenant is made; the list is the configured PostgreSQL backend's, the
   default one or the lazily opened one of `HOGLAKE_DEFAULT_BACKEND=none` with
   `HOGLAKE_POSTGRES_BACKEND_ID`, which the create opens when no request has;
-  an open that fails, or a read that loses PostgreSQL after it opened, is the
-  create's 503 `backend_unavailable`, not an unchecked create. The check is
-  a read before the tenant PUT, not serialized against a concurrent
-  PostgreSQL create, so two such creates can race onto overlapping
-  prefixes. The reverse is NOT checked: a PostgreSQL create is
-  compared with PostgreSQL catalogs only, because hoglake keeps no list of
-  Hoglite tenants and hoglite offers nothing that enumerates them, so a
-  PostgreSQL catalog created on a Hoglite catalog's prefix (the #666 scenario
-  with the roles swapped) is refused by nothing on the server; it is tracked in #741,
-  which #668 does not close, since a PostgreSQL create never
-  consults hoglite. Disjointness between Hoglite catalogs on one backend,
-  #666's other open direction, lands with #668, when
+  an open that fails, a read that loses PostgreSQL after it opened, or a read
+  PostgreSQL stops answering for 5 s (a client-side socket read timeout on
+  that connection, since neither the pool's acquisition timeout nor
+  `statement_timeout` bounds a borrowed connection's read) is the create's
+  503 `backend_unavailable`, not an unchecked create. The check is a read
+  before the tenant PUT, not serialized against a concurrent PostgreSQL
+  create, so the two can race onto overlapping prefixes. The reverse is NOT
+  checked: a PostgreSQL create is compared with PostgreSQL catalogs only,
+  because hoglake keeps no list of Hoglite tenants and hoglite offers nothing
+  that enumerates them, so a PostgreSQL catalog created on a Hoglite
+  catalog's prefix (the #666 scenario with the roles swapped) is refused by
+  nothing on the server; it is tracked in #741, which #668 does not close,
+  since a PostgreSQL create never consults hoglite. Between Hoglite
+  catalogs, `HOGLAKE_HOGLITE_DATA_PATH_TEMPLATE`, when set, places every
+  Hoglite create at the template with its name (any other `data_path` is a
+  422), and a catalog name holds no `/`, so two names get disjoint
+  placements; one name on two Hoglite backends gets the same placement
+  (#689), and a catalog created before the template is not checked.
+  Without the template, disjointness between Hoglite catalogs on one
+  backend, #666's other open direction, lands with #668, when
   `HogliteCatalogStore.createCatalog` sends the `data_path` on
-  `PUT /v1/tenants/{tenant}` and hoglite checks it against the other tenants'
-  manifests; today the PUT carries no body and a 409/422 reads as "tenant
-  exists". Until then, and for a PostgreSQL create against Hoglite catalogs,
-  for concurrent creates, for another server's PostgreSQL catalogs, and
-  across Hoglite backends, disjointness is the operator's responsibility.
+  `PUT /v1/tenants/{tenant}` and hoglite checks it against the other
+  tenants' manifests; today the PUT carries no body and a 409/422 reads as
+  "tenant exists". Until then, and for a PostgreSQL create against Hoglite
+  catalogs, for concurrent creates, and for another server's PostgreSQL
+  catalogs, disjointness is the operator's responsibility.
 - `validateDataPath` bounds length (512), refuses whitespace/control chars and
   dot segments, and requires an `s3://` URI.
 
 So *"a catalog cannot write outside its own prefix"* is already a repository
 invariant, and *"prefixes are disjoint"* is one among one server's PostgreSQL
-catalogs, as far as `createCatalog`'s in-transaction check serializes
-concurrent creates, and for a Hoglite create against them. It is not
-enforced for a PostgreSQL create against Hoglite catalogs, between Hoglite
-catalogs, between a Hoglite create and a concurrent PostgreSQL create, or
-across servers and Hoglite backends; there the operator keeps prefixes
+catalogs against those already visible to a create, for a Hoglite create
+against them, and between Hoglite catalogs of different names placed by
+`HOGLAKE_HOGLITE_DATA_PATH_TEMPLATE`. It is not enforced between concurrent
+creates (two PostgreSQL ones, or a Hoglite one and a PostgreSQL one), for a
+PostgreSQL create against Hoglite catalogs, between Hoglite catalogs without
+the template, or across servers; there the operator keeps prefixes
 disjoint. What is missing is that **`data_path` itself is caller-supplied**,
 so the invariant is only as strong as the honesty of the caller who creates
 the catalog.
@@ -576,8 +591,15 @@ It needs `HOGLAKE_POSTGRES_BACKEND_ID` to identify this process's PostgreSQL bac
 Unknown fields, invalid shapes, or multiple `cat` entries return 401 `invalid_token`.
 
 Every routed token names exactly one `cat` entry, including catalog operator tokens.
-Catalog operators retain `ten: operator` and operator authority; `cat` identifies only their placement.
-Legacy tokens without `rtg` keep their previous behavior.
+A catalog operator retains `ten: operator`, and its `cat` is its binding, not only its placement:
+it is an operator on that one catalog (every scope, containment, `POST /v1/catalogs` for that name)
+and a stranger everywhere else (404 on another catalog, 403 on the fleet routes), as
+[auth.md](auth.md#scoped-tokens-exactly) describes and hoglite enforces. The `cat` entry must grant
+`admin`; a narrower word refuses the token. An operator token without `cat` or `org` stays
+fleet-wide; one with `org` but no `cat` is refused, and one carrying `scope` is refused, as hoglite
+refuses both.
+A token without `rtg` keeps its previous placement (the default backend); the binding and the `org`
+rule above apply to an operator token with or without `rtg`.
 
 `HOGLAKE_BACKENDS_FILE` points to a JSON object with a `backends` array.
 Each entry has `id`, `kind: hoglite`, and `url`.
@@ -609,6 +631,7 @@ samplers start only after PostgreSQL initializes; a hoglite-only process never s
 | No `rtg`, or a different catalog | PostgreSQL default, or 404 when the default is `none` |
 | Hoglite catalog listing | Only the token's routed catalog |
 | Publications or the maintenance export on hoglite | 501 `not_supported_on_backend` |
+| `DELETE /v1/catalogs/{catalog}` on hoglite | Needs an `operator` token: hoglite deletes a tenant only for an operator, so a `tenant` token with `admin` gets 403 before anything is fenced (#683) |
 | A configured served namespace named in the path, in a catalog this server does not hold (§6.5d) | Resolved before all of the above, whatever the token's `rtg`: read from its source catalog in PostgreSQL, or refused |
 | A remote schema named in the path, in a catalog this server holds (§6.5c) | Resolved next, before any store: relayed to its host, or refused |
 
@@ -839,9 +862,11 @@ to claim.
 - **Callers.** A non-operator gets 403 `forbidden`: a tenant, and a scoped
   token, which cannot create namespaces at all. Operators are unaffected, and
   so is auth `off`, which has no callers to tell apart.
-- **Auth modes.** Under `warn`, a request with no valid token is treated as
-  the operator, as everywhere else, so this rule is enforced only in `enforce`
-  mode or on the public listener.
+- **Auth modes.** In `warn` mode, a request needs a verified operator token to
+  create a matching namespace. The namespace check returns 403 if the request
+  reaches it without that token. Backend routing runs first. For example, a
+  Hoglite-only server returns 404 when a request has no verified backend
+  placement. Other namespace creates keep their existing behavior.
 - **Boot.** Each entry must match the catalog-name pattern, else the server
   does not start.
 - **Existing namespaces are left alone.** One created before its catalog was
@@ -854,7 +879,7 @@ to claim.
 | `read` | catalog get, namespaces, tables, views, files, scan, changes, partitions, stats, storage-usage, snapshots, options read, consumers read |
 | `write` | commit (all three forms), uploads, table-creations, alter, truncate, drop namespace/table, options write, consumers write |
 | `maintenance` | `POST …/maintenance/{expire,compact,rehydrate,cleanup}`, publications create/delete |
-| `admin` | `DELETE /v1/catalogs/{catalog}` (tenant-scoped self-service drop), client management for this tenant |
+| `admin` | `DELETE /v1/catalogs/{catalog}` (tenant-scoped self-service drop; PostgreSQL only, a hoglite catalog needs an `operator` token, see the routing amendment to §6.2; tenant-admin drop on hoglite is PostHog/hoglite#31), client management for this tenant |
 
 The scopes are ordered `read < write < maintenance < admin`, and a held scope
 satisfies every requirement at or below it (`Scope.satisfies`, by ordinal), so a
@@ -933,8 +958,8 @@ plugin's rules again for the name the handler passes, before it resolves a
 binding or a store (`auth/StoreEntitlement.kt`):
 
 - A request with no caller gets 401.
-- A name the token does not name (`Caller.knowsCatalog`; an operator knows every
-  catalog) gets the plugin's 404.
+- A name the token does not name (`Caller.knowsCatalog`; a fleet-wide operator
+  knows every catalog, a catalog-bound one only its own) gets the plugin's 404.
 - A name the token holds without the scope the route asks for gets the plugin's
   403, so a write route is not served from a catalog held only for read.
 - The modes are the plugin's: no check under `off`; under `warn` the refusal is

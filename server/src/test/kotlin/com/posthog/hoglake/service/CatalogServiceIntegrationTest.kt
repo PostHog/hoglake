@@ -677,6 +677,28 @@ class CatalogServiceIntegrationTest {
     }
 
     @Test
+    fun `listCatalogsWithin leaves no pooled connection with its socket read timeout`() {
+        // The bound is set on a pooled connection, and the pool must undo
+        // it on return: a connection kept at 500 ms would fail a later
+        // long statement (an advisory-lock wait, compaction) with 08006.
+        // Hikari restores the pool's own network timeout when the
+        // connection comes back; nothing else in the suite runs that path.
+        //
+        // MUTATION: set the timeout on the unwrapped PgConnection in
+        // listCatalogsWithin and the borrowed connections keep 500.
+        svc.createCatalog("within-a", "s3://within/a")
+        val before = db.dataSource.connection.use { it.networkTimeout }
+        repeat(20) { assertThat(svc.listCatalogsWithin(500).map { it.name }).contains("within-a") }
+
+        val borrowed = (1..db.dataSource.maximumPoolSize).map { db.dataSource.connection }
+        try {
+            assertThat(borrowed.map { it.networkTimeout }).containsOnly(before)
+        } finally {
+            borrowed.forEach { it.close() }
+        }
+    }
+
+    @Test
     fun `overlapping data_paths are refused in both directions`() {
         svc.createCatalog("dp-base", "s3://ovl/base")
         // Equal, nested-under, and parent-of are all refused; the
