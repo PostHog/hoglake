@@ -1,7 +1,7 @@
 package com.posthog.hoglake.auth
 
 import com.posthog.hoglake.model.HoglakeException
-import com.posthog.hoglake.model.NamespaceContainment
+import com.posthog.hoglake.model.NamespaceInfo
 import com.posthog.hoglake.observability.Metrics
 import com.posthog.hoglake.service.TeamNamespaces
 import com.posthog.hoglake.store.CatalogStore
@@ -217,6 +217,13 @@ internal fun ApplicationCall.requireRemoteSchemaEntitlement(
 class ProvenTeam private constructor(
     val org: String,
     val id: Long,
+    /**
+     * The source namespace whose mark proved the team, as the head lookup
+     * resolved it: its stored name and id. Every served import read acts on
+     * this namespace and no other, at head and at a pin
+     * (`ServedNamespaceReader`).
+     */
+    val source: NamespaceInfo,
 ) {
     internal companion object {
         /** The org bound in use: the one place that compares the org. */
@@ -245,8 +252,8 @@ class ProvenTeam private constructor(
             if (caller != null && caller.readsRemoteSchema(catalog, namespace)) {
                 // By fold, as the reader resolves it. A legacy pair in the source catalog proves
                 // nothing and is the 404 below: the 422 would name the source catalog's namespaces.
-                val mark = scopedLookup { store.liveContainment(family.sourceCatalog, namespace) }
-                val team = orgBound.prove(caller, family.predicateField, id, mark)
+                val source = scopedLookup { store.liveContainedNamespace(family.sourceCatalog, namespace) }
+                val team = orgBound.prove(caller, family.predicateField, id, source)
                 // `*` is a grant over every value, and is safe here only because the org
                 // bound has already proved this team is the caller's own org's.
                 if (team != null && caller.holdsPredicate(family.predicateField, id, Scope.READ)) return team
@@ -265,12 +272,13 @@ class ProvenTeam private constructor(
             caller: Caller,
             predicateField: String,
             id: Long,
-            mark: NamespaceContainment?,
+            source: NamespaceInfo?,
         ): ProvenTeam? {
+            val mark = source?.containment
             val org = mark?.org ?: return null
             if (org != caller.orgId) return null
             if (mark.field != predicateField || mark.value != id) return null
-            return ProvenTeam(org, id)
+            return ProvenTeam(org, id, source)
         }
     }
 }
@@ -289,7 +297,8 @@ internal fun interface TeamOrgBound {
         caller: Caller,
         predicateField: String,
         id: Long,
-        mark: NamespaceContainment?,
+        /** The source namespace the served name resolved to at head, whose mark is the proof. */
+        source: NamespaceInfo?,
     ): ProvenTeam?
 }
 

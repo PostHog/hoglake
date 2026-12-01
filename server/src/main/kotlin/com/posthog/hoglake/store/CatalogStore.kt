@@ -134,16 +134,35 @@ interface CatalogStore {
     ): NamespaceContainment?
 
     /**
-     * [liveContainment] with the STORED name of the namespace [namespace]
-     * resolved to, which may differ from [namespace] in ASCII case. A
-     * scoped upload claim reads it: an object prefix is bytes, so a claim
-     * under `data/team_5/` is not under the prefix of a namespace stored
-     * as `Team_5` (auth/ScopedWrites.kt, `scopedClaimNamespace`).
+     * The live namespace [namespace] resolves to, with its STORED name (which
+     * may differ from [namespace] in ASCII case) and its id, when it is
+     * contained; null as [liveContainment] answers null. A scoped upload
+     * claim reads the name: an object prefix is bytes, so a claim under
+     * `data/team_5/` is not under the prefix of a namespace stored as
+     * `Team_5` (auth/ScopedWrites.kt, `scopedClaimNamespace`). The grant
+     * keeps the id, which a pinned read must resolve to ([namespaceIdAt]).
      */
     fun liveContainedNamespace(
         catalog: String,
         namespace: String,
-    ): Pair<String, NamespaceContainment>?
+    ): NamespaceInfo?
+
+    /**
+     * The id of the namespace a read pinned at [snapshot] or [atTimestamp]
+     * (at most one; neither is head) resolves [namespace] to, as that read
+     * resolves it (exact spelling first, then by fold), or null when it
+     * resolves to none. Throws as the pinned read would for the pin itself
+     * (expired, out of range) and for a legacy pair (AmbiguousName). One
+     * namespace lookup: the scoped grant asks it before a pinned read, so the
+     * read acts on the namespace it authorized at head and on no other
+     * incarnation or fold-equal twin.
+     */
+    fun namespaceIdAt(
+        catalog: String,
+        namespace: String,
+        snapshot: Long?,
+        atTimestamp: Instant?,
+    ): Long?
 
     /**
      * The live namespace contained for `field = value`, with its

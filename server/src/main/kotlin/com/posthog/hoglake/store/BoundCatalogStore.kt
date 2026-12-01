@@ -103,8 +103,8 @@ internal class BoundCatalogStore(
         catalog: String,
         namespace: String,
     ): NamespaceInfo {
-        grant.read(catalog, namespace)
-        return inner.getNamespace(catalog, namespace)
+        val stored = grant.read(catalog, namespace)
+        return inner.getNamespace(catalog, stored)
     }
 
     override fun dropNamespace(
@@ -138,7 +138,17 @@ internal class BoundCatalogStore(
     override fun liveContainedNamespace(
         catalog: String,
         namespace: String,
-    ): Pair<String, NamespaceContainment>? = grant.containedNamespace(catalog, namespace)
+    ): NamespaceInfo? = grant.containedNamespace(catalog, namespace)
+
+    override fun namespaceIdAt(
+        catalog: String,
+        namespace: String,
+        snapshot: Long?,
+        atTimestamp: Instant?,
+    ): Long? {
+        val stored = grant.readAt(catalog, namespace, snapshot, atTimestamp)
+        return inner.namespaceIdAt(catalog, stored, snapshot, atTimestamp)
+    }
 
     override fun liveContainedFor(
         catalog: String,
@@ -156,8 +166,8 @@ internal class BoundCatalogStore(
         author: String?,
         message: String?,
     ): TableInfo {
-        grant.write(catalog, namespace)
-        return inner.createTable(catalog, namespace, name, columns, author, message)
+        val stored = grant.write(catalog, namespace)
+        return inner.createTable(catalog, stored, name, columns, author, message)
     }
 
     override fun getTable(
@@ -168,8 +178,8 @@ internal class BoundCatalogStore(
         atTimestamp: Instant?,
         totals: Boolean,
     ): TableInfo {
-        grant.read(catalog, namespace)
-        return inner.getTable(catalog, namespace, table, snapshot, atTimestamp, totals)
+        val stored = grant.readAt(catalog, namespace, snapshot, atTimestamp)
+        return inner.getTable(catalog, stored, table, snapshot, atTimestamp, totals)
     }
 
     override fun listTables(
@@ -178,8 +188,8 @@ internal class BoundCatalogStore(
         snapshot: Long?,
         atTimestamp: Instant?,
     ): List<TableSummaryInfo> {
-        grant.read(catalog, namespace)
-        return inner.listTables(catalog, namespace, snapshot, atTimestamp)
+        val stored = grant.readAt(catalog, namespace, snapshot, atTimestamp)
+        return inner.listTables(catalog, stored, snapshot, atTimestamp)
     }
 
     override fun dropTable(
@@ -190,8 +200,8 @@ internal class BoundCatalogStore(
         author: String?,
         message: String?,
     ): CommitResult {
-        grant.write(catalog, namespace)
-        return inner.dropTable(catalog, namespace, table, expectedTableUuid, author, message)
+        val stored = grant.write(catalog, namespace)
+        return inner.dropTable(catalog, stored, table, expectedTableUuid, author, message)
     }
 
     override fun truncateTable(
@@ -202,8 +212,8 @@ internal class BoundCatalogStore(
         author: String?,
         message: String?,
     ): CommitResult {
-        grant.write(catalog, namespace)
-        return inner.truncateTable(catalog, namespace, table, expectedTableUuid, author, message)
+        val stored = grant.write(catalog, namespace)
+        return inner.truncateTable(catalog, stored, table, expectedTableUuid, author, message)
     }
 
     // ---- files and changefeed --------------------------------------------
@@ -220,9 +230,9 @@ internal class BoundCatalogStore(
         offset: Int,
         partitionFilter: Map<Int, String>,
     ): List<DataFile> {
-        grant.read(catalog, namespace)
+        val stored = grant.readAt(catalog, namespace, snapshot, atTimestamp)
         return inner.listFiles(
-            catalog, namespace, table, snapshot, atTimestamp, sort, desc, limit, offset, partitionFilter,
+            catalog, stored, table, snapshot, atTimestamp, sort, desc, limit, offset, partitionFilter,
         )
     }
 
@@ -233,8 +243,8 @@ internal class BoundCatalogStore(
         snapshot: Long?,
         atTimestamp: Instant?,
     ): PartitionValues {
-        grant.read(catalog, namespace)
-        return inner.partitionValues(catalog, namespace, table, snapshot, atTimestamp)
+        val stored = grant.readAt(catalog, namespace, snapshot, atTimestamp)
+        return inner.partitionValues(catalog, stored, table, snapshot, atTimestamp)
     }
 
     override fun fileStats(
@@ -245,8 +255,8 @@ internal class BoundCatalogStore(
         snapshot: Long?,
         atTimestamp: Instant?,
     ): FileStats {
-        grant.read(catalog, namespace)
-        return inner.fileStats(catalog, namespace, table, fileId, snapshot, atTimestamp)
+        val stored = grant.readAt(catalog, namespace, snapshot, atTimestamp)
+        return inner.fileStats(catalog, stored, table, fileId, snapshot, atTimestamp)
     }
 
     override fun changes(
@@ -256,8 +266,8 @@ internal class BoundCatalogStore(
         fromSnapshot: Long,
         toSnapshot: Long?,
     ): ChangesPlan {
-        grant.read(catalog, namespace)
-        return inner.changes(catalog, namespace, table, fromSnapshot, toSnapshot)
+        val stored = grant.readAt(catalog, namespace, toSnapshot, null)
+        return inner.changes(catalog, stored, table, fromSnapshot, toSnapshot)
     }
 
     // ---- snapshots -------------------------------------------------------
@@ -315,8 +325,8 @@ internal class BoundCatalogStore(
         columnStats: ScanService.ColumnStatsRequest?,
         splitOffsets: Boolean,
     ): List<ScanFile> {
-        grant.read(catalog, namespace)
-        return inner.planScan(catalog, namespace, table, snapshot, atTimestamp, columnStats, splitOffsets)
+        val stored = grant.readAt(catalog, namespace, snapshot, atTimestamp)
+        return inner.planScan(catalog, stored, table, snapshot, atTimestamp, columnStats, splitOffsets)
     }
 
     // ---- consumer offsets ------------------------------------------------

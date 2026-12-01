@@ -136,6 +136,7 @@ internal object BoundStoreCalls {
                     "setNamespaceContainment" to Rule.CLOSED,
                     "liveContainment" to Rule.LOOKUP,
                     "liveContainedNamespace" to Rule.LOOKUP,
+                    "namespaceIdAt" to Rule.READ,
                     "liveContainedFor" to Rule.LOOKUP,
                     "createTable" to Rule.WRITE,
                     "getTable" to Rule.READ,
@@ -346,6 +347,8 @@ internal class RecordingStores(
 
     val store: CatalogStore = backend(CatalogStore::class) as CatalogStore
 
+    private fun idOf(name: Any?): Long = name.hashCode().toLong()
+
     private fun creation(
         id: UUID,
         definition: TableCreationDefinition? = null,
@@ -363,7 +366,10 @@ internal class RecordingStores(
             calls += Call("${type.simpleName}.${method.name}", given)
             when {
                 method.name == "liveContainment" -> contained[given[1]]
-                method.name == "liveContainedNamespace" -> contained[given[1]]?.let { given[1] to it }
+                method.name == "liveContainedNamespace" ->
+                    contained[given[1]]?.let { NamespaceInfo(idOf(given[1]), given[1] as String, it) }
+                // The namespace a pin resolves to is the live one: no history here.
+                method.name == "namespaceIdAt" -> contained[given[1]]?.let { idOf(given[1]) }
                 method.name == "liveContainedFor" ->
                     contained.entries.firstOrNull { it.value.field == given[1] && it.value.value == given[2] }
                         ?.let { it.key to it.value }

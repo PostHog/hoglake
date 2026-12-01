@@ -3,6 +3,7 @@ package com.posthog.hoglake.auth
 import com.posthog.hoglake.model.Containment
 import com.posthog.hoglake.model.HoglakeException
 import com.posthog.hoglake.model.NamespaceContainment
+import com.posthog.hoglake.model.NamespaceInfo
 import com.posthog.hoglake.observability.Metrics
 import io.ktor.server.application.ApplicationCall
 import io.ktor.server.request.httpMethod
@@ -37,7 +38,7 @@ internal class ScopedLookups(
     val dataPath: (call: ApplicationCall, catalog: String) -> String?,
     /** [containment] with the stored name the namespace resolved to: what an upload claim's prefix must spell. */
     val containedNamespace: (call: ApplicationCall, catalog: String, namespace: String) ->
-    Pair<String, NamespaceContainment>? = { _, _, _ -> null },
+    NamespaceInfo? = { _, _, _ -> null },
     /** The namespace contained for `field = value` and its containment, for an org-marked claim's prefix. */
     val containedFor: (call: ApplicationCall, catalog: String, field: String, value: Long) ->
     Pair<String, NamespaceContainment>? = { _, _, _, _ -> null },
@@ -169,12 +170,12 @@ internal fun ApplicationCall.requireScopedNamespaces(
 internal fun scopedClaimNamespace(
     dataPath: String,
     path: String,
-    named: (namespace: String) -> Pair<String, NamespaceContainment>?,
+    named: (namespace: String) -> NamespaceInfo?,
     owner: (field: String, value: Long) -> Pair<String, NamespaceContainment>?,
 ): String? {
     Containment.rawSegment(dataPath, path)?.let { segment ->
-        val (stored, held) = named(segment) ?: return segment
-        return segment.takeIf { stored == segment && held.org == null }
+        val ns = named(segment) ?: return segment
+        return segment.takeIf { ns.name == segment && ns.containment?.org == null }
     }
     val head = Containment.literalHiveHead(dataPath, path) ?: return null
     val (namespace, held) = owner(head.field, head.value) ?: return null

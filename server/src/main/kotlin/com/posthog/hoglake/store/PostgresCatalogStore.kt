@@ -115,7 +115,14 @@ class PostgresCatalogStore(
     override fun liveContainedNamespace(
         catalog: String,
         namespace: String,
-    ): Pair<String, NamespaceContainment>? = catalogs.liveContainedNamespace(catalog, namespace)
+    ): NamespaceInfo? = catalogs.liveContainedNamespace(catalog, namespace)
+
+    override fun namespaceIdAt(
+        catalog: String,
+        namespace: String,
+        snapshot: Long?,
+        atTimestamp: Instant?,
+    ): Long? = catalogs.namespaceIdAt(catalog, namespace, snapshot, atTimestamp)
 
     override fun liveContainedFor(
         catalog: String,

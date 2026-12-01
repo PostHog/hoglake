@@ -214,7 +214,9 @@ class ScopedNamespaceDispatchTest {
                 check(!guardLegacy) { "legacy store must not run: ${method.name}" }
                 when (method.name) {
                     "liveContainment" -> NamespaceContainment("team_id", 42)
-                    "liveContainedNamespace" -> args!![1] to NamespaceContainment("team_id", 42)
+                    "liveContainedNamespace" ->
+                        NamespaceInfo(99, args!![1] as String, NamespaceContainment("team_id", 42))
+                    "namespaceIdAt" -> 99L
                     "getNamespace" -> NamespaceInfo(99, args!![1] as String, NamespaceContainment("team_id", 42))
                     "getTable" ->
                         TableInfo(

@@ -866,19 +866,29 @@ class CatalogService(
     fun liveContainment(
         catalog: String,
         namespace: String,
-    ): NamespaceContainment? = liveContainedNamespace(catalog, namespace)?.second
+    ): NamespaceContainment? = liveContainedNamespace(catalog, namespace)?.containment
 
     /** [liveContainment] with the stored name [namespace] resolved to by fold: a scoped upload claim's read. */
     fun liveContainedNamespace(
         catalog: String,
         namespace: String,
-    ): Pair<String, NamespaceContainment>? =
+    ): NamespaceInfo? =
         jdbi.withHandleUnchecked { h ->
             val cat = CatalogRepo.findByName(h, catalog) ?: return@withHandleUnchecked null
-            NamespaceRepo.findLiveByName(h, cat.catalogId, namespace)?.let {
-                    ns ->
-                ns.containment?.let { ns.name to it }
-            }
+            NamespaceRepo.findLiveByName(h, cat.catalogId, namespace)?.takeIf { it.containment != null }
+        }
+
+    /** The namespace id a read pinned at [snapshot] or [atTimestamp] resolves [namespace] to (CatalogStore.namespaceIdAt). */
+    fun namespaceIdAt(
+        catalog: String,
+        namespace: String,
+        snapshot: Long?,
+        atTimestamp: Instant?,
+    ): Long? =
+        jdbi.withHandleUnchecked { h ->
+            val cat = requireCatalog(h, catalog)
+            val at = resolveReadSnapshot(h, cat, snapshot, atTimestamp)
+            NamespaceRepo.findAt(h, cat.catalogId, namespace, at)?.namespaceId
         }
 
     /** The live namespace contained for `field = value`, by `hog_namespace_live_containment`; null when none. */

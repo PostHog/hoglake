@@ -16,6 +16,7 @@ import com.posthog.hoglake.configureHoglakeWire
 import com.posthog.hoglake.model.ColType
 import com.posthog.hoglake.model.ColumnDef
 import com.posthog.hoglake.model.NamespaceContainment
+import com.posthog.hoglake.model.NamespaceInfo
 import com.posthog.hoglake.observability.Metrics
 import com.posthog.hoglake.service.CatalogService
 import com.posthog.hoglake.service.CollidingNames
@@ -167,10 +168,11 @@ class HogliteScopedNameCaseParityIntegrationTest {
 
     private fun serve(
         lake: Lake,
+        store: CatalogStore = lake.store,
         block: suspend ApplicationTestBuilder.() -> Unit,
     ) = testApplication {
         application {
-            val selector = CatalogStoreSelector(lake.store)
+            val selector = CatalogStoreSelector(store)
             install(StatusPages) { installErrorMapping() }
             install(ContentNegotiation) { jackson { configureHoglakeWire() } }
             installAuth(
@@ -316,15 +318,171 @@ class HogliteScopedNameCaseParityIntegrationTest {
                     assertThat(tree["namespace"].asText()).describedAs("%s.%s", ns, t).isEqualTo("Team_42")
                     assertThat(tree["name"].asText()).describedAs("%s.%s", ns, t).isEqualTo("Events")
                 }
-                // A table that does not exist: both stores name it as it was asked for.
+                // A table that does not exist: named in the namespace the grant authorized, by its stored name.
                 assertThat(answer(namespace(lake, token, "$ns/tables/Absent"))).describedAs(ns).isEqualTo(
                     body(
                         404,
                         """{"error":"not_found",""" +
-                            """"detail":"table '$ns.Absent' in catalog '${lake.cat}' at snapshot 2"}""",
+                            """"detail":"table 'Team_42.Absent' in catalog '${lake.cat}' at snapshot 2"}""",
                     ),
                 )
             }
+        }
+    }
+
+    /**
+     * The grant resolves the namespace a scoped caller named, and the store
+     * resolves it again for the operation. A fold-equal twin spelled exactly
+     * as the request, created between the two (an admin may, while
+     * HOGLAKE_REFUSE_COLLIDING_NAMES is off), would win the store's
+     * resolution by exact match, and the table would land in a namespace
+     * the caller was never authorized for. The store is handed the stored
+     * name the grant authorized, which two live namespaces cannot share.
+     */
+    @ParameterizedTest(name = "{displayName} [{0}]")
+    @EnumSource(Backend::class)
+    fun `an operation uses the namespace the grant authorized, not a twin created after the check`(backend: Backend) {
+        val lake = Lake(backend)
+        lake.contained("team_5", 5)
+        val twinned = java.util.concurrent.atomic.AtomicBoolean(false)
+        // The twin appears right after the grant's lookup returns, before the operation runs.
+        val hooked =
+            object : CatalogStore by lake.store {
+                override fun liveContainedNamespace(
+                    catalog: String,
+                    namespace: String,
+                ): NamespaceInfo? =
+                    lake.store.liveContainedNamespace(catalog, namespace).also {
+                        if (namespace == "TEAM_5" && twinned.compareAndSet(false, true)) {
+                            lake.store.createNamespace(catalog, "TEAM_5")
+                        }
+                    }
+            }
+        val token = scoped(lake.cat)
+        serve(lake, hooked) {
+            val created =
+                client.post("/v1/catalogs/${lake.cat}/namespaces/TEAM_5/tables") {
+                    header(HttpHeaders.Authorization, token)
+                    contentType(ContentType.Application.Json)
+                    setBody("""{"name":"t","columns":[{"name":"v","type":"long"}]}""")
+                }
+            assertThat(twinned.get()).isTrue()
+            // MUTATION: hand the store the requested spelling and the table lands in the twin.
+            assertThat(created.status.value).describedAs(created.bodyAsText()).isIn(200, 201)
+            assertThat(json.readTree(created.bodyAsText())["namespace"].asText()).isEqualTo("team_5")
+        }
+        assertThat(lake.store.listTables(lake.cat, "team_5", null, null).map { it.name }).containsExactly("t")
+        assertThat(lake.store.listTables(lake.cat, "TEAM_5", null, null)).isEmpty()
+    }
+
+    /**
+     * A pinned read resolves the name again at its pin, where it may name
+     * another namespace than the one the grant authorized at head. Every case
+     * seeds a fold-equal twin `acme` that held `secrets` at snapshot S and was
+     * dropped, so at head the scoped caller's `acme` resolves to its own
+     * contained `Acme`:
+     *  - (a) the twin was made after `Acme` was marked;
+     *  - (b) the twin existed, empty, when `Acme` was marked (which
+     *    PostgreSQL's mark rule allows even with HOGLAKE_REFUSE_COLLIDING_NAMES
+     *    on, and Hoglite's refuses; seeded as (c) is);
+     *  - (c) the twin held tables and was dropped BEFORE `Acme` existed, which
+     *    the mark rule now refuses and `main`'s exact comparison let through:
+     *    seeded by renaming a marked namespace in place.
+     * In (a) and (b) `Acme` itself lived at S, so the pinned read is of
+     * `Acme`, which never held `secrets`: the 404 of a table that does not
+     * exist there, and a listing without it. In (c) the stored name `Acme`
+     * named only the twin at S: the 404 of a missing namespace.
+     */
+    @ParameterizedTest(name = "{displayName} [{0}]")
+    @EnumSource(Backend::class)
+    fun `a pinned read acts on the namespace the grant authorized and never on a fold-equal twin`(backend: Backend) {
+        val columns = listOf(ColumnDef("v", ColType.LONG))
+        val token = { lake: Lake -> scoped(lake.cat) }
+
+        fun Lake.twinHeldSecrets(): Long {
+            val snapshot = store.createTable(cat, "acme", "secrets", columns).readSnapshotId
+            store.dropTable(cat, "acme", "secrets", author = "admin", message = "drop")
+            store.dropNamespace(cat, "acme", author = "admin", message = "drop")
+            return snapshot
+        }
+        val ab = Lake(backend)
+        // (b): the empty twin is there when `Acme` is marked. PostgreSQL's mark rule admits that; Hoglite's
+        // refuses it, so both get the namespace by renaming a marked one in place.
+        ab.store.createNamespace(ab.cat, "acme")
+        ab.contained("zeta", 5)
+        renameNamespace(ab, "zeta", "Acme")
+        val b = ab.twinHeldSecrets()
+        // (a): a twin made after the mark.
+        ab.store.createNamespace(ab.cat, "acme")
+        val a = ab.twinHeldSecrets()
+        serve(ab) {
+            suspend fun get(path: String) = answer(namespace(ab, token(ab), path))
+            // At head the scoped caller's `acme` is its own `Acme`.
+            assertThat(get("acme").first).isEqualTo(200)
+            for ((seed, at) in listOf("a" to a, "b" to b)) {
+                // MUTATION: hand the store the requested spelling and these read the twin's `secrets`.
+                assertThat(get("acme/tables/secrets?snapshot=$at")).describedAs(seed).isEqualTo(
+                    body(
+                        404,
+                        """{"error":"not_found",""" +
+                            """"detail":"table 'Acme.secrets' in catalog '${ab.cat}' at snapshot $at"}""",
+                    ),
+                )
+                val listed = get("acme/tables?snapshot=$at")
+                assertThat(listed.first).describedAs("%s: %s", seed, listed.second).isEqualTo(200)
+                assertThat(listed.second.map { it["name"].asText() }).describedAs(seed).isEmpty()
+            }
+        }
+
+        val c = Lake(backend)
+        c.store.createNamespace(c.cat, "acme")
+        val at = c.twinHeldSecrets()
+        c.contained("zeta", 5)
+        renameNamespace(c, "zeta", "Acme")
+        serve(c) {
+            suspend fun get(path: String) = answer(namespace(c, token(c), path))
+            assertThat(get("acme").first).isEqualTo(200)
+            // MUTATION: drop the grant's id check at the pin and these read the twin's `secrets` and listing.
+            // One auth outcome per request: the gate's, which authorized the name at head.
+            // MUTATION: count the pin's answer as a refusal too and these read ok and not_entitled.
+            for (path in listOf("acme/tables/secrets", "acme/tables")) {
+                val outcomes =
+                    counted { assertThat(get("$path?snapshot=$at")).describedAs(path).isEqualTo(missing(c, "acme")) }
+                assertThat(outcomes).describedAs(path).isEqualTo(mapOf("ok" to 1.0))
+            }
+            // No namespace at the pin (before any `acme` existed) is the same answer.
+            assertThat(get("acme/tables?snapshot=0")).isEqualTo(missing(c, "acme"))
+            assertThat(get("Acme/tables?snapshot=$at")).isEqualTo(missing(c, "Acme"))
+            // At head it is still the caller's own, empty namespace.
+            assertThat(get("acme/tables").first).isEqualTo(200)
+        }
+    }
+
+    /** Rename the live namespace [from] to [to] in place, under the API: keeps its id and its mark. */
+    private fun renameNamespace(
+        lake: Lake,
+        from: String,
+        to: String,
+    ) {
+        when (val store = lake.store) {
+            is HogliteCatalogStore ->
+                store.catalogOperation(lake.cat) {
+                    store.runTx(
+                        lake.cat,
+                        HogliteCatalogStore.freshTxid("fixture"),
+                        null,
+                        HogliteTx().apply {
+                            add("UPDATE namespaces SET name = '$to' WHERE name = '$from' AND dropped_snapshot IS NULL")
+                        },
+                    )
+                }
+            else ->
+                pg!!.jdbi.useHandle<Exception> { h ->
+                    h.execute(
+                        "UPDATE hog_namespace SET name = '$to' WHERE catalog_id = " +
+                            "${store.getCatalog(lake.cat).catalogId} AND name = '$from' AND NOT dropped",
+                    )
+                }
         }
     }
 

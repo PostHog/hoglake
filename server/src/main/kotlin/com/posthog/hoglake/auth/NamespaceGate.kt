@@ -4,6 +4,7 @@ import com.posthog.hoglake.api.BlockingDispatchPhase
 import com.posthog.hoglake.api.NamespaceDto
 import com.posthog.hoglake.model.HoglakeException
 import com.posthog.hoglake.model.NamespaceContainment
+import com.posthog.hoglake.model.NamespaceInfo
 import com.posthog.hoglake.observability.Metrics
 import com.posthog.hoglake.store.CatalogBinding
 import com.posthog.hoglake.store.CatalogStoreSelector
@@ -147,7 +148,7 @@ fun Application.installNamespaceGate(selector: CatalogStoreSelector) {
 private fun Application.installCallNamespaceGate(
     dataPath: (ApplicationCall, String) -> String?,
     containment: (ApplicationCall, String, String) -> NamespaceContainment?,
-    containedNamespace: (ApplicationCall, String, String) -> Pair<String, NamespaceContainment>? = { _, _, _ -> null },
+    containedNamespace: (ApplicationCall, String, String) -> NamespaceInfo? = { _, _, _ -> null },
     containedFor: (
         ApplicationCall,
         String,

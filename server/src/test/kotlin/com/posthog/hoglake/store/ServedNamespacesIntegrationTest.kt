@@ -420,6 +420,65 @@ class ServedNamespacesIntegrationTest {
         }
     }
 
+    /**
+     * The caller rule authorizes the source namespace the served name resolves
+     * to at head; a pinned read must read that namespace and no other. A
+     * fold-equal twin of it that held `visits` at snapshot S and was dropped:
+     * where the authorized namespace itself lived at S (made after it), the
+     * pinned read is of the authorized one, which has no `visits`; where it
+     * did not (the twin came first; the mark rule refuses that now, so it is
+     * seeded by renaming a marked namespace in place), the namespace is
+     * missing at S.
+     */
+    @Test
+    fun `a pinned served read reads the namespace the caller rule authorized, never a fold-equal twin`() {
+        val lax = CatalogService(db.jdbi, com.posthog.hoglake.service.CollidingNames.ACCEPT)
+        val columns = listOf(ColumnDef("v", ColType.LONG))
+
+        fun twinHeldVisits(twin: String): Long {
+            val at = lax.createTable(source, twin, "visits", columns).readSnapshotId
+            lax.dropTable(source, twin, "visits", author = "admin", message = "drop")
+            lax.dropNamespace(source, twin, author = "admin", message = "drop")
+            return at
+        }
+        // The twin after the authorized namespace, spelled as the served path is, so only the stored name
+        // the rule authorized (`Team_66`) tells the two apart at the pin.
+        catalogs.createNamespace(source, "Team_66")
+        catalogs.setNamespaceContainment(source, "Team_66", NamespaceContainment("team_id", 66, orgA))
+        lax.createNamespace(source, "team_66")
+        val after = twinHeldVisits("team_66")
+        val team66 = scoped(prd = """{"team_id":{"66":"read"}}""")
+        val path66 = "/v1/catalogs/$cust/namespaces/team_66"
+        // MUTATION: read the source by the path's spelling and this is the twin's `visits`.
+        val table = send("GET", "$path66/tables/visits?snapshot=$after", team66)
+        assertThat(table.statusCode()).describedAs(table.body()).isEqualTo(404)
+        assertThat(mapper.readTree(table.body())).isEqualTo(
+            mapper.readTree("""{"error":"not_found","detail":"table 'team_66.visits' in catalog '$cust'"}"""),
+        )
+        val listed = send("GET", "$path66/tables?snapshot=$after", team66)
+        assertThat(listed.statusCode()).describedAs(listed.body()).isEqualTo(200)
+        assertThat(mapper.readTree(listed.body()).map { it["name"].asText() }).isEmpty()
+
+        // The twin first: at its pin the authorized namespace did not exist.
+        lax.createNamespace(source, "Team_67")
+        val before = twinHeldVisits("Team_67")
+        catalogs.createNamespace(source, "zeta_67")
+        catalogs.setNamespaceContainment(source, "zeta_67", NamespaceContainment("team_id", 67, orgA))
+        db.jdbi.useHandle<Exception> { h ->
+            h.execute(
+                "UPDATE hog_namespace SET name = 'team_67' WHERE name = 'zeta_67' AND NOT dropped " +
+                    "AND catalog_id = ${catalogs.getCatalog(source).catalogId}",
+            )
+        }
+        val team67 = scoped(prd = """{"team_id":{"67":"read"}}""")
+        val path67 = "/v1/catalogs/$cust/namespaces/team_67"
+        assertThat(send("GET", path67, team67).statusCode()).isEqualTo(200)
+        // MUTATION: drop the reader's id check at the pin and these are the twin's `visits`, its listing and itself.
+        for (suffix in listOf("", "/tables", "/tables/visits", "/tables/visits/scan")) {
+            assertMissingNamespace(send("GET", "$path67$suffix?snapshot=$before", team67), "team_67$suffix", path67)
+        }
+    }
+
     @Test
     fun `a legacy pair behind a served name is the 404 of a missing namespace or table, never the 422`() {
         // Neither spelling is the canonical `team_61`, so it names an ambiguous pair in the source catalog.
@@ -474,10 +533,10 @@ class ServedNamespacesIntegrationTest {
         val missingScan = send("GET", "$ns/tables/nope/scan", token)
         assertThat(missingScan.statusCode()).isEqualTo(404)
         assertThat(missingScan.body()).contains("table 'team_42.nope' in catalog 'cust'")
-        // Before the table existed: the table is missing at that snapshot.
+        // Before the namespace existed: the namespace is missing at that snapshot.
         val early = send("GET", "$ns/tables/events?snapshot=0", token)
         assertThat(early.statusCode()).describedAs(early.body()).isEqualTo(404)
-        assertThat(early.body()).contains("table 'team_42.events' in catalog 'cust'")
+        assertThat(early.body()).contains("namespace 'team_42' in catalog 'cust'")
         val beyond = send("GET", "$ns/tables/events?snapshot=${head + 1000}", token)
         val beyondScan = send("GET", "$ns/tables/events/scan?snapshot=${head + 1000}", token)
         val beyondTables = send("GET", "$ns/tables?snapshot=${head + 1000}", token)

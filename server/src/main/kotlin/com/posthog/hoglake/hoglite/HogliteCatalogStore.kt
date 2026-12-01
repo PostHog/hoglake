@@ -1108,13 +1108,13 @@ class HogliteCatalogStore(
     override fun liveContainment(
         catalog: String,
         namespace: String,
-    ): NamespaceContainment? = liveContainedNamespace(catalog, namespace)?.second
+    ): NamespaceContainment? = liveContainedNamespace(catalog, namespace)?.containment
 
     /** [liveContainment] with the stored name [namespace] resolved to by fold: a scoped upload claim's read. */
     override fun liveContainedNamespace(
         catalog: String,
         namespace: String,
-    ): Pair<String, NamespaceContainment>? =
+    ): NamespaceInfo? =
         try {
             catalogOperation(catalog) {
                 // The meta row rides along in the same read so the name
@@ -1134,10 +1134,24 @@ class HogliteCatalogStore(
                         ),
                     )
                 metaRow(catalog, metaResult.firstRow() ?: throw HoglakeException.NotFound("catalog '$catalog'"))
-                resolveNamespace(namespace, rows.rows)?.let { ns -> ns.containment?.let { ns.name to it } }
+                resolveNamespace(namespace, rows.rows)?.takeIf { it.containment != null }
             }
         } catch (_: HoglakeException.NotFound) {
             null
+        }
+
+    override fun namespaceIdAt(
+        catalog: String,
+        namespace: String,
+        snapshot: Long?,
+        atTimestamp: Instant?,
+    ): Long? =
+        catalogOperation(catalog) {
+            val at = resolveRead(catalog, meta(catalog), snapshot, atTimestamp)
+            resolveNamespace(
+                namespace,
+                queryCatalog(catalog, HogliteNames.NAMESPACE_AT_CANDIDATES, namespace, at, at, namespace).rows,
+            )?.namespaceId
         }
 
     /**

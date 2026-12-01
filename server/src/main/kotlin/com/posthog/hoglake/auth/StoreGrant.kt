@@ -2,8 +2,10 @@ package com.posthog.hoglake.auth
 
 import com.posthog.hoglake.model.HoglakeException
 import com.posthog.hoglake.model.NamespaceContainment
+import com.posthog.hoglake.model.NamespaceInfo
 import com.posthog.hoglake.store.CatalogStore
 import io.ktor.server.application.ApplicationCall
+import java.time.Instant
 import java.util.Optional
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -56,7 +58,7 @@ internal class StoreGrant private constructor(
 ) {
     private val scoped = caller?.takeIf { it.kind == Caller.Kind.SCOPED }
     private val readOnlyOperator = caller?.kind == Caller.Kind.OPERATOR_READ_ONLY
-    private val held = ConcurrentHashMap<String, Optional<Pair<String, NamespaceContainment>>>()
+    private val held = ConcurrentHashMap<String, Optional<NamespaceInfo>>()
     private val idNamespaces = ConcurrentHashMap<UUID, String>()
 
     @Volatile
@@ -67,17 +69,51 @@ internal class StoreGrant private constructor(
         if (name != catalog) refuse(unknownCatalog(name), name)
     }
 
-    /** An operation that reads [namespace] of [name]. */
+    /**
+     * An operation that reads [namespace] of [name]. Returns the name the
+     * operation must use: for a scoped caller the STORED name the check
+     * authorized, so the store resolves that namespace and no other (a
+     * fold-equal twin spelled as the request, created after this lookup,
+     * would win the store's own resolution by exact match); for anyone else
+     * [namespace] as asked.
+     */
     fun read(
         name: String,
         namespace: String,
-    ) = mustHold(name, namespace, Scope.READ)
+    ): String = mustHold(name, namespace, Scope.READ)
 
-    /** An operation that changes [namespace] of [name]. */
+    /**
+     * [read] for a read pinned at [snapshot] or [atTimestamp] (neither is a
+     * head read). A pinned read resolves the name again at its pin, where it
+     * may name another namespace: an earlier incarnation of the stored name,
+     * or a fold-equal namespace that existed only then. For a scoped caller
+     * the namespace the pin resolves the stored name to must be the one this
+     * check authorized, by id, or the answer is that of a missing namespace.
+     */
+    fun readAt(
+        name: String,
+        namespace: String,
+        snapshot: Long?,
+        atTimestamp: Instant?,
+    ): String {
+        val stored = read(name, namespace)
+        if (scoped == null || (snapshot == null && atTimestamp == null)) return stored
+        val authorized = held(name, namespace)?.namespaceId
+        val pinned = scopedLookup { store.namespaceIdAt(name, stored, snapshot, atTimestamp) }
+        // The answer of a namespace missing at the pin, whether the pin resolves to none or to another. Not
+        // counted as a refusal: the gate already counted this request's one auth outcome, and authorized it.
+        // MUTATION: drop this and a pinned read acts on whatever the stored name meant at the pin.
+        if (pinned == null || pinned != authorized) {
+            throw HoglakeException.NotFound("namespace '$namespace' in catalog '$name'")
+        }
+        return stored
+    }
+
+    /** An operation that changes [namespace] of [name]; it returns the name to use, as [read] does. */
     fun write(
         name: String,
         namespace: String,
-    ) = mustHold(name, namespace, Scope.WRITE)
+    ): String = mustHold(name, namespace, Scope.WRITE)
 
     /** A write that leaves the scoped caller rule unchanged. */
     fun mutation(
@@ -150,7 +186,7 @@ internal class StoreGrant private constructor(
     ): NamespaceContainment? {
         open(name)
         val caller = scoped ?: return store.liveContainment(name, namespace)
-        return readable(caller, name, namespace)?.second
+        return readable(caller, name, namespace)?.containment
     }
 
     /**
@@ -161,7 +197,7 @@ internal class StoreGrant private constructor(
     fun containedNamespace(
         name: String,
         namespace: String,
-    ): Pair<String, NamespaceContainment>? {
+    ): NamespaceInfo? {
         open(name)
         val caller = scoped ?: return store.liveContainedNamespace(name, namespace)
         return readable(caller, name, namespace)
@@ -172,10 +208,10 @@ internal class StoreGrant private constructor(
         caller: Caller,
         name: String,
         namespace: String,
-    ): Pair<String, NamespaceContainment>? =
-        held(name, namespace)?.takeIf {
-                (_, it) ->
-            caller.mayUseContained(name, it.field, it.value, it.org, Scope.READ)
+    ): NamespaceInfo? =
+        held(name, namespace)?.takeIf { ns ->
+            val it = ns.containment
+            it != null && caller.mayUseContained(name, it.field, it.value, it.org, Scope.READ)
         }
 
     /**
@@ -265,23 +301,27 @@ internal class StoreGrant private constructor(
      * The namespace rule itself; a no-op for every caller that is not scoped.
      * For table [creation] the answer is that of a creation that does not
      * exist, so neither its existence nor its namespace shows; the audit
-     * still names the namespace.
+     * still names the namespace. Returns the stored name it authorized for a
+     * scoped caller, and [namespace] unchanged for anyone else.
      */
     private fun mustHold(
         name: String,
         namespace: String,
         scope: Scope,
         creation: UUID? = null,
-    ) {
+    ): String {
         open(name)
         if (scope != Scope.READ) refuseReadOnlyMutation(name)
-        val caller = scoped ?: return
-        val held = held(name, namespace)?.second
-        if (held == null || !caller.mayUseContained(name, held.field, held.value, held.org, scope)) {
+        val caller = scoped ?: return namespace
+        val held = held(name, namespace)
+        val mark = held?.containment
+        if (mark == null || !caller.mayUseContained(name, mark.field, mark.value, mark.org, scope)) {
             val refusal = HoglakeException.NotFound("namespace '$namespace' in catalog '$name'")
             val missing = creation?.let { HoglakeException.NotFound("table creation operation '$it'") }
             refuse(refusal, name, missing ?: refusal)
         }
+        // A scoped caller is always enforced, so a refusal above threw.
+        return held?.name ?: namespace
     }
 
     /**
@@ -292,7 +332,7 @@ internal class StoreGrant private constructor(
     private fun held(
         name: String,
         namespace: String,
-    ): Pair<String, NamespaceContainment>? =
+    ): NamespaceInfo? =
         held.computeIfAbsent(namespace) {
             Optional.ofNullable(scopedLookup { store.liveContainedNamespace(name, it) })
         }.orElse(null)

@@ -531,7 +531,7 @@ class CatalogStoreSelector(
         return CatalogBinding.Served(
             catalog,
             namespace,
-            ServedNamespaceReader(store, family.sourceCatalog, namespace, catalog, stream),
+            ServedNamespaceReader(store, family.sourceCatalog, namespace, catalog, stream, team.source),
             family.label,
         )
     }
