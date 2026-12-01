@@ -25,6 +25,7 @@ import org.junit.jupiter.api.TestInstance
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 class HogliteNamespaceContainmentIntegrationTest {
     private lateinit var engine: HogliteConformanceEngine
+    private lateinit var proxy: HogliteInterposer
 
     private val store get() = engine.store
 
@@ -33,10 +34,12 @@ class HogliteNamespaceContainmentIntegrationTest {
     @BeforeAll
     fun start() {
         engine = HogliteConformanceEngine()
+        proxy = HogliteInterposer(engine.url())
     }
 
     @AfterAll
     fun stop() {
+        if (::proxy.isInitialized) proxy.close()
         if (::engine.isInitialized) engine.close()
     }
 
@@ -124,5 +127,112 @@ class HogliteNamespaceContainmentIntegrationTest {
         }
         assertThat(store.setNamespaceContainment(c, "team_9", NamespaceContainment("team_id", 9), null).containment)
             .isEqualTo(NamespaceContainment("team_id", 9))
+    }
+
+    @Test
+    fun `a DV registered under the prefix during the mark refuses it, though it takes a deleted DV's rowid`() {
+        val c = catalog()
+        store.createNamespace(c, "main", null, null)
+        store.createNamespace(c, "team_5", null, null)
+        store.createTable(c, "main", "t", listOf(ColumnDef("id", ColType.LONG)), null, null)
+        append(c, "main", "data/main/t/a.parquet")
+        val file = store.catalogOperation(c) { store.queryCatalog(c, "SELECT id FROM files").firstRow()!![0].asLong() }
+
+        // Registers a DV of the file, with a delete_file_id from the files'
+        // allocator as a commit does, after [first].
+        fun registerDv(
+            path: String,
+            first: HogliteTx.() -> Unit = {},
+        ) = store.catalogOperation(c) {
+            store.runTx(
+                c,
+                HogliteCatalogStore.freshTxid("test"),
+                null,
+                HogliteTx().apply {
+                    first()
+                    add("UPDATE meta SET next_file_id = next_file_id + 1 WHERE id = 1")
+                    add(
+                        "INSERT INTO dvs(data_file_id, table_id, delete_file_id, path, delete_count, " +
+                            "file_size_bytes, begin_snapshot, epoch) SELECT id, table_id, " +
+                            "(SELECT next_file_id - 1 FROM meta WHERE id = 1), ?, 1, 3, ${HogliteSchema.HEAD_SQL}, 1 " +
+                            "FROM files WHERE id = ?",
+                        "s3://hoglake-it/$c/$path",
+                        file,
+                    )
+                },
+            )
+        }
+        registerDv("data/main/t/a.puffin")
+        // Between the scan and the mark, the only DV goes (as expiry
+        // deletes it) and a commit registers one under team_5 in an
+        // escaped spelling. SQLite gives it the deleted DV's rowid, 1.
+        val hook =
+            proxy.hook({ m, p, b -> HogliteInterposer.isWriteTx(m, p, b) && "SET contained_field" in b }) {
+                registerDv("data/team%5F5/t/b.puffin") { add("DELETE FROM dvs WHERE rowid = 1") }
+            }
+
+        assertThatThrownBy {
+            proxy.store.setNamespaceContainment(
+                c,
+                "team_5",
+                NamespaceContainment("team_id", 5),
+                null,
+            )
+        }
+            .isInstanceOf(HoglakeException.CommitConflict::class.java)
+            .hasMessageContaining("team%5F5/t/b.puffin' is already registered or claimed under its prefix")
+        assertThat(hook.fired).isTrue()
+        val rowids =
+            store.catalogOperation(
+                c,
+            ) { store.queryCatalog(c, "SELECT rowid FROM dvs").rows.map { it[0].asLong() } }
+        assertThat(rowids).containsExactly(1L)
+    }
+
+    @Test
+    fun `a removal queued under the prefix during the mark refuses it, though the newest removal was purged`() {
+        val c = catalog()
+        store.createNamespace(c, "team_5", null, null)
+
+        fun write(tx: HogliteTx.() -> Unit) =
+            store.catalogOperation(c) {
+                store.runTx(c, HogliteCatalogStore.freshTxid("test"), null, HogliteTx().apply(tx))
+            }
+
+        fun HogliteTx.queue(
+            path: String,
+            drained: Boolean,
+        ) = add(
+            "INSERT INTO removals(path, file_kind, reason, queued_snapshot, queued_at, drained_at, drained_outcome) " +
+                "VALUES (?, 'data', 'snapshot_expiry', 0, ?, ?, ?)",
+            "s3://hoglake-it/$c/$path",
+            HogliteSchema.now(),
+            if (drained) HogliteSchema.now() else null,
+            if (drained) "deleted" else null,
+        )
+        write { queue("data/main/t/a.parquet", drained = true) }
+        // Between the scan and the mark, the drained-ledger purge deletes
+        // the only removal, and an expiry queues one under team_5 in an
+        // escaped spelling. Without AUTOINCREMENT, SQLite would give it
+        // id 1, the watermark.
+        val hook =
+            proxy.hook({ m, p, b -> HogliteInterposer.isWriteTx(m, p, b) && "SET contained_field" in b }) {
+                write {
+                    add("DELETE FROM removals WHERE id = 1")
+                    queue("data/team%5F5/t/b.parquet", drained = false)
+                }
+            }
+
+        assertThatThrownBy {
+            proxy.store.setNamespaceContainment(c, "team_5", NamespaceContainment("team_id", 5), null)
+        }
+            .isInstanceOf(HoglakeException.CommitConflict::class.java)
+            .hasMessageContaining("team%5F5/t/b.parquet' is already registered or claimed under its prefix")
+        assertThat(hook.fired).isTrue()
+        val ids =
+            store.catalogOperation(
+                c,
+            ) { store.queryCatalog(c, "SELECT id FROM removals").rows.map { it[0].asLong() } }
+        assertThat(ids).containsExactly(2L)
     }
 }

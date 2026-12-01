@@ -41,10 +41,13 @@ import com.posthog.hoglake.hoglite.HogliteCompactionCursors
 import com.posthog.hoglake.hoglite.HogliteHydrator
 import com.posthog.hoglake.hoglite.HogliteMaintenanceStatus
 import com.posthog.hoglake.hoglite.HoglitePartitionLookupAdmission
+import com.posthog.hoglake.hoglite.HogliteRetirement
+import com.posthog.hoglake.hoglite.HogliteRetirementCursors
 import com.posthog.hoglake.hoglite.HogliteTenantResolver
 import com.posthog.hoglake.hoglite.ScopedForwardResult
 import com.posthog.hoglake.hoglite.ScopedReadOutcome
 import com.posthog.hoglake.hydrator.ObjectStore
+import com.posthog.hoglake.model.CatalogInfo
 import com.posthog.hoglake.model.HoglakeException
 import com.posthog.hoglake.service.AlterBackend
 import com.posthog.hoglake.service.CleanupBackend
@@ -63,13 +66,36 @@ import com.posthog.hoglake.service.TableCreationBackend
 import com.posthog.hoglake.service.TeamNamespaces
 import com.posthog.hoglake.service.UploadBackend
 import com.posthog.hoglake.service.ViewBackend
+import io.github.oshai.kotlinlogging.KotlinLogging
 import io.ktor.http.HttpMethod
 import io.ktor.server.application.ApplicationCall
 import io.ktor.server.request.httpMethod
 import io.ktor.server.request.path
 import io.ktor.util.AttributeKey
+import org.jdbi.v3.core.ConnectionException
+import java.sql.SQLException
+import java.sql.SQLTransientConnectionException
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+
+private val log = KotlinLogging.logger {}
+
+/**
+ * Whether this failure is PostgreSQL being unreachable rather than a
+ * statement it refused: Jdbi's [ConnectionException] (no connection from
+ * the pool), Hikari's [SQLTransientConnectionException] (the pool timed
+ * out), or SQLSTATE class 08 (connection exception) and 57P01-57P03 (the
+ * server shut down or is not yet accepting connections) anywhere in the
+ * cause chain.
+ */
+internal fun Throwable.isPostgresConnectivityFailure(): Boolean =
+    generateSequence(this) { it.cause }.any {
+        it is ConnectionException ||
+            it is SQLTransientConnectionException ||
+            (it as? SQLException)?.sqlState?.let { state -> state.startsWith("08") || state in SHUTDOWN_STATES } == true
+    }
+
+private val SHUTDOWN_STATES = setOf("57P01", "57P02", "57P03")
 
 /** Select a catalog backend from verified placement, never from request parameters or claim endpoints. */
 class CatalogStoreSelector(
@@ -89,6 +115,8 @@ class CatalogStoreSelector(
     servedFamilies: List<ServedFamily> = emptyList(),
     /** The reads of a served family's stream half ([ServedFamily.stream]), asked only once the caller rule passed. */
     private val streamRead: () -> MountReadService? = { null },
+    /** How long a hoglite create's read of the PostgreSQL catalogs waits on a silent socket ([postgresPeers]). */
+    private val peerReadTimeoutMs: Int = PEER_READ_TIMEOUT_MS,
 ) : CatalogRegistry {
     private val servedTeams = servedFamilies.singleOrNull { it.family == TeamNamespaces.FAMILY }
 
@@ -399,6 +427,7 @@ class CatalogStoreSelector(
 
     private val lookupAdmissions = ConcurrentHashMap<UUID, HoglitePartitionLookupAdmission>()
     private val compactionCursors = ConcurrentHashMap<UUID, HogliteCompactionCursors>()
+    private val retirementCursors = ConcurrentHashMap<UUID, HogliteRetirementCursors>()
     private val requestStore = AttributeKey<HogliteCatalogStore>("HoglakeCatalogStore")
 
     /**
@@ -1060,6 +1089,47 @@ class CatalogStoreSelector(
 
     private fun defaultPostgres(): CatalogStore? = postgres?.takeIf { cfg == null || cfg.defaultBackend == "postgres" }
 
+    /**
+     * The PostgreSQL store when this server has a PostgreSQL backend at all:
+     * the default one, or the lazily opened one of `HOGLAKE_DEFAULT_BACKEND=none`
+     * with `HOGLAKE_POSTGRES_BACKEND_ID` ([requirePostgresInstance]'s rule).
+     * Unlike [defaultPostgres], a call on the result may open that backend.
+     */
+    private fun configuredPostgres(): CatalogStore? =
+        postgres?.takeIf { cfg == null || cfg.defaultBackend == "postgres" || cfg.postgresBackendId.isNotEmpty() }
+
+    /**
+     * The catalogs of [configuredPostgres], for a hoglite create's data_path
+     * check ([hogliteStore]). A read that loses PostgreSQL after the pool
+     * opened (no connection from the pool, a connection dropped under the
+     * query) is the same retryable 503 `backend_unavailable` as a lazy open
+     * that fails (PostgresRuntime.kt), not the catch-all's 500: the create
+     * may succeed once PostgreSQL answers again. Any other failure is
+     * thrown as it is.
+     *
+     * The read is bounded on the client ([peerReadTimeoutMs],
+     * [PostgresCatalogStore.listCatalogsWithin]): a connection PostgreSQL
+     * stops answering on would otherwise hold the create, and the request
+     * thread it runs on, until the kernel gives up on the socket. The
+     * store reads it before its catalog operation, so no hoglite bulkhead
+     * permit is held while it waits (HogliteCatalogStore.createCatalog). A
+     * read that times out is a dropped connection, so the same 503. A store
+     * that is not a [PostgresCatalogStore] is a test double, read unbounded.
+     */
+    private fun postgresPeers(): List<CatalogInfo> {
+        val store = configuredPostgres() ?: return emptyList()
+        return try {
+            when (store) {
+                is PostgresCatalogStore -> store.listCatalogsWithin(peerReadTimeoutMs)
+                else -> store.listCatalogs(null)
+            }
+        } catch (e: Exception) {
+            if (e is HoglakeException || !e.isPostgresConnectivityFailure()) throw e
+            log.error(e) { "PostgreSQL catalog read for a hoglite create's data_path check failed" }
+            throw HoglakeException.BackendUnavailable("PostgreSQL backend is unavailable").apply { initCause(e) }
+        }
+    }
+
     private fun routed(
         call: ApplicationCall,
         routing: Routing,
@@ -1125,7 +1195,31 @@ class CatalogStoreSelector(
             BackendKind.HOGLITE -> hogliteStore(placement, client(placement.backendId), operatorAuthority = true)
         }
 
-    /** Share store construction without sharing request authority. */
+    /**
+     * Share store construction without sharing request authority.
+     *
+     * The store's create checks its data_path against the catalogs this
+     * server can enumerate: the PostgreSQL catalogs of its PostgreSQL
+     * backend, default or lazily opened ([configuredPostgres]). Those
+     * catalogs exist whether or not a request has opened the backend yet,
+     * so a hoglite create does open it (`HOGLAKE_DEFAULT_BACKEND=none`
+     * with `HOGLAKE_POSTGRES_BACKEND_ID`), as a PostgreSQL-routed request
+     * would; an open that fails, or a read that loses PostgreSQL after it
+     * opened ([postgresPeers]), is that request's 503
+     * `backend_unavailable`, and the create does not proceed unchecked.
+     * The other direction, a PostgreSQL create against hoglite catalogs,
+     * has nothing to read here: this server holds no list of hoglite
+     * tenants, so it is checked by nothing (#741). Between hoglite
+     * catalogs, `HOGLAKE_HOGLITE_DATA_PATH_TEMPLATE` places every create
+     * at the template with its name, so two names are disjoint (one name
+     * on two hoglite backends is not, #689). Without the template,
+     * disjointness between hoglite catalogs on one backend lands with
+     * #668, when the tenant create (`PUT /v1/tenants/{tenant}`) carries
+     * the data_path for hoglite to check against the other tenants'
+     * manifests; today it carries no body. Until then, and against
+     * another server's PostgreSQL catalogs, disjointness is the
+     * operator's responsibility.
+     */
     private fun hogliteStore(
         placement: Routing,
         client: HogliteClient,
@@ -1140,6 +1234,7 @@ class CatalogStoreSelector(
                     throw HoglakeException.NotFound("catalog '$catalog'")
                 }
             },
+            peerCatalogs = ::postgresPeers,
             refuseBlindPartitionedAppends = checkNotNull(cfg).refuseBlindPartitionedAppends,
             collidingNames = com.posthog.hoglake.service.CollidingNames(cfg.refuseCollidingNames),
             ledgerRetentionSeconds = cfg.removalLedgerRetentionSeconds,
@@ -1153,6 +1248,10 @@ class CatalogStoreSelector(
             operatorAuthority = operatorAuthority,
             expiryPurgePage = cfg.expiryPurgePage,
             expiryPurgeBudgetMs = cfg.expiryPurgeBudgetMs,
+            // HOGLAKE_RETIREMENT_BATCH sizes PostgreSQL batches (8,000); a Hoglite batch is one transaction.
+            retirementBatch = minOf(cfg.retirementBatch, HogliteRetirement.DEFAULT_BATCH),
+            retirementQueueCeiling = cfg.retirementQueueCeiling,
+            retirementCursors = retirementCursors.computeIfAbsent(placement.backendId) { HogliteRetirementCursors() },
             dataPathTemplate = cfg.hogliteDataPathTemplate.ifEmpty { null },
         )
 
@@ -1199,6 +1298,13 @@ class CatalogStoreSelector(
     )
 
     private companion object {
+        /**
+         * [peerReadTimeoutMs]'s default: the request pool's 5 s acquisition
+         * timeout (Database.dataSource), for a read of `hog_catalog` that
+         * takes milliseconds when PostgreSQL answers.
+         */
+        const val PEER_READ_TIMEOUT_MS = 5_000
+
         /**
          * The routes selected for [requireTokenLifetime], by method and
          * AuthPolicy pattern: the ones whose hoglite request runs a number

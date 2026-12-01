@@ -1,5 +1,6 @@
 package com.posthog.hoglake.hoglite
 
+import com.posthog.hoglake.RequestAdmission
 import com.posthog.hoglake.model.ExpiryResult
 import com.posthog.hoglake.model.HoglakeException
 import com.posthog.hoglake.model.MaintenanceTask
@@ -8,6 +9,7 @@ import com.posthog.hoglake.observability.Audit
 import com.posthog.hoglake.observability.Metrics
 import com.posthog.hoglake.persistence.PartialResult
 import com.posthog.hoglake.service.ExpiryBackend
+import io.github.oshai.kotlinlogging.KotlinLogging
 import java.time.DateTimeException
 
 /**
@@ -19,26 +21,97 @@ import java.time.DateTimeException
  * Each page commits its deletions and removal rows together.
  *
  * Hoglite serializes writes per tenant. It needs no PostgreSQL advisory lock or statement-timeout ladder.
- * The page size and wall-clock budget retain their PostgreSQL meanings.
+ * The page size and wall-clock budget retain their PostgreSQL meanings, except that phase B starts no
+ * page after half of [RETIREMENT_WINDOW_MAX_MS] whatever the budget, so a standing purge backlog leaves
+ * retirement the rest of its window. That is a page-start cutoff: the page in flight still finishes
+ * within its calls' retry budgets.
+ *
+ * Hoglite has no retirement loop, so a successful sweep runs [retirement] after it (#674): the floor it
+ * just advanced is what makes a dropped table eligible. Retirement records its own ledger run; its failure
+ * is logged and does not fail the sweep, which has already committed, except a token that lapsed during
+ * it, its backlog count and ledger row included ([HoglakeException.CommitOutcomeUnknown.tokenLapsed]),
+ * which answers 503 as a lapse in phase B
+ * does (docs/auth.md). The response waits for it, so it
+ * starts no batch past twice the purge budget, at most [RETIREMENT_WINDOW_MAX_MS], from the request's
+ * arrival (queue wait included), except one it owes, so neither a zero budget nor a sweep that used the
+ * whole window stops it. Its backend calls and bookkeeping end within [HogliteRetirement.OVERRUN_MS] +
+ * [HogliteRetirement.BOOKKEEPING_MS] of that window, or of its own start if later. A sweep that ends too
+ * late for that to land by [RETIREMENT_END_MS] skips retirement, with a `retirement` audit event
+ * (`skipped_late`) and no ledger row, so it never pushes the response past that; the next expiry
+ * continues any backlog. Retirement's queue ceiling leaves room for the rows this sweep's purge queued
+ * ([HogliteRetirement.runUntil]'s allowance), so a standing purge backlog cannot fill the queue ahead of
+ * every retirement run.
  */
 internal class HogliteExpiry(
     private val store: HogliteCatalogStore,
     private val purgePage: Int,
     private val purgeBudgetMs: Long,
+    internal val retirement: HogliteRetirement? = null,
 ) : ExpiryBackend {
+    private val log = KotlinLogging.logger {}
+
     init {
         require(purgePage > 0) { "expiry purge page must be positive (got $purgePage)" }
         require(purgeBudgetMs >= 0) { "expiry purge budget must be >= 0 (got $purgeBudgetMs)" }
     }
 
+    /** Phase B's budget: the configured one, capped so purge cannot take retirement's window. */
+    private val purgeWindowMs = minOf(purgeBudgetMs, RETIREMENT_WINDOW_MAX_MS / 2)
+
     override fun runOnce(
         catalog: String,
         batchSize: Int,
         trigger: MaintenanceTrigger,
-    ): ExpiryResult =
-        store.recorded(catalog, MaintenanceTask.EXPIRY, trigger) {
+    ): ExpiryResult {
+        val arrived = RequestAdmission.current()?.enqueuedNanos ?: System.nanoTime()
+        return store.recorded(catalog, MaintenanceTask.EXPIRY, trigger) {
             runSweep(catalog, batchSize)
+        }.also { retire(catalog, trigger, arrived, it.dataFilesQueued + it.deleteFilesQueued) }
+    }
+
+    /** Run [retirement], whose queue ceiling leaves room for the [queued] rows this sweep's purge added. */
+    private fun retire(
+        catalog: String,
+        trigger: MaintenanceTrigger,
+        arrived: Long,
+        queued: Long,
+    ) {
+        val retirement = retirement ?: return
+        val latestStart =
+            RETIREMENT_END_MS - HogliteRetirement.OVERRUN_MS - HogliteRetirement.BOOKKEEPING_MS
+        val sinceArrivalMs = (System.nanoTime() - arrived) / 1_000_000
+        if (sinceArrivalMs > latestStart) {
+            // No ledger row: it would cost the time the run lacks. The audit line is its trace.
+            log.warn {
+                "expiry for catalog '$catalog' ended over $latestStart ms after its request arrived; " +
+                    "retirement waits for the next expiry"
+            }
+            Audit.event(
+                "retirement",
+                catalog,
+                null,
+                outcome = "skipped_late",
+                detail = "since_arrival_ms=$sinceArrivalMs latest_start_ms=$latestStart",
+            )
+            return
         }
+        val window = 2 * purgeWindowMs
+        try {
+            retirement.runUntil(catalog, trigger, arrived + window * 1_000_000, owed = true, allowance = queued)
+        } catch (e: Exception) {
+            if (e is InterruptedException) Thread.currentThread().interrupt()
+            // A lapse means the request partly ran: hiding it behind a 200 is what #680 ruled out,
+            // also when retirement wrapped it with the batches it committed first, or its bookkeeping
+            // (the backlog count, the ledger row) met it after another failure.
+            HogliteCatalogStore.tokenLapse(e)?.let { lapse ->
+                if (lapse !== e) log.warn(e) { "retirement after expiry failed for catalog '$catalog'" }
+                throw lapse
+            }
+            log.error(e) {
+                "retirement after expiry failed for catalog '$catalog'"
+            }
+        }
+    }
 
     private fun runSweep(
         catalog: String,
@@ -112,7 +185,7 @@ internal class HogliteExpiry(
             )
         }
         result.flooredByConsumer?.let { consumer ->
-            io.github.oshai.kotlinlogging.KotlinLogging.logger {}.warn {
+            log.warn {
                 "expiry for catalog '$catalog' floored by consumer '$consumer' " +
                     "(earliest stays at ${result.newEarliestSnapshotId})"
             }
@@ -380,7 +453,7 @@ internal class HogliteExpiry(
         var failures = 0L
         var truncated = false
 
-        fun overBudget() = (System.nanoTime() - started) / 1_000_000 >= purgeBudgetMs
+        fun overBudget() = (System.nanoTime() - started) / 1_000_000 >= purgeWindowMs
 
         // Arm 1: superseded vectors with nothing to ride — their own
         // end_snapshot below the floor, data file wherever it is.
@@ -539,5 +612,11 @@ internal class HogliteExpiry(
 
         /** ExpiryService.VERSIONED_TABLES_NEVER_CLEARED over the tenant schema; see the class KDoc. */
         val VERSIONED_TABLES_NEVER_CLEARED = listOf("partition_specs")
+
+        /** The latest, after the request arrived, that retirement's window closes, whatever the purge budget. */
+        const val RETIREMENT_WINDOW_MAX_MS = 20_000L
+
+        /** The latest, after the request arrived, that retirement ends: inside pyhoglake's 30 s read timeout. */
+        const val RETIREMENT_END_MS = 25_000L
     }
 }

@@ -53,6 +53,21 @@ object Locks {
     const val REINDEX_LOCK_CLASS: Int = 4740874
 
     /**
+     * Discriminator for the per-catalog PROMOTE STATS fence (#729):
+     * EXCLUSIVE for a width-changing promote's stats re-encode
+     * ([acquirePromoteStatsFence]), SHARED for the hydrator's
+     * end-of-sweep write of the files whose bounds a promote could widen
+     * ([tryAcquirePromoteStatsFenceShared]). Transaction-scoped on both
+     * sides, so whichever runs second sees the other's commit: the
+     * promote's stats scan sees the sweep's bounds, or the sweep's
+     * type read sees the promoted type. The sweep takes it only for the
+     * statements before its COMMIT, never across its footer reads, so a
+     * promote waits on those statements, not on a sweep; and it only
+     * tries, so a sweep never waits on a promote.
+     */
+    const val PROMOTE_STATS_FENCE_LOCK_CLASS: Int = 4740875
+
+    /**
      * Take the session lock inside a short transaction with a bounded wait.
      * The caller must release it on this handle after its claim transaction
      * commits or rolls back. Session-scoped so it can be taken in its own
@@ -316,6 +331,42 @@ object Locks {
             .mapTo(Boolean::class.javaObjectType)
             .one()
     }
+
+    /**
+     * The promote's side of [PROMOTE_STATS_FENCE_LOCK_CLASS], taken under
+     * the commit lock and before the stats scan; held to the end of the
+     * transaction. It waits only on a sweep's end-of-sweep writes.
+     */
+    fun acquirePromoteStatsFence(
+        handle: Handle,
+        catalogId: Long,
+    ) {
+        handle.createQuery(
+            "SELECT pg_advisory_xact_lock(($PROMOTE_STATS_FENCE_LOCK_CLASS::bigint << 32) | " +
+                "(?::bigint & 4294967295))",
+        )
+            .bind(0, catalogId)
+            .mapToMap()
+            .one()
+    }
+
+    /**
+     * The hydrator's side of [PROMOTE_STATS_FENCE_LOCK_CLASS]: shared, so
+     * replicas' sweeps never wait on each other, and tried, so a sweep
+     * never waits on a promote (false while one holds it); held to the
+     * end of the sweep transaction when taken.
+     */
+    fun tryAcquirePromoteStatsFenceShared(
+        handle: Handle,
+        catalogId: Long,
+    ): Boolean =
+        handle.createQuery(
+            "SELECT pg_try_advisory_xact_lock_shared(($PROMOTE_STATS_FENCE_LOCK_CLASS::bigint << 32) | " +
+                "(?::bigint & 4294967295))",
+        )
+            .bind(0, catalogId)
+            .mapTo(Boolean::class.javaObjectType)
+            .one()
 
     /** Release what [tryAcquireCatalogRetirementLock] took, on the same session. */
     fun releaseCatalogRetirementLock(
