@@ -274,8 +274,11 @@ The rules both apply are not in the table: `rtg` with keys other than `b`,
 valid tenant id, a routed token with other than one `cat` entry, and a
 routed `operator` whose binding lacks `admin` (`operator_routed_without_admin`)
 are refused by hoglake first. hoglite's
-32 KiB token limit is not reached: hoglake's listener refuses a request whose
-headers exceed 8 KiB.
+32 KiB token limit is not reached: hoglake's listeners refuse a request whose
+headers exceed 32 KiB, so a forwarded token is always smaller. A read session
+token grows with the teams and grants it carries; the limit was 8 KiB, which
+refused such a token for more than a few teams with a 400 before any handler
+ran.
 
 hoglite's 401 does not say which rule failed. This mapping holds until one
 of the request's transactions applies; after that, a 401 is 503

@@ -1,5 +1,7 @@
 package com.posthog.hoglake.hydrator
 
+import com.fasterxml.jackson.databind.JsonNode
+import com.fasterxml.jackson.databind.ObjectMapper
 import com.posthog.hoglake.commit.CommitService
 import com.posthog.hoglake.model.AlterOp
 import com.posthog.hoglake.model.ColType
@@ -7,12 +9,14 @@ import com.posthog.hoglake.model.ColumnDef
 import com.posthog.hoglake.model.CommitRequest
 import com.posthog.hoglake.model.FileRegistration
 import com.posthog.hoglake.model.TableAppend
+import com.posthog.hoglake.observability.Metrics
 import com.posthog.hoglake.persistence.Locks
 import com.posthog.hoglake.service.AlterService
 import com.posthog.hoglake.service.CatalogService
 import com.posthog.hoglake.stats.IcebergSingleValue
 import com.posthog.hoglake.testing.PgTestSupport
 import com.posthog.hoglake.testing.TestImages
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry
 import org.apache.parquet.example.data.Group
 import org.apache.parquet.example.data.simple.SimpleGroupFactory
 import org.apache.parquet.hadoop.example.ExampleParquetWriter
@@ -482,13 +486,19 @@ class UnsignedPromotionHydrationIntegrationTest {
         commitDeferred(cat, mapOf(path to idlessInts(-3, 7)))
         val catalogId = catalogs.getCatalog(cat).catalogId
 
-        jdbi.useTransaction<Exception> { h ->
-            promoteByHand(h, catalogId, fieldId)
-            // Bounded: a sweep that waited on this transaction would
-            // never return and fail here.
-            assertThat(CompletableFuture.supplyAsync { hydrator.runOnce() }.get(30, TimeUnit.SECONDS)).isEqualTo(1)
-            assertThat(statsStateOf(path)).isEqualTo("pending")
-            assertThat(statsRows(path)).isZero()
+        withMeters { meters ->
+            jdbi.useTransaction<Exception> { h ->
+                promoteByHand(h, catalogId, fieldId)
+                // Bounded: a sweep that waited on this transaction would
+                // never return and fail here.
+                assertThat(CompletableFuture.supplyAsync { hydrator.runOnce() }.get(30, TimeUnit.SECONDS))
+                    .isEqualTo(1)
+                assertThat(statsStateOf(path)).isEqualTo("pending")
+                assertThat(statsRows(path)).isZero()
+            }
+            // MUTATION: drop the counter and a catalog whose promotes keep
+            // its files pending shows only in the ledger.
+            assertThat(transientErrors(meters, "promote_fence")).isEqualTo(1.0)
         }
 
         assertThat(hydrator.runOnce()).isEqualTo(1)
@@ -537,6 +547,76 @@ class UnsignedPromotionHydrationIntegrationTest {
         assertLongBounds(boundsOf(catA, fieldA, narrowA), -3L, 7L)
     }
 
+    @Test
+    fun `a sweep past its staged narrow entries leaves the rest pending for the next`() {
+        // #729 review P2: narrow files wait, footer and all, for the
+        // sweep's last statements, so their number is capped by stats
+        // entries, not files. With a budget of one entry the first narrow
+        // file is staged (one always is), the second is left pending,
+        // and a file without narrow bounds is written as usual.
+        val cat = "staged-budget"
+        catalogs.createCatalog(cat, "s3://$BUCKET/$cat/")
+        catalogs.createNamespace(cat, "ns")
+        catalogs.createTable(cat, "ns", "t", listOf(ColumnDef("v", ColType.INT)))
+        catalogs.createTable(cat, "ns", "u", listOf(ColumnDef("v", ColType.LONG)))
+        val first = "s3://$BUCKET/$cat/first.parquet"
+        val second = "s3://$BUCKET/$cat/second.parquet"
+        val wide = "s3://$BUCKET/$cat/wide.parquet"
+        commitDeferred(cat, mapOf(first to idlessInts(-3, 7)))
+        commitDeferred(cat, mapOf(second to idlessInts(1, 2)))
+        commitDeferred(cat, mapOf(wide to idlessInts(4, 5)), table = "u")
+        val budgeted = Hydrator(jdbi, store, maxStagedNarrowEntries = 1)
+
+        withMeters { meters ->
+            // MUTATION: stage every narrow file regardless of the budget and `second` is provided here.
+            assertThat(budgeted.runOnce()).isEqualTo(3)
+            // MUTATION: drop the counter and a catalog over the budget every
+            // sweep, its footers re-read and discarded, shows only in the ledger.
+            assertThat(transientErrors(meters, "staged_budget")).isEqualTo(1.0)
+        }
+        assertThat(listOf(first, second, wide).map(::statsStateOf)).containsExactly("provided", "pending", "provided")
+        assertThat(statsRows(second)).isZero()
+        val result = sweepResult(cat)
+        assertThat(listOf("claimed", "hydrated", "failed", "transient").map { result[it].asLong() })
+            .containsExactly(3L, 2L, 0L, 1L)
+
+        assertThat(budgeted.runOnce()).isEqualTo(1)
+        assertThat(statsStateOf(second)).isEqualTo("provided")
+    }
+
+    @Test
+    fun `a narrow file wider than the staged budget is still staged when it comes first`() {
+        // The budget skips a narrow file only once another is staged:
+        // otherwise a file with more stats entries than the budget, a
+        // table past 250,000 columns, would stay pending forever, its
+        // footer re-read every sweep. With a budget of one entry, `two`'s
+        // two entries are staged, and `one` is then left pending.
+        val cat = "staged-first"
+        catalogs.createCatalog(cat, "s3://$BUCKET/$cat/")
+        catalogs.createNamespace(cat, "ns")
+        catalogs.createTable(cat, "ns", "t", listOf(ColumnDef("v", ColType.INT), ColumnDef("w", ColType.INT)))
+        catalogs.createTable(cat, "ns", "u", listOf(ColumnDef("v", ColType.INT)))
+        val two = "s3://$BUCKET/$cat/two.parquet"
+        val one = "s3://$BUCKET/$cat/one.parquet"
+        val schema =
+            MessageType(
+                "hoglake_test",
+                Types.optional(PrimitiveType.PrimitiveTypeName.INT32).named("v"),
+                Types.optional(PrimitiveType.PrimitiveTypeName.INT32).named("w"),
+            )
+        val rows =
+            parquetOf(schema) { f -> listOf(f.newGroup().append("v", -3).append("w", 7), f.newGroup().append("v", 4)) }
+        commitDeferred(cat, mapOf(two to rows))
+        commitDeferred(cat, mapOf(one to idlessInts(1, 2)), table = "u")
+        val budgeted = Hydrator(jdbi, store, maxStagedNarrowEntries = 1)
+
+        // MUTATION: drop `staged > 0 &&` and `two` is skipped every sweep, never provided.
+        assertThat(budgeted.runOnce()).isEqualTo(2)
+        assertThat(listOf(two, one).map(::statsStateOf)).containsExactly("provided", "pending")
+        assertThat(statsRows(two)).isEqualTo(2)
+        assertThat(statsRows(one)).isZero()
+    }
+
     /**
      * A width-changing promote of [fieldId] to LONG, by hand on [h] and
      * left uncommitted: the exclusive fence, then the column's INT row
@@ -578,6 +658,41 @@ class UnsignedPromotionHydrationIntegrationTest {
             .bind("fieldId", fieldId)
             .execute()
     }
+
+    /** Runs [block] with [Metrics] bound to a fresh registry. */
+    private fun withMeters(block: (SimpleMeterRegistry) -> Unit) {
+        val meters = SimpleMeterRegistry()
+        Metrics.bind(meters)
+        try {
+            block(meters)
+        } finally {
+            Metrics.clear()
+            meters.close()
+        }
+    }
+
+    private fun transientErrors(
+        meters: SimpleMeterRegistry,
+        reason: String,
+    ): Double? = meters.find("hoglake_hydrator_transient_errors_total").tag("reason", reason).counter()?.count()
+
+    /** The newest hydrator ledger row's result for [catalog]. */
+    private fun sweepResult(catalog: String): JsonNode =
+        jdbi.withHandle<JsonNode, Exception> { h ->
+            ObjectMapper().readTree(
+                h.createQuery(
+                    """
+                    SELECT CAST(result AS text) FROM hog_maintenance_run
+                    WHERE task = 'hydrator'
+                      AND catalog_id = (SELECT catalog_id FROM hog_catalog WHERE name = :catalog)
+                    ORDER BY run_id DESC LIMIT 1
+                    """,
+                )
+                    .bind("catalog", catalog)
+                    .mapTo(String::class.java)
+                    .one(),
+            )
+        }
 
     private fun statsStateOf(path: String): String =
         jdbi.withHandle<String, Exception> { h ->

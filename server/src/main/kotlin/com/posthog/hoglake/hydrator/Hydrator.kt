@@ -82,6 +82,10 @@ import java.time.Instant
  * `hoglake_hydrator_transient_errors_total` are emitted immediately: they
  * record an object-store event that happened whether or not the sweep
  * commits, so a rolled-back sweep still shows the throttle storm (#488).
+ * A file with narrow bounds left pending by the promote stats fence or
+ * the staged-entry budget ([MAX_STAGED_NARROW_ENTRIES]) counts there too,
+ * as `promote_fence` or `staged_budget`, deferred to the COMMIT: that is
+ * the sweep's own outcome.
  * STRUCTURAL failures (object missing, unparseable footer,
  * registration mismatch, over-cap) mark it 'failed'. 'failed' is
  * terminal to the sweep but operator-recoverable: [rehydrateFailed]
@@ -156,9 +160,16 @@ class Hydrator(
      * fixtures keep their rows; `App` passes the configured floor.
      */
     private val minFileBytes: Long = 0,
+    /**
+     * Most stats entries a sweep holds for [writeNarrow] at once
+     * ([MAX_STAGED_NARROW_ENTRIES]). A parameter only so a test can
+     * reach the budget without a footer of a quarter million columns.
+     */
+    private val maxStagedNarrowEntries: Int = MAX_STAGED_NARROW_ENTRIES,
 ) : HydratorMaintenanceBackend {
     init {
         require(minFileBytes >= 0) { "minFileBytes=$minFileBytes must not be negative" }
+        require(maxStagedNarrowEntries > 0) { "maxStagedNarrowEntries=$maxStagedNarrowEntries must be positive" }
     }
 
     private val log = KotlinLogging.logger {}
@@ -419,8 +430,12 @@ class Hydrator(
                     val prefixFields = prefixFields(h, pending)
                     val keyIndexes = HashMap<Triple<Long, Long, Long>, Int?>()
                     // Files with bounds a promote could still widen: read,
-                    // resolved, and written last, by [writeNarrow].
+                    // resolved, and written last, by [writeNarrow]. Held
+                    // up to [maxStagedNarrowEntries] stats entries; past
+                    // that a narrow file is left pending ([MAX_STAGED_NARROW_ENTRIES]).
                     val narrow = ArrayList<Prepared>()
+                    var staged = 0L
+                    val overBudget = HashMap<Long, Int>()
                     for (file in pending) {
                         attempt(h, file, tallies.getValue(file.catalogId), signals) {
                             val prefix =
@@ -432,9 +447,23 @@ class Hydrator(
                                     ?: return@attempt Outcome.FAILED
                             if (prepared.narrow.isEmpty()) {
                                 write(h, prepared, signals)
+                            } else if (staged > 0 && staged + prepared.aggs.size > maxStagedNarrowEntries) {
+                                tallies.getValue(file.catalogId)[3]++
+                                overBudget.merge(file.catalogId, 1, Int::plus)
+                                null
                             } else {
+                                staged += prepared.aggs.size
                                 narrow += prepared
                                 null
+                            }
+                        }
+                    }
+                    for ((catalogId, count) in overBudget) {
+                        signals.afterCommit {
+                            Metrics.hydratorTransientError("staged_budget", count.toLong())
+                            log.info {
+                                "$count file(s) in catalog $catalogId left pending for the next sweep: " +
+                                    "the sweep's staged narrow bounds reached $maxStagedNarrowEntries stats entries"
                             }
                         }
                     }
@@ -506,7 +535,7 @@ class Hydrator(
             // state: the attempt really happened, so they are
             // immediate and a rolled-back sweep still shows the
             // throttle storm (#488).
-            Metrics.hydratorTransientError()
+            Metrics.hydratorTransientError("object_store")
             log.warn(e) {
                 "transient object-store failure hydrating file ${file.dataFileId} " +
                     "(${file.path}); leaving pending for the next sweep"
@@ -944,6 +973,7 @@ class Hydrator(
             if (!Locks.tryAcquirePromoteStatsFenceShared(h, catalogId)) {
                 tally[3] += files.size.toLong()
                 signals.afterCommit {
+                    Metrics.hydratorTransientError("promote_fence", files.size.toLong())
                     log.info {
                         "${files.size} file(s) in catalog $catalogId left pending for the next sweep: " +
                             "a promote holds the catalog's promote stats fence"
@@ -1107,7 +1137,8 @@ class Hydrator(
      * the two reads it as the promoted type, and this file is in that
      * snapshot. One query either way: the latest row is a lateral probe
      * of the primary key per field id. The Hoglite hydrator binds the
-     * same types through [withLatestTypes].
+     * same types through
+     * [com.posthog.hoglake.hoglite.HogliteCatalogStore.columnsAt].
      */
     private fun catalogColumns(
         h: Handle,
@@ -1386,6 +1417,27 @@ class Hydrator(
          * loses a tenth the work.
          */
         const val DEFAULT_SWEEP_LIMIT = 1_000
+
+        /**
+         * [Hydrator.maxStagedNarrowEntries]'s default: the most stats
+         * entries ([FooterStats.ColumnAgg]) of narrow files a sweep holds
+         * until [writeNarrow]. A file without narrow bounds is written and
+         * dropped at once, but a narrow file's whole aggregate waits for
+         * the last footer read, and [DEFAULT_SWEEP_LIMIT] files of up to
+         * 10,000 leaves each is ten million entries (#729 review P2).
+         *
+         * At a few hundred bytes an entry, 250,000 is tens of MiB, and a
+         * full sweep of tables 250 columns wide never reaches it. Past it
+         * a narrow file is left pending (counted `transient`) for the next
+         * sweep, its footer read wasted, rather than its bounds written
+         * early: [writeNarrow]'s fence is held to the COMMIT, so writing
+         * one mid-sweep would hold a promote behind every footer read
+         * after it. The first narrow file is always staged, however wide,
+         * so every sweep makes progress; a catalog's claim starts at its
+         * lowest pending id, so the next sweep claims the files it left
+         * first.
+         */
+        const val MAX_STAGED_NARROW_ENTRIES = 250_000
 
         /**
          * Config's default size floor, 1 MiB (#432): files under it hydrate

@@ -933,11 +933,14 @@ paths:
             plan carries no statistics and costs no statistics read — the
             right default for a consumer that cannot prune (an unfiltered
             scan). `split_offsets` attaches DataFile.split_offsets to
-            every file that has them; it adds no statement to the plan
-            (the offsets live on the file row) but does add up to one
-            array per file to the response, so it too is opt-in. The two
-            combine freely: `include=column_stats,split_offsets` returns
-            both.
+            every file that has them; on PostgreSQL it adds no statement
+            to the plan (the offsets live on the file row); on a Hoglite
+            catalog it adds statements only for files whose stored list
+            is over 64 KiB, which are read outside their page, one
+            statement per batch of up to 16 MiB of them. It does add up
+            to one array per file to the response, so it too is opt-in.
+            The two combine freely: `include=column_stats,split_offsets`
+            returns both.
 
             Values may be comma-separated in one occurrence, or spread
             over repeated occurrences, or both: every occurrence is read
@@ -6219,11 +6222,19 @@ components:
           format: int64
           description: >
             Claimed files marked failed (structural: object missing,
-            unparseable footer, registration mismatch, over-cap).
+            unparseable footer, registration mismatch, or the file's own
+            bytes over a size cap; a catalog read over a Hoglite engine's
+            result cap is `transient`, not this).
         transient:
           type: integer
           format: int64
-          description: Claimed files left pending after a retryable object-store failure.
+          description: >
+            Claimed files left pending for the next sweep: after a
+            retryable object-store failure; on PostgreSQL, a file with
+            bounds a promote could widen while a promote holds the
+            catalog's promote stats fence, or past the sweep's budget of
+            such files' stats entries; on Hoglite, a catalog read the
+            engine's result cap refused.
         stats_skipped_below_floor:
           type: integer
           format: int64

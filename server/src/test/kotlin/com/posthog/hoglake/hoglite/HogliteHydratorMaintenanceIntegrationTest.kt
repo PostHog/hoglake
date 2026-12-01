@@ -22,6 +22,7 @@ import com.posthog.hoglake.model.MaintenanceTask
 import com.posthog.hoglake.model.PartitionFieldDef
 import com.posthog.hoglake.model.TableAppend
 import com.posthog.hoglake.model.Transform
+import com.posthog.hoglake.observability.Metrics
 import com.posthog.hoglake.service.ScanService
 import com.posthog.hoglake.stats.IcebergSingleValue
 import com.posthog.hoglake.storage.StorageAccess
@@ -35,6 +36,7 @@ import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.testing.ApplicationTestBuilder
 import io.ktor.server.testing.testApplication
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry
 import org.assertj.core.api.Assertions.assertThat
 import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.junit.jupiter.api.AfterAll
@@ -517,6 +519,95 @@ class HogliteHydratorMaintenanceIntegrationTest {
         assertThat(row[0]).isEqualTo("provided")
         val id = stats(row).single { it.fieldId == 1L }
         assertThat(listOf(id.lowerBound, id.upperBound)).containsExactly(le8(1), le8(2))
+    }
+
+    @Test
+    fun `an id-less file binds against its begin_snapshot's columns, not the table's whole column history`() {
+        val c = HogliteConformanceEngine.uniqueName("hydrate")
+        store.createCatalog(c, "s3://hoglake-it/$c")
+        store.createNamespace(c, "ns")
+        val table =
+            store.createTable(c, "ns", "t", listOf(ColumnDef("id", ColType.INT), ColumnDef("v", ColType.LONG)))
+        val path = "s3://hoglake-it/$c/data/ns/t/idless.parquet"
+        append(c, "t", FileRegistration(path, 2, putParquet(path, listOf(1, 2), INT_IDLESS)))
+        store.alters.alterTable(
+            c,
+            "ns",
+            "t",
+            listOf(AlterOp.PromoteColumn("id", ColType.LONG)),
+            null,
+            null,
+            "test",
+            "promote",
+        )
+        // Drop/add cycles leave one row per field id ever used: more field ids than the engine's row cap,
+        // none of them visible at the file's begin_snapshot.
+        val history = 100_001
+        store.catalogOperation(c) {
+            val after = store.meta(c).head
+            for (first in 1..history step 5000) {
+                store.runTx(
+                    c,
+                    HogliteCatalogStore.freshTxid("history-fixture"),
+                    null,
+                    HogliteTx().apply {
+                        add(
+                            """WITH RECURSIVE n(i) AS (VALUES(?) UNION ALL SELECT i+1 FROM n WHERE i < ?)
+                            INSERT INTO columns(table_id, field_id, ordinal, name, type, nullable,
+                                                begin_snapshot, end_snapshot)
+                            SELECT ?, 1000 + i, 2, 'gone' || i, 'long', 1, ?, ? FROM n""",
+                            first,
+                            minOf(first + 4999, history),
+                            table.tableId,
+                            after + 1,
+                            after + 2,
+                        )
+                    },
+                )
+            }
+        }
+        // MUTATION: read every field id's latest row and the result cap refuses it; the file is failed.
+        val result = hydrator().hydratePending(c, null)
+        assertThat(listOf(result.hydrated, result.failed)).containsExactly(1L, 0L)
+        val id = stats(fileRow(c, 1)).single { it.fieldId == 1L }
+        assertThat(listOf(id.lowerBound, id.upperBound)).containsExactly(le8(1), le8(2))
+    }
+
+    @Test
+    fun `an id-less file whose column read the result cap refuses stays pending`() {
+        val c = HogliteConformanceEngine.uniqueName("hydrate")
+        store.createCatalog(c, "s3://hoglake-it/$c")
+        store.createNamespace(c, "ns")
+        store.createTable(c, "ns", "t", listOf(ColumnDef("id", ColType.INT), ColumnDef("v", ColType.LONG)))
+        val path = "s3://hoglake-it/$c/data/ns/t/idless.parquet"
+        append(c, "t", FileRegistration(path, 2, putParquet(path, listOf(1, 2), INT_IDLESS)))
+        val meters = SimpleMeterRegistry()
+        Metrics.bind(meters)
+        try {
+            HogliteInterposer(engine.url()).use { proxy ->
+                val hook =
+                    proxy.refuse(
+                        { _, _, b -> "JOIN columns l" in b },
+                        413,
+                        """{"code":"result_too_large","error":"injected"}""",
+                    )
+                // MUTATION: let the refusal fall through to markFailed and the file is failed, never retried.
+                val result = hydrator(on = proxy.store).hydratePending(c, null)
+                assertThat(hook.fired).isTrue()
+                assertThat(listOf(result.claimed, result.hydrated, result.failed, result.transient))
+                    .containsExactly(1L, 0L, 0L, 1L)
+            }
+            // MUTATION: drop the counter and a file refused every sweep leaves only a WARN behind.
+            assertThat(
+                meters.find("hoglake_hydrator_transient_errors_total")
+                    .tag("reason", "backend_result_too_large").counter()?.count(),
+            ).isEqualTo(1.0)
+        } finally {
+            Metrics.clear()
+            meters.close()
+        }
+        assertThat(fileRow(c, 1)[0]).isEqualTo("pending")
+        assertThat(hydrator().hydratePending(c, null).hydrated).isEqualTo(1)
     }
 
     @Test

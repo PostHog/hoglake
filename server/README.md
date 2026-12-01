@@ -329,7 +329,13 @@ upsert makes a re-hydration idempotent) — not yet an endpoint.
 Hydration failure has a **two-class taxonomy**. Transient fetch errors
 (S3 5xx/SlowDown, timeouts, connection resets) leave the file
 `pending` — logged and counted
-(`hoglake_hydrator_transient_errors_total`), retried on the next sweep.
+(`hoglake_hydrator_transient_errors_total{reason="object_store"}`),
+retried on the next sweep. A Hoglite catalog read the engine's result
+cap refuses does the same (`reason="backend_result_too_large"`), as do,
+on PostgreSQL, a sweep's files with bounds a promote could widen while a
+promote holds the catalog's promote stats fence (`reason="promote_fence"`)
+or past the sweep's budget of their stats entries
+(`reason="staged_budget"`); those two count when the sweep commits.
 Structural errors (object missing, unparseable footer, footer
 contradicting the registration) go to `failed` — terminal to the sweep
 but operator-recoverable: `POST /maintenance/rehydrate` flips

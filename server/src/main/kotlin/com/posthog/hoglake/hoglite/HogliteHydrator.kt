@@ -9,8 +9,6 @@ import com.posthog.hoglake.hydrator.Hydrator
 import com.posthog.hoglake.hydrator.ObjectStore
 import com.posthog.hoglake.hydrator.TransientFetchException
 import com.posthog.hoglake.hydrator.asCatalogColumns
-import com.posthog.hoglake.hydrator.withLatestTypes
-import com.posthog.hoglake.model.ColType
 import com.posthog.hoglake.model.ColumnStats
 import com.posthog.hoglake.model.HoglakeException
 import com.posthog.hoglake.model.HydratorSweepResult
@@ -337,7 +335,6 @@ internal class HogliteHydrator(
         var layouts: Map<Long, Long> = emptyMap(),
         // By (table, schema_version): a later page at a newer version reads its own.
         val liveColumns: MutableMap<Pair<Long, Long>, List<CatalogColumn>> = HashMap(),
-        val latestTypes: MutableMap<Pair<Long, Long>, List<CatalogColumn>> = HashMap(),
         val keyIndexes: MutableMap<Pair<Long, Long>, Int?> = HashMap(),
     )
 
@@ -397,7 +394,7 @@ internal class HogliteHydrator(
                 tally.claimed--
                 throw e
             }
-            Metrics.hydratorTransientError()
+            Metrics.hydratorTransientError("object_store")
             log.warn(e) {
                 "transient object-store failure hydrating file ${file.id} (${file.path}) of catalog " +
                     "'$catalog'; leaving pending for the next run"
@@ -408,6 +405,14 @@ internal class HogliteHydrator(
             throw e
         } catch (e: HoglakeException.BackendQueryTimeout) {
             throw e
+        } catch (e: HoglakeException.BackendResultTooLarge) {
+            // The engine's cap on a catalog read, not this file's footer: failed, it would never be retried.
+            Metrics.hydratorTransientError("backend_result_too_large")
+            log.warn(e) {
+                "a catalog read for file ${file.id} (${file.path}) of catalog '$catalog' is over the engine's " +
+                    "result cap; leaving pending for the next run"
+            }
+            tally.transient++
         } catch (e: Exception) {
             if (e is InterruptedException) throw e
             // One bad file must not wedge the sweep: in file-id order it would lead every later run.
@@ -452,9 +457,7 @@ internal class HogliteHydrator(
                     store.columnsAt(catalog, file.tableId, ctx.head).asCatalogColumns()
                 }
             } else {
-                val latest =
-                    ctx.latestTypes.getOrPut(file.tableId to file.schemaVersion) { latestTypes(catalog, file.tableId) }
-                store.columnsAt(catalog, file.tableId, file.beginSnapshot).asCatalogColumns().withLatestTypes(latest)
+                store.columnsAt(catalog, file.tableId, file.beginSnapshot, latestTypes = true).asCatalogColumns()
             }
         val prefixFieldId = ctx.layouts[file.tableId]
         val rawPrefix = prefixFieldId?.let { prefixValue(catalog, file, it, ctx.keyIndexes) }
@@ -519,30 +522,6 @@ internal class HogliteHydrator(
         }
         Metrics.statsHydrated(if (mismatch != null) "quarantined" else "provided")
     }
-
-    /**
-     * Each field id of [tableId]'s LATEST column row, live or dropped, flat: the types an id-less file
-     * binds under ([withLatestTypes]). The newest row is a probe of the primary key per field id.
-     */
-    private fun latestTypes(
-        catalog: String,
-        tableId: Long,
-    ): List<CatalogColumn> =
-        store.queryCatalog(
-            catalog,
-            "SELECT c.field_id, c.name, c.type, c.type_params_json FROM columns c WHERE c.table_id = ? " +
-                "AND c.begin_snapshot = (SELECT MAX(l.begin_snapshot) FROM columns l " +
-                "WHERE l.table_id = c.table_id AND l.field_id = c.field_id)",
-            tableId,
-        ).rows.map { r ->
-            val typeParams = (r[3] as? String)?.let { store.json.readValue<Map<String, Any?>>(it) }
-            CatalogColumn(
-                fieldId = r[0].asLong(),
-                name = r[1].asString(),
-                type = ColType.fromWire(r[2].asString()),
-                decimalScale = (typeParams?.get("scale") as? Number)?.toInt(),
-            )
-        }
 
     private fun scannable(json: String): Boolean =
         json.toByteArray(Charsets.UTF_8).size <= HogliteCatalogStore.SCAN_MAX_ROW_JSON_BYTES
