@@ -22,6 +22,9 @@ import java.util.UUID
 internal class HogliteViews(
     private val store: HogliteCatalogStore,
 ) : ViewBackend {
+    /** Characters of SQL [list] holds across its pages; a test hook, so a test can pass it. */
+    internal var listSqlChars: Long = VIEW_LIST_SQL_CHARS
+
     override fun create(
         catalog: String,
         namespace: String,
@@ -148,12 +151,41 @@ internal class HogliteViews(
     ): List<ViewInfo> =
         store.catalogOperation(catalog) {
             val ns = store.liveNamespace(catalog, namespace)
-            return store.queryCatalog(
-                catalog,
-                "SELECT id, view_uuid, name, dialect, sql_text FROM views " +
-                    "WHERE namespace_id = ? AND dropped_snapshot IS NULL ORDER BY name",
-                ns.namespaceId,
-            ).rows.map { row ->
+            // Keyset pages under hoglited's row and byte caps (#686), on
+            // the name, which views_live keeps unique among live views:
+            // each page seeks views_live, never scans every view. A page
+            // whose SQL passes the byte cap is read again at half the
+            // views. The listing reads the live views, not a snapshot, so
+            // a view created or dropped between two pages shows in the
+            // pages read after it.
+            //
+            // The SQL is charged as each page arrives, against
+            // [listSqlChars]: past it the listing refuses before it reads
+            // the next page, rather than hold a namespace's SQL at once.
+            var held = 0L
+            return store.narrowingPages(VIEW_PAGE_SIZE) { last, size ->
+                val rows =
+                    store.queryCatalog(
+                        catalog,
+                        "SELECT id, view_uuid, name, dialect, sql_text FROM views INDEXED BY views_live " +
+                            "WHERE namespace = ? AND namespace_id = ? AND dropped_snapshot IS NULL" +
+                            (if (last == null) "" else " AND name > ?") +
+                            " ORDER BY name LIMIT $size",
+                        // views_live leads with the STORED namespace name.
+                        ns.name,
+                        ns.namespaceId,
+                        *(last?.let { arrayOf(it[2]) } ?: emptyArray()),
+                    ).rows
+                held += rows.sumOf { it[4].asString().length.toLong() }
+                if (held > listSqlChars) {
+                    throw HoglakeException.Validation(
+                        "the views of namespace '${ns.name}' have more than $listSqlChars characters of SQL " +
+                            "between them: hoglite returns every view of a namespace in one response and " +
+                            "refuses above that.",
+                    )
+                }
+                rows
+            }.map { row ->
                 ViewInfo(
                     viewId = row[0].asLong(),
                     viewUuid = UUID.fromString(row[1].asString()),
@@ -237,5 +269,23 @@ internal class HogliteViews(
             dialect = row[2].asString(),
             sql = row[3].asString(),
         )
+    }
+
+    internal companion object {
+        /**
+         * Views per page of [list]. A view's SQL has no length limit of
+         * its own, so a page is small: the 64 MiB cap holds while a
+         * page's SQL averages under 640 KiB a view, and a page past it
+         * is read again at half the views.
+         */
+        const val VIEW_PAGE_SIZE = 100
+
+        /**
+         * Characters of SQL one [list] holds across its pages: the 64 MiB
+         * the single statement it replaced returned at most, so a listing
+         * that statement served is served. Past it the listing refuses
+         * rather than hold a namespace's worth of SQL in the server's heap.
+         */
+        const val VIEW_LIST_SQL_CHARS = 64L * 1024 * 1024
     }
 }

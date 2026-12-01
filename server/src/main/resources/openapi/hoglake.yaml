@@ -1523,6 +1523,9 @@ paths:
             on the request: `filter` is applied after the read, so
             narrowing does not make such a table listable — use
             GET /catalogs/{catalog}/stats/partitions for it.
+            On a Hoglite catalog, also a table whose partition groups
+            and small files need more than the report's heap budget
+            (about 64 MiB) to compute exactly.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/ApiError" }
@@ -2213,7 +2216,11 @@ paths:
               schema: { $ref: "#/components/schemas/PartitionStatsReport" }
         "404": { $ref: "#/components/responses/NotFound" }
         "422":
-          description: table supplied without namespace, or limit < 1
+          description: >
+            table supplied without namespace, or limit < 1. On a Hoglite
+            catalog, also a report whose partition groups and small files
+            need more than its heap budget (about 64 MiB) to compute
+            exactly; `namespace` or `table` narrows it.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/ApiError" }
@@ -2234,7 +2241,14 @@ paths:
                 type: array
                 items: { $ref: "#/components/schemas/View" }
         "503": { $ref: "#/components/responses/BackendUnavailable" }
-        "422": { $ref: "#/components/responses/BackendQueryRefused" }
+        "422":
+          description: >
+            The engine refused the query (see BackendQueryRefused). On a
+            Hoglite catalog, also `validation` for a namespace whose views
+            hold more than 64 Mi characters of SQL between them.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ApiError" }
 
     post:
       operationId: createView
