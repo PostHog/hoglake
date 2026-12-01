@@ -431,13 +431,21 @@ class Hydrator(
                     val keyIndexes = HashMap<Triple<Long, Long, Long>, Int?>()
                     // Files with bounds a promote could still widen: read,
                     // resolved, and written last, by [writeNarrow]. Held
-                    // up to [maxStagedNarrowEntries] stats entries; past
-                    // that a narrow file is left pending ([MAX_STAGED_NARROW_ENTRIES]).
+                    // up to [maxStagedNarrowEntries] entries; past that a
+                    // narrow file is left pending ([MAX_STAGED_NARROW_ENTRIES]),
+                    // and so, unread, is every later file of its table
+                    // over the floor ([deferred]).
                     val narrow = ArrayList<Prepared>()
                     var staged = 0L
                     val overBudget = HashMap<Long, Int>()
+                    val deferred = HashSet<Pair<Long, Long>>()
                     for (file in pending) {
                         attempt(h, file, tallies.getValue(file.catalogId), signals) {
+                            if ((file.catalogId to file.tableId) in deferred && file.fileSizeBytes >= minFileBytes) {
+                                tallies.getValue(file.catalogId)[3]++
+                                overBudget.merge(file.catalogId, 1, Int::plus)
+                                return@attempt null
+                            }
                             val prefix =
                                 prefixFields[file.catalogId to file.tableId]?.let { fieldId ->
                                     PrefixClaim(fieldId, prefixValue(h, file, fieldId, keyIndexes))
@@ -445,14 +453,16 @@ class Hydrator(
                             val prepared =
                                 prepare(h, file, prefix, storeFor(h, file.catalogId, stores), signals)
                                     ?: return@attempt Outcome.FAILED
+                            val entries = prepared.aggs.size + (prepared.splitOffsets?.size ?: 0)
                             if (prepared.narrow.isEmpty()) {
                                 write(h, prepared, signals)
-                            } else if (staged > 0 && staged + prepared.aggs.size > maxStagedNarrowEntries) {
+                            } else if (staged > 0 && staged + entries > maxStagedNarrowEntries) {
                                 tallies.getValue(file.catalogId)[3]++
                                 overBudget.merge(file.catalogId, 1, Int::plus)
+                                deferred += file.catalogId to file.tableId
                                 null
                             } else {
-                                staged += prepared.aggs.size
+                                staged += entries
                                 narrow += prepared
                                 null
                             }
@@ -505,10 +515,11 @@ class Hydrator(
     /**
      * [step] for [file] under its own savepoint, its [Outcome] counted in
      * [tally] ([claimed, hydrated, failed, transient, stats skipped below
-     * floor, quarantined]); a null outcome counts nothing (the file is
-     * [writeNarrow]'s). A transient object-store failure leaves the file
-     * pending; any other failure rolls back its writes and marks it
-     * failed, so one bad file never wedges the sweep.
+     * floor, quarantined]); a null outcome counts nothing here (the file
+     * is [writeNarrow]'s, or [step] left it pending and counted it). A
+     * transient object-store failure leaves the file pending; any other
+     * failure rolls back its writes and marks it failed, so one bad file
+     * never wedges the sweep.
      */
     private fun attempt(
         h: Handle,
@@ -1019,23 +1030,29 @@ class Hydrator(
         catalogId: Long,
         files: List<Prepared>,
     ): Map<Pair<Long, Long>, ColType> {
-        val wanted = files.flatMap { p -> p.narrow.keys.map { p.file.tableId to it } }.toSet()
+        val wanted = files.flatMap { p -> p.narrow.keys.map { p.file.tableId to it } }.distinct()
+        // The exact pairs, each probing its own newest row: separate table
+        // and field lists would match every combination of the two, and
+        // read each match's history, while the fence is held.
         return h.createQuery(
             """
-            SELECT DISTINCT ON (table_id, field_id) table_id, field_id, col_type
-            FROM hog_column
-            WHERE catalog_id = :catalogId AND table_id = ANY(:tableIds) AND field_id = ANY(:fieldIds)
-            ORDER BY table_id, field_id, begin_snapshot DESC
+            SELECT w.table_id, w.field_id, l.col_type
+            FROM unnest(:tableIds::bigint[], :fieldIds::bigint[]) AS w(table_id, field_id)
+            CROSS JOIN LATERAL (
+                SELECT col_type FROM hog_column
+                WHERE catalog_id = :catalogId AND table_id = w.table_id AND field_id = w.field_id
+                ORDER BY begin_snapshot DESC
+                LIMIT 1
+            ) l
             """,
         )
             .bind("catalogId", catalogId)
-            .bindArray("tableIds", Long::class.javaObjectType, wanted.map { it.first }.distinct())
-            .bindArray("fieldIds", Long::class.javaObjectType, wanted.map { it.second }.distinct())
+            .bindArray("tableIds", Long::class.javaObjectType, wanted.map { it.first })
+            .bindArray("fieldIds", Long::class.javaObjectType, wanted.map { it.second })
             .map { rs, _ ->
                 (rs.getLong("table_id") to rs.getLong("field_id")) to ColType.fromWire(rs.getString("col_type"))
             }
             .list()
-            .filter { it.first in wanted }
             .toMap()
     }
 
@@ -1419,12 +1436,15 @@ class Hydrator(
         const val DEFAULT_SWEEP_LIMIT = 1_000
 
         /**
-         * [Hydrator.maxStagedNarrowEntries]'s default: the most stats
-         * entries ([FooterStats.ColumnAgg]) of narrow files a sweep holds
-         * until [writeNarrow]. A file without narrow bounds is written and
-         * dropped at once, but a narrow file's whole aggregate waits for
-         * the last footer read, and [DEFAULT_SWEEP_LIMIT] files of up to
-         * 10,000 leaves each is ten million entries (#729 review P2).
+         * [Hydrator.maxStagedNarrowEntries]'s default: the most entries
+         * of narrow files a sweep holds until [writeNarrow], each stats
+         * entry ([FooterStats.ColumnAgg]) and each split offset counting
+         * one. A file without narrow bounds is written and dropped at
+         * once, but a narrow file's whole aggregate and offset list wait
+         * for the last footer read, and [DEFAULT_SWEEP_LIMIT] files of up
+         * to 10,000 leaves each is ten million entries (#729 review P2).
+         * An offset is far smaller than a stats entry; counting it as one
+         * overstates the held bytes, never understates them.
          *
          * At a few hundred bytes an entry, 250,000 is tens of MiB, and a
          * full sweep of tables 250 columns wide never reaches it. Past it
@@ -1432,10 +1452,14 @@ class Hydrator(
          * sweep, its footer read wasted, rather than its bounds written
          * early: [writeNarrow]'s fence is held to the COMMIT, so writing
          * one mid-sweep would hold a promote behind every footer read
-         * after it. The first narrow file is always staged, however wide,
-         * so every sweep makes progress; a catalog's claim starts at its
-         * lowest pending id, so the next sweep claims the files it left
-         * first.
+         * after it. The later files of that file's table over the floor
+         * are left pending UNREAD: they bind against the same columns, so
+         * they would be narrow too, and reading them only to discard them
+         * would cost a footer per file the backlog drains (a file of that
+         * table that would not have been narrow waits a sweep). The first
+         * narrow file is always staged, however wide, so every sweep makes
+         * progress; a catalog's claim starts at its lowest pending id, so
+         * the next sweep claims the files it left first.
          */
         const val MAX_STAGED_NARROW_ENTRIES = 250_000
 

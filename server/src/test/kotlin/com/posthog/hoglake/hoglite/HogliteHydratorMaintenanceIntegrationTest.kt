@@ -611,6 +611,36 @@ class HogliteHydratorMaintenanceIntegrationTest {
     }
 
     @Test
+    fun `files the result cap refuses on every call rotate, so a newer file is reached`() {
+        val c = HogliteConformanceEngine.uniqueName("hydrate")
+        store.createCatalog(c, "s3://hoglake-it/$c")
+        store.createNamespace(c, "ns")
+        store.createTable(c, "ns", "t", listOf(ColumnDef("id", ColType.INT), ColumnDef("v", ColType.LONG)))
+        val paths = (1..3).map { "s3://hoglake-it/$c/data/ns/t/f$it.parquet" }
+        append(
+            c,
+            "t",
+            FileRegistration(paths[0], 1, putParquet(paths[0], listOf(1), INT_IDLESS)),
+            FileRegistration(paths[1], 1, putParquet(paths[1], listOf(2), INT_IDLESS)),
+            FileRegistration(paths[2], 1, putParquet(paths[2], listOf(3), INT_ID)),
+        )
+        HogliteInterposer(engine.url()).use { proxy ->
+            // Files 1 and 2 are id-less: their column read is refused on every call. File 3 binds by id.
+            repeat(4) {
+                proxy.refuse(
+                    { _, _, b -> "JOIN columns l" in b },
+                    413,
+                    """{"code":"result_too_large","error":"injected"}""",
+                )
+            }
+            // Sweeps of two, each request its own hydrator as routed: 1-2 refused, then 3 and the wrap to
+            // 1. MUTATION: start the second call after the highest failure (none) and it refuses 1-2 again.
+            repeat(2) { hydrator(on = proxy.store, sweepLimit = 2).rehydrateFailed(c) }
+        }
+        assertThat((1L..3L).map { fileRow(c, it)[0] }).containsExactly("pending", "pending", "provided")
+    }
+
+    @Test
     fun `an id-less file pending across a nested float to double promote gets 8-byte bounds`() {
         val c = HogliteConformanceEngine.uniqueName("hydrate")
         store.createCatalog(c, "s3://hoglake-it/$c")

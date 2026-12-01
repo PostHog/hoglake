@@ -27,6 +27,7 @@ import pyarrow.parquet as pq
 from . import object_prefix
 from .errors import (
     AlreadyExistsError,
+    AmbiguousNameError,
     CatalogFilesPendingExpiryError,
     CatalogHasAbandonedUploadsError,
     CatalogHasActiveCompactionClaimsError,
@@ -50,6 +51,7 @@ from .errors import (
     ReconciliationRequiredError,
     ValidationError,
 )
+from .identifiers import fold_equals
 from .models import (
     AppendedFile,
     AppendResult,
@@ -486,6 +488,37 @@ def _check_creation_receipt(receipt: Any, name: str, *, publish: bool) -> None:
     )
 
 
+def _stored_name(body: Any, requested: str) -> str:
+    """The stored spelling of a namespace, table or view, from the server's
+    answer to a request that named it ``requested``.
+
+    A server that resolves names after folding ASCII case (capability
+    ``case-insensitive-names-v1``) answers ``Events`` to a request for
+    ``events``. Object paths, URLs and commits are built from the stored
+    spelling, because paths are compared as bytes, so the client keeps the
+    answer's name and not its own. A body with no name (an older server's
+    empty 201) leaves the request's spelling, which is then the stored one.
+    A name that is not fold-equal to the request answers some other
+    object, and is refused rather than adopted.
+    """
+    name = body.get("name") if isinstance(body, Mapping) else None
+    if not isinstance(name, str):
+        return requested
+    return _fold_checked(name, requested)
+
+
+def _fold_checked(answered: str, requested: str) -> str:
+    """``answered``, refused unless it is ``requested`` after folding ASCII
+    case: any other name is another object, and adopting it would build
+    URLs, commits and object paths for that object."""
+    if not fold_equals(answered, requested):
+        raise MalformedResponseError(
+            f"asked for {requested!r} and the server answered {answered!r}, "
+            "which is not the same name after folding ASCII case"
+        )
+    return answered
+
+
 def _seg(name: object) -> str:
     """Percent-encode one URL path segment. Identifiers are user data:
     a table named "a/b" or "a?x" must stay inside its segment, not
@@ -842,6 +875,8 @@ class HoglakeClient:
             # caller's `conflict` class, CommitConflictError for an
             # alter, which a retry loop reads as concurrent DDL.
             cls = IdlessFilesPresentError
+        elif resp.status_code == 422 and message == "ambiguous_name":
+            cls = AmbiguousNameError
         elif resp.status_code == 404:
             cls = NotFoundError
         elif resp.status_code == 409:
@@ -1008,20 +1043,26 @@ class Catalog:
     def create_namespace(
         self, name: str, *, author: str | None = None, message: str | None = None
     ) -> Namespace:
-        self._client._request(
+        body = self._client._request(
             "POST",
             self._path("/namespaces"),
             json={"name": name, **_operation_metadata(author, message)},
         )
-        return Namespace(self, name, remote=False)
+        return Namespace(self, _stored_name(body, name), remote=False)
 
     def namespace(self, name: str) -> Namespace:
         """The namespace ``name``, classed local or remote by the server.
 
-        The listing is checked first; its entry says ``remote: true`` for a
-        remote schema. A name it does not list (a ``*`` caller lists no
-        team schemas but may open one) is asked of the namespace itself,
-        with no snapshot. Raises :class:`NotFoundError` when neither has it.
+        The listing is checked first, for the name spelled exactly; its
+        entry says ``remote: true`` for a remote schema. Any other name (a
+        ``*`` caller lists no team schemas but may open one; a server that
+        resolves names after folding ASCII case finds ``Events`` for
+        ``events``) is asked of the namespace itself, with no snapshot, and
+        the returned namespace carries the name THAT answer gives: the
+        stored spelling, which table paths are built from. Raises
+        :class:`NotFoundError` when neither has it, and
+        :class:`AmbiguousNameError` when two stored names answer and
+        neither is spelled as asked.
         """
         for entry in self._client._request("GET", self._path("/namespaces")):
             if entry["name"] == name:
@@ -1033,7 +1074,9 @@ class Catalog:
                 f"namespace {name!r} not found in catalog {self.name!r}",
                 status_code=404,
             ) from None
-        return Namespace(self, name, remote=body.get("remote") is True)
+        return Namespace(
+            self, _stored_name(body, name), remote=body.get("remote") is True
+        )
 
     def list_namespaces(
         self,
@@ -1472,7 +1515,7 @@ class Namespace:
                     **_operation_metadata(author, message),
                 },
             )
-            return Table(self, TableInfo.from_wire(body))
+            return self._answered_table(body, name)
         # Each list needs its own capability: a partition spec the
         # partitioned one, a sort order the sorted one. A sort-only
         # creation rides the sorted endpoint and needs only that.
@@ -1532,7 +1575,17 @@ class Namespace:
         body = self._catalog._client._request(
             "GET", self._path(f"/tables/{_seg(name)}")
         )
-        return Table(self, TableInfo.from_wire(body))
+        return self._answered_table(body, name)
+
+    def _answered_table(self, body: Any, requested: str) -> Table:
+        info = TableInfo.from_wire(body)
+        _fold_checked(info.name, requested)
+        return Table(self, info)
+
+    def _answered_view(self, body: Any, requested: str) -> View:
+        info = ViewInfo.from_wire(body)
+        _fold_checked(info.name, requested)
+        return View(self, info)
 
     def list_tables(
         self,
@@ -1577,20 +1630,41 @@ class Namespace:
                 **_operation_metadata(author, message),
             },
         )
-        return View(self, ViewInfo.from_wire(body))
+        return self._answered_view(body, name)
 
     def view(self, name: str) -> View:
         body = self._catalog._client._request("GET", self._path(f"/views/{_seg(name)}"))
-        return View(self, ViewInfo.from_wire(body))
+        return self._answered_view(body, name)
 
     def list_views(self) -> list[ViewInfo]:
         body = self._catalog._client._request("GET", self._path("/views"))
         return [ViewInfo.from_wire(v) for v in body]
 
 
+def _in_stored_namespace(namespace: Namespace, stored: str) -> Namespace:
+    """``namespace`` under the spelling a table or view answer gave it.
+
+    A ``Namespace`` named by the caller (``Namespace(catalog, "Ns")``, or
+    one a fold-resolving server answered for another spelling) can hold a
+    spelling other than the stored one. A table's or view's answer carries
+    the stored ``namespace``, and its URLs, commits and object paths are
+    built from that, so a handle whose spelling differs is replaced by one
+    under the stored name, with the same remote class.
+    """
+    if namespace.name == stored:
+        return namespace
+    if not fold_equals(namespace.name, stored):
+        raise MalformedResponseError(
+            f"an object of namespace {namespace.name!r} was answered as in "
+            f"namespace {stored!r}, which is not the same name after folding "
+            "ASCII case"
+        )
+    return Namespace(namespace._catalog, stored, remote=namespace._remote)
+
+
 class View:
     def __init__(self, namespace: Namespace, info: ViewInfo) -> None:
-        self._namespace = namespace
+        self._namespace = _in_stored_namespace(namespace, info.namespace)
         self._info = info
 
     @property
@@ -1624,6 +1698,7 @@ class View:
 
 class Table:
     def __init__(self, namespace: Namespace, info: TableInfo) -> None:
+        namespace = _in_stored_namespace(namespace, info.namespace)
         self._namespace = namespace
         self._info = info
         # The class comes from the namespace when the server has said it
@@ -1791,6 +1866,7 @@ class Table:
         )
         info = TableInfo.from_wire(body)
         if snapshot is None and at_timestamp is None:
+            _fold_checked(info.name, self.name)
             self._adopt(info)
         return info
 
@@ -2994,11 +3070,27 @@ def _align_table(
     have = set(data.schema.names)
     want = list(target.names)
     missing = [n for n in want if n not in have]
+    extra = [n for n in data.schema.names if n not in set(want)]
+    # Matching stays EXACT although the server compares names after
+    # folding ASCII case (docs/identifier-case.md, open question 3): an
+    # Arrow column is data, and `UserId` for column `userid` is a mistake
+    # the caller fixes by renaming, not one the client papers over. The
+    # refusal names the fold-equal pair so the fix is obvious.
+    cased = [
+        f"{e!r} for table column {m!r}"
+        for m in missing
+        for e in extra
+        if fold_equals(m, e)
+    ]
+    hint = (
+        f" (names match exactly, and these differ only by case: {', '.join(cased)})"
+        if cased
+        else ""
+    )
     if missing:
         raise ValidationError(
-            f"data is missing table columns: {missing}", status_code=None
+            f"data is missing table columns: {missing}{hint}", status_code=None
         )
-    extra = [n for n in data.schema.names if n not in set(want)]
     if extra:
         raise ValidationError(
             f"data has columns not in the table schema: {extra}",

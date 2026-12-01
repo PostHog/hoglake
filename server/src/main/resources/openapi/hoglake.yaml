@@ -94,6 +94,67 @@ info:
 
     Malformed bodies/params and unknown request fields are 400
     bad_request; semantic failures are 422.
+
+    ## Identifier case
+
+    Namespace, table, view and column names are STORED AS WRITTEN and
+    COMPARED AFTER FOLDING ASCII CASE (capability
+    `case-insensitive-names-v1`; a server without it compares names
+    exactly). The fold lowers `A`-`Z` and changes nothing else. Catalog
+    names are lowercase by their own pattern. Property keys, consumer
+    names, object paths, partition values and keys inside VARIANT, JSON
+    and MAP values are not names and are compared exactly.
+
+    - A name in a path or a body finds the object whose stored name is
+      fold-equal to it: `GET .../tables/events` reads the table created
+      as `Events`, and `DELETE .../tables/events` drops it.
+    - Every response carries the STORED spelling in `name` and
+      `namespace`, whatever the request spelled, except three answers
+      that carry the name of the path instead: a served namespace
+      answers with the served `team_<id>` (its `name`, and its tables'
+      `namespace`), a stream table with the served namespace and its
+      published name, and a remote schema with the mount's local alias
+      in `namespace`. Build object paths
+      (`<data_path>/data/<namespace>/<table>/`) from the response, never
+      from the request: paths are compared as bytes, and where a prefix
+      is enforced (an object-prefix table, a contained namespace) a file
+      under another spelling is refused.
+    - Among live siblings no two names may be fold-equal: namespaces of
+      a catalog, tables and views of a namespace (ONE scope: a table
+      and a view cannot share a name, even spelled the same), columns of
+      one parent. Creating such a name, or renaming a table or column
+      into one, is 409 `already_exists` (namespace, table, view) or 422
+      `validation` (column), naming the stored spelling; a rename that
+      changes only the case of the object itself is allowed. (There is
+      no namespace or view rename.) The `_hog` column prefix is
+      reserved in any case. These refusals are staged: until the server sets
+      `HOGLAKE_REFUSE_COLLIDING_NAMES` such a request is accepted and
+      counted. A name that is an exact duplicate is refused regardless.
+    - A catalog may hold siblings that were fold-equal before the rule
+      (`Events` beside `EVENTS`). The exact spelling of either always
+      resolves to it. Any other spelling is 422 `ambiguous_name`, whose
+      `detail` names both. Listings show both.
+    - A scoped caller is never told a name is ambiguous: for its
+      namespace on a namespace-gated route, in a write body or on an
+      upload claim it gets the 404 a missing namespace gets, status and
+      body. Comparing answers across spellings can still reveal that a
+      fold-equal twin exists, and its spelling. An upload
+      claim's `data/<segment>/` must spell the stored namespace name
+      byte for byte; another spelling of the caller's own namespace is
+      403.
+    - Atomic table creation (`/table-creations`) never answers
+      `ambiguous_name`. A plain creation's existing target is the exact
+      spelling only (`target_exists`); a fold-equal table or view is a
+      staged collision. A replacement resolves its target by fold and
+      stores the spelling it was asked for; a table or view other than
+      its target that holds a fold-equal name is a staged collision for
+      it too, and once the flag is on its receipt is `rejected` with
+      `target_exists`.
+    - The capability is advertised for every catalog, and three places
+      still match names exactly: a Hoglite read session's scoped reads,
+      the served `team_<id>` path (only that canonical lowercase name is
+      served; the source lookup behind it folds), and a remote schema
+      whose host runs a build without the rule.
 servers:
   - url: /v1
 security:
@@ -4322,7 +4383,14 @@ components:
       type: object
       required: [error]
       properties:
-        error: { type: string }
+        error:
+          type: string
+          description: >
+            The machine-readable code; switch on it, never on `detail`.
+            `ambiguous_name` (422) is a lookup that two stored names
+            answer and neither is spelled as requested (see Identifier
+            case): spell one of the names in `detail` exactly. A scoped
+            caller gets 404 in its place.
         detail: { type: string }
         tables:
           type: array
@@ -4388,7 +4456,7 @@ components:
       properties:
         name: { type: string }
         data_path: { type: string }
-        capabilities: { type: array, items: { type: string }, description: "Includes atomic-table-creation-v1, idempotent-append-v1, idempotent-delete-v1, idempotent-mutation-v1, guarded-table-lifecycle-v1, atomic-table-replacement-v1 guarded-schema-evolution-v1 recursive-write-schema-v1 atomic-partitioned-table-creation-v1 atomic-sorted-table-creation-v1 and versioned-table-metadata-v1 and claimed-uploads-v1 and atomic-dml-transactions-v1 and object-prefix-layout-v1 and mutable-variant-shredding-v1 and atomic-partition-replacement-v1 and org-marked-containment-v1 when supported. Each gates a write." }
+        capabilities: { type: array, items: { type: string }, description: "Includes atomic-table-creation-v1, idempotent-append-v1, idempotent-delete-v1, idempotent-mutation-v1, guarded-table-lifecycle-v1, atomic-table-replacement-v1 guarded-schema-evolution-v1 recursive-write-schema-v1 atomic-partitioned-table-creation-v1 atomic-sorted-table-creation-v1 and versioned-table-metadata-v1 and claimed-uploads-v1 and atomic-dml-transactions-v1 and object-prefix-layout-v1 and mutable-variant-shredding-v1 and atomic-partition-replacement-v1 and org-marked-containment-v1 when supported. Each of those gates a write. case-insensitive-names-v1 gates none: it says names resolve after folding ASCII case and responses carry the stored spelling (see Identifier case)." }
         head_snapshot_id: { type: integer, format: int64 }
         schema_version: { type: integer, format: int64 }
         earliest_snapshot_time:
@@ -4518,6 +4586,14 @@ components:
                  definition_invalid]
           description: >
             Why a `rejected` receipt cannot be published.
+            `target_exists`: the name is taken. For a plain creation, by
+            a live table in the exact spelling. For any creation, once
+            `HOGLAKE_REFUSE_COLLIDING_NAMES` is on, by a fold-equal live
+            table or view (see Identifier case), which for a replacement
+            means a relation other than its target. The receipt does not
+            name the relation. `target_changed` /
+            `namespace_changed` include a target or namespace that has
+            become ambiguous since prepare.
             `definition_invalid` means the definition was legal when it
             was PREPARED and is not any more — a rule tightened between
             prepare and publish. The receipt is terminal: prepare a new
@@ -4558,7 +4634,9 @@ components:
           description: >
             Identifier policy (shared by namespace/table/view/column
             names): letter or underscore start, then letters, digits,
-            underscore, hyphen; max 128 chars.
+            underscore, hyphen; max 128 chars. Stored as written and
+            compared after folding ASCII case (see Identifier case), so
+            no two sibling columns may differ only by case.
 
             COLUMN names carry one rule the others do not: the `_hog`
             prefix is RESERVED, at every nesting level, for hoglake's own
@@ -6424,6 +6502,16 @@ components:
             hoglake_compaction_variant_layout_mismatch_total counts apart
             (a group whose inputs hold several layouts is rewritten per
             layout instead, and is not counted here).
+
+            Also groups holding an input in which a column has to bind
+            by name (its file field carries no field id) and the name is
+            ambiguous: two id-less file fields, or two live columns,
+            that differ only by ASCII case, with none spelled exactly
+            (`UserId` and `USERID` for column `userid`). The rewrite
+            refuses such an input and never null-fills the column. Like
+            the rest of this counter it clears only when the schema or
+            the file set changes: a colliding column is dropped, or the
+            file leaves the table.
         invalid_data:
           type: integer
           format: int64

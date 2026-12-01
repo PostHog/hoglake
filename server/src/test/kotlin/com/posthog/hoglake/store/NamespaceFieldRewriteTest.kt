@@ -45,6 +45,19 @@ class NamespaceFieldRewriteTest {
     }
 
     @Test
+    fun `the host's stored spelling of the name it was asked for is that name, and becomes the local one`() {
+        // A host resolves names by fold (docs/identifier-case.md) and answers with its stored spelling.
+        // MUTATION: compare the field exactly and these are refused.
+        for (spelling in listOf("SHARED", "Shared", "sHaReD")) {
+            val input = """{"name":"$spelling","o":{"name":"$spelling"}}"""
+            for (split in splits(input)) {
+                assertThat(rewrite(input, split)).describedAs("%s split at %d", spelling, split)
+                    .isEqualTo("""{"name":"posthog","o":{"name":"$spelling"}}""")
+            }
+        }
+    }
+
+    @Test
     fun `an answer that is not an object is refused at its first token, before any of it is sent`() {
         for (head in listOf("[", "null ", "\"shared\" ", "7 ", "  [{\"name\":\"shared\"}")) {
             NamespaceFieldRewrite("name", "shared", "posthog") { Refused(it) }.use { rewrite ->
@@ -63,7 +76,8 @@ class NamespaceFieldRewriteTest {
             "\"shared\"",
             """[{"name":"shared"}]""",
             """{"name":"other"}""",
-            """{"name":"SHARED"}""",
+            """{"name":"sharedx"}""",
+            """{"name":"sh\u0130red"}""",
             """{"name":7}""",
             """{"name":{"name":"shared"}}""",
             """{"o":{"name":"shared"}}""",

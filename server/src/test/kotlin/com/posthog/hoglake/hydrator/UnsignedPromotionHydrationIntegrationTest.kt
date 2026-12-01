@@ -129,9 +129,14 @@ class UnsignedPromotionHydrationIntegrationTest {
         fun footerSizeOf(bytes: ByteArray): Long =
             ByteBuffer.wrap(bytes, bytes.size - 8, 4).order(ByteOrder.LITTLE_ENDIAN).int.toLong()
 
-        /** A parquet file of [schema] holding [rows], written without field ids unless [schema] has them. */
+        /**
+         * A parquet file of [schema] holding [rows], written without field
+         * ids unless [schema] has them, [rowGroupRows] rows to a row group
+         * when given.
+         */
         fun parquetOf(
             schema: MessageType,
+            rowGroupRows: Int? = null,
             rows: (SimpleGroupFactory) -> List<Group>,
         ): ByteArray {
             val tmp = Files.createTempFile("hoglake-promote", ".parquet")
@@ -140,6 +145,7 @@ class UnsignedPromotionHydrationIntegrationTest {
                 ExampleParquetWriter.builder(LocalOutputFile(tmp))
                     .withType(schema)
                     .withCompressionCodec(CompressionCodecName.UNCOMPRESSED)
+                    .apply { rowGroupRows?.let { withRowGroupRowCountLimit(it) } }
                     .build()
                     .use { w -> rows(SimpleGroupFactory(schema)).forEach(w::write) }
                 Files.readAllBytes(tmp)
@@ -148,10 +154,15 @@ class UnsignedPromotionHydrationIntegrationTest {
             }
         }
 
-        /** An id-less file of one INT32 column `v`. */
-        fun idlessInts(vararg values: Int): ByteArray =
-            parquetOf(MessageType("hoglake_test", Types.optional(PrimitiveType.PrimitiveTypeName.INT32).named("v"))) {
-                    factory ->
+        /** An id-less file of one INT32 column `v`, [rowGroupRows] rows to a row group when given. */
+        fun idlessInts(
+            vararg values: Int,
+            rowGroupRows: Int? = null,
+        ): ByteArray =
+            parquetOf(
+                MessageType("hoglake_test", Types.optional(PrimitiveType.PrimitiveTypeName.INT32).named("v")),
+                rowGroupRows,
+            ) { factory ->
                 values.map { factory.newGroup().append("v", it) }
             }
     }
@@ -585,6 +596,66 @@ class UnsignedPromotionHydrationIntegrationTest {
     }
 
     @Test
+    fun `past the staged budget a table's later files are left pending unread`() {
+        // #729 review P2: a footer read only to be discarded is repeated
+        // every sweep the backlog lasts. Once one of a table's narrow
+        // files is over the budget, its later files are not read: one
+        // whose object is gone stays pending instead of being failed.
+        val cat = "staged-unread"
+        catalogs.createCatalog(cat, "s3://$BUCKET/$cat/")
+        catalogs.createNamespace(cat, "ns")
+        catalogs.createTable(cat, "ns", "t", listOf(ColumnDef("v", ColType.INT)))
+        val first = "s3://$BUCKET/$cat/first.parquet"
+        val second = "s3://$BUCKET/$cat/second.parquet"
+        val gone = "s3://$BUCKET/$cat/gone.parquet"
+        commitDeferred(cat, mapOf(first to idlessInts(-3, 7)))
+        commitDeferred(cat, mapOf(second to idlessInts(1, 2)))
+        commits.commit(
+            cat,
+            CommitRequest(appends = listOf(TableAppend("ns", "t", listOf(FileRegistration(gone, 2, 100))))),
+        )
+        val budgeted = Hydrator(jdbi, store, maxStagedNarrowEntries = 1)
+
+        withMeters { meters ->
+            // MUTATION: read every file of the deferred table and `gone` is failed here.
+            assertThat(budgeted.runOnce()).isEqualTo(3)
+            assertThat(transientErrors(meters, "staged_budget")).isEqualTo(2.0)
+        }
+        assertThat(listOf(first, second, gone).map(::statsStateOf)).containsExactly("provided", "pending", "pending")
+        // The next sweep stages `second` and reads `gone`, which fails.
+        assertThat(budgeted.runOnce()).isEqualTo(2)
+        assertThat(listOf(second, gone).map(::statsStateOf)).containsExactly("provided", "failed")
+    }
+
+    @Test
+    fun `a narrow file's split offsets count toward the staged budget`() {
+        // #729 review: a narrow file's offset list waits for [writeNarrow]
+        // with its stats, so each offset counts one entry. `first` is one
+        // stats entry and three row groups, four entries; `second` is one
+        // and one, two. Over a budget of five `second` is left pending.
+        // The two sizes differ so that leaving offsets out of either the
+        // budget check or the running count, or both, stages `second`.
+        val cat = "staged-offsets"
+        catalogs.createCatalog(cat, "s3://$BUCKET/$cat/")
+        catalogs.createNamespace(cat, "ns")
+        catalogs.createTable(cat, "ns", "t", listOf(ColumnDef("v", ColType.INT)))
+        val first = "s3://$BUCKET/$cat/first.parquet"
+        val second = "s3://$BUCKET/$cat/second.parquet"
+        commitDeferred(cat, mapOf(first to idlessInts(-3, 7, 9, rowGroupRows = 1)), rows = 3)
+        commitDeferred(cat, mapOf(second to idlessInts(1, 2, 3)), rows = 3)
+        val budgeted = Hydrator(jdbi, store, maxStagedNarrowEntries = 5)
+
+        withMeters { meters ->
+            // MUTATION: count only `prepared.aggs.size` in the check, the sum or both and `second` is staged.
+            assertThat(budgeted.runOnce()).isEqualTo(2)
+            assertThat(transientErrors(meters, "staged_budget")).isEqualTo(1.0)
+        }
+        assertThat(listOf(first, second).map(::statsStateOf)).containsExactly("provided", "pending")
+        assertThat(splitOffsetsOf(first)).hasSize(3)
+        assertThat(statsRows(second)).isZero()
+    }
+
+    @Test
     fun `a narrow file wider than the staged budget is still staged when it comes first`() {
         // The budget skips a narrow file only once another is staged:
         // otherwise a file with more stats entries than the budget, a
@@ -700,6 +771,14 @@ class UnsignedPromotionHydrationIntegrationTest {
                 .bind("path", path)
                 .mapTo(String::class.java)
                 .one()
+        }
+
+    private fun splitOffsetsOf(path: String): List<Long> =
+        jdbi.withHandle<List<Long>, Exception> { h ->
+            h.createQuery("SELECT unnest(split_offsets) FROM hog_data_file WHERE path = :path")
+                .bind("path", path)
+                .mapTo(Long::class.javaObjectType)
+                .list()
         }
 
     private fun statsRows(path: String): Int =
