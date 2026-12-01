@@ -25,7 +25,6 @@ import java.time.Duration
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 import java.util.UUID
-import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.Semaphore
@@ -1114,47 +1113,15 @@ class HogliteClient(
      * PAST the breaker: the probe's job is to observe the pool, and a
      * tripped breaker over a recovered pool must read healthy. Never
      * throws — the readiness contract (HealthProbe) is a Boolean.
-     *
-     * Bounded end to end, body included, at `connectTimeoutMs` twice
-     * over (the connect, then the request): JDK 25's request timeout
-     * stops once headers arrive (#767), so a pool that sends headers and
-     * stalls its body would otherwise hold the calling thread until the
-     * peer closes the connection. Past the bound, or when the calling
-     * thread is interrupted (`HogliteBackendHealth` cancelling an
-     * overdue attempt), the exchange is cancelled and the probe reads
-     * unreachable. The body is read and discarded, never buffered: the
-     * probe needs only the status, and a time bound is not a size bound.
      */
-    fun reachable(): Boolean {
-        var pending: CompletableFuture<HttpResponse<Void>>? = null
-        try {
-            val exchange =
-                http.sendAsync(
-                    request(standardUrl, "/v1/healthz", null, connectTimeoutMs, "GET"),
-                    HttpResponse.BodyHandlers.discarding(),
-                )
-            pending = exchange
-            return exchange.get(connectTimeoutMs * 2, TimeUnit.MILLISECONDS).statusCode() == 200
-        } catch (_: InterruptedException) {
-            Thread.currentThread().interrupt()
-            log.warn { "hoglite health probe cancelled before the standard pool answered" }
-            return false
-        } catch (_: TimeoutException) {
-            log.warn {
-                "hoglite health probe failed: the standard pool did not answer within ${connectTimeoutMs * 2}ms"
-            }
-            return false
-        } catch (e: Exception) {
-            log.warn((e as? ExecutionException)?.cause ?: e) {
-                "hoglite health probe failed: the standard pool did not answer"
-            }
-            return false
-        } finally {
-            // A no-op once answered; otherwise it aborts the exchange, so a
-            // stalled body does not keep its connection open with nobody reading.
-            pending?.cancel(true)
+    fun reachable(): Boolean =
+        runCatching {
+            val resp = send(standardUrl, "/v1/healthz", null, connectTimeoutMs, "GET")
+            resp.statusCode() == 200
+        }.getOrElse {
+            log.warn(it) { "hoglite health probe failed: the standard pool did not answer" }
+            false
         }
-    }
 
     // ---- the call loop ------------------------------------------------------
 
@@ -1663,37 +1630,6 @@ class HogliteClient(
         method: String,
         exchangeMs: Long? = null,
     ): HttpResponse<ByteArray> {
-        val request = request(base, path, body, timeoutMs, method)
-        if (exchangeMs == null) return http.send(request, HttpResponse.BodyHandlers.ofByteArray())
-        val headers = java.util.concurrent.atomic.AtomicBoolean()
-        val pending =
-            http.sendAsync(request) { info ->
-                headers.set(true)
-                HttpResponse.BodyHandlers.ofByteArray().apply(info)
-            }
-        try {
-            return pending.get(exchangeMs, TimeUnit.MILLISECONDS)
-        } catch (e: TimeoutException) {
-            pending.cancel(true)
-            throw ExchangeTimeout("response not complete within ${exchangeMs}ms", headers.get()).apply {
-                initCause(e)
-            }
-        } catch (e: InterruptedException) {
-            pending.cancel(true)
-            throw e
-        } catch (e: ExecutionException) {
-            // The transport failure itself, as the blocking send throws it.
-            throw e.cause ?: e
-        }
-    }
-
-    private fun request(
-        base: String,
-        path: String,
-        body: ByteArray?,
-        timeoutMs: Long,
-        method: String,
-    ): HttpRequest {
         val builder =
             HttpRequest.newBuilder(URI.create(base.trimEnd('/') + path))
                 .timeout(Duration.ofMillis(timeoutMs))
@@ -1711,7 +1647,27 @@ class HogliteClient(
                     body?.let(HttpRequest.BodyPublishers::ofByteArray) ?: HttpRequest.BodyPublishers.noBody(),
                 )
         }
-        return builder.build()
+        if (exchangeMs == null) return http.send(builder.build(), HttpResponse.BodyHandlers.ofByteArray())
+        val headers = java.util.concurrent.atomic.AtomicBoolean()
+        val pending =
+            http.sendAsync(builder.build()) { info ->
+                headers.set(true)
+                HttpResponse.BodyHandlers.ofByteArray().apply(info)
+            }
+        try {
+            return pending.get(exchangeMs, TimeUnit.MILLISECONDS)
+        } catch (e: TimeoutException) {
+            pending.cancel(true)
+            throw ExchangeTimeout("response not complete within ${exchangeMs}ms", headers.get()).apply {
+                initCause(e)
+            }
+        } catch (e: InterruptedException) {
+            pending.cancel(true)
+            throw e
+        } catch (e: ExecutionException) {
+            // The transport failure itself, as the blocking send throws it.
+            throw e.cause ?: e
+        }
     }
 
     // ---- wire codecs --------------------------------------------------------
