@@ -437,7 +437,7 @@ object NestedFuzz {
 
     /**
      * [defs] with every column name but the synthetic `element`/`key`/
-     * `value` lengthened by two letters, at every depth (`c0` -> `c0ab`).
+     * `value` lengthened by two letters, at every depth (`c0` -> `c0ks`).
      *
      * `c0` has one letter, so it has exactly one other spelling, `C0`, and
      * both ambiguous fold shapes need a THIRD: two id-less fields
@@ -449,7 +449,43 @@ object NestedFuzz {
     fun withLongerNames(defs: List<ColumnDef>): List<ColumnDef> =
         defs.map { d ->
             val synthetic = d.name == ColType.LIST_ELEMENT || d.name == ColType.MAP_KEY || d.name == ColType.MAP_VALUE
-            d.copy(name = if (synthetic) d.name else d.name + "ab", children = d.children?.let { withLongerNames(it) })
+            val suffix = LONGER_SUFFIXES[Math.floorMod(d.name.hashCode(), LONGER_SUFFIXES.size)]
+            d.copy(
+                name = if (synthetic) d.name else d.name + suffix,
+                children = d.children?.let { withLongerNames(it) },
+            )
+        }
+
+    // Two letters each, so [otherCase] draws as it did for the old "ab";
+    // each carries a `k`, `s` or `i`, the letters [caseDecoy] can respell
+    // as the Unicode characters truffle binds and the ASCII fold does not.
+    private val LONGER_SUFFIXES = listOf("ks", "si", "ik")
+
+    /**
+     * [spelled] with each upper-case `K`, `S` or `I` replaced by the
+     * Kelvin sign, long s or dotless i, when its first character is
+     * lower case and its hash is odd (about half, so ASCII case decoys
+     * keep reaching the fold's own ambiguities); otherwise unchanged. Deterministic, so it draws no
+     * entropy and the seeds pinned before it generate the same shapes.
+     * truffle lowercases with `Locale.ENGLISH` and compares ignoring case,
+     * so it reads `c0\u212As` as `c0ks`; the server's fold does not.
+     */
+    private fun truffleOnly(spelled: String): String =
+        if (spelled.isEmpty() || !spelled[0].isLowerCase() || spelled.hashCode() % 2 == 0) {
+            spelled
+        } else {
+            buildString {
+                for (c in spelled) {
+                    append(
+                        when (c) {
+                            'K' -> '\u212A'
+                            'S' -> '\u017F'
+                            'I' -> '\u0131'
+                            else -> c
+                        },
+                    )
+                }
+            }
         }
 
     /**
@@ -477,6 +513,79 @@ object NestedFuzz {
     private fun Char.flipAsciiCase(): Char = if (this in 'a'..'z') this - ('a' - 'A') else this + ('a' - 'A')
 
     /**
+     * [schema] as PostHog's Trino import path registers it: no field ids
+     * anywhere, and about a third of the names that bind by NAME spelled
+     * in another case ([otherCase], sometimes [truffleOnly]). Names inside
+     * a LIST/MAP's repetition layer bind by position and keep theirs.
+     * Without this mode a fold binding needs an id dropped AND a name
+     * respelled on the same node, and below a list or a map's value that
+     * conjunction reached the value oracle twice in 20,000 seeds.
+     */
+    fun idlessRespelled(
+        e: Entropy,
+        schema: MessageType,
+    ): MessageType = MessageType(schema.name, respellSiblings(e, schema.fields, byName = true))
+
+    private fun respellSiblings(
+        e: Entropy,
+        fields: List<Type>,
+        byName: Boolean,
+    ): List<Type> {
+        val names = fields.mapTo(HashSet()) { it.name }
+        return fields.map { f ->
+            var name = f.name
+            if (byName && e.int(0, 2) == 0) {
+                val spelled = truffleOnly(otherCase(e, f.name))
+                if (spelled !in names) {
+                    names += spelled
+                    name = spelled
+                }
+            }
+            withoutIds(e, f, name)
+        }
+    }
+
+    private fun withoutIds(
+        e: Entropy,
+        field: Type,
+        name: String,
+    ): Type {
+        if (field.isPrimitive) {
+            val p = field.asPrimitiveType()
+            var b = Types.primitive(p.primitiveTypeName, p.repetition)
+            if (p.typeLength > 0) b = b.length(p.typeLength)
+            p.logicalTypeAnnotation?.let { b = b.`as`(it) }
+            return b.named(name)
+        }
+        val g = field.asGroupType()
+        // The children of a repeated group under a list or map annotation
+        // are its element, or its key and value: positional, not named.
+        val container =
+            g.logicalTypeAnnotation is LogicalTypeAnnotation.ListLogicalTypeAnnotation ||
+                g.logicalTypeAnnotation is LogicalTypeAnnotation.MapLogicalTypeAnnotation ||
+                g.logicalTypeAnnotation is LogicalTypeAnnotation.MapKeyValueTypeAnnotation
+        val kids =
+            if (container) {
+                g.fields.map { layer ->
+                    if (layer.isPrimitive) {
+                        withoutIds(e, layer, layer.name)
+                    } else {
+                        val lg = layer.asGroupType()
+                        val inner = respellSiblings(e, lg.fields, byName = false)
+                        var lb = Types.buildGroup(lg.repetition).addFields(*inner.toTypedArray())
+                        lg.logicalTypeAnnotation?.let { lb = lb.`as`(it) }
+                        lb.named(lg.name)
+                    }
+                }
+            } else {
+                respellSiblings(e, g.fields, byName = true)
+            }
+        var b = Types.buildGroup(g.repetition).addFields(*kids.toTypedArray())
+        g.logicalTypeAnnotation?.let { b = b.`as`(it) }
+        return b.named(name)
+    }
+
+    /**
      * A CASE DECOY: an id-less field spelled as another case of one of
      * [cols]' names, added to [fields] (the parquet siblings generated
      * for them), or null when the spelling it drew is already taken.
@@ -484,7 +593,9 @@ object NestedFuzz {
      * Beside a victim field spelled exactly, it is the exact-outranks-fold
      * shape; beside a victim spelled in another case and id-less, it makes
      * two fold-equal id-less fields, which bind nothing; with the victim's
-     * field omitted or carrying an id, it is the one fold match.
+     * field omitted or carrying an id, it is the one fold match. Spelled
+     * with a Kelvin sign, long s or dotless i ([truffleOnly]), it is a
+     * name only truffle binds, which the server must refuse.
      */
     private fun caseDecoy(
         e: Entropy,
@@ -493,7 +604,7 @@ object NestedFuzz {
     ): Type? {
         if (cols.isEmpty()) return null
         val victim = cols[e.int(0, cols.size - 1)]
-        val spelled = otherCase(e, victim.def.name)
+        val spelled = truffleOnly(otherCase(e, victim.def.name))
         if (fields.any { it.name == spelled }) return null
         val decoy = Types.optional(PrimitiveType.PrimitiveTypeName.INT64).named(spelled)
         fields.add(e.int(0, fields.size), decoy)
