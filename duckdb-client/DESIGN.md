@@ -386,6 +386,65 @@ needs no fold-equal pair on the server and runs with
    feeds a clone of `parquet_scan` through a `HoglakeMultiFileReader`
    (DuckLake's exact pattern), with field-id-based column mapping so
    renames/adds/drops bind correctly against old files.
+   **Fields without field ids** (an external writer's file, which the
+   hydrator marks `missing_field_ids`) bind by the rule of
+   [identifier-case.md](../docs/identifier-case.md) "Ingestion and file
+   registration", per field, so a file may mix the two:
+   - a field with an id binds by id, and a column some field carries by
+     id takes no id-less field;
+   - an id-less field binds to the column spelled exactly like it, else
+     to the column it equals after folding ASCII `A`-`Z`;
+   - two id-less fields that both match one column, both exactly or both
+     only after folding, refuse the file, naming the file, the column and
+     the fields. They are never read as NULL and never as the first
+     match;
+   - an id-less field binds only when the type DuckDB reads it as is the
+     column's, or a conversion that keeps every value
+     (`IdlessFieldFits`): a parquet int32, including the int8, int16,
+     uint8 and uint16 it carries, under `int` or `long`; an unsigned
+     int32 under `long`; `float` under `double`; a decimal of the same
+     scale and no more precision; a JSON-annotated field under `string`
+     (DuckDB's JSON is VARCHAR under an alias); an unannotated
+     FIXED_LEN_BYTE_ARRAY(16) under `uuid` (pyarrow before 20 writes a
+     uuid that way). Any other type refuses the file, naming the file,
+     the field, the column and both types: the mapper would otherwise
+     cast, and a `double` 1.5 under a `long` would read as 2. Every
+     column type in the form pyhoglake writes it reads
+     (`idless_alltypes`). The rule compares DuckDB types where the
+     server's compaction (`ParquetRewriter.copyMode`) compares parquet
+     ones, and they differ:
+     - refused here, accepted by the server, because DuckDB's cast
+       changes the value: an unannotated BYTE_ARRAY under `string`
+       (BLOB::VARCHAR escapes non-ASCII bytes, `é` reads as
+       `\xC3\xA9`); a STRING-annotated field under `binary`
+       (VARCHAR::BLOB parses escapes, `a\x41` reads as `aA`); a timestamp
+       adjusted to UTC under `timestamp`, and one not adjusted under
+       `timestamptz` (the cast depends on the session time zone when ICU
+       is loaded);
+     - accepted here, refused by the server, without changing a value:
+       MILLIS timestamps under `timestamp` or `timestamptz`, which DuckDB
+       reads as microseconds;
+     - refused by both: NANOS under `timestamp` (the cast rounds);
+       a variable-length BYTE_ARRAY under `uuid`.
+     Not tested: a `time` adjusted to UTC (pyarrow writes it not
+     adjusted). A field bound BY ID is still cast without this check (a
+     float64 2.5 under a `long` by id reads as 2): PostHog/hoglake#770
+     applies the same rule to fields with ids, and would meet the same
+     pairings on every file;
+   - a column no field matches reads NULL, like a column added after the
+     file was written.
+
+   `HoglakeMultiFileReader::CreateMapping` gives each such field its
+   column's id, or an id no column has, and then maps by id as for every
+   other file. The names it compares are the FOOTER's: DuckDB's parquet
+   reader renames a field that equals an earlier sibling ignoring case
+   (`USERID` beside `UserId` reads as `USERID_1`), so they are read from
+   the reader's parsed footer. The extension's types are flat, so there
+   are no struct children to bind. Before #761 the extension mapped such
+   files with DuckDB's by-name mapper, which looked each column up by its
+   field id rendered as a string, matched nothing and read every value
+   as NULL. `hoglake_idless.test` covers the cases, in its own catalog
+   (`duckext-idless`) because the suite compacts `duckext-sqltest`.
 3. **Prune**: partition pruning client-side from `spec_id` +
    `partition_values` on each file — identity transforms only;
    `bucket/year/month/day/hour` fields do not prune. Files whose
