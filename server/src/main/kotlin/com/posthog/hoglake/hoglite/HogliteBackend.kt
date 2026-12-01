@@ -8,6 +8,7 @@ data class HogliteBackend(
     val url: String,
     val whaleUrl: String = "",
     val ownerUrlPattern: String = "",
+    val whaleOwnerUrlPattern: String = "",
     val connectTimeoutMs: Long = 2_000,
     val readTimeoutMs: Long = 5_000,
     val commitTimeoutMs: Long = 10_000,

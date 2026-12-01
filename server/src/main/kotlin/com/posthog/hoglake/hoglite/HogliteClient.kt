@@ -308,6 +308,7 @@ class HogliteClient(
     private val standardUrl: String,
     private val whaleUrl: String = "",
     private val ownerUrlPattern: String = "",
+    private val whaleOwnerUrlPattern: String = "",
     private val connectTimeoutMs: Long = 2_000,
     private val readTimeoutMs: Long = 5_000,
     private val commitTimeoutMs: Long = 10_000,
@@ -359,8 +360,8 @@ class HogliteClient(
         /** The tenant is whale-class: its owner lives in the whale pool. */
         data object Whale : Route()
 
-        /** The tenant's owner pod, addressed directly (standard pool only). */
-        data class Owner(val url: String) : Route()
+        /** The tenant's owner pod, addressed directly in its pool. */
+        data class Owner(val url: String, val pool: Pool = Pool.STANDARD) : Route()
     }
 
     private val tenantRoutes: ConcurrentHashMap<String, Route> = shared?.tenantRoutes ?: ConcurrentHashMap()
@@ -422,7 +423,7 @@ class HogliteClient(
     /** Bind immutable request authority. Share transport, routing pins, breakers and the bulkhead. */
     internal fun forRequest(token: String?): HogliteClient =
         HogliteClient(
-            standardUrl, whaleUrl, ownerUrlPattern, connectTimeoutMs, readTimeoutMs,
+            standardUrl, whaleUrl, ownerUrlPattern, whaleOwnerUrlPattern, connectTimeoutMs, readTimeoutMs,
             commitTimeoutMs, retryBudgetMs, circuitFailureThreshold, circuitOpenMs,
             sleeper, shared = shared ?: this, bearerToken = token, maxConcurrentCalls = maxConcurrentCalls,
         )
@@ -515,8 +516,7 @@ class HogliteClient(
     /**
      * Read one namespace through the typed metadata protocol.
      * The caller supplies verified request authority and a trusted local placement.
-     * This operation does not use SQL, routing pins, retries, or circuit breakers.
-     * It does hold the request thread, so it runs under [scopedRead].
+     * Uses the per-tenant owner pin and re-routes on 421 hints inside [scopedRead].
      */
     internal fun readScopedNamespace(
         tenant: String,
@@ -525,16 +525,87 @@ class HogliteClient(
     ): NamespaceDto? {
         val token = bearerToken
         if (shared == null || token == null) throw HogliteScopedNamespaceRead.unavailable()
-        return scopedRead("GET scoped namespace read") { budgetMs ->
+        return scopedRouted(
+            tenant = tenant,
+            what = "GET scoped namespace read",
+            capped = true,
+            retryOnStalePin = true,
+            onUnavailable = HogliteScopedNamespaceRead::unavailable,
+        ) { baseUrl, budgetMs ->
             HogliteScopedNamespaceRead.read(
                 http,
-                standardUrl,
+                baseUrl,
                 token,
                 tenant,
                 catalog,
                 namespace,
                 budgetMs,
             ) { backendClock -> authorityRefusal(backendClock) }
+        }
+    }
+
+    /**
+     * Execute one typed scoped metadata call under [scopedRead], honoring
+     * [tenantRoutes] pins and bounded 421 owner re-routing.
+     *
+     * A 421 answer proves the non-owner replica never applied the request,
+     * so re-routing is safe for both reads and mutations. A failure on a
+     * pinned [Route.Owner] clears the stale pin; only safe reads
+     * ([retryOnStalePin]) retry once through [standardUrl].
+     */
+    private inline fun <T> scopedRouted(
+        tenant: String,
+        what: String,
+        capped: Boolean,
+        retryOnStalePin: Boolean,
+        noinline onUnavailable: () -> HoglakeException.BackendUnavailable,
+        block: (baseUrl: String, timeoutMs: Long) -> T,
+    ): T =
+        scopedRead(what, capped = capped) { budgetMs ->
+            // Enforce the single 5s scoped ceiling once across all re-routes and retries.
+            val totalBudgetMs = minOf(HogliteScopedNamespaceRead.BUDGET_MS, budgetMs)
+            val deadline = System.nanoTime() + totalBudgetMs * 1_000_000
+            var reroutes = 0
+            var retriedStalePin = false
+            while (true) {
+                if (Thread.currentThread().isInterrupted) throw onUnavailable()
+                val pin = tenantRoutes[tenant]
+                val (_, baseUrl) = routeFor(pin)
+                val remainingMs = (deadline - System.nanoTime()) / 1_000_000
+                if (remainingMs <= 0) throw onUnavailable()
+                try {
+                    return@scopedRead block(baseUrl, remainingMs)
+                } catch (e: HogliteScopedNamespaceRead.Misdirected) {
+                    repin(tenant, e.body)
+                    val (_, nextUrl) = routeFor(tenantRoutes[tenant])
+                    if (reroutes >= MAX_SCOPED_REROUTES || nextUrl == baseUrl) {
+                        throw onUnavailable()
+                    }
+                    reroutes++
+                } catch (e: HoglakeException.BackendUnavailable) {
+                    if (Thread.currentThread().isInterrupted) throw e
+                    if (pin is Route.Owner) {
+                        clearStaleOwnerPin(tenant, pin)
+                        if (retryOnStalePin && !retriedStalePin) {
+                            retriedStalePin = true
+                            continue
+                        }
+                    }
+                    throw e
+                }
+            }
+            @Suppress("UNREACHABLE_CODE")
+            throw onUnavailable()
+        }
+
+    private fun clearStaleOwnerPin(
+        tenant: String,
+        pin: Route.Owner,
+    ) {
+        if (pin.pool == Pool.WHALE) {
+            tenantRoutes.replace(tenant, pin, Route.Whale)
+        } else {
+            tenantRoutes.remove(tenant, pin)
         }
     }
 
@@ -600,8 +671,7 @@ class HogliteClient(
 
     /**
      * Read one table through the typed metadata protocol.
-     * This operation does not use SQL, routing pins, retries, or circuit breakers.
-     * It does hold the request thread, so it runs under [scopedRead].
+     * Uses the per-tenant owner pin and re-routes on 421 hints inside [scopedRead].
      */
     internal fun readScopedTable(
         tenant: String,
@@ -611,10 +681,16 @@ class HogliteClient(
     ): ScopedReadOutcome<ScopedTableResult> {
         val token = bearerToken
         if (shared == null || token == null) throw HogliteScopedNamespaceRead.tableUnavailable()
-        return scopedRead("GET scoped table read") { budgetMs ->
+        return scopedRouted(
+            tenant = tenant,
+            what = "GET scoped table read",
+            capped = true,
+            retryOnStalePin = true,
+            onUnavailable = HogliteScopedNamespaceRead::tableUnavailable,
+        ) { baseUrl, budgetMs ->
             HogliteScopedNamespaceRead.readTable(
                 http,
-                standardUrl,
+                baseUrl,
                 token,
                 tenant,
                 catalog,
@@ -627,8 +703,7 @@ class HogliteClient(
 
     /**
      * Read one pinned scan through the typed metadata protocol.
-     * This operation does not use SQL, routing pins, retries, or circuit breakers.
-     * It does hold the request thread, so it runs under [scopedRead].
+     * Uses the per-tenant owner pin and re-routes on 421 hints inside [scopedRead].
      */
     internal fun readScopedScan(
         tenant: String,
@@ -640,10 +715,16 @@ class HogliteClient(
     ): ScopedReadOutcome<List<ScanFileDto>> {
         val token = bearerToken
         if (shared == null || token == null) throw HogliteScopedNamespaceRead.scanUnavailable()
-        return scopedRead("GET scoped scan read") { budgetMs ->
+        return scopedRouted(
+            tenant = tenant,
+            what = "GET scoped scan read",
+            capped = true,
+            retryOnStalePin = true,
+            onUnavailable = HogliteScopedNamespaceRead::scanUnavailable,
+        ) { baseUrl, budgetMs ->
             HogliteScopedNamespaceRead.readScan(
                 http,
-                standardUrl,
+                baseUrl,
                 token,
                 tenant,
                 catalog,
@@ -659,7 +740,8 @@ class HogliteClient(
     /**
      * Forward one typed local-only metadata list or mutation to the Hoglite owner with the caller's token.
      * It holds the request thread, so it runs under [scopedRead]: a list (GET) capped like the reads,
-     * a create, commit or delete under the permit but not the cap.
+     * a create, commit or delete under the permit but not the cap. Uses per-tenant owner pins and
+     * re-routes on 421 hints.
      */
     internal fun forwardScopedMetadata(
         method: String,
@@ -671,10 +753,16 @@ class HogliteClient(
     ): ScopedForwardResult {
         val token = bearerToken
         if (shared == null || token == null) throw HogliteScopedNamespaceRead.metadataUnavailable()
-        return scopedRead("$method scoped metadata forward", capped = method == "GET") { budgetMs ->
+        return scopedRouted(
+            tenant = tenant,
+            what = "$method scoped metadata forward",
+            capped = method == "GET",
+            retryOnStalePin = method == "GET",
+            onUnavailable = HogliteScopedNamespaceRead::metadataUnavailable,
+        ) { baseUrl, budgetMs ->
             HogliteScopedNamespaceRead.forwardMetadata(
                 http,
-                standardUrl,
+                baseUrl,
                 token,
                 method,
                 tenant,
@@ -1306,7 +1394,7 @@ class HogliteClient(
                     // request's cap cut short is the request's, not the
                     // pool's, and says nothing either (class KDoc).
                     if (pin is Route.Owner) {
-                        tenantRoutes.remove(tenant, pin)
+                        clearStaleOwnerPin(tenant, pin)
                     } else if (!(cutShort && timedOut(e))) {
                         breaker.onFailure()
                     }
@@ -1384,7 +1472,7 @@ class HogliteClient(
         when (pin) {
             null -> Pool.STANDARD to standardUrl
             is Route.Whale -> Pool.WHALE to (whaleUrl.ifBlank { standardUrl })
-            is Route.Owner -> Pool.STANDARD to pin.url
+            is Route.Owner -> pin.pool to pin.url
         }
 
     /** Apply a 421 hint to the tenant's pin; returns the owner the hint named, if any. */
@@ -1406,13 +1494,16 @@ class HogliteClient(
             return null
         }
         when {
+            hintClass == "whale" && !owner.isNullOrBlank() && whaleOwnerUrlPattern.isNotBlank() -> {
+                tenantRoutes[tenant] = Route.Owner(whaleOwnerUrlPattern.replace("{owner}", owner), Pool.WHALE)
+            }
             hintClass == "whale" -> tenantRoutes[tenant] = Route.Whale
             // Owner-direct routing needs the chart's headless-name pattern;
             // without it the service proxy is the route and no pin is kept.
             !owner.isNullOrBlank() && ownerUrlPattern.isNotBlank() -> {
                 // Per-boot ids carry a ".nonce" suffix; the stable pod name
                 // is what the headless service resolves.
-                tenantRoutes[tenant] = Route.Owner(ownerUrlPattern.replace("{owner}", owner))
+                tenantRoutes[tenant] = Route.Owner(ownerUrlPattern.replace("{owner}", owner), Pool.STANDARD)
             }
             else -> tenantRoutes.remove(tenant)
         }
@@ -1692,6 +1783,7 @@ class HogliteClient(
                 standardUrl = backend.url,
                 whaleUrl = backend.whaleUrl,
                 ownerUrlPattern = backend.ownerUrlPattern,
+                whaleOwnerUrlPattern = backend.whaleOwnerUrlPattern,
                 connectTimeoutMs = backend.connectTimeoutMs,
                 readTimeoutMs = backend.readTimeoutMs,
                 commitTimeoutMs = backend.commitTimeoutMs,
@@ -1793,6 +1885,8 @@ class HogliteClient(
          * Not a valid tenant id, so it can never collide with one.
          */
         private const val BATCH_ROUTE_KEY = "\u0000batch"
+
+        private const val MAX_SCOPED_REROUTES = 2
 
         private val STMT_INDEX_REGEX = Regex("expectation failed at statement (\\d+)")
     }
