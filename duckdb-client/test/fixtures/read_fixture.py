@@ -204,23 +204,28 @@ def main() -> None:
         )
         print(f"fixture ready: {CATALOG}/ns1.part_bin")
 
-        # case-colliding pairs the EXTENSION refuses to create but other
-        # clients legally can: a table pair (ambiguity errors + listings
-        # must survive) and a namespace pair. Idempotent; namespaces
-        # cannot be dropped on the wire, so the pair persists.
-        for tname in ("ambig_t", "Ambig_T"):
-            try:
-                ns.table(tname).drop(author="duckdb-client-tests", message="drop test fixture")
-            except NotFoundError:
-                pass
-            ns.create_table(tname, pa.schema([pa.field("x", pa.int64())]))
-        print(f"fixture ready: {CATALOG}/ns1.ambig_t + Ambig_T (CI-colliding pair)")
-        for nsname in ("ambigns", "AmbigNs"):
-            try:
-                catalog.create_namespace(nsname)
-            except AlreadyExistsError:
-                pass
-        print(f"fixture ready: {CATALOG} namespaces ambigns + AmbigNs (CI-colliding pair)")
+        # case-colliding pairs (ambiguity errors + listings must survive):
+        # a table pair and a namespace pair. Only one half of each is
+        # real. The sqllogictests proxy (verify_append_guards.py,
+        # CommitProxy.poison_metadata) lists a twin `Ambig_T` / `AmbigNs`
+        # beside it and serves the twin from the real one, because a
+        # server with HOGLAKE_REFUSE_COLLIDING_NAMES on refuses to create
+        # a fold-equal pair. A legacy `Ambig_T` from an older fixture is
+        # dropped by its exact name, found in the listing (a server that
+        # resolves case would answer a drop of a missing `Ambig_T` with
+        # `ambig_t`). A legacy `AmbigNs` cannot be dropped on the wire;
+        # the proxy leaves a listing that already has one alone.
+        listed = {t.name for t in ns.list_tables()}
+        if "Ambig_T" in listed:
+            ns.table("Ambig_T").drop(author="duckdb-client-tests", message="drop test fixture")
+        if "ambig_t" not in listed:
+            ns.create_table("ambig_t", pa.schema([pa.field("x", pa.int64())]))
+        print(f"fixture ready: {CATALOG}/ns1.ambig_t (the proxy lists its twin Ambig_T)")
+        try:
+            catalog.create_namespace("ambigns")
+        except AlreadyExistsError:
+            pass
+        print(f"fixture ready: {CATALOG} namespace ambigns (the proxy lists its twin AmbigNs)")
 
         # ---- wire hardening: the proxy supplies metadata DuckDB cannot
         # represent for valid tables. Listings must skip them with
@@ -360,6 +365,116 @@ def main() -> None:
             }],
         })
         print(f"fixture ready: {SQLTEST}/ns1.bad_fieldid (reserved field id on a positional file)")
+
+        # ---- files WITHOUT field ids (#761): registered as an external
+        # writer would, footer-shipped with no stats. hoglake_idless.test
+        # reads them: exact spelling, another case, a column the files lack,
+        # a file mixing fields with and without ids, exact spelling beating
+        # a fold match, and (own table) an ambiguous file. No fold-equal
+        # pair exists in the catalog, so a server that refuses those works.
+        # Its own catalog: the suite compacts duckext-sqltest, and a server
+        # that binds id-less fields by exact name only would rewrite these
+        # files without the values the test reads.
+        IDLESS = "duckext-idless"
+        if rest("GET", f"/catalogs/{IDLESS}").status_code == 404:
+            rest("POST", "/catalogs", json={"name": IDLESS, "data_path": f"s3://{BUCKET}/idless/"})
+        id_cat = client.catalog(IDLESS)
+        try:
+            id_ns = id_cat.create_namespace("ns1")
+        except AlreadyExistsError:
+            id_ns = id_cat.namespace("ns1")
+
+        def register_raw(table, columns, ids, rows):
+            # a column is a name (int64) or a (name, pyarrow type) pair;
+            # names may repeat, which pyarrow writes as given
+            typed = [c if isinstance(c, tuple) else (c, pa.int64()) for c in columns]
+            fields = [
+                pa.field(name, typ, metadata=(
+                    {b"PARQUET:field_id": str(ids[name]).encode()} if name in ids else None))
+                for name, typ in typed
+            ]
+            sink = _io.BytesIO()
+            _pq.write_table(pa.table([pa.array(col, typ) for col, (_, typ) in zip(zip(*rows), typed)],
+                                     schema=pa.schema(fields)), sink)
+            raw = sink.getvalue()
+            key = f"{BUCKET}/idless/data/ns1/{table}/{_uuid.uuid4()}.parquet"
+            with s3.filesystem().open_output_stream(key) as out:
+                out.write(raw)
+            rest("POST", f"/catalogs/{IDLESS}/commit", json={
+                "appends": [{
+                    "namespace": "ns1", "table": table,
+                    "files": [{"path": f"s3://{key}", "record_count": len(rows),
+                                "file_size_bytes": len(raw)}],
+                }],
+            })
+
+        idless_schema = pa.schema([pa.field(n, pa.int64()) for n in ("id", "userid", "absent")])
+        idless_tables = ("idless", "idless_ambig", "idless_widen", "idless_type", "idless_dup", "idless_dml",
+                         "idless_alltypes", "idless_uuid_bytes")
+        for name in idless_tables:
+            try:
+                id_ns.table(name).drop(author="duckdb-client-tests", message="drop test fixture")
+            except NotFoundError:
+                pass
+        idless = id_ns.create_table("idless", idless_schema)
+        id_of = {c.name: c.field_id for c in idless.columns}
+        # no ids: `id` exact, `UserId` folds to userid, `absent` missing
+        register_raw("idless", ["id", "UserId"], {}, [(1, 10), (2, 20)])
+        # mixed, id-less fields first: `UserID` folds to userid; `id` carries
+        # its column by id, so the id-less `ID` binds to nothing
+        register_raw("idless", ["UserID", "ID", "id"], {"id": id_of["id"]}, [(30, 777, 3)])
+        # `userid` exact wins over `USERID`, which is then bound to nothing
+        register_raw("idless", ["id", "USERID", "userid"], {}, [(4, 99, 40)])
+        id_ns.create_table("idless_ambig", idless_schema)
+        register_raw("idless_ambig", ["id", "UserId", "USERID"], {}, [(5, 50, 51)])
+        # widenings the server's compaction also accepts (ParquetRewriter
+        # copyMode): int32 under long, float under double
+        id_ns.create_table("idless_widen", pa.schema(
+            [pa.field("id", pa.int64()), pa.field("userid", pa.int64()), pa.field("score", pa.float64())]))
+        register_raw("idless_widen", ["id", ("UserId", pa.int32()), ("score", pa.float32())], {},
+                     [(1, 2147483647, 0.5)])
+        # a double under a long column: a cast would round 1.5, so refused
+        id_ns.create_table("idless_type", idless_schema)
+        register_raw("idless_type", ["id", ("userid", pa.float64())], {}, [(1, 1.5)])
+        # two fields spelled exactly `userid`
+        id_ns.create_table("idless_dup", idless_schema)
+        register_raw("idless_dup", ["id", "userid", "userid"], {}, [(1, 10, 11)])
+        # deletes and updates through a file without ids; its own table so
+        # the reads above stay as registered on a rerun
+        id_ns.create_table("idless_dml", idless_schema)
+        register_raw("idless_dml", ["id", "UserId"], {}, [(1, 10), (2, 20), (3, 30)])
+        # every type the extension maps, each field written with the Arrow
+        # type pyhoglake writes for its column (types.coltype_to_arrow) and
+        # spelled in another case; the second file holds the other forms
+        # a correct writer produces and the server accepts: a json-annotated
+        # string and a uuid as a bare 16-byte fixed field (pyarrow < 20)
+        import datetime as _dt
+        import decimal as _dec
+        all_types = [
+            ("b", pa.bool_(), True), ("i", pa.int32(), -7), ("l", pa.int64(), -(2**40)),
+            ("f", pa.float32(), 1.5), ("d", pa.float64(), 2.25), ("s", pa.string(), "héllo"),
+            ("bin", pa.binary(), b"\x00\x01"), ("dt", pa.date32(), _dt.date(2026, 12, 1)),
+            ("tm", pa.time64("us"), _dt.time(1, 2, 3, 4)),
+            ("ts", pa.timestamp("us"), _dt.datetime(2026, 12, 1, 1, 2, 3, 4)),
+            ("tstz", pa.timestamp("us", tz="UTC"),
+             _dt.datetime(2026, 12, 1, 1, 2, 3, 4, tzinfo=_dt.timezone.utc)),
+            ("u", pa.uuid(), _uuid.UUID("12345678-1234-5678-1234-567812345678").bytes),
+            ("dec", pa.decimal128(18, 4), _dec.Decimal("12345678.1234")),
+        ]
+        id_ns.create_table("idless_alltypes", pa.schema(
+            [pa.field("id", pa.int64())] + [pa.field(n, t) for n, t, _ in all_types]))
+        register_raw("idless_alltypes", ["id"] + [(n.upper(), t) for n, t, _ in all_types], {},
+                     [tuple([1] + [v for _, _, v in all_types])])
+        register_raw("idless_alltypes", ["id", ("S", pa.json_()), ("U", pa.binary(16))], {},
+                     [(2, '{"a":1}', _uuid.UUID("87654321-4321-8765-4321-876543218765").bytes)])
+        # a uuid as variable-length bytes: the server's compaction refuses it
+        id_ns.create_table("idless_uuid_bytes", pa.schema([pa.field("id", pa.int64()), pa.field("u", pa.uuid())]))
+        register_raw("idless_uuid_bytes", ["id", ("u", pa.binary())], {},
+                     [(1, _uuid.UUID("12345678-1234-5678-1234-567812345678").bytes)])
+        # Every table here holds fewer files than the compose stack's
+        # HOGLAKE_COMPACTION_MIN_INPUT_FILES (5), so the maintenance loop
+        # never rewrites them; hoglake_idless.test checks idless's count.
+        print(f"fixture ready: {IDLESS}/ns1: {', '.join(idless_tables)} (files without field ids)")
 
         # ---- flag-true / column-missing (R6-2): the complementary
         # direction of the reserved-field-id contract. Only compaction

@@ -854,6 +854,251 @@ class HoglakeTrinoIntegrationTest
         }
     }
 
+    /**
+     * Names are case-preserving and case-insensitive
+     * (docs/identifier-case.md): a namespace, table and columns created in
+     * mixed case through the REST API are read through Trino, which
+     * lowercases every name it sends. Before the server resolved names
+     * after folding ASCII case the table was listed and could not be
+     * queried.
+     *
+     * <p>The sample file carries no field ids (Hardwood writes none), so the
+     * connector binds its lowercase footer names to these columns by name,
+     * through its case-insensitive fallback; the row values prove the
+     * binding. The server's own id-less binding (hydrator, compaction) is
+     * not exercised here: the commit ships inline stats.
+     *
+     * <p>The listing and DESCRIBE assertions would pass against a server that
+     * compares names exactly, because the connector lowercases both; the
+     * query and the INSERT are what discriminate. The INSERT's registered
+     * paths are the one assertion on the write path.
+     */
+    @Test
+    void mixedCaseNamesAreReadThroughTrinoInLowercase()
+            throws Exception
+    {
+        post("/v1/catalogs/lake/namespaces", "{\"name\": \"MixedCase\"}", 201);
+        JsonNode created = JSON.readTree(post("/v1/catalogs/lake/namespaces/MixedCase/tables",
+                """
+                {
+                  "name": "Events",
+                  "columns": [
+                    {"name": "Id", "type": "long", "nullable": false},
+                    {"name": "Score", "type": "double"},
+                    {"name": "Name", "type": "string"},
+                    {"name": "Ts", "type": "timestamptz"}
+                  ]
+                }
+                """,
+                201));
+        assertThat(created.get("name").asText()).isEqualTo("Events");
+        assertThat(created.get("namespace").asText()).isEqualTo("MixedCase");
+        commitMixedCaseAppend();
+
+        assertThat(query("SHOW SCHEMAS FROM hoglake"))
+                .extracting(row -> row.get("Schema"))
+                .contains("mixedcase");
+        assertThat(query("DESCRIBE hoglake.mixedcase.events"))
+                .extracting(row -> row.get("Column"))
+                .containsExactly("id", "score", "name", "ts");
+        List<Map<String, Object>> rows = query("""
+                SELECT id, name, score
+                FROM hoglake.mixedcase.events
+                ORDER BY id
+                """);
+        assertThat(rows).hasSize(ROWS);
+        for (int i = 0; i < ROWS; i++) {
+            Map<String, Object> row = rows.get(i);
+            assertThat(row.get("id")).isEqualTo((long) i);
+            assertThat(row.get("name")).isEqualTo(i == 13 ? null : String.format("row-%02d", i));
+            assertThat(row.get("score")).isEqualTo(i % 5 == 0 ? null : i * 1.5);
+        }
+
+        // The write path. Trino sends `mixedcase.events`; a connector that
+        // built its directory from those names would write under
+        // data/mixedcase/events/, beside the table's own files and invisible
+        // to anything reading by prefix. The connector takes the stored
+        // names from the table answer (PostHog/truffle#245), so every file
+        // hoglake registered for the table is under the stored spelling.
+        try (Connection connection = connect();
+                Statement statement = connection.createStatement()) {
+            statement.executeUpdate("INSERT INTO hoglake.mixedcase.events (id, name, score) VALUES (100, 'via-trino', 2.5)");
+        }
+        List<String> paths = new ArrayList<>();
+        for (JsonNode file : JSON.readTree(get("/v1/catalogs/lake/namespaces/MixedCase/tables/Events/files"))) {
+            paths.add(file.get("path").asText());
+        }
+        assertThat(paths).as("files registered for MixedCase.Events").hasSize(2)
+                .allSatisfy(path -> assertThat(path).startsWith(s3("data/MixedCase/Events/")));
+        assertThat(query("SELECT name, score FROM hoglake.mixedcase.events WHERE id = 100"))
+                .containsExactly(Map.of("name", "via-trino", "score", 2.5));
+    }
+
+    /** The sample parquet under the stored names' prefix, committed to MixedCase.Events. */
+    private static void commitMixedCaseAppend()
+            throws Exception
+    {
+        byte[] parquet = TestParquet.writeSampleParquet();
+        String key = "data/MixedCase/Events/part-0.parquet";
+        uploadObject(key, parquet);
+        post("/v1/catalogs/lake/commit",
+                """
+                {
+                  "appends": [{
+                    "namespace": "MixedCase", "table": "Events",
+                    "files": [{
+                      "path": "%s",
+                      "record_count": %d,
+                      "file_size_bytes": %d,
+                      "column_stats": [
+                        {"field_id": 1, "value_count": 25, "null_count": 0},
+                        {"field_id": 2, "value_count": 25, "null_count": 5},
+                        {"field_id": 3, "value_count": 25, "null_count": 1},
+                        {"field_id": 4, "value_count": 25, "null_count": 0}
+                      ]
+                    }]
+                  }],
+                  "author": "trino-integration-test"
+                }
+                """.formatted(s3(key), ROWS, parquet.length),
+                200);
+    }
+
+    /**
+     * A file without field ids whose footer spells a column in another case
+     * than the catalog — the Trino import path's shape: the table is
+     * created with Trino's lowercased {@code userid} over source files that
+     * say {@code UserId} (docs/identifier-case.md §Ingestion and file
+     * registration). The connector reads it by fold-equal name; compaction
+     * must bind it the same way, or it writes the column as nulls and
+     * retires the inputs that held the values. Read before and after
+     * compaction, the rows are the same.
+     *
+     * <p>Five files, so this table alone reaches compaction's default
+     * minimum of five inputs: every other table here holds at most two,
+     * and the deletion-vector tests depend on theirs staying as written.
+     */
+    @Test
+    void idlessColumnSpelledInAnotherCaseReadsTheSameAfterCompaction()
+            throws Exception
+    {
+        String table = "folded_case_events";
+        post("/v1/catalogs/lake/namespaces/analytics/tables",
+                """
+                {
+                  "name": "%s",
+                  "columns": [
+                    {"name": "id", "type": "long", "nullable": false},
+                    {"name": "userid", "type": "long"}
+                  ]
+                }
+                """.formatted(table),
+                201);
+        int files = 5;
+        int rowsPerFile = 4;
+        for (int file = 0; file < files; file++) {
+            String key = table + "/part-" + file + ".parquet";
+            byte[] parquet = writeFoldedCaseParquet(file * rowsPerFile, rowsPerFile);
+            uploadObject(key, parquet);
+            post("/v1/catalogs/lake/commit",
+                    """
+                    {
+                      "appends": [{
+                        "namespace": "analytics", "table": "%s",
+                        "files": [{
+                          "path": "%s",
+                          "record_count": %d,
+                          "file_size_bytes": %d,
+                          "column_stats": [
+                            {"field_id": 1, "value_count": %d, "null_count": 0},
+                            {"field_id": 2, "value_count": %d, "null_count": 0}
+                          ]
+                        }]
+                      }],
+                      "author": "trino-integration-test"
+                    }
+                    """.formatted(table, s3(key), rowsPerFile, parquet.length, rowsPerFile, rowsPerFile),
+                    200);
+        }
+
+        String sql = "SELECT id, userid FROM hoglake.analytics." + table + " ORDER BY id";
+        List<Map<String, Object>> before = query(sql);
+        assertThat(before).hasSize(files * rowsPerFile);
+        for (int i = 0; i < before.size(); i++) {
+            assertThat(before.get(i).get("id")).isEqualTo((long) i);
+            assertThat(before.get(i).get("userid")).as("row %d before compaction", i).isEqualTo(1000L + i);
+        }
+
+        com.posthog.hoglake.model.CompactionResult result = compactLake();
+        assertThat(result.getGroupsCompacted()).as("compaction result %s", result).isEqualTo(1);
+        assertThat(JSON.readTree(get("/v1/catalogs/lake/namespaces/analytics/tables/" + table + "/files")))
+                .as("one compacted output replaces the five inputs")
+                .hasSize(1);
+
+        assertThat(query(sql)).isEqualTo(before);
+    }
+
+    /**
+     * {@code id} and {@code UserId} (= 1000 + id) for ids {@code first} to
+     * {@code first + rows - 1}. Hardwood writes no field ids.
+     */
+    private static byte[] writeFoldedCaseParquet(int first, int rows)
+            throws Exception
+    {
+        dev.hardwood.schema.FileSchema schema = dev.hardwood.schema.FileSchema.builder("folded")
+                .addColumn("id", dev.hardwood.metadata.PhysicalType.INT64, dev.hardwood.metadata.RepetitionType.REQUIRED)
+                .addColumn("UserId", dev.hardwood.metadata.PhysicalType.INT64, dev.hardwood.metadata.RepetitionType.OPTIONAL)
+                .build();
+        java.nio.file.Path tmp = java.nio.file.Files.createTempFile("hoglake-trino-folded", ".parquet");
+        try {
+            try (dev.hardwood.writer.ParquetFileWriter writer =
+                    dev.hardwood.writer.ParquetFileWriter.create(dev.hardwood.OutputFile.of(tmp), schema)) {
+                dev.hardwood.writer.RowWriter rowWriter = writer.rowWriter();
+                for (int i = first; i < first + rows; i++) {
+                    long id = i;
+                    rowWriter.writeRow(row -> {
+                        row.setLong("id", id);
+                        row.setLong("UserId", 1000L + id);
+                    });
+                }
+            }
+            return java.nio.file.Files.readAllBytes(tmp);
+        }
+        finally {
+            java.nio.file.Files.deleteIfExists(tmp);
+        }
+    }
+
+    /**
+     * One manual compaction sweep of catalog {@code lake}, run by the
+     * server's own {@code CompactionService} against this stack's Postgres
+     * and MinIO. The in-process {@link TestHoglakeServer} has no object-store
+     * credentials, so its {@code /maintenance/compact} route cannot read the
+     * inputs. The two configs are Kotlin data classes with defaults, built
+     * through Jackson's Kotlin module (on the root project's runtime
+     * classpath) so that only the knobs named here differ from the defaults.
+     */
+    private static com.posthog.hoglake.model.CompactionResult compactLake()
+            throws Exception
+    {
+        com.fasterxml.jackson.databind.ObjectMapper kotlin = new ObjectMapper().findAndRegisterModules();
+        com.posthog.hoglake.compaction.CompactionConfig config = kotlin.convertValue(
+                Map.of("targetBytes", 1L << 30, "maxGroupsPerRun", 10),
+                com.posthog.hoglake.compaction.CompactionConfig.class);
+        com.zaxxer.hikari.HikariConfig pool = new com.zaxxer.hikari.HikariConfig();
+        pool.setJdbcUrl(postgres.getJdbcUrl());
+        pool.setUsername(postgres.getUsername());
+        pool.setPassword(postgres.getPassword());
+        pool.setMaximumPoolSize(4);
+        try (com.zaxxer.hikari.HikariDataSource dataSource = new com.zaxxer.hikari.HikariDataSource(pool);
+                com.posthog.hoglake.hydrator.ObjectStore objects = new com.posthog.hoglake.hydrator.ObjectStore(
+                        minio.getS3URL(), "us-east-1", minio.getUserName(), minio.getPassword(), true)) {
+            return new com.posthog.hoglake.compaction.CompactionService(
+                    com.posthog.hoglake.Database.INSTANCE.jdbi(dataSource), objects, config, null)
+                    .runOnce("lake", config, com.posthog.hoglake.model.MaintenanceTrigger.MANUAL);
+        }
+    }
+
     private static List<Map<String, Object>> query(String sql)
             throws SQLException
     {

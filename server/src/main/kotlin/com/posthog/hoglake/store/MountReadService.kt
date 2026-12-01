@@ -1,5 +1,6 @@
 package com.posthog.hoglake.store
 
+import com.posthog.hoglake.auth.scopedLookup
 import com.posthog.hoglake.model.DataFile
 import com.posthog.hoglake.model.DeleteFile
 import com.posthog.hoglake.model.HoglakeException
@@ -226,43 +227,33 @@ class MountReadService(
     }
 
     /**
-     * The live table [name] of the stream namespace at the read snapshot, or
+     * The table [name] of the stream namespace at the read snapshot, or
      * null. Found by (stream catalog id, stream namespace id, name) and no
-     * other way, so a table of another namespace is never returned.
+     * other way, so a table of another namespace is never returned. The name
+     * resolves by fold as every lookup does ([TableRepo.findAt]), so a
+     * published `events` serves the stream table stored as `Events`, under
+     * its stored name. A stream reader is a scoped caller, so a name that
+     * resolves to a legacy pair is missing ([scopedLookup]): the refusal
+     * would name the stream namespace and its tables, which no stream
+     * answer names.
      */
     private fun streamTableAt(
         h: Handle,
         half: StreamHalf,
         at: StreamAt,
         name: String,
-    ): Pinned? =
-        h.createQuery(
-            """
-            SELECT t.table_id, t.table_uuid, tv.comment AS table_comment
-              FROM hog_table_version tv
-              JOIN hog_table t ON t.catalog_id = tv.catalog_id AND t.table_id = tv.table_id
-             WHERE tv.catalog_id = :catalogId AND tv.namespace_id = :namespaceId AND tv.name = :name
-               AND tv.begin_snapshot <= :at AND (tv.end_snapshot IS NULL OR :at < tv.end_snapshot)
-               AND (t.dropped_snapshot IS NULL OR :at < t.dropped_snapshot)
-            """,
+    ): Pinned? {
+        val row = scopedLookup { TableRepo.findAt(h, at.catalogId, at.namespaceId, name, at.at) } ?: return null
+        return Pinned(
+            catalogId = at.catalogId,
+            tableId = row.tableId,
+            tableUuid = row.tableUuid,
+            namespaceId = at.namespaceId,
+            namespace = half.stream.namespace,
+            table = row.name,
+            comment = row.comment,
         )
-            .bind("catalogId", at.catalogId)
-            .bind("namespaceId", at.namespaceId)
-            .bind("name", name)
-            .bind("at", at.at)
-            .map { rs, _ ->
-                Pinned(
-                    catalogId = at.catalogId,
-                    tableId = rs.getLong("table_id"),
-                    tableUuid = rs.getObject("table_uuid", UUID::class.java),
-                    namespaceId = at.namespaceId,
-                    namespace = half.stream.namespace,
-                    table = name,
-                    comment = rs.getString("table_comment"),
-                )
-            }
-            .findOne()
-            .orElse(null)
+    }
 
     /**
      * The published table [name] at its read snapshot, with its team field

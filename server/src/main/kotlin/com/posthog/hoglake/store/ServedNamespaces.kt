@@ -80,6 +80,13 @@ data class ServedStream(
 
     /** Whether [name] is a published table's name in any ASCII case: no import of that name is shown. */
     fun reserves(name: String): Boolean = ReservedNamespaces.fold(name) in folded
+
+    /**
+     * The one of [tables] that [name] names, compared after the ASCII fold as
+     * every table name is (docs/identifier-case.md), or null. [tables] differ
+     * in more than case, so there is at most one.
+     */
+    fun published(name: String): String? = tables.firstOrNull { Identifiers.foldEquals(it, name) }
 }
 
 /**
@@ -120,24 +127,48 @@ class ServedNamespaceReader(
     /** The caller's own catalog: the only catalog name an error may carry. */
     private val pathCatalog: String,
     private val stream: StreamHalf? = null,
+    /**
+     * The source namespace the caller rule authorized at head
+     * ([ProvenTeam.source]): its stored name and id. Every import read names
+     * it by that stored name, and a pinned read must find the same id at its
+     * pin, or the namespace is missing there.
+     */
+    private val source: NamespaceInfo,
 ) {
     /**
-     * The stored namespace without its containment. A head read is the one
-     * single-namespace lookup; only a pinned read lists the namespaces of that
-     * snapshot.
+     * The namespace under its served name, without its containment. Only the
+     * canonical name is served (`CatalogStoreSelector.servedBinding`), so the
+     * source's stored spelling, which may differ in case, would name a path
+     * that is not; a client builds its next request from this answer. It is
+     * the authorized [source] namespace, at head and at a pin ([authorizedAt]).
      */
     fun namespace(
         snapshot: Long?,
         atTimestamp: Instant?,
-    ): NamespaceInfo =
-        translated("namespace '$namespace' in catalog '$pathCatalog'") {
+    ): NamespaceInfo {
+        authorizedAt(snapshot, atTimestamp)
+        return NamespaceInfo(source.namespaceId, namespace)
+    }
+
+    /**
+     * Refuses, as a missing namespace, a read at a pin (or at head, with
+     * neither) where the source's stored name resolves to another namespace
+     * than [source]: an earlier incarnation, or a fold-equal namespace that
+     * existed only then. One namespace lookup.
+     */
+    private fun authorizedAt(
+        snapshot: Long?,
+        atTimestamp: Instant?,
+    ) = translated("namespace '$namespace' in catalog '$pathCatalog'") {
+        val found =
             if (snapshot == null && atTimestamp == null) {
-                store.getNamespace(sourceCatalog, namespace)
+                store.getNamespace(sourceCatalog, source.name).namespaceId
             } else {
-                store.listNamespaces(sourceCatalog, snapshot, atTimestamp).firstOrNull { it.name == namespace }
-                    ?: throw HoglakeException.NotFound("namespace")
-            }.copy(containment = null)
-        }
+                store.namespaceIdAt(sourceCatalog, source.name, snapshot, atTimestamp)
+            }
+        // MUTATION: drop this and a pinned read of the served name reads whatever the source name meant then.
+        if (found != source.namespaceId) throw HoglakeException.NotFound("namespace")
+    }
 
     /**
      * The import tables, and with [stream] its published tables in their
@@ -148,13 +179,15 @@ class ServedNamespaceReader(
     fun tables(
         snapshot: Long?,
         atTimestamp: Instant?,
-    ): List<TableSummaryInfo> =
-        translated("namespace '$namespace' in catalog '$pathCatalog'") {
-            val imports = store.listTables(sourceCatalog, namespace, snapshot, atTimestamp)
+    ): List<TableSummaryInfo> {
+        authorizedAt(snapshot, atTimestamp)
+        return translated("namespace '$namespace' in catalog '$pathCatalog'") {
+            val imports = store.listTables(sourceCatalog, source.name, snapshot, atTimestamp)
             val half = stream ?: return@translated imports
             (imports.filterNot { half.stream.reserves(it.name) } + half.service.streamTables(half, atTimestamp))
                 .sortedBy { it.name }
         }
+    }
 
     fun table(
         table: String,
@@ -162,16 +195,20 @@ class ServedNamespaceReader(
         atTimestamp: Instant?,
         /** False skips an import table's file aggregate: for a caller that is not given the totals. */
         totals: Boolean = true,
-    ): TableInfo =
-        translated(tableMissing(table)) {
-            val half = streamFor(table)
-            if (half == null) {
-                store.getTable(sourceCatalog, namespace, table, snapshot, atTimestamp, totals)
-            } else {
-                // The served name, never the stream's own namespace.
-                half.service.streamTable(half, table, snapshot, atTimestamp).copy(namespace = namespace)
-            }
+    ): TableInfo {
+        val streamed = streamFor(table)
+        // An import's namespace answers as a missing namespace, before the table is asked for.
+        if (streamed == null) authorizedAt(snapshot, atTimestamp)
+        return translated(tableMissing(table)) {
+            // The served name, never the source's stored spelling or the stream's own namespace.
+            val (half, published) =
+                streamed
+                    ?: return@translated store
+                        .getTable(sourceCatalog, source.name, table, snapshot, atTimestamp, totals)
+                        .copy(namespace = namespace)
+            half.service.streamTable(half, published, snapshot, atTimestamp).copy(namespace = namespace)
         }
+    }
 
     fun scan(
         table: String,
@@ -179,26 +216,35 @@ class ServedNamespaceReader(
         atTimestamp: Instant?,
         columnStats: ScanService.ColumnStatsRequest?,
         splitOffsets: Boolean,
-    ): List<ScanFile> =
-        translated(tableMissing(table)) {
-            val half = streamFor(table)
-            if (half == null) {
-                store.planScan(sourceCatalog, namespace, table, snapshot, atTimestamp, columnStats, splitOffsets)
-            } else {
-                half.service.streamScan(half, table, snapshot, atTimestamp, columnStats, splitOffsets)
-            }
+    ): List<ScanFile> {
+        val streamed = streamFor(table)
+        if (streamed == null) authorizedAt(snapshot, atTimestamp)
+        return translated(tableMissing(table)) {
+            val (half, published) =
+                streamed
+                    ?: return@translated store.planScan(
+                        sourceCatalog,
+                        source.name,
+                        table,
+                        snapshot,
+                        atTimestamp,
+                        columnStats,
+                        splitOffsets,
+                    )
+            half.service.streamScan(half, published, snapshot, atTimestamp, columnStats, splitOffsets)
         }
+    }
 
     /**
-     * The stream half when it publishes [table]; null for an import. A case
-     * variant of a published name is neither: an engine that folds names
-     * would show it as the stream table, so it is missing.
+     * The stream half and the published name [table] names, when [table] is
+     * one in any ASCII case; null for an import. Every table name resolves by
+     * fold (docs/identifier-case.md), so a case variant of a published name
+     * is that stream table: an import of that name is never shown
+     * ([ServedStream.reserves]), and the variant is not an import either.
      */
-    private fun streamFor(table: String): StreamHalf? {
+    private fun streamFor(table: String): Pair<StreamHalf, String>? {
         val half = stream ?: return null
-        if (half.stream.publishes(table)) return half
-        if (half.stream.reserves(table)) throw HoglakeException.NotFound("table")
-        return null
+        return half.stream.published(table)?.let { half to it }
     }
 
     private fun tableMissing(table: String) = "table '$namespace.$table' in catalog '$pathCatalog'"
@@ -207,7 +253,10 @@ class ServedNamespaceReader(
      * The store words its refusals in the source catalog's terms: its name, the
      * head range, the expiry floor. An admitted caller gets the same statuses
      * in the path catalog's terms, with none of those, and none of the stream
-     * catalog's or the stream namespace's names either.
+     * catalog's or the stream namespace's names either. A name that resolves
+     * to a legacy pair is missing too: the 422 `ambiguous_name` names the
+     * source's stored spellings, and a served reader is a scoped caller,
+     * which ambiguity answers 404 (docs/identifier-case.md, "Errors").
      */
     private fun <T> translated(
         missing: String,
@@ -216,6 +265,8 @@ class ServedNamespaceReader(
         try {
             read()
         } catch (_: HoglakeException.NotFound) {
+            throw HoglakeException.NotFound(missing)
+        } catch (_: HoglakeException.AmbiguousName) {
             throw HoglakeException.NotFound(missing)
         } catch (_: HoglakeException.Expired) {
             throw HoglakeException.Expired("the requested snapshot is below the expiry floor of catalog '$pathCatalog'")

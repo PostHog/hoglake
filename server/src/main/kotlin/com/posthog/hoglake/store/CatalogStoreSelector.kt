@@ -53,6 +53,7 @@ import com.posthog.hoglake.service.CleanupBackend
 import com.posthog.hoglake.service.CompactionBackend
 import com.posthog.hoglake.service.ExpiryBackend
 import com.posthog.hoglake.service.HydratorMaintenanceBackend
+import com.posthog.hoglake.service.Identifiers
 import com.posthog.hoglake.service.MaintenanceStatusBackend
 import com.posthog.hoglake.service.OptionsBackend
 import com.posthog.hoglake.service.PartitionListingBackend
@@ -231,7 +232,10 @@ class CatalogStoreSelector(
                 .readScopedNamespace(tenant, target.catalog, namespace) ?: return null
         val held = result.containment
         val fields = checkNotNull(cfg).authPredicateFields.split(',').map { it.trim() }.toSet()
-        if (result.name != namespace || result.namespaceId?.let { it > 0 } != true || result.remote != null) {
+        // By fold, as the decoder: the owner resolves the name, and its stored spelling is the answer.
+        if (!Identifiers.foldEquals(result.name, namespace) || result.namespaceId?.let { it > 0 } != true ||
+            result.remote != null
+        ) {
             throw HoglakeException.BackendUnavailable("scoped namespace unavailable")
         }
         if (held != null && (held.org != null || held.field !in fields || held.value <= 0)) {
@@ -530,7 +534,7 @@ class CatalogStoreSelector(
         return CatalogBinding.Served(
             catalog,
             namespace,
-            ServedNamespaceReader(store, family.sourceCatalog, namespace, catalog, stream),
+            ServedNamespaceReader(store, family.sourceCatalog, namespace, catalog, stream, team.source),
             family.label,
         )
     }
@@ -1135,6 +1139,7 @@ class CatalogStoreSelector(
                 }
             },
             refuseBlindPartitionedAppends = checkNotNull(cfg).refuseBlindPartitionedAppends,
+            collidingNames = com.posthog.hoglake.service.CollidingNames(cfg.refuseCollidingNames),
             ledgerRetentionSeconds = cfg.removalLedgerRetentionSeconds,
             smallFileThresholdBytes = cfg.compactionTargetBytes,
             minInputFiles = cfg.compactionMinInputFiles,

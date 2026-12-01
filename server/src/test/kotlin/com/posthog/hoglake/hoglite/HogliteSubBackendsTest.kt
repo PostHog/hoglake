@@ -105,7 +105,7 @@ class HogliteSubBackendsTest {
                         ) -> result(listOf(listOf(1, view, "v", "trino", "SELECT 1")))
                         sql.startsWith(
                             "SELECT id, view_uuid, dialect",
-                        ) -> result(listOf(listOf(1, view, "trino", "SELECT 1")))
+                        ) -> result(listOf(listOf(1, view, "trino", "SELECT 1", "v")))
                         else -> result()
                     }
                 }

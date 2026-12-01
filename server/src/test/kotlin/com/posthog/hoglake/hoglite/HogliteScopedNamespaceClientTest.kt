@@ -459,7 +459,7 @@ class HogliteScopedNamespaceClientTest {
     }
 
     @Test
-    fun `the operation ignores owner and whale pins`() {
+    fun `the operation honors owner and whale pins`() {
         for (whale in listOf(false, true)) {
             val paths = ConcurrentLinkedQueue<String>()
             val server =
@@ -489,7 +489,8 @@ class HogliteScopedNamespaceClientTest {
                 client.query("tenant", "SELECT 1")
                 assertThat(client.readScopedNamespace("tenant", "catalog", "reports")?.namespaceId).isEqualTo(17L)
             }
-            assertThat(paths.last()).isEqualTo("/standard/v1/t/tenant/metadata/v1/catalogs/catalog/namespaces/reports")
+            val prefix = if (whale) "/whale" else "/owner/pod-a"
+            assertThat(paths.last()).isEqualTo("$prefix/v1/t/tenant/metadata/v1/catalogs/catalog/namespaces/reports")
             assertThat(paths).hasSize(3)
         }
     }
@@ -768,6 +769,246 @@ class HogliteScopedNamespaceClientTest {
         server.stop(0)
         HogliteClient(url(server), connectTimeoutMs = 100, readTimeoutMs = 150).use { base ->
             expectUnavailable(base.forRequest(TOKEN))
+        }
+    }
+
+    @Test
+    fun `scoped read and forward pin owner pod on 421 and skip service on next call`() {
+        val standardHits = AtomicInteger()
+        val ownerHits = AtomicInteger()
+        val owner =
+            serve { ex ->
+                ownerHits.incrementAndGet()
+                if (ex.requestMethod == "POST") {
+                    reply(ex, """{"name":"staging","namespace_id":19,"containment":null}""".toByteArray(), status = 201)
+                } else {
+                    reply(ex, validBody().toByteArray())
+                }
+            }
+        val ownerPort = owner.address.port
+        val standardLocal =
+            serve { ex ->
+                standardHits.incrementAndGet()
+                reply(ex, """{"error":"not owner","owner":"localhost.boot1"}""".toByteArray(), status = 421)
+            }
+        HogliteClient(
+            standardUrl = url(standardLocal),
+            ownerUrlPattern = "http://{owner}:$ownerPort",
+        ).use { base ->
+            val client = base.forRequest(TOKEN)
+            val ns = client.readScopedNamespace("tenant_1", "lake", "reports")
+            assertThat(ns?.name).isEqualTo("reports")
+            assertThat(standardHits.get()).isEqualTo(1)
+            assertThat(ownerHits.get()).isEqualTo(1)
+
+            // Next call (POST mutation) goes straight to the pinned owner pod with zero standard hits.
+            val created =
+                client.forwardScopedMetadata(
+                    method = "POST",
+                    tenant = "tenant_1",
+                    catalog = "lake",
+                    subpath = "/namespaces",
+                    query = null,
+                    requestBody = """{"name":"staging"}""".toByteArray(),
+                )
+            assertThat(created.statusCode).isEqualTo(201)
+            assertThat(standardHits.get()).isEqualTo(1)
+            assertThat(ownerHits.get()).isEqualTo(2)
+        }
+        // When ownerUrlPattern is blank, a 421 owner hint does not loop and fails as unavailable.
+        standardHits.set(0)
+        HogliteClient(standardUrl = url(standardLocal)).use { base ->
+            expectUnavailable(base.forRequest(TOKEN))
+            assertThat(standardHits.get()).isEqualTo(1)
+        }
+        // Whale class hint pins Route.Whale even without ownerUrlPattern.
+        val whaleHits = AtomicInteger()
+        val whale =
+            serve { ex ->
+                whaleHits.incrementAndGet()
+                reply(ex, validBody().toByteArray())
+            }
+        val standardToWhale =
+            serve { ex ->
+                reply(ex, """{"error":"not owner","owner":"whale-0","class":"whale"}""".toByteArray(), status = 421)
+            }
+        HogliteClient(standardUrl = url(standardToWhale), whaleUrl = url(whale)).use { base ->
+            val ns = base.forRequest(TOKEN).readScopedNamespace("tenant_whale", "lake", "reports")
+            assertThat(ns?.name).isEqualTo("reports")
+            assertThat(whaleHits.get()).isEqualTo(1)
+        }
+    }
+
+    @Test
+    fun `stale owner pin clears on failure and retries GET once via standard service`() {
+        val owner = serve { reply(it, validBody().toByteArray()) }
+        val ownerPort = owner.address.port
+        val standardHits = AtomicInteger()
+        val standard =
+            serve { ex ->
+                val n = standardHits.incrementAndGet()
+                if (n == 1) {
+                    reply(ex, """{"error":"not owner","owner":"localhost"}""".toByteArray(), status = 421)
+                } else {
+                    reply(ex, validBody().toByteArray())
+                }
+            }
+        HogliteClient(
+            standardUrl = url(standard),
+            ownerUrlPattern = "http://{owner}:$ownerPort",
+            connectTimeoutMs = 200,
+            readTimeoutMs = 500,
+        ).use { base ->
+            val client = base.forRequest(TOKEN)
+            assertThat(client.readScopedNamespace("tenant_stale", "lake", "reports")?.name).isEqualTo("reports")
+            assertThat(standardHits.get()).isEqualTo(1)
+
+            // Owner pod stops: GET clears stale pin and falls back to standardUrl once.
+            owner.stop(0)
+            assertThat(client.readScopedNamespace("tenant_stale", "lake", "reports")?.name).isEqualTo("reports")
+            assertThat(standardHits.get()).isEqualTo(2)
+        }
+    }
+
+    @Test
+    fun `cold-pin POST replays on 421 and pinned-owner POST failure does not retry`() {
+        val ownerMethods = ConcurrentLinkedQueue<String>()
+        val ownerBodies = ConcurrentLinkedQueue<String>()
+        val owner =
+            serve { ex ->
+                ownerMethods.add(ex.requestMethod)
+                ownerBodies.add(String(ex.requestBody.readAllBytes()))
+                reply(ex, """{"name":"staging","namespace_id":21,"containment":null}""".toByteArray(), status = 201)
+            }
+        val ownerPort = owner.address.port
+        val standardHits = AtomicInteger()
+        val standard =
+            serve { ex ->
+                standardHits.incrementAndGet()
+                reply(ex, """{"error":"not owner","owner":"localhost"}""".toByteArray(), status = 421)
+            }
+        HogliteClient(
+            standardUrl = url(standard),
+            ownerUrlPattern = "http://{owner}:$ownerPort",
+            connectTimeoutMs = 200,
+            readTimeoutMs = 500,
+        ).use { base ->
+            val client = base.forRequest(TOKEN)
+            val payload = """{"name":"staging"}"""
+            // Cold-pin POST gets 421 from standard service and replays identically to the named owner.
+            val created =
+                client.forwardScopedMetadata(
+                    method = "POST",
+                    tenant = "tenant_post",
+                    catalog = "lake",
+                    subpath = "/namespaces",
+                    query = null,
+                    requestBody = payload.toByteArray(),
+                )
+            assertThat(created.statusCode).isEqualTo(201)
+            assertThat(standardHits.get()).isEqualTo(1)
+            assertThat(ownerMethods).containsExactly("POST")
+            assertThat(ownerBodies).containsExactly(payload)
+
+            // Owner pod stops: pinned-owner POST fails ambiguously, clears pin, and must NOT retry to standard.
+            owner.stop(0)
+            assertThatThrownBy {
+                client.forwardScopedMetadata(
+                    method = "POST",
+                    tenant = "tenant_post",
+                    catalog = "lake",
+                    subpath = "/namespaces",
+                    query = null,
+                    requestBody = payload.toByteArray(),
+                )
+            }.isExactlyInstanceOf(HoglakeException.BackendUnavailable::class.java)
+            assertThat(standardHits.get()).isEqualTo(1)
+        }
+    }
+
+    @Test
+    fun `whale 421 pins direct whale owner pod when whaleOwnerUrlPattern is configured`() {
+        val whaleOwnerHits = AtomicInteger()
+        val whaleOwner =
+            serve { ex ->
+                whaleOwnerHits.incrementAndGet()
+                reply(ex, validBody().toByteArray())
+            }
+        val whaleServiceHits = AtomicInteger()
+        val whaleService =
+            serve { ex ->
+                whaleServiceHits.incrementAndGet()
+                reply(ex, """{"error":"not owner","owner":"localhost","class":"whale"}""".toByteArray(), status = 421)
+            }
+        val standard =
+            serve { ex ->
+                reply(ex, """{"error":"not owner","class":"whale"}""".toByteArray(), status = 421)
+            }
+        HogliteClient(
+            standardUrl = url(standard),
+            whaleUrl = url(whaleService),
+            whaleOwnerUrlPattern = "http://{owner}:${whaleOwner.address.port}",
+        ).use { base ->
+            val client = base.forRequest(TOKEN)
+            val ns = client.readScopedNamespace("tenant_whale_multi", "lake", "reports")
+            assertThat(ns?.name).isEqualTo("reports")
+            assertThat(whaleServiceHits.get()).isEqualTo(1)
+            assertThat(whaleOwnerHits.get()).isEqualTo(1)
+        }
+    }
+
+    @Test
+    fun `interrupted scoped GET keeps healthy owner pin and does not retry`() {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val ownerHits = AtomicInteger()
+        val owner =
+            serve { ex ->
+                val n = ownerHits.incrementAndGet()
+                if (n == 2) {
+                    entered.countDown()
+                    release.await(5, TimeUnit.SECONDS)
+                }
+                reply(ex, validBody().toByteArray())
+            }
+        val standardHits = AtomicInteger()
+        val standard =
+            serve { ex ->
+                standardHits.incrementAndGet()
+                reply(ex, """{"error":"not owner","owner":"localhost"}""".toByteArray(), status = 421)
+            }
+        try {
+            HogliteClient(
+                standardUrl = url(standard),
+                ownerUrlPattern = "http://{owner}:${owner.address.port}",
+                readTimeoutMs = 2_000,
+            ).use { base ->
+                val client = base.forRequest(TOKEN)
+                assertThat(client.readScopedNamespace("tenant_int", "lake", "reports")?.name).isEqualTo("reports")
+                assertThat(standardHits.get()).isEqualTo(1)
+
+                val err = AtomicReference<Throwable?>()
+                val worker =
+                    Thread {
+                        try {
+                            client.readScopedNamespace("tenant_int", "lake", "reports")
+                        } catch (t: Throwable) {
+                            err.set(t)
+                        }
+                    }
+                worker.start()
+                assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue()
+                worker.interrupt()
+                worker.join(5_000)
+                assertThat(err.get()).isExactlyInstanceOf(HoglakeException.BackendUnavailable::class.java)
+                // Pin was NOT evicted and standard service was NOT hit again.
+                assertThat(standardHits.get()).isEqualTo(1)
+                release.countDown()
+                assertThat(client.readScopedNamespace("tenant_int", "lake", "reports")?.name).isEqualTo("reports")
+                assertThat(standardHits.get()).isEqualTo(1)
+            }
+        } finally {
+            release.countDown()
         }
     }
 

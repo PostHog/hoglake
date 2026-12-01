@@ -512,6 +512,51 @@ class HogliteRetirementIntegrationTest {
         assertThatThrownBy { store.getCatalog(cat) }.isInstanceOf(HoglakeException.NotFound::class.java)
     }
 
+    /**
+     * A queue ceiling of one, a live table that ends one file before every expiry, and a dropped table
+     * of two files: each expiry queues its ended file before retirement runs, and cleanup drains the
+     * queue between expiries. Retirement still retires one batch per expiry.
+     */
+    @Test
+    fun `an expiry backlog at a queue ceiling of one cannot starve retirement`() {
+        val cat = catalog()
+        val live = listOf("s3://hoglake-it/$cat/live1.parquet", "s3://hoglake-it/$cat/live2.parquet")
+        store.createNamespace(cat, "live")
+        store.createTable(cat, "live", "l", listOf(ColumnDef("id", ColType.LONG)))
+        store.commit(
+            cat,
+            CommitRequest(appends = listOf(TableAppend("live", "l", live.map { FileRegistration(it, 1, 100) }))),
+        )
+        val tableId =
+            droppedWithFiles(cat, "t", "s3://hoglake-it/$cat/first.parquet", "s3://hoglake-it/$cat/second.parquet")
+        behindRetention(cat)
+        val ceilingOne =
+            HogliteCatalogStore(
+                engine.client,
+                HogliteConformanceEngine.TENANTS,
+                retirementBatch = 1,
+                retirementQueueCeiling = 1,
+            )
+        RemovalStore(engine.config()).use { objects ->
+            for ((cycle, path) in live.withIndex()) {
+                write(cat, "UPDATE files SET end_snapshot = (SELECT MAX(id) FROM snapshots) WHERE path = ?", path)
+                assertThat(ceilingOne.expiry.runOnce(cat, 100).dataFilesQueued).isEqualTo(1)
+                val retired =
+                    query(cat, "SELECT result_json FROM maintenance_runs WHERE task = 'retirement' ORDER BY id DESC")
+                        .rows.first()[0].asString().let { store.json.readTree(it) }
+                // MUTATION: hold retirement to the bare ceiling and the purge's row fills the queue first:
+                // every run skips, queue full, and the dropped table keeps both files.
+                assertThat(retired["batches"].asLong()).isEqualTo(1)
+                val left = query(cat, "SELECT COUNT(*) FROM files WHERE table_id = ?", tableId).firstRow()!![0].asLong()
+                assertThat(left).isEqualTo(1L - cycle)
+                HogliteCleanup(engine.config(), store, objects).runOnce(cat, 10)
+                assertThat(
+                    query(cat, "SELECT COUNT(*) FROM removals WHERE drained_at IS NULL").firstRow()!![0].asLong(),
+                ).isZero()
+            }
+        }
+    }
+
     @Test
     fun `retirement after expiry attempts one batch even under a zero purge budget`() {
         val cat = catalog()

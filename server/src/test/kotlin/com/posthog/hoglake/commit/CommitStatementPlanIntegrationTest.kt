@@ -577,7 +577,8 @@ class CommitStatementPlanIntegrationTest {
         // from its catalog_id prefix would read every commit since the
         // floor.
         for (index in listOf(
-            "hog_commit_receipt_pkey", "hog_table_version_live_name", "hog_table_stats_pkey", "hog_column_live",
+            "hog_commit_receipt_pkey", "hog_table_version_live_name_folded",
+            "hog_table_stats_pkey", "hog_column_live",
             "hog_snapshot_change_conflict", "hog_upload_catalog_id_path_key", "hog_file_removal_undrained_path",
             "hog_data_file_path", "hog_data_file_pkey",
             // A DV target's value on a table with the object-prefix

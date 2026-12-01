@@ -1,5 +1,6 @@
 package com.posthog.hoglake.compaction
 
+import com.posthog.hoglake.RequestAdmission
 import com.posthog.hoglake.compaction.CompactionService.Companion.MAX_NAMED_INPUT_PATHS
 import com.posthog.hoglake.compaction.CompactionService.Companion.SHUTDOWN_WAIT_SECONDS
 import com.posthog.hoglake.compaction.CompactionService.Companion.wasInterrupt
@@ -1475,10 +1476,30 @@ internal class CompactionExecutor(
             for (item in items) tally += terminalAwareGroup(catalog, item, cfg, heapExhausted)
             return tally
         }
+        // Null for PostgreSQL, and outside a request: the workers run as
+        // background work ([CompactionStorage.carriesRequestAdmission]).
+        val admission = if (storage.carriesRequestAdmission) RequestAdmission.current() else null
+        // Workers inside the carried admission right now, and whether
+        // the sweep has stopped waiting for them: see [awaitCarried].
+        val carried = java.util.concurrent.atomic.AtomicInteger()
+        val abandoned = java.util.concurrent.atomic.AtomicBoolean()
         val futures =
             items.map { item ->
                 pool.submit(
-                    java.util.concurrent.Callable { terminalAwareGroup(catalog, item, cfg, heapExhausted) },
+                    java.util.concurrent.Callable {
+                        carried.incrementAndGet()
+                        try {
+                            if (abandoned.get()) {
+                                GroupTally.NOT_ATTEMPTED
+                            } else {
+                                RequestAdmission.carrying(admission) {
+                                    terminalAwareGroup(catalog, item, cfg, heapExhausted)
+                                }
+                            }
+                        } finally {
+                            carried.decrementAndGet()
+                        }
+                    },
                 )
             }
         return try {
@@ -1491,8 +1512,36 @@ internal class CompactionExecutor(
             // was redundant — removing it changed nothing any test could
             // see, which is how it was found — and two places that must
             // agree about a thread's interrupt state is one too many.
+            abandoned.set(true)
             futures.forEach { it.cancel(true) }
+            if (admission != null) awaitCarried(carried)
             throw e
+        }
+    }
+
+    /**
+     * Wait, through further interrupts, until no worker of an
+     * interrupted manual sweep is still inside its request's carried
+     * admission. That admission is only good while the request holds
+     * its bulkhead permit, which it gives back once this thread
+     * unwinds: a worker left running past that (object-store I/O that
+     * ignores the interrupt `cancel(true)` sent) would take a permit of
+     * its own on a thread that is no request's, and a sibling would run
+     * under none. A worker that had not started skips its group, as
+     * `HogliteCatalogStore.parallelReads`' do. The pool's own
+     * [shutdown] wait after this is bounded and ends at a further
+     * interrupt; this one is neither, because the thread it holds is
+     * the request's own, under the permit it is accounted to. A
+     * background sweep carries no admission and does not wait.
+     */
+    private fun awaitCarried(carried: java.util.concurrent.atomic.AtomicInteger) {
+        while (carried.get() > 0) {
+            try {
+                Thread.sleep(10)
+            } catch (_: InterruptedException) {
+                // Still the sweep's cancellation; the caller restores
+                // the flag.
+            }
         }
     }
 

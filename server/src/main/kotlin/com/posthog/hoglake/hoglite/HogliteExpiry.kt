@@ -21,9 +21,10 @@ import java.time.DateTimeException
  * Each page commits its deletions and removal rows together.
  *
  * Hoglite serializes writes per tenant. It needs no PostgreSQL advisory lock or statement-timeout ladder.
- * The page size and wall-clock budget retain their PostgreSQL meanings, except that phase B stops after
- * half of [RETIREMENT_WINDOW_MAX_MS] whatever the budget, so a standing purge backlog leaves retirement
- * the rest of its window.
+ * The page size and wall-clock budget retain their PostgreSQL meanings, except that phase B starts no
+ * page after half of [RETIREMENT_WINDOW_MAX_MS] whatever the budget, so a standing purge backlog leaves
+ * retirement the rest of its window. That is a page-start cutoff: the page in flight still finishes
+ * within its calls' retry budgets.
  *
  * Hoglite has no retirement loop, so a successful sweep runs [retirement] after it (#674): the floor it
  * just advanced is what makes a dropped table eligible. Retirement records its own ledger run; its failure
@@ -37,7 +38,9 @@ import java.time.DateTimeException
  * [HogliteRetirement.BOOKKEEPING_MS] of that window, or of its own start if later. A sweep that ends too
  * late for that to land by [RETIREMENT_END_MS] skips retirement, with a `retirement` audit event
  * (`skipped_late`) and no ledger row, so it never pushes the response past that; the next expiry
- * continues any backlog.
+ * continues any backlog. Retirement's queue ceiling leaves room for the rows this sweep's purge queued
+ * ([HogliteRetirement.runUntil]'s allowance), so a standing purge backlog cannot fill the queue ahead of
+ * every retirement run.
  */
 internal class HogliteExpiry(
     private val store: HogliteCatalogStore,
@@ -63,13 +66,15 @@ internal class HogliteExpiry(
         val arrived = RequestAdmission.current()?.enqueuedNanos ?: System.nanoTime()
         return store.recorded(catalog, MaintenanceTask.EXPIRY, trigger) {
             runSweep(catalog, batchSize)
-        }.also { retire(catalog, trigger, arrived) }
+        }.also { retire(catalog, trigger, arrived, it.dataFilesQueued + it.deleteFilesQueued) }
     }
 
+    /** Run [retirement], whose queue ceiling leaves room for the [queued] rows this sweep's purge added. */
     private fun retire(
         catalog: String,
         trigger: MaintenanceTrigger,
         arrived: Long,
+        queued: Long,
     ) {
         val retirement = retirement ?: return
         val latestStart =
@@ -92,7 +97,7 @@ internal class HogliteExpiry(
         }
         val window = 2 * purgeWindowMs
         try {
-            retirement.runUntil(catalog, trigger, arrived + window * 1_000_000, owed = true)
+            retirement.runUntil(catalog, trigger, arrived + window * 1_000_000, owed = true, allowance = queued)
         } catch (e: Exception) {
             if (e is InterruptedException) Thread.currentThread().interrupt()
             // A lapse means the request partly ran: hiding it behind a 200 is what #680 ruled out,

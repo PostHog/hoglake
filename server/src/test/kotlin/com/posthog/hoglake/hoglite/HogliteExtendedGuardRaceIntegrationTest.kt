@@ -11,11 +11,13 @@ import com.posthog.hoglake.model.CommitResult
 import com.posthog.hoglake.model.DeleteFileRegistration
 import com.posthog.hoglake.model.FileRegistration
 import com.posthog.hoglake.model.HoglakeException
+import com.posthog.hoglake.model.NamespaceContainment
 import com.posthog.hoglake.model.PartitionFieldDef
 import com.posthog.hoglake.model.TableAppend
 import com.posthog.hoglake.model.TableDeletes
 import com.posthog.hoglake.model.Transform
 import com.posthog.hoglake.observability.Metrics
+import com.posthog.hoglake.service.CollidingNames
 import com.posthog.hoglake.service.PatchField
 import com.posthog.hoglake.stats.IcebergSingleValue
 import com.posthog.hoglake.wireObjectMapper
@@ -1826,7 +1828,13 @@ class HogliteExtendedGuardRaceIntegrationTest {
         // live table under the name or silently retire the newcomer.
         val hook =
             Hook(
-                { m, p, b -> m == "POST" && p.endsWith("/query") && "SELECT t.id, t.table_uuid FROM tables t" in b },
+                {
+                        m,
+                        p,
+                        b,
+                    ->
+                    m == "POST" && p.endsWith("/query") && "SELECT t.id, t.table_uuid, t.name FROM tables t" in b
+                },
                 after = { store.createTable(c, "ns", "fresh", listOf(ColumnDef("id", ColType.LONG))) },
             )
         hooks += hook
@@ -1854,7 +1862,8 @@ class HogliteExtendedGuardRaceIntegrationTest {
                         p,
                         b,
                     ->
-                    m == "POST" && p.endsWith("/tx") && isReadBatch(b) && "FROM namespaces WHERE name = ?" in b
+                    m == "POST" && p.endsWith("/tx") && isReadBatch(b) &&
+                        "FROM namespaces WHERE name = ? COLLATE NOCASE" in b
                 },
                 after = { store.dropNamespace(c, "vns", null, "test", "drop") },
             )
@@ -2021,7 +2030,7 @@ class HogliteExtendedGuardRaceIntegrationTest {
     ) = m == "POST" &&
         (p.endsWith("/query") || (p.endsWith("/tx") && isReadBatch(b))) &&
         "t.next_row_id, t.schema_version" in b &&
-        "FROM table_versions v" in b
+        "table_versions v" in b
 
     @Test
     fun `a commit plans with one read-only transaction, not one query per read`() {
@@ -2325,5 +2334,180 @@ class HogliteExtendedGuardRaceIntegrationTest {
         assertThat(result.exceptionOrNull()).isExactlyInstanceOf(HoglakeException.NotFound::class.java)
         val row = client.query(old, "SELECT snapshot_retention_seconds, consumer_floor FROM meta").firstRow()!!
         assertThat(row.map { it.asLong() }).containsExactly(100L, 1L)
+    }
+
+    // ---- identifier case (docs/identifier-case.md): the in-tx halves ----
+
+    @Test
+    fun `a namespace of another spelling created and dropped during a containment mark refuses it`() {
+        val c = freshCatalog()
+        store.createNamespace(c, "Team_5")
+        // The pre-read saw no reused name; the guard in the mark's own
+        // transaction must, by fold.
+        hooks +=
+            Hook({ m, p, b -> isTx(m, p, b) && "SET contained_field" in b }, before = {
+                store.createNamespace(c, "TEAM_5")
+                store.dropNamespace(c, "TEAM_5", null, "p", "p", false)
+            })
+        assertThatThrownBy {
+            pstore.setNamespaceContainment(
+                c,
+                "team_5",
+                NamespaceContainment("team_id", 5),
+                "op",
+            )
+        }.hasMessageContaining("has belonged to another, dropped namespace")
+        assertThat(store.liveContainment(c, "Team_5")).isNull()
+    }
+
+    @Test
+    fun `a table recreated in another spelling during a guarded commit is table_recreated`() {
+        val (c, t) = setup()
+        // Dropped and recreated as `T` between the plan and the write: the
+        // classification after the rollback finds the successor by fold.
+        hooks +=
+            Hook({ m, p, b -> isTx(m, p, b) && "raced-case.parquet" in b }, before = {
+                store.dropTable(c, "ns", "t", null, "p", "p")
+                store.createTable(c, "ns", "T", listOf(ColumnDef("id", ColType.LONG)), "p", "p")
+            })
+        assertThatThrownBy { pstore.commit(c, appendReq(c, "raced-case.parquet", expected = t.tableUuid)) }
+            .isInstanceOf(HoglakeException.TableRecreated::class.java)
+    }
+
+    @Test
+    fun `a table dropped during a guarded commit is table_dropped despite a fold-equal table in a twin namespace`() {
+        val c = freshCatalog()
+        store.createNamespace(c, "Ns")
+        store.createNamespace(c, "NS")
+        val t = store.createTable(c, "Ns", "t", listOf(ColumnDef("id", ColType.LONG)))
+        store.createTable(c, "NS", "T", listOf(ColumnDef("id", ColType.LONG)))
+        // Dropped between the plan and the write: the classification after the
+        // rollback must look for a successor in `Ns` only, not in its twin.
+        hooks +=
+            Hook({ m, p, b -> isTx(m, p, b) && "twin-ns.parquet" in b }, before = {
+                store.dropTable(c, "Ns", "t", null, "p", "p")
+            })
+        val request =
+            CommitRequest(
+                idempotencyKey = UUID.randomUUID(),
+                appends =
+                    listOf(
+                        TableAppend(
+                            "Ns",
+                            "t",
+                            listOf(FileRegistration("s3://hoglake-it/$c/data/twin-ns.parquet", 10, 100, 50)),
+                            expectedTableUuid = t.tableUuid,
+                        ),
+                    ),
+            )
+        assertThatThrownBy { pstore.commit(c, request) }.isInstanceOf(HoglakeException.TableDropped::class.java)
+    }
+
+    @Test
+    fun `a replace-if-absent raced by a create in another spelling inside publish is target_changed`() {
+        val c = freshCatalog()
+        store.createNamespace(c, "ns")
+        val op = UUID.randomUUID()
+        val prepared =
+            pstore.tableCreations.prepare(
+                c,
+                op,
+                com.posthog.hoglake.service.TableCreationDefinition(
+                    "ns",
+                    "events",
+                    listOf(ColumnDef("id", ColType.LONG)),
+                    replacement = com.posthog.hoglake.service.ReplacementTarget(null, head(c)),
+                    author = "p",
+                    message = "p",
+                ),
+            )
+        // Created after the publish preflight read, before its transaction:
+        // only the in-transaction guard can see it, and it must fold.
+        hooks +=
+            Hook({ m, p, b -> isTx(m, p, b) && "raced-rif.parquet" in b }, before = {
+                store.createTable(c, "ns", "Events", listOf(ColumnDef("id", ColType.LONG)), "p", "p")
+            })
+        val done =
+            pstore.tableCreations.publish(
+                c,
+                op,
+                listOf(FileRegistration(prepared.writePath + "raced-rif.parquet", 10, 100, 50)),
+            )
+        assertThat(done.state to done.reason).isEqualTo("rejected" to "target_changed")
+        assertThat(store.listTables(c, "ns", null, null).map { it.name }).containsExactly("Events")
+    }
+
+    /**
+     * With HOGLAKE_REFUSE_COLLIDING_NAMES on, the fold guard is IN the
+     * create's transaction: a twin created after every read the create made,
+     * before its write, still refuses it, naming the twin, and nothing of the
+     * create is applied.
+     */
+    private fun refusing() =
+        HogliteCatalogStore(
+            proxyClient,
+            HogliteConformanceEngine.TENANTS,
+            collidingNames = CollidingNames(refuse = true),
+        )
+
+    /** The write transaction that inserts [name] into [table]. */
+    private fun writeOf(
+        table: String,
+        name: String,
+    ): (String, String, String) -> Boolean =
+        { m, p, b -> isTx(m, p, b) && "INSERT INTO $table(" in b && "\"$name\"" in b }
+
+    @Test
+    fun `with the flag on a table twin created inside the create's window refuses it in the transaction`() {
+        val c = freshCatalog()
+        store.createNamespace(c, "ns")
+        val hook =
+            Hook(writeOf("tables", "events"), before = {
+                store.createTable(c, "ns", "EVENTS", listOf(ColumnDef("id", ColType.LONG)), "p", "p")
+            })
+        hooks += hook
+        assertThatThrownBy {
+            refusing().createTable(
+                c,
+                "ns",
+                "events",
+                listOf(ColumnDef("id", ColType.LONG)),
+                "p",
+                "p",
+            )
+        }
+            .isInstanceOf(HoglakeException.AlreadyExists::class.java)
+            .hasMessage("table 'EVENTS' already exists in namespace 'ns'")
+        assertThat(hook.remaining).isZero()
+        assertThat(store.listTables(c, "ns", null, null).map { it.name }).containsExactly("EVENTS")
+    }
+
+    @Test
+    fun `with the flag on a view twin created inside the create's window refuses it in the transaction`() {
+        val c = freshCatalog()
+        store.createNamespace(c, "ns")
+        val hook =
+            Hook(
+                writeOf("views", "daily"),
+                before = { store.views.create(c, "ns", "DAILY", "SELECT 1", "trino", "p", "p") },
+            )
+        hooks += hook
+        assertThatThrownBy { refusing().views.create(c, "ns", "daily", "SELECT 2", "trino", "p", "p") }
+            .isInstanceOf(HoglakeException.AlreadyExists::class.java)
+            .hasMessage("view 'DAILY' already exists in namespace 'ns'")
+        assertThat(hook.remaining).isZero()
+        assertThat(store.views.list(c, "ns").map { it.name }).containsExactly("DAILY")
+    }
+
+    @Test
+    fun `with the flag on a namespace twin created inside the create's window refuses it in the transaction`() {
+        val c = freshCatalog()
+        val hook = Hook(writeOf("namespaces", "sales"), before = { store.createNamespace(c, "SALES") })
+        hooks += hook
+        assertThatThrownBy { refusing().createNamespace(c, "sales", "p", "p") }
+            .isInstanceOf(HoglakeException.AlreadyExists::class.java)
+            .hasMessage("namespace 'SALES' already exists")
+        assertThat(hook.remaining).isZero()
+        assertThat(store.listNamespaces(c).map { it.name }).containsExactly("SALES")
     }
 }

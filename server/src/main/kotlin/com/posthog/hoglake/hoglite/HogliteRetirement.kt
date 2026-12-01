@@ -44,13 +44,21 @@ internal class HogliteRetirement(
      * ledger write by the rest,
      * so one run ends within [OVERRUN_MS] + [BOOKKEEPING_MS] of the deadline, or of its start
      * if that is later, and a stalled count cannot cost the run its ledger row.
+     *
+     * [allowance] raises the [queueCeiling] for this run by the rows its caller just queued: the
+     * ceiling judges the queue as the caller found it. An expiry queues its ended files before the
+     * retirement that follows it, so at a low ceiling a standing expiry backlog would otherwise fill the
+     * queue before every run, which cleanup drains, and keep a dropped table pending retirement for good.
      */
     internal fun runUntil(
         catalog: String,
         trigger: MaintenanceTrigger,
         deadline: Long,
         owed: Boolean,
+        allowance: Long = 0,
     ): RetirementResult {
+        require(allowance >= 0) { "retirement queue allowance must not be negative" }
+        val ceiling = if (queueCeiling > Long.MAX_VALUE - allowance) Long.MAX_VALUE else queueCeiling + allowance
         val started = System.nanoTime()
         val late = if (deadline - started > 0) deadline else started
         val workEnd = late + OVERRUN_MS * 1_000_000
@@ -60,7 +68,7 @@ internal class HogliteRetirement(
                 val tally = Tally()
                 val budget = Budget(deadline, late + OVERRUN_MS / 2 * 1_000_000, owed)
                 try {
-                    sweep(catalog, tally, budget, workEnd, countEnd).also { audit(catalog, it, "ok") }
+                    sweep(catalog, tally, budget, ceiling, workEnd, countEnd).also { audit(catalog, it, "ok") }
                 } catch (e: Throwable) {
                     // Refresh the backlog the run leaves, once it has read the floor that defines it.
                     // A failed probe must not replace the task error.
@@ -138,19 +146,22 @@ internal class HogliteRetirement(
         catalog: String,
         tally: Tally,
         budget: Budget,
+        ceiling: Long,
         workEnd: Long,
         countEnd: Long,
     ): RetirementResult {
         // The exact backlog is counted after the work, not before it: on the work path it spent the budget.
-        HogliteClient.withDeadline(workEnd) { work(catalog, tally, budget) }
+        HogliteClient.withDeadline(workEnd) { work(catalog, tally, budget, ceiling) }
         tally.remaining = remaining(catalog, tally.floor!!, countEnd)
         return tally.result()
     }
 
+    /** Retire until [budget] runs out, every table is tried, or the queue reaches [ceiling]. */
     private fun work(
         catalog: String,
         tally: Tally,
         budget: Budget,
+        ceiling: Long,
     ) {
         fun interrupted() {
             if (Thread.currentThread().isInterrupted) throw InterruptedException("retirement cancelled")
@@ -173,9 +184,9 @@ internal class HogliteRetirement(
                     store.queryCatalog(
                         catalog,
                         "SELECT COUNT(*) FROM (SELECT 1 FROM removals WHERE drained_at IS NULL LIMIT ?)",
-                        queueCeiling,
+                        ceiling,
                     ).firstRow()!![0].asLong()
-                if (queued >= queueCeiling) {
+                if (queued >= ceiling) {
                     tally.full = 1
                     break
                 }
@@ -198,7 +209,7 @@ internal class HogliteRetirement(
                     while (!budget.over()) {
                         interrupted()
                         budget.attempted = true
-                        val outcome = retireBatch(catalog, tableId, candidate[1].asLong(), after)
+                        val outcome = retireBatch(catalog, tableId, candidate[1].asLong(), after, ceiling)
                         if (outcome.stuck) {
                             tally.skipped++
                             done = true
@@ -254,14 +265,15 @@ internal class HogliteRetirement(
     )
 
     /**
-     * Queue the paths no other row references and remove their rows in one transaction. Delete all
-     * vectors before their files.
+     * Queue the paths no other row references and remove their rows in one transaction, unless the
+     * queue has reached [ceiling]. Delete all vectors before their files.
      */
     private fun retireBatch(
         catalog: String,
         tableId: Long,
         droppedSnapshot: Long,
         after: FileCursor,
+        ceiling: Long,
     ): Batch {
         val victimsAtRead =
             store.queryCatalog(
@@ -289,7 +301,7 @@ internal class HogliteRetirement(
         ) { HoglakeException.CommitConflict("retirement table $tableId is no longer eligible") }
         tx.expectZero(
             "SELECT CASE WHEN COUNT(*) >= ? THEN 1 ELSE 0 END FROM removals WHERE drained_at IS NULL",
-            queueCeiling,
+            ceiling,
         ) { HoglakeException.CommitConflict(QUEUE_FULL) }
         tx.expectZero(
             "SELECT COUNT(*) FROM dvs WHERE data_file_id IN ($victims) AND table_id != ?",

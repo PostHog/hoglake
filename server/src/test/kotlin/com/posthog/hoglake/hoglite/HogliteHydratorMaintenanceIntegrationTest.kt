@@ -983,8 +983,8 @@ class HogliteHydratorMaintenanceIntegrationTest {
     @Test
     fun `a token lapse at a skipped sweep's ledger row after a requeue fails the request`() {
         var ledgerRows = 0
-        // The skip's failed `hydrator` row carries the lapse as suppressed.
-        // MUTATION: log a SweepSkipped before looking for a lapse, as before, and the request answers 200.
+        // The skip's failed `hydrator` row lapses, and the lapse takes the skip's place.
+        // MUTATION: drop the lapse at a failed run's ledger row, as before, and the request answers 200.
         lapseAfterRequeue(
             { "INSERT INTO maintenance_runs" in it && ++ledgerRows == 2 },
             hydrated = "pending",
