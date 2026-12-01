@@ -160,6 +160,21 @@ class HogliteClientTest {
     }
 
     @Test
+    fun `a tx or readTx body over the engine cap is refused before it is sent`() {
+        val (server, calls) = serve(Step(200, "{\"results\":[{\"cols\":[],\"rows\":[],\"affected\":1}]}"))
+        val c = client("http://127.0.0.1:${server.address.port}")
+        val over = listOf(HogliteStatement("SELECT ?", listOf("x".repeat(HogliteClient.MAX_TX_BODY_BYTES))))
+        assertThatThrownBy { c.tx("t", "tx-big", null, over) }
+            .isExactlyInstanceOf(HoglakeException.Validation::class.java)
+            .hasMessageContaining("over hoglited's 67108864-byte /tx limit")
+        assertThatThrownBy { c.readTx("t", over) }
+            .isExactlyInstanceOf(HoglakeException.Validation::class.java)
+            .hasMessageContaining("over hoglited's 67108864-byte /tx limit")
+        assertThat(calls.get()).isZero()
+        assertThat(sleeps).isEmpty()
+    }
+
+    @Test
     fun `malformed successful write arrays are unknown with the original txid`() {
         for (body in listOf(
             "{}", "{\"results\":null}", "{\"results\":[]}", "not-json",
@@ -632,6 +647,46 @@ class HogliteClientTest {
         assertThat(elapsedMs).isLessThan(1_000)
     }
 
+    @Test
+    fun `a body the caller deadline cut short does not feed the breaker`() {
+        val stalled = AtomicBoolean(false)
+        val c =
+            HogliteClient(
+                standardUrl = stallingBody(stalled),
+                commitTimeoutMs = 150,
+                circuitFailureThreshold = 1,
+                circuitOpenMs = 60_000,
+                sleeper = {},
+            )
+        txOne(c)
+        stalled.set(true)
+        // The deadline binds and leaves more than the 150 ms header timeout, which the prompt headers meet:
+        // only the whole-exchange bound fires.
+        assertThatThrownBy { HogliteClient.withDeadline(System.nanoTime() + 400_000_000) { txOne(c) } }
+            .isInstanceOf(HoglakeException.CommitOutcomeUnknown::class.java)
+            .hasMessageContaining("before the caller's deadline")
+        stalled.set(false)
+        // MUTATION: judge the exchange timeout by the header timeout and threshold 1 has opened the circuit.
+        assertThat(txOne(c).single().affected).isEqualTo(1L)
+    }
+
+    @Test
+    fun `a retry budget that ends first under a caller deadline is not paused past`() {
+        val stalled = AtomicBoolean(false)
+        // The production sleeper: the backoff is a real 200 ms pause.
+        val c = HogliteClient(standardUrl = stallingBody(stalled), retryBudgetMs = 500)
+        txOne(c)
+        stalled.set(true)
+        val started = System.nanoTime()
+        val failure = catchThrowable { HogliteClient.withDeadline(started + 550_000_000) { txOne(c) } }
+        val elapsedMs = (System.nanoTime() - started) / 1_000_000
+        // MUTATION: check the pause only when the caller deadline binds and the call ends ~200 ms after the budget.
+        assertThat(failure)
+            .isInstanceOf(HoglakeException.CommitOutcomeUnknown::class.java)
+            .hasMessageContaining("within the 500ms retry budget")
+        assertThat(elapsedMs).isLessThan(650)
+    }
+
     /** A client whose breaker opens on one counted failure, for [openMs], over a pool that can stall. */
     private fun probing(
         stalled: AtomicBoolean,
@@ -829,6 +884,15 @@ class HogliteClientTest {
         assertThat(catchThrowable { c2.query("t", "SELECT 1") })
             .isInstanceOf(HoglakeException.BackendUnavailable::class.java)
             .isNotInstanceOf(HoglakeException.CommitOutcomeUnknown::class.java)
+    }
+
+    @Test
+    fun `a query result string past Jackson's default 20M-char cap decodes`() {
+        // One stored payload read alone by a scan arrives as one string (#685).
+        val payload = " ".repeat(21 * 1024 * 1024) + "[1]"
+        val (server, _) = serve(Step(200, "{\"cols\":[\"x\"],\"rows\":[[\"$payload\"]],\"affected\":0}"))
+        val c = client("http://127.0.0.1:${server.address.port}")
+        assertThat(c.query("t", "SELECT 1").rows.single().single()).isEqualTo(payload)
     }
 
     @Test

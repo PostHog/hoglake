@@ -2089,11 +2089,15 @@ data class RetirementResult(
     /** hog_delete_file rows deleted — DVs, superseded ones included. */
     val dvsRetired: Long,
     /**
-     * Paths queued into hog_file_removal with reason `table_drop_gc`:
-     * [rowsRetired] + [dvsRetired], since every deleted row queues its
-     * path exactly once. Carried separately because it is what the
-     * cleanup drain has to absorb, and the two must agree — a gap
-     * between them is an object that lost its only reference.
+     * Paths queued into hog_file_removal with reason `table_drop_gc`.
+     * Carried separately because it is what the cleanup drain has to
+     * absorb. On PostgreSQL it is [rowsRetired] + [dvsRetired], since
+     * every deleted row queues its path exactly once. On Hoglite each
+     * distinct path is queued once, by the batch that removes its last
+     * reference (no other file, deletion vector or active upload), so a
+     * shared object (one puffin file of several vectors, a path two
+     * tables registered) leaves it below the sum, and that gap is not a
+     * leak.
      */
     val pathsQueued: Long,
     /** Batch transactions that committed. */
@@ -2790,7 +2794,21 @@ sealed class HoglakeException(message: String) : RuntimeException(message) {
      * A 403 is only ever returned for a catalog the caller already knows
      * is its own.
      */
-    class Forbidden(detail: String) : HoglakeException(detail)
+    open class Forbidden(detail: String) : HoglakeException(detail)
+
+    /**
+     * A backend that verifies the token itself (hoglite) answered 401 for a
+     * token hoglake verified and that has not expired -> HTTP 403
+     * `backend_refused_authority`, with no bearer challenge. The two
+     * verifiers' rules differ (docs/auth.md, "Backends that verify the
+     * token themselves"), so a fresh token with the same claims is refused
+     * again: a 401 sent clients into a re-mint loop (#681).
+     *
+     * Subclasses [Forbidden] so audit, metrics and the clients' 403 arm
+     * treat it as a refused credential; its own code tells an operator
+     * that the backend, not hoglake, refused it.
+     */
+    class BackendRefusedAuthority(detail: String) : Forbidden(detail)
 
     /** A read-only operator token cannot authorize this operation: HTTP 403 `insufficient_scope`. */
     class InsufficientScope(detail: String) : HoglakeException(detail)
@@ -2945,6 +2963,27 @@ sealed class HoglakeException(message: String) : RuntimeException(message) {
      * answering, which an operator pages on differently.
      */
     open class BackendUnavailable(detail: String) : HoglakeException(detail)
+
+    /**
+     * hoglite refused, with its 401, a token hoglake verified whose `iat` or
+     * `nbf` is more than hoglite's fixed 60 s ahead of hoglite's clock (the
+     * refusal's `Date`) -> HTTP 503 `backend_unavailable` with
+     * [retryAfterSeconds] as the `Retry-After`. hoglake admits such a token
+     * within `HOGLAKE_AUTH_CLOCK_SKEW_SECONDS`, hoglite within its 60 s, so
+     * the same token passes once hoglite's clock catches up (#681).
+     *
+     * It IS a [BackendUnavailable] on the wire: nothing was applied, and a
+     * client that tells a 503 that applied nothing by its code (the DuckDB
+     * extension's commit retry) retries it as one, with the same token, not
+     * a re-mint. Audit (and the counters that take its outcome) gives it its
+     * own outcome: the cause is a caller's clock, hoglake's skew setting or
+     * hoglite's clock, not the database failing to answer, and an operator
+     * pages on the latter.
+     */
+    class BackendTokenNotYetValid(
+        detail: String,
+        val retryAfterSeconds: Long,
+    ) : BackendUnavailable(detail)
 
     /**
      * A commit the backend may or may not have applied -> HTTP 503

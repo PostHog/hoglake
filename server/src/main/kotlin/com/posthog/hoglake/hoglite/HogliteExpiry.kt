@@ -28,7 +28,8 @@ import java.time.DateTimeException
  * Hoglite has no retirement loop, so a successful sweep runs [retirement] after it (#674): the floor it
  * just advanced is what makes a dropped table eligible. Retirement records its own ledger run; its failure
  * is logged and does not fail the sweep, which has already committed, except a token that lapsed during
- * it ([HoglakeException.CommitOutcomeUnknown.tokenLapsed]), which answers 503 as a lapse in phase B
+ * it, its backlog count and ledger row included ([HoglakeException.CommitOutcomeUnknown.tokenLapsed]),
+ * which answers 503 as a lapse in phase B
  * does (docs/auth.md). The response waits for it, so it
  * starts no batch past twice the purge budget, at most [RETIREMENT_WINDOW_MAX_MS], from the request's
  * arrival (queue wait included), except one it owes, so neither a zero budget nor a sweep that used the
@@ -95,10 +96,12 @@ internal class HogliteExpiry(
         } catch (e: Exception) {
             if (e is InterruptedException) Thread.currentThread().interrupt()
             // A lapse means the request partly ran: hiding it behind a 200 is what #680 ruled out,
-            // also when retirement wrapped it with the batches it committed first.
-            generateSequence<Throwable>(e) { it.cause }.take(8)
-                .firstOrNull { it is HoglakeException.CommitOutcomeUnknown && it.tokenLapsed }
-                ?.let { throw it }
+            // also when retirement wrapped it with the batches it committed first, or its bookkeeping
+            // (the backlog count, the ledger row) met it after another failure.
+            HogliteCatalogStore.tokenLapse(e)?.let { lapse ->
+                if (lapse !== e) log.warn(e) { "retirement after expiry failed for catalog '$catalog'" }
+                throw lapse
+            }
             log.error(e) {
                 "retirement after expiry failed for catalog '$catalog'"
             }

@@ -18,9 +18,18 @@ private val log = KotlinLogging.logger {}
 private const val SHUTDOWN_GRACE_MS = 3_000L
 private const val SHUTDOWN_TIMEOUT_MS = 10_000L
 
+/**
+ * The most bytes of request headers a listener reads (docs/auth.md). A caller
+ * token grows with the grants it carries, and Netty's 8 KiB default refused a
+ * read session token for more than a few teams with a 400 that no handler sees.
+ * 32 KiB keeps every forwarded token under hoglite's 32 KiB token limit.
+ */
+internal const val MAX_REQUEST_HEADER_BYTES = 32 * 1024
+
 internal fun NettyApplicationEngine.Configuration.configureApiListener(cfg: Config) {
     connector { port = cfg.port }
     callGroupSize = cfg.nettyCallGroupSize
+    maxHeaderSize = MAX_REQUEST_HEADER_BYTES
 }
 
 fun main(args: Array<String>) {
@@ -62,6 +71,7 @@ fun main(args: Array<String>) {
                 configure = {
                     connector { port = publicPort }
                     callGroupSize = cfg.nettyCallGroupSize
+                    maxHeaderSize = MAX_REQUEST_HEADER_BYTES
                 },
             ) { app.module(this, app.auth.forPublicListener()) }
         }

@@ -376,6 +376,31 @@ class HogliteRetirementIntegrationTest {
     }
 
     @Test
+    fun `two dropped tables sharing a path retire at a queue ceiling of one`() {
+        val cat = catalog()
+        val shared = "s3://hoglake-it/$cat/shared.parquet"
+        droppedWithFiles(cat, "first", shared)
+        droppedWithFiles(cat, "second", shared)
+        write(cat, "UPDATE meta SET earliest_snapshot_id = (SELECT MAX(id) FROM snapshots) WHERE id = 1")
+        val result = HogliteRetirement(store, queueCeiling = 1).runOnce(cat)
+        // MUTATION: queue the path with the first table's row, and cleanup leaves it undrained (the second
+        // table still references it) while the full queue keeps the second table's batch from running.
+        assertThat(result.skippedQueueFull).isZero()
+        assertThat(result.tables).isEqualTo(2)
+        assertThat(result.rowsRetired).isEqualTo(2)
+        assertThat(result.pathsQueued).isEqualTo(1)
+        assertThat(result.tablesRemaining).isZero()
+        assertThat(query(cat, "SELECT path FROM removals").rows.map { it[0].asString() }).containsExactly(shared)
+        RemovalStore(engine.config()).use {
+                objects ->
+            HogliteCleanup(engine.config(), store, objects).runOnce(cat, 10)
+        }
+        assertThat(
+            query(cat, "SELECT COUNT(*) FROM removals WHERE drained_at IS NULL").firstRow()!![0].asLong(),
+        ).isZero()
+    }
+
+    @Test
     fun `victim keyset progresses past a concurrently ended batch and equal row ids`() {
         val cat = catalog()
         droppedFiles(cat)

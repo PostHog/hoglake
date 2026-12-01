@@ -68,6 +68,14 @@ info:
       default 300), before anything runs.
     - **403** `forbidden`: the credential verifies and the catalog is
       the caller's own, but it is short of the scope this route needs.
+    - **403** `backend_refused_authority`: hoglake verified the credential,
+      but a backend that verifies it itself (Hoglite) refused it under a
+      stricter rule (docs/auth.md). A new token with the same claims is
+      refused again, so there is no bearer challenge; do not re-mint.
+      When the token's `iat` or `nbf` is more than 60 s (hoglite's fixed
+      leeway) ahead of hoglite's clock, the refusal passes with time
+      instead: **503** `backend_unavailable`, with no bearer challenge.
+      Retry the same token after `Retry-After`.
     - **404** — NOT 403 — for a catalog the caller is not entitled to.
       This is deliberate: a 403 would confirm the catalog exists and
       turn an org id the caller was never given into an enumeration
@@ -239,15 +247,31 @@ paths:
         no abandoned upload that is unscheduled or still inside its claim's
         expiry window (a late PUT can land until then). The body's
         `reason` names the FIRST failing precondition in that order, which
-        is the order to resolve them in; `detail` names every failing one.
-        On success the catalog row is deleted and its history goes with
-        it: there is no snapshot to record `author`/`message` on, so the
-        audit event `catalog_drop` is the record. Objects under the
+        is the order to resolve them in; on PostgreSQL, `detail` names
+        every failing one. On success the catalog row is deleted and its
+        history goes with it: there is no snapshot to record
+        `author`/`message` on, so on PostgreSQL the audit event
+        `catalog_drop` is the record. Objects under the
         returned `data_path` are not deleted; by the preconditions none of
         them is an object the catalog still tracked. The name is free
         afterwards, and a catalog created under it starts a new snapshot
         clock at 0. No operation receipt: do not retry an unknown outcome
         blindly — a 404 on retry may mean the first attempt succeeded.
+        A Hoglite catalog drop is not one transaction: the preconditions
+        and a write fence commit together, then the tenant is released
+        and deleted. Its 409 `detail` names only the first failing
+        precondition (the one `reason` names), and it emits no
+        `catalog_drop` audit event. It needs an `operator` token (403
+        otherwise, before anything is fenced). If it fails after the fence and the original
+        catalog is still fenced (still readable, writes get 404 "being
+        dropped"), retrying the DELETE completes the drop; a retry from a
+        replica whose clock is behind may answer 409 catalog_not_empty
+        (`active_compaction_claims` or `abandoned_uploads_unsettled`)
+        until its clock passes the expiry the first attempt saw. The
+        unknown-outcome warning still holds: a drop whose response was
+        lost may already have deleted the tenant, and if an empty catalog
+        was created under the same name and routing since, a retry drops
+        that catalog instead.
       parameters:
         - { $ref: "#/components/parameters/operationAuthor" }
         - { $ref: "#/components/parameters/operationMessage" }
@@ -259,6 +283,17 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/DroppedCatalog" }
         "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403":
+          description: >-
+            The credential verifies and the catalog is the caller's own,
+            but it does not hold `admin`; or, on a Hoglite catalog, it is
+            not an `operator` token (a `tenant` token with `admin` is
+            refused too, because hoglite deletes a tenant only for an
+            operator). Answered before anything is fenced. Error
+            `forbidden`. A catalog the caller is NOT entitled to is 404.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ApiError" }
         "404": { $ref: "#/components/responses/NotFound" }
         "409":
           description: >
@@ -428,6 +463,8 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Namespace" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
         "404": { $ref: "#/components/responses/NotFound" }
         "503": { $ref: "#/components/responses/BackendUnavailable" }
         "422": { $ref: "#/components/responses/BackendQueryRefused" }
@@ -670,6 +707,8 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/ApiError" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
         "404": { $ref: "#/components/responses/NotFound" }
         "410": { $ref: "#/components/responses/Gone" }
         "503": { $ref: "#/components/responses/BackendUnavailable" }
@@ -894,11 +933,14 @@ paths:
             plan carries no statistics and costs no statistics read — the
             right default for a consumer that cannot prune (an unfiltered
             scan). `split_offsets` attaches DataFile.split_offsets to
-            every file that has them; it adds no statement to the plan
-            (the offsets live on the file row) but does add up to one
-            array per file to the response, so it too is opt-in. The two
-            combine freely: `include=column_stats,split_offsets` returns
-            both.
+            every file that has them; on PostgreSQL it adds no statement
+            to the plan (the offsets live on the file row); on a Hoglite
+            catalog it adds statements only for files whose stored list
+            is over 64 KiB, which are read outside their page, one
+            statement per batch of up to 16 MiB of them. It does add up
+            to one array per file to the response, so it too is opt-in.
+            The two combine freely: `include=column_stats,split_offsets`
+            returns both.
 
             Values may be comma-separated in one occurrence, or spread
             over repeated occurrences, or both: every occurrence is read
@@ -963,6 +1005,8 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/ApiError" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
         "404": { $ref: "#/components/responses/NotFound" }
         "410": { $ref: "#/components/responses/Gone" }
         "422":
@@ -1008,6 +1052,7 @@ paths:
             X-Hoglake-Local-Only: { $ref: "#/components/headers/LocalOnlyMarker" }
         "400": { $ref: "#/components/responses/LocalOnlyBadRequest" }
         "401": { $ref: "#/components/responses/LocalOnlyUnauthenticated" }
+        "403": { $ref: "#/components/responses/LocalOnlyForbidden" }
         "404": { $ref: "#/components/responses/LocalOnlyNotFound" }
         "405": { $ref: "#/components/responses/LocalOnlyMethodNotAllowed" }
         "422": { $ref: "#/components/responses/LocalOnlyInvalidRoute" }
@@ -1061,6 +1106,7 @@ paths:
               schema: { $ref: "#/components/schemas/Namespace" }
         "400": { $ref: "#/components/responses/LocalOnlyBadRequest" }
         "401": { $ref: "#/components/responses/LocalOnlyUnauthenticated" }
+        "403": { $ref: "#/components/responses/LocalOnlyForbidden" }
         "404": { $ref: "#/components/responses/LocalOnlyNotFound" }
         "405": { $ref: "#/components/responses/LocalOnlyMethodNotAllowed" }
         "422": { $ref: "#/components/responses/LocalOnlyInvalidRoute" }
@@ -1109,6 +1155,7 @@ paths:
             X-Hoglake-Local-Only: { $ref: "#/components/headers/LocalOnlyMarker" }
         "400": { $ref: "#/components/responses/LocalOnlyBadRequest" }
         "401": { $ref: "#/components/responses/LocalOnlyUnauthenticated" }
+        "403": { $ref: "#/components/responses/LocalOnlyForbidden" }
         "404": { $ref: "#/components/responses/LocalOnlyNotFound" }
         "405": { $ref: "#/components/responses/LocalOnlyMethodNotAllowed" }
         "422": { $ref: "#/components/responses/LocalOnlyInvalidRoute" }
@@ -1807,8 +1854,10 @@ paths:
         why. The reads are held to each file's registered sizes, the
         footer tail to HOGLAKE_HOGLITE_MAX_FOOTER_BYTES. The sweep is
         recorded as its own hydrator run in the maintenance ledger; its
-        failure does not fail this response. Call again to drain a
-        larger backlog.
+        failure does not fail this response, except a token that lapses
+        in the sweep or at its ledger row, which answers 503
+        commit_outcome_unknown (the requeue has committed). Call again
+        to drain a larger backlog.
       parameters:
         - { $ref: "#/components/parameters/catalog" }
         - name: namespace
@@ -4080,7 +4129,9 @@ components:
     LocalOnlyUnauthenticated:
       description: >
         No dedicated read token, or one that the dedicated read verifier
-        refuses. Never absence.
+        refuses. Never absence. Also `token_expired` when the owner refused
+        a token whose `exp` has passed by hoglake's clock, or by more than
+        hoglite's 60 s by the refusal's `Date` (docs/auth.md).
       headers:
         X-Hoglake-Local-Only: { $ref: "#/components/headers/LocalOnlyMarker" }
         WWW-Authenticate:
@@ -4089,7 +4140,11 @@ components:
         application/json:
           schema: { $ref: "#/components/schemas/ApiError" }
     LocalOnlyForbidden:
-      description: The owner refused the read, or a returned path is outside the storage grants.
+      description: >
+        The owner refused the read, or a returned path is outside the
+        storage grants. `backend_refused_authority`: the owner's verifier
+        refused a token hoglake accepted (docs/auth.md); a new token with
+        the same claims is refused again.
       headers:
         X-Hoglake-Local-Only: { $ref: "#/components/headers/LocalOnlyMarker" }
       content:
@@ -4151,6 +4206,9 @@ components:
         The credential verifies and the catalog is the caller's own, but it
         does not hold the scope this route requires. A catalog the caller is
         NOT entitled to is 404, never 403 — a 403 would confirm it exists.
+        `backend_refused_authority`: a Hoglite backend refused a verified,
+        unexpired token under its own stricter rules (docs/auth.md); a new
+        token with the same claims is refused again. No WWW-Authenticate.
       content:
         application/json:
           schema: { $ref: "#/components/schemas/ApiError" }
@@ -4215,10 +4273,15 @@ components:
         containment verification may return containment_unverified. Both are retryable.
         A retry without a key can apply the commit a second
         time, as after a lost COMMIT acknowledgement on PostgreSQL.
+        A Hoglite backend that refused a verified token whose `iat` or `nbf`
+        is more than 60 s ahead of the backend's clock also answers
+        `backend_unavailable`: it admits the same token once its clock
+        catches up, so retry that token after Retry-After and do not
+        re-mint (docs/auth.md).
         On Hoglite, which verifies the request's token on every backend
         call, a token that expires after one of the request's writes
         applied answers `commit_outcome_unknown` naming that write, not
-        401 `invalid_token`: the request partly applied. A maintenance run
+        401 `token_expired`: the request partly applied. A maintenance run
         answers it too, never 200 with a failure count. Only an operation
         that takes an `idempotency_key` is exactly-once on a retry with the
         same key; otherwise, the maintenance runs, the catalog drop and the
@@ -6826,9 +6889,15 @@ components:
           format: int64
           description: >
             Paths queued into the cleanup queue with reason
-            `table_drop_gc` — rows_retired + dvs_retired, every deleted
-            row queueing its path exactly once. A gap between the sum
-            and this number is an object that lost its only reference.
+            `table_drop_gc`. On PostgreSQL this is rows_retired +
+            dvs_retired, every deleted row queueing its path exactly
+            once, so a path that several rows share is queued once per
+            row. On Hoglite each distinct path is queued once, by the
+            batch that removes its last reference (no other data file,
+            deletion vector or active upload holds it), so it may be
+            below rows_retired + dvs_retired: a puffin file holding
+            several data files' deletion vectors, or a path two tables
+            registered, is one queued path. That gap is not a leak.
         batches:
           type: integer
           format: int64

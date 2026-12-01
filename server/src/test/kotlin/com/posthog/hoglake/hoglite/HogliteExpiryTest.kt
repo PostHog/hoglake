@@ -58,6 +58,28 @@ class HogliteExpiryTest {
     /** Whether dropped table 11 holds live file 8, and every call after its first retirement batch answers 401. */
     @Volatile private var lapseAfterRetireBatch = false
 
+    /** Whether the retirement run's own ledger row answers 401: a lapse in its bookkeeping. */
+    @Volatile private var lapseAtRetirementLedger = false
+
+    /** Whether retirement's candidate read fails (400) and the backlog count after it answers 401. */
+    @Volatile private var lapseAtBacklogCount = false
+
+    /** One call's status, before any answer: 401 once lapsed, or what a bookkeeping lapse injects. */
+    private fun refusal(body: JsonNode?): Int? {
+        if (lapsed) return 401
+        if (lapseAtBacklogCount && body?.has("sql") == true) {
+            val sql = body["sql"].asText()
+            if (sql.startsWith("SELECT t.id, t.dropped_snapshot FROM tables t")) return 400
+            if (sql == HogliteRetirement.REMAINING_SQL) return 401
+        }
+        val ledger =
+            body?.get(
+                "statements",
+            )?.map { sent(it) }?.filter { it.sql.startsWith("INSERT INTO maintenance_runs") }
+        if (lapseAtRetirementLedger && ledger.orEmpty().any { "retirement" in it.args }) return 401
+        return null
+    }
+
     /** Whether one ended file is eligible on every purge page, each page's `tx` taking 500 ms. */
     @Volatile private var standingBacklog = false
 
@@ -65,9 +87,10 @@ class HogliteExpiryTest {
         HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0).apply {
             createContext("/") { ex ->
                 val body = ex.requestBody.readBytes().takeIf { it.isNotEmpty() }?.let { json.readTree(it) }
-                if (lapsed) {
+                val refusal = refusal(body)
+                if (refusal != null) {
                     val refused = """{"code":"refused","error":"request not authorized"}""".toByteArray()
-                    ex.sendResponseHeaders(401, refused.size.toLong())
+                    ex.sendResponseHeaders(refusal, refused.size.toLong())
                     ex.responseBody.use { it.write(refused) }
                     return@createContext
                 }
@@ -313,5 +336,47 @@ class HogliteExpiryTest {
         assertThat(unknown.tokenLapsed).isTrue()
         assertThat(unknown.applied).isTrue()
         assertThat(unknown.txid).startsWith("retire-batch")
+    }
+
+    /**
+     * A token that lapses at the retirement run's own ledger write, after
+     * the run succeeded: the request partly ran, so it answers 503, not
+     * 200 with the ledger failure logged as best-effort.
+     */
+    @Test
+    fun `a token lapse at the retirement ledger write fails the request`() {
+        lapseAtRetirementLedger = true
+        val bound = HogliteCatalogStore(client.forRequest("synthetic-expiring"), { "t-$it" })
+        val selected =
+            HogliteExpiry(bound, purgePage = 100, purgeBudgetMs = 10_000, retirement = HogliteRetirement(bound))
+
+        val failure = catchThrowable { selected.runOnce("wh", 100) }
+
+        // MUTATION: drop every ledger failure, as before, and the sweep answers 200.
+        assertThat(failure).isInstanceOf(HoglakeException.CommitOutcomeUnknown::class.java)
+        val unknown = failure as HoglakeException.CommitOutcomeUnknown
+        assertThat(unknown.tokenLapsed).isTrue()
+        assertThat(unknown.txid).startsWith("ledger")
+    }
+
+    /**
+     * Retirement fails for another reason, then the token lapses at the
+     * backlog count it takes after that failure, which rides the failure
+     * as suppressed: the lapse still answers 503.
+     */
+    @Test
+    fun `a token lapse at the backlog count after a retirement failure fails the request`() {
+        lapseAtBacklogCount = true
+        val bound = HogliteCatalogStore(client.forRequest("synthetic-expiring"), { "t-$it" })
+        val selected =
+            HogliteExpiry(bound, purgePage = 100, purgeBudgetMs = 10_000, retirement = HogliteRetirement(bound))
+
+        val failure = catchThrowable { selected.runOnce("wh", 100) }
+
+        // MUTATION: look only along the causes, not the suppressed, and the lapse answers 200.
+        assertThat(failure).isInstanceOf(HoglakeException.CommitOutcomeUnknown::class.java)
+        assertThat((failure as HoglakeException.CommitOutcomeUnknown).tokenLapsed).isTrue()
+        val ledger = writes.flatten().filter { it.sql.startsWith("INSERT INTO maintenance_runs") }
+        assertThat(ledger.map { it.args[0] to it.args[4] }).containsExactly("expiry" to "ok", "retirement" to "failed")
     }
 }

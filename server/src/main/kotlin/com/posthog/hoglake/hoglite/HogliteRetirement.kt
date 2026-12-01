@@ -34,7 +34,8 @@ internal class HogliteRetirement(
 
     /**
      * One run that starts no batch after [deadline] (a `System.nanoTime()` instant), except an [owed]
-     * one, which it attempts however long its reads took and however late it started. A batch that
+     * one, which it attempts however late it started, but only if its reads end before its work calls
+     * do ([OVERRUN_MS] past the deadline or its start): a client refuses a call past that. A batch that
      * commits no rows (a stuck or emptied table) does not pay that debt: the run tries the next table,
      * starting none after the first more than half of [OVERRUN_MS] past the deadline or its start, so
      * one stuck table cannot take every run's only batch, and the next run resumes past the tables
@@ -252,7 +253,10 @@ internal class HogliteRetirement(
         val next: FileCursor? = null,
     )
 
-    /** Queue current paths and remove their rows in one transaction. Delete all vectors before their files. */
+    /**
+     * Queue the paths no other row references and remove their rows in one transaction. Delete all
+     * vectors before their files.
+     */
     private fun retireBatch(
         catalog: String,
         tableId: Long,
@@ -291,10 +295,17 @@ internal class HogliteRetirement(
             "SELECT COUNT(*) FROM dvs WHERE data_file_id IN ($victims) AND table_id != ?",
             tableId,
         ) { HoglakeException.CommitConflict(FOREIGN_VECTORS) }
+        // A path is queued once, by the batch that removes its last reference: queued while another
+        // row still holds it, cleanup would leave it undrained, and at the ceiling that row's own
+        // retirement could never run. The predicate reads the same before and after the vectors go.
+        val unreferenced =
+            "NOT EXISTS (SELECT 1 FROM files o WHERE o.path = r.path AND o.id NOT IN ($victims)) " +
+                "AND NOT EXISTS (SELECT 1 FROM dvs o WHERE o.path = r.path AND o.data_file_id NOT IN ($victims)) " +
+                "AND NOT EXISTS (SELECT 1 FROM uploads u WHERE u.path = r.path AND u.state = 'active')"
         tx.add(
             "INSERT INTO removals(path, file_kind, reason, queued_snapshot, queued_at) " +
-                "SELECT path, 'delete', '$REASON', (SELECT earliest_snapshot_id FROM meta WHERE id = 1), ? " +
-                "FROM dvs WHERE data_file_id IN ($victims)",
+                "SELECT DISTINCT r.path, 'delete', '$REASON', $QUEUED_SNAPSHOT, ? " +
+                "FROM dvs r WHERE r.data_file_id IN ($victims) AND $unreferenced",
             HogliteSchema.now(),
         )
         val queuedDvs = tx.add("SELECT changes()")
@@ -302,8 +313,8 @@ internal class HogliteRetirement(
         val deletedDvs = tx.add("SELECT changes()")
         tx.add(
             "INSERT INTO removals(path, file_kind, reason, queued_snapshot, queued_at) " +
-                "SELECT path, 'data', '$REASON', (SELECT earliest_snapshot_id FROM meta WHERE id = 1), ? " +
-                "FROM files WHERE id IN ($victims)",
+                "SELECT DISTINCT r.path, 'data', '$REASON', $QUEUED_SNAPSHOT, ? " +
+                "FROM files r WHERE r.id IN ($victims) AND $unreferenced",
             HogliteSchema.now(),
         )
         val queuedFiles = tx.add("SELECT changes()")
@@ -338,6 +349,7 @@ internal class HogliteRetirement(
         const val CANDIDATE_PAGE_SIZE = 1_000
         private const val FOREIGN_VECTORS = "retirement found deletion vectors from another table"
         private const val QUEUE_FULL = "retirement removal queue is full"
+        private const val QUEUED_SNAPSHOT = "(SELECT earliest_snapshot_id FROM meta WHERE id = 1)"
         internal const val VICTIMS_SQL =
             "SELECT id, row_id_start FROM files WHERE table_id = ? AND (row_id_start, id) > (?, ?) " +
                 "AND end_snapshot IS NULL ORDER BY row_id_start, id LIMIT ?"
