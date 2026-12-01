@@ -14,6 +14,7 @@ import com.posthog.hoglake.model.MaintenanceTask
 import com.posthog.hoglake.model.MaintenanceTrigger
 import com.posthog.hoglake.model.PartitionListing
 import com.posthog.hoglake.model.PartitionLookup
+import com.posthog.hoglake.model.PartitionLookupInvalidRequest
 import com.posthog.hoglake.model.PartitionStatsReport
 import com.posthog.hoglake.model.RehydrateResult
 import com.posthog.hoglake.model.RetirementResult
@@ -29,6 +30,7 @@ import com.posthog.hoglake.service.OptionsBackend
 import com.posthog.hoglake.service.PartitionListingBackend
 import com.posthog.hoglake.service.PartitionListingService
 import com.posthog.hoglake.service.PartitionLookupBackend
+import com.posthog.hoglake.service.PartitionLookupCursor
 import com.posthog.hoglake.service.PartitionStatsBackend
 import com.posthog.hoglake.service.PatchField
 import com.posthog.hoglake.service.RetirementBackend
@@ -247,8 +249,19 @@ internal class BoundPartitionLookup(
         limit: Int?,
         cursor: String?,
     ): PartitionLookup {
-        // A cursor's own snapshot is not seen here: its pages resolve the stored name, at the cursor's pin.
-        val stored = grant.readAt(catalog, namespace, snapshot, null)
+        // A continuation without `snapshot` is still pinned: the backend resolves the stored name at the
+        // cursor's snapshot, so that is the pin the grant checks. The cursor is unsigned, so its pin is the
+        // caller's choice. One that does not parse is left to the backend's own refusal.
+        // MUTATION: check `snapshot` alone and a cursor pins a scoped read where the grant never looks.
+        val pin =
+            snapshot ?: cursor?.let {
+                try {
+                    PartitionLookupCursor.parse(it).snapshot
+                } catch (_: PartitionLookupInvalidRequest) {
+                    null
+                }
+            }
+        val stored = grant.readAt(catalog, namespace, pin, null)
         return inner.lookup(catalog, stored, table, specId, values, snapshot, limit, cursor)
     }
 }

@@ -2,6 +2,7 @@ package com.posthog.hoglake.hoglite
 
 import com.posthog.hoglake.api.installApiRoutes
 import com.posthog.hoglake.api.installErrorMapping
+import com.posthog.hoglake.api.installPartitionLookupRoutes
 import com.posthog.hoglake.api.installUploadRoutes
 import com.posthog.hoglake.auth.AuthMode
 import com.posthog.hoglake.auth.AuthService
@@ -20,6 +21,9 @@ import com.posthog.hoglake.model.NamespaceInfo
 import com.posthog.hoglake.observability.Metrics
 import com.posthog.hoglake.service.CatalogService
 import com.posthog.hoglake.service.CollidingNames
+import com.posthog.hoglake.service.PartitionLookupBackend
+import com.posthog.hoglake.service.PartitionLookupCursor
+import com.posthog.hoglake.service.PartitionLookupService
 import com.posthog.hoglake.service.ScanService
 import com.posthog.hoglake.service.UploadBackend
 import com.posthog.hoglake.service.UploadService
@@ -124,6 +128,7 @@ class HogliteScopedNameCaseParityIntegrationTest {
     private inner class Lake(backend: Backend) {
         val store: CatalogStore
         val uploads: () -> UploadBackend
+        val lookups: () -> PartitionLookupBackend
         val cat: String
         val dataPath: String
 
@@ -139,6 +144,8 @@ class HogliteScopedNameCaseParityIntegrationTest {
                         )
                     val service = UploadService(db.jdbi)
                     uploads = { service }
+                    val lookup = PartitionLookupService(db.jdbi)
+                    lookups = { lookup }
                 }
                 Backend.HOGLITE -> {
                     val engine = live ?: HogliteConformanceEngine().also { live = it }
@@ -150,6 +157,7 @@ class HogliteScopedNameCaseParityIntegrationTest {
                         )
                     // The selector hands out the Hoglite store's own uploads.
                     uploads = { error("a Hoglite catalog's uploads are its store's") }
+                    lookups = { error("a Hoglite catalog's partition lookup is its store's") }
                 }
             }
             cat = "scase" + UUID.randomUUID().toString().replace("-", "").take(20)
@@ -190,6 +198,7 @@ class HogliteScopedNameCaseParityIntegrationTest {
             installNamespaceGate(selector)
             installApiRoutes(selector)
             installUploadRoutes(lake.uploads, selector)
+            installPartitionLookupRoutes(lake.lookups, selector)
         }
         block()
     }
@@ -453,6 +462,23 @@ class HogliteScopedNameCaseParityIntegrationTest {
             // No namespace at the pin (before any `acme` existed) is the same answer.
             assertThat(get("acme/tables?snapshot=0")).isEqualTo(missing(c, "acme"))
             assertThat(get("Acme/tables?snapshot=$at")).isEqualTo(missing(c, "Acme"))
+            // A continuation is pinned by its cursor's snapshot, which the caller writes: the cursor is
+            // unsigned. One carrying the pin and no `snapshot` parameter is the same missing namespace, never
+            // the lookup's answer at the pin (there, 400 `cursor does not match lookup`, because the twin held
+            // `secrets`; a twin without it would be a missing table).
+            // MUTATION: check only the `snapshot` parameter's pin and this is that 400.
+            val cursor = PartitionLookupCursor(at, 0, 1_000, 100, "0".repeat(64)).encode()
+            val lookup =
+                answer(
+                    client.post("/v1/catalogs/${c.cat}/namespaces/acme/tables/secrets/partitions/lookup") {
+                        url.parameters.append("spec_id", "1")
+                        url.parameters.append("cursor", cursor)
+                        header(HttpHeaders.Authorization, token(c))
+                        contentType(ContentType.Application.Json)
+                        setBody("""["x"]""")
+                    },
+                )
+            assertThat(lookup).isEqualTo(missing(c, "acme"))
             // At head it is still the caller's own, empty namespace.
             assertThat(get("acme/tables").first).isEqualTo(200)
         }
