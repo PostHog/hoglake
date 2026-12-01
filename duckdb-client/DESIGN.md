@@ -354,9 +354,21 @@ conflict checks, and the fixture-created ambiguous pairs.
      id takes no id-less field;
    - an id-less field binds to the column spelled exactly like it, else
      to the column it equals after folding ASCII `A`-`Z`;
-   - two id-less fields that both match one column (no exact spelling)
-     refuse the file, naming the file, the column and the fields. They
-     are never read as NULL and never as the first match;
+   - two id-less fields that both match one column, both exactly or both
+     only after folding, refuse the file, naming the file, the column and
+     the fields. They are never read as NULL and never as the first
+     match;
+   - an id-less field binds only when its type is the column's or one
+     the server's compaction also accepts without changing a value
+     (`ParquetRewriter.copyMode`: a parquet int32, including the int8,
+     int16, uint8 and uint16 it carries, under `int` or `long`; an
+     unsigned int32 under `long`; `float` under `double`; a decimal of
+     the same scale and no more precision). Any other type refuses the
+     file, naming the file, the field, the column and both types: the
+     mapper would otherwise cast, and a `double` 1.5 under a `long`
+     would read as 2. A field bound BY ID is cast as before, without
+     this check (a float64 2.5 under a `long` by id reads as 2), because
+     its id is the writer's statement that it holds the column;
    - a column no field matches reads NULL, like a column added after the
      file was written.
 

@@ -380,13 +380,16 @@ def main() -> None:
             id_ns = id_cat.namespace("ns1")
 
         def register_raw(table, columns, ids, rows):
+            # a column is a name (int64) or a (name, pyarrow type) pair;
+            # names may repeat, which pyarrow writes as given
+            typed = [c if isinstance(c, tuple) else (c, pa.int64()) for c in columns]
             fields = [
-                pa.field(name, pa.int64(), metadata=(
+                pa.field(name, typ, metadata=(
                     {b"PARQUET:field_id": str(ids[name]).encode()} if name in ids else None))
-                for name in columns
+                for name, typ in typed
             ]
             sink = _io.BytesIO()
-            _pq.write_table(pa.table([pa.array(col, pa.int64()) for col in zip(*rows)],
+            _pq.write_table(pa.table([pa.array(col, typ) for col, (_, typ) in zip(zip(*rows), typed)],
                                      schema=pa.schema(fields)), sink)
             raw = sink.getvalue()
             key = f"{BUCKET}/idless/data/ns1/{table}/{_uuid.uuid4()}.parquet"
@@ -401,7 +404,8 @@ def main() -> None:
             })
 
         idless_schema = pa.schema([pa.field(n, pa.int64()) for n in ("id", "userid", "absent")])
-        for name in ("idless", "idless_ambig"):
+        idless_tables = ("idless", "idless_ambig", "idless_widen", "idless_type", "idless_dup", "idless_dml")
+        for name in idless_tables:
             try:
                 id_ns.table(name).drop(author="duckdb-client-tests", message="drop test fixture")
             except NotFoundError:
@@ -417,7 +421,26 @@ def main() -> None:
         register_raw("idless", ["id", "USERID", "userid"], {}, [(4, 99, 40)])
         id_ns.create_table("idless_ambig", idless_schema)
         register_raw("idless_ambig", ["id", "UserId", "USERID"], {}, [(5, 50, 51)])
-        print(f"fixture ready: {IDLESS}/ns1.idless + idless_ambig (files without field ids)")
+        # widenings the server's compaction also accepts (ParquetRewriter
+        # copyMode): int32 under long, float under double
+        id_ns.create_table("idless_widen", pa.schema(
+            [pa.field("id", pa.int64()), pa.field("userid", pa.int64()), pa.field("score", pa.float64())]))
+        register_raw("idless_widen", ["id", ("UserId", pa.int32()), ("score", pa.float32())], {},
+                     [(1, 2147483647, 0.5)])
+        # a double under a long column: a cast would round 1.5, so refused
+        id_ns.create_table("idless_type", idless_schema)
+        register_raw("idless_type", ["id", ("userid", pa.float64())], {}, [(1, 1.5)])
+        # two fields spelled exactly `userid`
+        id_ns.create_table("idless_dup", idless_schema)
+        register_raw("idless_dup", ["id", "userid", "userid"], {}, [(1, 10, 11)])
+        # deletes and updates through a file without ids; its own table so
+        # the reads above stay as registered on a rerun
+        id_ns.create_table("idless_dml", idless_schema)
+        register_raw("idless_dml", ["id", "UserId"], {}, [(1, 10), (2, 20), (3, 30)])
+        # Every table here holds fewer files than the compose stack's
+        # HOGLAKE_COMPACTION_MIN_INPUT_FILES (5), so the maintenance loop
+        # never rewrites them; hoglake_idless.test checks idless's count.
+        print(f"fixture ready: {IDLESS}/ns1: {', '.join(idless_tables)} (files without field ids)")
 
         # ---- flag-true / column-missing (R6-2): the complementary
         # direction of the reserved-field-id contract. Only compaction

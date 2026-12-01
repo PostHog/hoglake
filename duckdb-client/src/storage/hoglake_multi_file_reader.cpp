@@ -109,8 +109,8 @@ ReaderInitializeType HoglakeMultiFileReader::InitializeReader(MultiFileReaderDat
 //! parquet-extension symbol is linked).
 static vector<string> FooterFieldNames(const string &file, BaseFileReader &reader) {
 	if (reader.GetReaderType() != "Parquet") {
-		throw InternalException("hoglake: data file \"%s\" is read by a %s reader, not parquet", file,
-		                        reader.GetReaderType());
+		throw IOException("hoglake: data file \"%s\" is read by a %s reader, not parquet", file,
+		                  reader.GetReaderType());
 	}
 	// the field tree, flattened depth first under one root
 	auto &schema = static_cast<ParquetReader &>(reader).metadata->metadata->schema;
@@ -135,13 +135,51 @@ static vector<string> FooterFieldNames(const string &file, BaseFileReader &reade
 	return names;
 }
 
+//! Whether a field read as `field` may serve a column of type `column`
+//! without changing a value: the same type, or a widening the server's
+//! compaction also accepts (ParquetRewriter.copyMode: int32 into long, a
+//! float into double, a decimal of the same scale and no more precision;
+//! a parquet int8/int16/uint8/uint16 is an int32 there). The mapper casts
+//! whatever it is given, so a double under a long would read 1.5 as 2.
+static bool IdlessFieldFits(const LogicalType &field, const LogicalType &column) {
+	if (field == column) {
+		return true;
+	}
+	auto small_int = [&]() {
+		switch (field.id()) {
+		case LogicalTypeId::TINYINT:
+		case LogicalTypeId::SMALLINT:
+		case LogicalTypeId::UTINYINT:
+		case LogicalTypeId::USMALLINT:
+			return true;
+		default:
+			return false;
+		}
+	};
+	switch (column.id()) {
+	case LogicalTypeId::INTEGER:
+		return small_int();
+	case LogicalTypeId::BIGINT:
+		return small_int() || field.id() == LogicalTypeId::INTEGER || field.id() == LogicalTypeId::UINTEGER;
+	case LogicalTypeId::DOUBLE:
+		return field.id() == LogicalTypeId::FLOAT;
+	case LogicalTypeId::DECIMAL:
+		return field.id() == LogicalTypeId::DECIMAL && DecimalType::GetScale(field) == DecimalType::GetScale(column) &&
+		       DecimalType::GetWidth(field) <= DecimalType::GetWidth(column);
+	default:
+		return false;
+	}
+}
+
 //! Binds the fields of a file that carry no field id (a registered external
 //! file, hog_data_file.missing_field_ids) by the rule of
 //! docs/identifier-case.md "Ingestion and file registration": a field with
 //! an id binds by id; an id-less field binds to the column spelled exactly
 //! like it, else to the column it equals after folding ASCII case, when it
-//! is that column's only such field; two candidates are an error, never the
-//! first. A column some field already carries by id takes no id-less field.
+//! is that column's only such field; two candidates, both exact or both
+//! only after folding, are an error, never the first. A bound field whose
+//! type does not fit the column (IdlessFieldFits) is an error too. A column
+//! some field already carries by id takes no id-less field.
 //! Binding means giving the field the column's id, so the ordinary field-id
 //! mapping does the rest. Every other id-less field gets an id no column
 //! has, because FieldIdMapper stops at the first field without one. The ids
@@ -176,6 +214,13 @@ static void BindIdlessFields(const string &file, vector<MultiFileColumnDefinitio
 				folded.push_back(i);
 			}
 		}
+		if (exact.size() > 1) {
+			throw InvalidInputException(
+			    "hoglake: data file \"%s\" has %llu fields spelled exactly \"%s\" and no field ids; which of them "
+			    "holds column \"%s\" is ambiguous, so the file cannot be read. Rewrite the file with field ids or "
+			    "with one field for the column",
+			    file, exact.size(), column_name, column_name);
+		}
 		auto &candidates = exact.empty() ? folded : exact;
 		if (candidates.size() > 1) {
 			vector<string> names;
@@ -189,6 +234,14 @@ static void BindIdlessFields(const string &file, vector<MultiFileColumnDefinitio
 			    file, StringUtil::Join(names, ", "), column_name);
 		}
 		if (!candidates.empty()) {
+			auto &field = local_columns[candidates[0]];
+			if (!IdlessFieldFits(field.type, column.type)) {
+				throw InvalidInputException(
+				    "hoglake: data file \"%s\" has no field id for its field \"%s\" (%s), which matches column \"%s\" "
+				    "(%s) by name; reading it would convert its values, so the file cannot be read. Rewrite the file "
+				    "with the column's type or with field ids",
+				    file, field_names[candidates[0]], field.type.ToString(), column_name, column.type.ToString());
+			}
 			assigned[candidates[0]] = Value::INTEGER(field_id);
 		}
 	}
