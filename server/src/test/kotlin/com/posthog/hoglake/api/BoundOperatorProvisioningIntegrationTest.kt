@@ -196,7 +196,9 @@ class BoundOperatorProvisioningIntegrationTest {
             val droppedTable =
                 http.send(
                     HttpRequest.newBuilder(
-                        URI.create("http://127.0.0.1:$port/v1/catalogs/console-rw/namespaces/demo/tables/events"),
+                        URI.create(
+                            "http://127.0.0.1:$port/v1/catalogs/console-rw/namespaces/demo/tables/events?message=drop",
+                        ),
                     )
                         .header("Authorization", "Bearer $readWrite")
                         .header("X-Hoglake-Auth-Profile", "operator_read_write")
@@ -209,7 +211,7 @@ class BoundOperatorProvisioningIntegrationTest {
             val droppedNs =
                 http.send(
                     HttpRequest.newBuilder(
-                        URI.create("http://127.0.0.1:$port/v1/catalogs/console-rw/namespaces/demo"),
+                        URI.create("http://127.0.0.1:$port/v1/catalogs/console-rw/namespaces/demo?message=drop"),
                     )
                         .header("Authorization", "Bearer $readWrite")
                         .header("X-Hoglake-Auth-Profile", "operator_read_write")
