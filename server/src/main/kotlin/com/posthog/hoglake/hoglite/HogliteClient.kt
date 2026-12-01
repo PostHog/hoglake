@@ -1105,15 +1105,16 @@ class HogliteClient(
      * peer closes the connection. Past the bound, or when the calling
      * thread is interrupted (`HogliteBackendHealth` cancelling an
      * overdue attempt), the exchange is cancelled and the probe reads
-     * unreachable.
+     * unreachable. The body is read and discarded, never buffered: the
+     * probe needs only the status, and a time bound is not a size bound.
      */
     fun reachable(): Boolean {
-        var pending: CompletableFuture<HttpResponse<ByteArray>>? = null
+        var pending: CompletableFuture<HttpResponse<Void>>? = null
         try {
             val exchange =
                 http.sendAsync(
                     request(standardUrl, "/v1/healthz", null, connectTimeoutMs, "GET"),
-                    HttpResponse.BodyHandlers.ofByteArray(),
+                    HttpResponse.BodyHandlers.discarding(),
                 )
             pending = exchange
             return exchange.get(connectTimeoutMs * 2, TimeUnit.MILLISECONDS).statusCode() == 200
