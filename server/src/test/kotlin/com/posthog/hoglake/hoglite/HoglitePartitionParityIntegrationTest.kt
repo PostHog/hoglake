@@ -277,6 +277,19 @@ class HoglitePartitionParityIntegrationTest {
             }.isInstanceOf(HoglakeException.Validation::class.java)
         }
 
+    /** Stats takes no snapshot, so its 404 names none: the same body on both. */
+    @ParameterizedTest(name = "{displayName} [{index}] {0}")
+    @EnumSource(Backend::class)
+    fun `stats missing namespace and table 404 with the same body`(backend: Backend) =
+        fixture(backend) { f ->
+            assertThatThrownBy { f.stats.partitionStats(f.cat, "nope", null, 10) }
+                .isInstanceOf(HoglakeException.NotFound::class.java)
+                .hasMessage("namespace 'nope' in catalog '${f.cat}'")
+            assertThatThrownBy { f.stats.partitionStats(f.cat, "ns", "nope", 10) }
+                .isInstanceOf(HoglakeException.NotFound::class.java)
+                .hasMessage("table 'ns.nope' in catalog '${f.cat}'")
+        }
+
     @ParameterizedTest(name = "{displayName} [{index}] {0}")
     @EnumSource(Backend::class)
     fun `compact listing group boundary accepts50000 refuses50001 before filters`(backend: Backend) =

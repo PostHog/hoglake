@@ -14,6 +14,7 @@ import com.posthog.hoglake.model.MaintenanceTask
 import com.posthog.hoglake.model.MaintenanceTrigger
 import com.posthog.hoglake.model.PartitionListing
 import com.posthog.hoglake.model.PartitionLookup
+import com.posthog.hoglake.model.PartitionLookupInvalidRequest
 import com.posthog.hoglake.model.PartitionStatsReport
 import com.posthog.hoglake.model.RehydrateResult
 import com.posthog.hoglake.model.RetirementResult
@@ -29,6 +30,7 @@ import com.posthog.hoglake.service.OptionsBackend
 import com.posthog.hoglake.service.PartitionListingBackend
 import com.posthog.hoglake.service.PartitionListingService
 import com.posthog.hoglake.service.PartitionLookupBackend
+import com.posthog.hoglake.service.PartitionLookupCursor
 import com.posthog.hoglake.service.PartitionStatsBackend
 import com.posthog.hoglake.service.PatchField
 import com.posthog.hoglake.service.RetirementBackend
@@ -98,8 +100,9 @@ internal class BoundTableCreations(
         operationId: UUID,
         definition: TableCreationDefinition,
     ): TableCreation {
-        grant.write(catalog, definition.namespace)
-        return inner.prepare(catalog, operationId, definition)
+        // The definition is stored and resolved again at publish, so it names the namespace that was authorized.
+        val stored = grant.write(catalog, definition.namespace)
+        return inner.prepare(catalog, operationId, definition.copy(namespace = stored))
     }
 
     /** The namespace is the creation's own, known only once it is read: read, then checked, then answered. */
@@ -146,8 +149,8 @@ internal class BoundAlters(
         author: String?,
         message: String?,
     ): TableInfo {
-        grant.write(catalog, namespace)
-        return inner.alterTable(catalog, namespace, table, ops, expectedTableUuid, readSnapshot, author, message)
+        val stored = grant.write(catalog, namespace)
+        return inner.alterTable(catalog, stored, table, ops, expectedTableUuid, readSnapshot, author, message)
     }
 }
 
@@ -164,8 +167,8 @@ internal class BoundViews(
         author: String?,
         message: String?,
     ): ViewInfo {
-        grant.write(catalog, namespace)
-        return inner.create(catalog, namespace, name, sql, dialect, author, message)
+        val stored = grant.write(catalog, namespace)
+        return inner.create(catalog, stored, name, sql, dialect, author, message)
     }
 
     override fun get(
@@ -173,16 +176,16 @@ internal class BoundViews(
         namespace: String,
         name: String,
     ): ViewInfo {
-        grant.read(catalog, namespace)
-        return inner.get(catalog, namespace, name)
+        val stored = grant.read(catalog, namespace)
+        return inner.get(catalog, stored, name)
     }
 
     override fun list(
         catalog: String,
         namespace: String,
     ): List<ViewInfo> {
-        grant.read(catalog, namespace)
-        return inner.list(catalog, namespace)
+        val stored = grant.read(catalog, namespace)
+        return inner.list(catalog, stored)
     }
 
     override fun drop(
@@ -192,8 +195,8 @@ internal class BoundViews(
         author: String?,
         message: String?,
     ): CommitResult {
-        grant.write(catalog, namespace)
-        return inner.drop(catalog, namespace, name, author, message)
+        val stored = grant.write(catalog, namespace)
+        return inner.drop(catalog, stored, name, author, message)
     }
 }
 
@@ -208,8 +211,8 @@ internal class BoundPartitionStats(
         table: String?,
         limit: Int,
     ): PartitionStatsReport {
-        if (namespace == null) grant.closed(catalog) else grant.read(catalog, namespace)
-        return inner.partitionStats(catalog, namespace, table, limit)
+        val stored = if (namespace == null) null.also { grant.closed(catalog) } else grant.read(catalog, namespace)
+        return inner.partitionStats(catalog, stored, table, limit)
     }
 }
 
@@ -227,8 +230,8 @@ internal class BoundPartitionListing(
         offset: Int,
         filters: List<PartitionListingService.Filter>,
     ): PartitionListing {
-        grant.read(catalog, namespace)
-        return inner.listPartitions(catalog, namespace, table, sort, desc, limit, offset, filters)
+        val stored = grant.read(catalog, namespace)
+        return inner.listPartitions(catalog, stored, table, sort, desc, limit, offset, filters)
     }
 }
 
@@ -246,8 +249,20 @@ internal class BoundPartitionLookup(
         limit: Int?,
         cursor: String?,
     ): PartitionLookup {
-        grant.read(catalog, namespace)
-        return inner.lookup(catalog, namespace, table, specId, values, snapshot, limit, cursor)
+        // A continuation without `snapshot` is still pinned: the backend resolves the stored name at the
+        // cursor's snapshot, so that is the pin the grant checks. The cursor is unsigned, so its pin is the
+        // caller's choice. One that does not parse is left to the backend's own refusal.
+        // MUTATION: check `snapshot` alone and a cursor pins a scoped read where the grant never looks.
+        val pin =
+            snapshot ?: cursor?.let {
+                try {
+                    PartitionLookupCursor.parse(it).snapshot
+                } catch (_: PartitionLookupInvalidRequest) {
+                    null
+                }
+            }
+        val stored = grant.readAt(catalog, namespace, pin, null)
+        return inner.lookup(catalog, stored, table, specId, values, snapshot, limit, cursor)
     }
 }
 

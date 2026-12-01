@@ -231,13 +231,20 @@ internal class HoglitePartitions(
                         visible,
                         listOf(at),
                     )
+                // A file's DV at `at` is its newest epoch begun by then, if
+                // that epoch had not ended: epochs begin in order and each
+                // ends as the next begins. The lookup walks the primary
+                // key's (data_file_id, epoch) backwards from the newest
+                // epoch and stops at the first begun by `at`, never at the
+                // file's whole retained DV history. 1, 0, or NULL with no DV.
                 val rows =
                     store.queryCatalog(
                         catalog,
                         "SELECT r.table_id, r.spec_id, r.partition_values_json, r.file_size_bytes, " +
                             "r.record_count, r.begin_snapshot, " +
-                            "(SELECT COUNT(*) FROM dvs d WHERE d.data_file_id = r.id AND d.begin_snapshot <= ? " +
-                            "AND (d.end_snapshot IS NULL OR d.end_snapshot > ?)) FROM ($files) r",
+                            "(SELECT d.end_snapshot IS NULL OR d.end_snapshot > ? FROM dvs d " +
+                            "WHERE d.data_file_id = r.id AND d.begin_snapshot <= ? " +
+                            "ORDER BY d.epoch DESC LIMIT 1) FROM ($files) r",
                         at,
                         at,
                         *fileArgs,
@@ -260,7 +267,8 @@ internal class HoglitePartitions(
                                 headSpecId = t[4].asLongOrNull(),
                             )
                         }
-                    if (g.add(r[3].asLong(), r[4].asLong(), r[5].asLong(), r[6].asLong(), smallFileThresholdBytes)) {
+                    val dvs = r[6].asLongOrNull() ?: 0L
+                    if (g.add(r[3].asLong(), r[4].asLong(), r[5].asLong(), dvs, smallFileThresholdBytes)) {
                         held += HogliteCatalogStore.PARTITION_SMALL_FILE_BYTES
                         smallFiles++
                     }
@@ -334,16 +342,17 @@ internal class HoglitePartitions(
                 throw HoglakeException.Validation("limit must be positive (got $limit)")
             }
             val cappedLimit = limit.coerceAtMost(PartitionStatsService.MAX_LIMIT)
+            // The 404 before the read, as on the Postgres path.
             if (namespace != null) {
                 store.liveNamespace(catalog, namespace)
                 if (table != null) store.liveTable(catalog, namespace, table)
             }
             val groups =
                 atHead(catalog) { head ->
-                    // The namespace and table this head sees, by id, so the
-                    // walk reads only theirs.
+                    // The namespace and table this head sees, resolved by
+                    // fold and then by id, so the walk reads only theirs.
                     val ns = namespace?.let { store.namespaceAt(catalog, it, head) }
-                    val t = table?.let { store.tableAt(catalog, ns!!.namespaceId, namespace!!, it, head) }
+                    val t = table?.let { store.tableAt(catalog, ns!!.namespaceId, namespace!!, it, head, ns.name) }
                     groupsAt(
                         catalog,
                         ns?.namespaceId,
@@ -434,7 +443,7 @@ internal class HoglitePartitions(
                 atHead(catalog) { head ->
                     // Both resolved at this head, as the manifest is.
                     val ns = store.namespaceAt(catalog, namespace, head)
-                    val t = store.tableAt(catalog, ns.namespaceId, namespace, table, head)
+                    val t = store.tableAt(catalog, ns.namespaceId, namespace, table, head, ns.name)
                     val headSpec = store.specAt(catalog, t.tableId, head)
                     val arity = headSpec?.fields?.size ?: 0
                     filters.firstOrNull { it.keyIndex < 0 || it.keyIndex >= arity }?.let {

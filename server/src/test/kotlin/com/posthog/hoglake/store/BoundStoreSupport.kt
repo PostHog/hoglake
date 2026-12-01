@@ -14,6 +14,7 @@ import com.posthog.hoglake.service.CleanupBackend
 import com.posthog.hoglake.service.CompactionBackend
 import com.posthog.hoglake.service.ExpiryBackend
 import com.posthog.hoglake.service.HydratorMaintenanceBackend
+import com.posthog.hoglake.service.Identifiers
 import com.posthog.hoglake.service.MaintenanceStatusBackend
 import com.posthog.hoglake.service.OptionsBackend
 import com.posthog.hoglake.service.PartitionListingBackend
@@ -135,6 +136,8 @@ internal object BoundStoreCalls {
                     "dropNamespace" to Rule.CLOSED,
                     "setNamespaceContainment" to Rule.CLOSED,
                     "liveContainment" to Rule.LOOKUP,
+                    "liveContainedNamespace" to Rule.LOOKUP,
+                    "namespaceIdAt" to Rule.READ,
                     "liveContainedFor" to Rule.LOOKUP,
                     "createTable" to Rule.WRITE,
                     "getTable" to Rule.READ,
@@ -333,6 +336,8 @@ internal object BoundStoreCalls {
 internal class RecordingStores(
     private val contained: Map<String, NamespaceContainment>,
     private val namespaces: List<String> = contained.keys.toList() + "plain",
+    /** A namespace of [contained] stored in another spelling than its key, which a lookup still resolves by fold. */
+    private val stored: Map<String, String> = emptyMap(),
 ) {
     data class Call(
         val name: String,
@@ -344,6 +349,11 @@ internal class RecordingStores(
     fun count(name: String): Int = calls.count { it.name == name }
 
     val store: CatalogStore = backend(CatalogStore::class) as CatalogStore
+
+    private fun idOf(name: Any?): Long = name.hashCode().toLong()
+
+    /** The [contained] key [name] resolves to by fold, as a store resolves it. */
+    private fun key(name: Any?): String? = contained.keys.firstOrNull { Identifiers.foldEquals(it, name as String) }
 
     private fun creation(
         id: UUID,
@@ -362,6 +372,10 @@ internal class RecordingStores(
             calls += Call("${type.simpleName}.${method.name}", given)
             when {
                 method.name == "liveContainment" -> contained[given[1]]
+                method.name == "liveContainedNamespace" ->
+                    key(given[1])?.let { NamespaceInfo(idOf(it), stored[it] ?: it, contained.getValue(it)) }
+                // The namespace a pin resolves to is the live one: no history here.
+                method.name == "namespaceIdAt" -> key(given[1])?.let { idOf(it) }
                 method.name == "liveContainedFor" ->
                     contained.entries.firstOrNull { it.value.field == given[1] && it.value.value == given[2] }
                         ?.let { it.key to it.value }

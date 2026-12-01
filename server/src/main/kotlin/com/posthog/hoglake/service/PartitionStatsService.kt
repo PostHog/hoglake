@@ -90,16 +90,22 @@ class PartitionStatsService(
             // read-only MVCC snapshot for both queries below.
             h.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             val cat = CatalogRepo.require(h, catalog)
-            if (namespace != null) {
-                val ns =
-                    NamespaceRepo.findLiveByName(h, cat.catalogId, namespace)
+            // Resolved by fold here, and filtered below by the resolved ids,
+            // so `events` ranks the partitions of `Events`.
+            val ns =
+                namespace?.let {
+                    NamespaceRepo.findLiveByName(h, cat.catalogId, it)
                         ?: throw HoglakeException.NotFound(
                             "namespace '$namespace' in catalog '$catalog'",
                         )
-                if (table != null && TableRepo.findLive(h, cat.catalogId, ns.namespaceId, table) == null) {
-                    throw HoglakeException.NotFound("table '$namespace.$table' in catalog '$catalog'")
                 }
-            }
+            val t =
+                if (ns != null && table != null) {
+                    TableRepo.findLive(h, cat.catalogId, ns.namespaceId, table)
+                        ?: throw HoglakeException.NotFound("table '$namespace.$table' in catalog '$catalog'")
+                } else {
+                    null
+                }
             val published =
                 MaintenanceSummarySampler.read(h, listOf(cat.catalogId))[cat.catalogId]
                     ?.takeIf {
@@ -117,8 +123,8 @@ class PartitionStatsService(
                         h,
                         cat.catalogId,
                         cat.headSnapshotId,
-                        namespace,
-                        table,
+                        ns?.namespaceId,
+                        t?.tableId,
                         cappedLimit,
                     )
                 }
@@ -185,12 +191,12 @@ class PartitionStatsService(
         h: Handle,
         catalogId: Long,
         head: Long,
-        namespace: String?,
-        table: String?,
+        namespaceId: Long?,
+        tableId: Long?,
         limit: Int,
     ): List<GroupRow> {
-        val namespaceFilter = if (namespace != null) "AND ns.name = :namespace" else ""
-        val tableFilter = if (table != null) "AND tv.name = :tableName" else ""
+        val namespaceFilter = if (namespaceId != null) "AND ns.namespace_id = :namespaceId" else ""
+        val tableFilter = if (tableId != null) "AND t.table_id = :tableId" else ""
         val query =
             h.createQuery(
                 """
@@ -242,8 +248,8 @@ class PartitionStatsService(
                 .bind("catalogId", catalogId)
                 .bind("head", head)
                 .bind("limit", limit)
-        if (namespace != null) query.bind("namespace", namespace)
-        if (table != null) query.bind("tableName", table)
+        if (namespaceId != null) query.bind("namespaceId", namespaceId)
+        if (tableId != null) query.bind("tableId", tableId)
         return query
             .map { rs, _ ->
                 GroupRow(

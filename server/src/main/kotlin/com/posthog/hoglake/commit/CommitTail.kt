@@ -9,6 +9,7 @@ import com.posthog.hoglake.model.ColumnStats
 import com.posthog.hoglake.model.Containment
 import com.posthog.hoglake.model.NamespaceContainment
 import com.posthog.hoglake.persistence.CatalogRepo
+import com.posthog.hoglake.service.NameResolution
 import com.posthog.hoglake.service.UploadClaim
 import com.posthog.hoglake.service.UploadService
 import org.jdbi.v3.core.Handle
@@ -98,7 +99,8 @@ import java.util.UUID
  * Plan shape: per-key probes are `LATERAL ... LIMIT 2` (a LIMIT keeps the
  * planner from flattening the subquery into a join it could hash over
  * `hog_table_version`; 2 rather than 1 so a broken unique invariant is
- * seen, as `findOne` saw it; `layouts` alone takes 1, see [READ_SQL]),
+ * seen, as `findOne` saw it, and, for the name probes, so a fold-equal
+ * pair is seen; `layouts` alone takes 1, see [READ_SQL]),
  * and sets computed inside the statement
  * drive index scans as `= ANY(ARRAY(SELECT ...))`, the shape the
  * separate statements had with a bound array. `CommitStatementPlanIntegrationTest`
@@ -141,6 +143,26 @@ internal object CommitTail {
      * did, and locks no claim — the claims statement sits under a one-time
      * filter on the receipt, so its `FOR UPDATE` never runs for one.
      *
+     * NAMES RESOLVE BY FOLD (`resolved`, V38; docs/identifier-case.md).
+     * Each requested namespace reads its live fold-equal siblings, exact
+     * spelling first, then by the name's bytes, at most
+     * [NameResolution.CANDIDATE_LIMIT] (one descent of
+     * `hog_namespace_live_name_folded`); for each, the requested table
+     * reads its live fold-equal tables the same way (one descent of
+     * `hog_table_version_live_name_folded`). The fold is
+     * `lower(name COLLATE "C")`, the indexes' expression: without the
+     * collation the predicate does not match them and folds by the
+     * database's locale. This statement decides nothing about the rows:
+     * [CommitService] applies [NameResolution.resolve] to the namespace
+     * candidates (`namespaces`) and then to the chosen namespace's tables,
+     * so an ambiguous name is refused exactly as every other lookup
+     * refuses it. Everything after resolution keys on ids, and the stored
+     * names come back in `tables` for every path check and message. With
+     * no legacy fold-equal pair, which is every catalog the API built, each
+     * key reads one namespace and one table, as the exact-name join did;
+     * with one, the extra candidate's spec, layout and conflict rows are
+     * read too and dropped in Kotlin.
+     *
      * THE OBJECT-PREFIX LAYOUT (`layouts`, V29) is read for every resolved
      * table, deletes included: one probe of `hog_table_layout_live` per
      * table, which on a table without the option finds nothing, and then
@@ -181,23 +203,40 @@ internal object CommitTail {
              WHERE NOT EXISTS (SELECT 1 FROM receipt)
         ),
         resolved AS MATERIALIZED (
-            SELECT q.ord, q.appending, q.unchanged, live.table_id, live.table_uuid
+            SELECT q.ord, q.appending, q.unchanged, ns.namespace_id, ns.name AS namespace,
+                   live.table_id, live.table_uuid, live.name
               FROM requested q
               CROSS JOIN LATERAL (
-                  SELECT tv.table_id, t.table_uuid
+                  SELECT n.namespace_id, n.name
+                    FROM hog_namespace n
+                   WHERE n.catalog_id = :catalogId
+                     AND NOT n.dropped
+                     AND lower(n.name COLLATE "C") = lower(q.namespace COLLATE "C")
+                   ORDER BY n.name = q.namespace DESC, n.name COLLATE "C"
+                   LIMIT 2 -- NameResolution.CANDIDATE_LIMIT
+              ) ns
+              LEFT JOIN LATERAL (
+                  SELECT tv.table_id, t.table_uuid, tv.name
                     FROM hog_table_version tv
-                    JOIN hog_namespace ns
-                      ON ns.catalog_id = tv.catalog_id AND ns.namespace_id = tv.namespace_id
-                    JOIN hog_table t
-                      ON t.catalog_id = tv.catalog_id AND t.table_id = tv.table_id
+                    -- A primary-key probe per candidate, LIMIT 1 so the
+                    -- planner cannot hash hog_table whole: the generic plan
+                    -- has no estimate for the folded probe and chose that.
+                    CROSS JOIN LATERAL (
+                        SELECT t.table_uuid FROM hog_table t
+                         WHERE t.catalog_id = tv.catalog_id AND t.table_id = tv.table_id
+                           AND t.dropped_snapshot IS NULL
+                         LIMIT 1
+                    ) t
                    WHERE tv.catalog_id = :catalogId
+                     AND tv.namespace_id = ns.namespace_id
                      AND tv.end_snapshot IS NULL
-                     AND tv.name = q.name
-                     AND ns.name = q.namespace
-                     AND NOT ns.dropped
-                     AND t.dropped_snapshot IS NULL
-                   LIMIT 2
-              ) live
+                     AND lower(tv.name COLLATE "C") = lower(q.name COLLATE "C")
+                   ORDER BY tv.name = q.name DESC, tv.name COLLATE "C"
+                   LIMIT 2 -- NameResolution.CANDIDATE_LIMIT
+              ) live ON true
+        ),
+        namespaces AS (
+            SELECT DISTINCT r.ord, r.namespace_id, r.namespace AS name FROM resolved r
         ),
         layouts AS MATERIALIZED (
             SELECT l.table_id, l.object_prefix_field_id AS field_id, c.name AS field_name, c.col_type
@@ -214,7 +253,7 @@ internal object CommitTail {
                AND l.end_snapshot IS NULL
         ),
         tables AS (
-            SELECT r.ord, r.table_id, r.table_uuid, spec.spec_id, spec.field_count,
+            SELECT r.ord, r.namespace_id, r.namespace, r.table_id, r.name, r.table_uuid, spec.spec_id, spec.field_count,
                    CASE WHEN r.appending THEN
                        (SELECT ts.next_row_id FROM hog_table_stats ts
                          WHERE ts.catalog_id = :catalogId AND ts.table_id = r.table_id)
@@ -240,6 +279,7 @@ internal object CommitTail {
                      AND r.appending
                    LIMIT 2
               ) spec ON true
+             WHERE r.table_id IS NOT NULL
         ),
         columns AS (
             SELECT c.table_id, c.field_id, c.col_type
@@ -297,14 +337,25 @@ internal object CommitTail {
                AND end_snapshot IS NULL
                AND NOT EXISTS (SELECT 1 FROM receipt)
         ),
-        -- V33/V37: which of the named namespaces are contained, and which
-        -- namespace holds each (field, value) the paths' hive heads spell.
-        -- One probe of hog_namespace_live_name per distinct name (a commit
-        -- names its target namespaces and the `data/<segment>/` of its
-        -- paths, so usually one or two) and one of
-        -- hog_namespace_live_containment per distinct (field, value), read
+        -- V33/V37: which of the commit's namespaces are contained, and
+        -- which namespace holds each (field, value) the paths' hive heads
+        -- spell. The commit's TARGET namespaces are read by the ids
+        -- `resolved` found, so the map is keyed by their STORED names
+        -- whatever the request spelled (docs/identifier-case.md, "The
+        -- commit path"): keyed by the request's spelling, a contained
+        -- `Team_5` requested as `team_5` was not in the map and its prefix
+        -- was not enforced. The `data/<segment>/` of the paths are bytes
+        -- and stay exact (`:containmentNames`), one probe of
+        -- hog_namespace_live_name each; one of
+        -- hog_namespace_live_containment per distinct (field, value). All
         -- under the commit lock that marking also takes.
         contained AS (
+            SELECT n.name, n.contained_field AS field, n.contained_value AS value, n.contained_org AS org
+              FROM hog_namespace n
+             WHERE n.catalog_id = :catalogId AND NOT n.dropped
+               AND n.namespace_id = ANY(ARRAY(SELECT namespace_id FROM namespaces))
+               AND n.contained_field IS NOT NULL
+            UNION
             SELECT n.name, n.contained_field AS field, n.contained_value AS value, n.contained_org AS org
               FROM hog_namespace n
              WHERE n.catalog_id = :catalogId AND NOT n.dropped
@@ -323,6 +374,7 @@ internal object CommitTail {
                h.next_file_id,
                rc.snapshot_id AS receipt_snapshot_id, rc.schema_version AS receipt_schema_version,
                rc.fingerprint AS receipt_fingerprint, rc.request AS receipt_request,
+               (SELECT json_agg(n ORDER BY n.ord) FROM namespaces n) AS namespaces,
                (SELECT json_agg(t ORDER BY t.ord) FROM tables t) AS tables,
                (SELECT json_agg(c) FROM columns c) AS columns,
                (SELECT json_agg(c) FROM conflicts c) AS conflicts,
@@ -539,9 +591,11 @@ internal object CommitTail {
         /** The DV registrations' numeric targets (a transaction's staged targets are not read). */
         val targetIds: List<Long>,
         /**
-         * Namespace names whose containment the commit must know: every
-         * target table's namespace and every `data/<segment>/` a registered
-         * path names (see [com.posthog.hoglake.model.Containment.segments]).
+         * The `data/<segment>/` names every registered path spells (see
+         * [com.posthog.hoglake.model.Containment.segments]), compared as
+         * bytes. The target tables' namespaces need not be here: the read
+         * takes their containment by the namespace ids it resolved, under
+         * their stored names.
          */
         val containmentNames: List<String> = emptyList(),
         /** The `(field, value)` of every hive head the paths spell, as parallel lists (see [Containment.hiveHeads]). */
@@ -569,11 +623,23 @@ internal object CommitTail {
         val request: String?,
     )
 
-    /** A requested table that resolved live, with its live spec and allocator when it is appended to. */
+    /**
+     * A live table fold-equal to a requested name, in a namespace fold-equal
+     * to the requested one: one of at most [NameResolution.CANDIDATE_LIMIT]
+     * per candidate namespace, with its live spec and allocator when it is
+     * appended to. [CommitService] picks the one the request names by
+     * [NameResolution.resolve]; the others are read only for a legacy
+     * fold-equal pair.
+     */
     data class ResolvedTable(
         /** 1-based position in [ReadInputs.tables]. */
         val ord: Int,
+        val namespaceId: Long,
+        /** The namespace's STORED name. */
+        val namespace: String,
         val tableId: Long,
+        /** The table's STORED name. */
+        val name: String,
         val tableUuid: UUID,
         val specId: Long?,
         val fieldCount: Int?,
@@ -590,6 +656,9 @@ internal object CommitTail {
          */
         val prefixKeyIndexes: List<Int>? = null,
     )
+
+    /** A live namespace fold-equal to a requested one, by its STORED name; at most [NameResolution.CANDIDATE_LIMIT] per request. */
+    data class NamespaceCandidate(val ord: Int, val namespaceId: Long, val name: String)
 
     data class LiveColumn(val tableId: Long, val fieldId: Long, val colType: String)
 
@@ -616,7 +685,13 @@ internal object CommitTail {
     class ReadSet(
         val head: Head,
         val receipt: Receipt?,
-        /** By [ResolvedTable.ord]; a key with no entry did not resolve. More than one row is a broken invariant. */
+        /** By [NamespaceCandidate.ord]: the namespaces fold-equal to each requested one, exact spelling first. */
+        val namespaces: Map<Int, List<NamespaceCandidate>>,
+        /**
+         * By [ResolvedTable.ord]: the tables fold-equal to each requested one
+         * in each of its candidate namespaces, one row per live spec. A key
+         * with no entry matched no live table.
+         */
         val tables: Map<Int, List<ResolvedTable>>,
         /** field_id -> col_type of each appended table's live columns. */
         val columns: Map<Long, Map<Long, String>>,
@@ -629,8 +704,9 @@ internal object CommitTail {
         val targets: Map<Long, Target>,
         val liveDvs: Map<Long, LiveDv>,
         /**
-         * The live contained namespaces among [ReadInputs.containmentNames],
-         * and those holding a [ReadInputs.hiveFields] pair.
+         * The live contained namespaces among the resolved target
+         * namespaces and [ReadInputs.containmentNames], and those holding a
+         * [ReadInputs.hiveFields] pair, keyed by STORED name.
          */
         val contained: Map<String, NamespaceContainment> = emptyMap(),
     )
@@ -684,6 +760,7 @@ internal object CommitTail {
                                 request = rs.getString("receipt_request"),
                             )
                         },
+                    namespaces = section<NamespaceCandidate>(rs.getString("namespaces")).groupBy { it.ord },
                     tables = section<ResolvedTable>(rs.getString("tables")).groupBy { it.ord },
                     columns =
                         section<LiveColumn>(rs.getString("columns"))

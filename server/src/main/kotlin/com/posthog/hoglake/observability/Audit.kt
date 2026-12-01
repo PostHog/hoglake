@@ -198,6 +198,10 @@ object Audit {
             is HoglakeException.IdlessFilesPresent,
             -> "refused"
             is HoglakeException.NotFound -> "not_found"
+            // NotFound's sibling: the name resolved to two legacy objects
+            // instead of none. A refusal of what the caller named, so it
+            // must not fall to "error".
+            is HoglakeException.AmbiguousName -> "ambiguous_name"
             // Authentication and authorization refusals are their own
             // outcomes, not "error". A 401 next to a 500 in the trail is
             // indistinguishable from a server fault, and the question

@@ -23,6 +23,51 @@ URL = os.environ["HOGLAKE_URL"].rstrip("/")
 S3_ENDPOINT = os.environ["DUCKEXT_S3_ENDPOINT"]
 SCHEMA = pa.schema([("a", pa.int64()), ("b", pa.int64())])
 
+# The case-colliding pairs hoglake_case.test reads, in read_fixture.py's
+# catalog. The fixture creates only the first name of each; with
+# poison_metadata the proxy lists the second beside it and serves it from
+# the first, so the suite needs no fold-equal pair on the server (which
+# refuses one once HOGLAKE_REFUSE_COLLIDING_NAMES is on). The extension
+# decides ambiguity from the listings alone.
+TWIN_CATALOG = "/v1/catalogs/duckext-read"
+TWIN_NAMESPACES = {"AmbigNs": "ambigns"}
+TWIN_TABLES = {("ns1", "Ambig_T"): "ambig_t"}
+
+
+def twin_target(path):
+    """The real object's path for a request that names a twin, else None."""
+    parts = path.split("/")
+    if not path.startswith(TWIN_CATALOG + "/namespaces/") or len(parts) < 6:
+        return None
+    # /v1/catalogs/duckext-read/namespaces/{ns}[/tables/{table}[/...]]
+    ns, table = parts[5], parts[7] if len(parts) > 7 and parts[6] == "tables" else None
+    renamed = list(parts)
+    if ns in TWIN_NAMESPACES:
+        renamed[5] = TWIN_NAMESPACES[ns]
+    if table is not None and (ns, table) in TWIN_TABLES:
+        renamed[7] = TWIN_TABLES[(ns, table)]
+    return "/".join(renamed) if renamed != parts else None
+
+
+def add_twins(path, body):
+    """List each twin beside its real half, unless the server already has it."""
+    if path == TWIN_CATALOG + "/namespaces":
+        pairs = {real: twin for twin, real in TWIN_NAMESPACES.items()}
+    else:
+        pairs = {
+            real: twin
+            for (ns, twin), real in TWIN_TABLES.items()
+            if path == f"{TWIN_CATALOG}/namespaces/{ns}/tables"
+        }
+    if not pairs:
+        return body
+    names = {entry["name"] for entry in body}
+    for entry in list(body):
+        twin = pairs.get(entry["name"])
+        if twin is not None and twin not in names:
+            body.append(dict(entry, name=twin))
+    return body
+
 
 class CommitProxy:
     def __init__(self):
@@ -42,6 +87,19 @@ class CommitProxy:
         # Catalog.capabilities the proxy hides from GET /v1/catalogs/{name}
         # (what an older server, or one without the feature, advertises)
         self.withheld_capabilities = set()
+        # namespaces the proxy drops from GET .../namespaces (what a `*`
+        # caller's listing leaves out), so the extension must probe them
+        self.hidden_namespaces = set()
+        # stored name -> the "name" the proxy puts in GET .../namespaces/{ns}
+        self.namespace_name_overrides = {}
+        # typed spelling -> stored namespace: the proxy forwards every
+        # .../namespaces/{typed}[/...] request as .../namespaces/{stored},
+        # so a server that compares names exactly answers as one that
+        # resolves case does (the answer's "name" stays the stored one).
+        # Request bodies are forwarded unchanged. Each rewritten request
+        # is recorded in `aliased` as (method, original path)
+        self.namespace_aliases = {}
+        self.aliased = []
         # forwarded /commit answers as (status, body); a lost ack records
         # the server's real answer here and tells the client 503
         self.commit_results = []
@@ -129,13 +187,39 @@ class CommitProxy:
                                         "DDL fixture files did not hydrate within 15 seconds"
                                     )
                                 time.sleep(0.05)
+                        twin = (
+                            twin_target(path.path)
+                            if owner.poison_metadata and self.command == "GET"
+                            else None
+                        )
+                        target = self.path
+                        if twin is not None:
+                            target = twin + (f"?{path.query}" if path.query else "")
+                        segments = path.path.split("/")
+                        if (
+                            len(segments) > 5
+                            and segments[4] == "namespaces"
+                            and segments[5] in owner.namespace_aliases
+                        ):
+                            segments[5] = owner.namespace_aliases[segments[5]]
+                            owner.aliased.append((self.command, path.path))
+                            target = "/".join(segments) + (
+                                f"?{path.query}" if path.query else ""
+                            )
                         response = client.request(
                             self.command,
-                            URL + self.path,
+                            URL + target,
                             content=data,
                             headers={"Content-Type": "application/json"},
                         )
                     body = response.json()
+                    if response.is_success and owner.poison_metadata:
+                        parts = path.path.split("/")
+                        if twin is not None and len(parts) in (6, 8):
+                            # the twin's own answer carries the twin's name
+                            body["name"] = parts[-1]
+                        elif self.command == "GET" and isinstance(body, list):
+                            body = add_twins(path.path, body)
                     if response.is_success:
                         if (
                             owner.withheld_capabilities
@@ -148,6 +232,23 @@ class CommitProxy:
                                 for capability in body.get("capabilities", [])
                                 if capability not in owner.withheld_capabilities
                             ]
+                        if (
+                            self.command == "GET"
+                            and path.path.startswith("/v1/catalogs/")
+                            and path.path.endswith("/namespaces")
+                        ):
+                            body = [
+                                ns
+                                for ns in body
+                                if ns["name"] not in owner.hidden_namespaces
+                            ]
+                        if (
+                            self.command == "GET"
+                            and "/namespaces/" in path.path
+                            and path.path.count("/") == 5
+                            and body.get("name") in owner.namespace_name_overrides
+                        ):
+                            body["name"] = owner.namespace_name_overrides[body["name"]]
                         if self.command == "GET" and path.path.endswith(
                             "/snapshots/resolve"
                         ):
@@ -902,6 +1003,89 @@ class AppendGuards(unittest.TestCase):
     def test_unknown_conflict_does_not_retry(self):
         self.proxy.injected = [(409, {"error": "future_guard", "detail": "changed"})]
         self.refused(f"INSERT INTO {self.prefix}x VALUES (11, 22)", "future_guard")
+
+    def test_unlisted_namespace_writes_under_its_stored_spelling(self):
+        # DESIGN.md "Identifier case": a namespace the listing does not
+        # show is probed by the typed name, and a server that resolves
+        # case answers the stored one. Object paths are bytes, so every
+        # write path, commit name and request URL built from the entry
+        # must be the stored spelling. The proxy aliases the typed
+        # spelling to the stored namespace, so this runs as on a folding
+        # server whatever the server compares; a request the extension
+        # sends under the typed spelling is forwarded too, and is what
+        # the assertions on `aliased` and `ddl` catch
+        stored = self._testMethodName
+        typed = stored.upper()
+        self.proxy.hidden_namespaces = {stored}
+        self.proxy.namespace_aliases = {typed: stored}
+        ns = f"lake.{typed}"
+        self.run_sql(
+            # finds the namespace through the probe, and creates no twin
+            f"CREATE SCHEMA IF NOT EXISTS {ns}; "
+            f"INSERT INTO {ns}.x VALUES (11, 22), (33, 44); "
+            f"DELETE FROM {ns}.x WHERE a = 11; "
+            f"UPDATE {ns}.x SET b = 0; "
+            f"CREATE TABLE {ns}.z (a BIGINT, b BIGINT); "
+            f"INSERT INTO {ns}.z VALUES (5, 6); "
+            f"CREATE TABLE {ns}.w AS SELECT 1 AS a; "
+            f"ALTER TABLE {ns}.x ADD COLUMN c BIGINT; "
+            f"ALTER TABLE {ns}.x RENAME COLUMN c TO d; "
+            f"ALTER TABLE {ns}.y RENAME TO y2; "
+            f"SELECT CASE WHEN list(a::VARCHAR || ':' || b::VARCHAR || ':' || coalesce(d::VARCHAR, '-')) "
+            f"= ['33:0:-'] THEN 1 ELSE error('wrong x') END FROM {ns}.x; "
+            f"SELECT CASE WHEN count(*) = 1 THEN 1 ELSE error('wrong z') END FROM {ns}.z; "
+            f"SELECT CASE WHEN count(*) = 1 THEN 1 ELSE error('wrong w') END FROM {ns}.w;"
+        )
+
+        def walk(value, key=None):
+            if isinstance(value, dict):
+                for k, v in value.items():
+                    yield from walk(v, k)
+            elif isinstance(value, list):
+                for v in value:
+                    yield from walk(v, key)
+            else:
+                yield key, value
+
+        prefix = f"/data/{stored}/"
+        names = [v for commit in self.proxy.commits for k, v in walk(commit) if k == "namespace"]
+        paths = [v for commit in self.proxy.commits for k, v in walk(commit) if k == "path"]
+        # INSERT, DELETE, UPDATE, INSERT INTO z and the CTAS each commit
+        self.assertGreaterEqual(len(self.proxy.commits), 5)
+        self.assertEqual(set(names), {stored})
+        self.assertTrue(any(p.endswith(".parquet") for p in paths), paths)
+        self.assertTrue(any(p.endswith(".puffin") for p in paths), paths)
+        self.assertEqual([p for p in paths if prefix not in p], [])
+        for table in ("z", "w"):
+            self.assertTrue(any(f"{prefix}{table}/" in p for p in paths), (table, paths))
+        # only the probe goes out under the typed spelling (once per
+        # transaction, and every statement here is its own)
+        probe = ("GET", f"/v1/catalogs/{self.catalog_name}/namespaces/{typed}")
+        self.assertIn(probe, self.proxy.aliased)
+        self.assertEqual([request for request in self.proxy.aliased if request != probe], [])
+        # no POST .../namespaces: every DDL request names the stored one
+        ddl = [path for _, path, _ in self.proxy.ddl]
+        self.assertTrue(any(path.endswith("/tables") for path in ddl), ddl)
+        self.assertTrue(any(path.endswith("/alter") for path in ddl), ddl)
+        self.assertEqual([path for path in ddl if f"/namespaces/{stored}/" not in path], [])
+        for table in ("x", "z", "w"):
+            files = self.files(table)
+            self.assertNotEqual(files, [], table)
+            self.assertEqual([f.path for f in files if prefix not in f.path], [])
+        self.assertEqual(self.ns.table("y2").name, "y2")
+
+    def test_unlisted_namespace_refuses_an_answer_for_another_name(self):
+        # the probe adopts the answer's spelling only when it folds to the
+        # typed name; any other name is a different namespace to write into
+        stored = self._testMethodName
+        self.proxy.hidden_namespaces = {stored}
+        self.proxy.namespace_name_overrides = {stored: "other_ns"}
+        result = self.run_sql(
+            f"INSERT INTO lake.{stored}.x VALUES (11, 22)", succeeds=False
+        )
+        self.assertIn('answered namespace "other_ns"', result.stderr)
+        self.assertEqual(self.proxy.commits, [])
+        self.assertEqual(self.files("x"), [])
 
 
 if __name__ == "__main__":

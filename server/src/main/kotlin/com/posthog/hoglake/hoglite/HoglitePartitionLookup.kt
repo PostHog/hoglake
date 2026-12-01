@@ -119,19 +119,17 @@ internal class HoglitePartitionLookup(
             throw HoglakeException.Validation("snapshot must be between 0 and catalog head")
         }
         if (at < m.earliestSnapshotId) throw HoglakeException.Expired("snapshot $at has expired")
+        // Both names resolve by fold (docs/identifier-case.md), the
+        // namespace to its incarnation alive at `at`.
         val ns =
-            store.queryCatalog(
-                catalog,
-                "SELECT id FROM namespaces WHERE name = ? AND created_snapshot <= ? " +
-                    "AND (dropped_snapshot IS NULL OR dropped_snapshot > ?)",
-                namespace,
-                at,
-                at,
-            ).firstRow()?.get(0)?.asLong()
-                ?: throw HoglakeException.NotFound("namespace '$namespace' at snapshot $at")
+            try {
+                store.namespaceAt(catalog, namespace, at)
+            } catch (_: HoglakeException.NotFound) {
+                throw HoglakeException.NotFound("namespace '$namespace' at snapshot $at")
+            }
         val resolved =
             try {
-                store.tableAt(catalog, ns, namespace, table, at)
+                store.tableAt(catalog, ns.namespaceId, namespace, table, at, ns.name)
             } catch (_: HoglakeException.NotFound) {
                 throw HoglakeException.NotFound("table '$namespace.$table' at snapshot $at")
             }

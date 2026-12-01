@@ -235,7 +235,7 @@ class HogliteHeadReadRaceIntegrationTest {
     @Test
     fun `a later head listing page reads only its own tables' files ended since the first page`() {
         val (c, _) = setup("z1")
-        fillers(c, HogliteCatalogStore.LISTING_PAGE_SIZE + 200)
+        fillers(c, HogliteCatalogStore.TABLE_PAGE_SIZE + 200)
         append(c, "z1", "a.parquet", 10)
         val from = proxy.requests.size
 
@@ -703,6 +703,70 @@ class HogliteHeadReadRaceIntegrationTest {
     }
 
     @Test
+    fun `partition values hold each statement's reply within the held bytes before the next statement`() {
+        val (c, _) = setup()
+        // Eight partition fields, two statements a range, every value of
+        // every field distinct: one range holds 8 x 2,000 values, about
+        // 1.7 MB of counts.
+        val fields = 8
+        val columns = (1..fields).map { ColumnDef("c$it", ColType.LONG) }
+        store.createTable(c, "ns", "w", columns)
+        val spec = (1..fields).map { PartitionFieldDef(it.toLong(), Transform.IDENTITY) }
+        val table = store.alters.alterTable(c, "ns", "w", listOf(AlterOp.SetPartitionSpec(spec)))
+        store.catalogOperation(c) {
+            store.runTx(
+                c,
+                HogliteCatalogStore.freshTxid("test"),
+                null,
+                HogliteTx().apply {
+                    add(
+                        "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < 2000) " +
+                            "INSERT INTO files(id, table_id, begin_snapshot, record_count, file_size_bytes, " +
+                            "row_id_start, stats_state, path, spec_id, partition_values_json) " +
+                            "SELECT 1000000 + i, ?, ?, 1, 10, i, 'pending', 's3://hoglake-it/$c/w/f' || i, ?, " +
+                            "json_array(${(1..fields).joinToString { "printf('$it-%04d', i % (2001 - $it))" }}) " +
+                            "FROM n",
+                        table.tableId,
+                        table.readSnapshotId,
+                        table.partitionSpec!!.specId,
+                    )
+                },
+            )
+        }
+        val budget = 400_000L
+        var peak = 0L
+        pstore.partitionValuesHeldBytes = budget
+        pstore.partitionValuesHeld = { peak = maxOf(peak, it) }
+
+        val values =
+            try {
+                pstore.partitionValues(c, "ns", "w", null, null)
+            } finally {
+                pstore.partitionValuesHeldBytes = HogliteCatalogStore.PARTITION_VALUES_HELD_BYTES
+                pstore.partitionValuesHeld = null
+            }
+
+        assertThat(peak).isPositive().isLessThanOrEqualTo(budget)
+        val expected =
+            store.catalogOperation(c) {
+                (0 until fields).map { key ->
+                    store.queryCatalog(
+                        c,
+                        "SELECT pv.value, COUNT(*) AS n FROM files f, json_each(f.partition_values_json) pv " +
+                            "WHERE f.table_id = ? AND pv.key = ? GROUP BY pv.value ORDER BY n DESC, pv.value LIMIT ?",
+                        table.tableId,
+                        key,
+                        PartitionValues.PARTITION_VALUES_CAP + 1,
+                    ).rows.map { it[0] as String? }
+                }
+            }
+        assertThat(values.fields.map { it.values }).containsExactlyElementsOf(
+            expected.map { it.take(PartitionValues.PARTITION_VALUES_CAP) },
+        )
+        assertThat(values.fields.map { it.truncated }).containsOnly(true)
+    }
+
+    @Test
     fun `partition values that run past the request's deadline refuse before the next range`() {
         val (c, _) = setup()
         partitioned(c, "p", 2500, "json_array(printf('a%04d', i), 'b' || (i % 3))")
@@ -828,10 +892,48 @@ class HogliteHeadReadRaceIntegrationTest {
     }
 
     @Test
+    fun `a view listing refuses once its SQL passes the listing's characters, before reading further`() {
+        val (c, _) = setup()
+        val ns = store.getNamespace(c, "ns")
+        val head = store.getCatalog(c).headSnapshotId
+        store.catalogOperation(c) {
+            store.runTx(
+                c,
+                HogliteCatalogStore.freshTxid("test"),
+                null,
+                HogliteTx().apply {
+                    add(
+                        "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < ?) " +
+                            "INSERT INTO views(id, namespace_id, namespace, name, view_uuid, dialect, sql_text, " +
+                            "created_snapshot) SELECT 1000000 + i, ?, 'ns', printf('v%04d', i), " +
+                            "printf('00000000-0000-4000-8000-%012d', i), 'duckdb', 'SELECT ' || i, ? FROM n",
+                        HogliteViews.VIEW_PAGE_SIZE * 3,
+                        ns.namespaceId,
+                        head,
+                    )
+                },
+            )
+        }
+        val from = proxy.requests.size
+        // The first page's SQL is 892 characters, the first two pages' 1,892.
+        pstore.views.listSqlChars = 1_000
+
+        try {
+            assertThatThrownBy { pstore.views.list(c, "ns") }
+                .isInstanceOf(HoglakeException.Validation::class.java)
+                .hasMessageContaining("views of namespace 'ns' have more than 1000 characters of SQL")
+        } finally {
+            pstore.views.listSqlChars = HogliteViews.VIEW_LIST_SQL_CHARS
+        }
+        // The third page is never read.
+        assertThat(proxy.requests.drop(from).count { "FROM views INDEXED BY views_live" in it }).isEqualTo(2)
+    }
+
+    @Test
     fun `an expiry floor that moves between head listing pages lists again from the new head`() {
         // a0000 sorts before the fillers, onto the first page.
         val (c, _) = setup("a0000")
-        fillers(c, HogliteCatalogStore.LISTING_PAGE_SIZE + 200)
+        fillers(c, HogliteCatalogStore.TABLE_PAGE_SIZE + 200)
         append(c, "a0000", "a.parquet", 10)
         append(c, "a0000", "b.parquet", 10)
         val first = store.getCatalog(c).headSnapshotId
@@ -948,7 +1050,7 @@ class HogliteHeadReadRaceIntegrationTest {
     @Test
     fun `an expiry floor that moves between pinned listing pages lists the snapshot again in the new window`() {
         val (c, _) = setup("a0000")
-        fillers(c, HogliteCatalogStore.LISTING_PAGE_SIZE + 200)
+        fillers(c, HogliteCatalogStore.TABLE_PAGE_SIZE + 200)
         append(c, "a0000", "a.parquet", 10)
         append(c, "a0000", "b.parquet", 10)
         val at = store.getCatalog(c).headSnapshotId
@@ -977,6 +1079,45 @@ class HogliteHeadReadRaceIntegrationTest {
         assertThat(listing.single { it.name == "a0000" }.snapshotCount).isEqualTo(1L)
         // The later page of both attempts.
         assertThat(proxy.requests.drop(from).count { LATER_PINNED_TABLE_PAGE in it }).isEqualTo(2)
+    }
+
+    @Test
+    fun `a partition report finds each file's DV at its head without walking the file's DV history`() {
+        val (c, _) = setup()
+        val table = partitioned(c, "p", 2, "json_array('a', 'b')")
+        val at = table.readSnapshotId
+        // File 1 has 300 epochs, only the newest live; file 2 has 300,
+        // every one ended by `at`.
+        store.catalogOperation(c) {
+            store.runTx(
+                c,
+                HogliteCatalogStore.freshTxid("test"),
+                null,
+                HogliteTx().apply {
+                    add(
+                        "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < 600) " +
+                            "INSERT INTO dvs(delete_file_id, data_file_id, table_id, path, delete_count, " +
+                            "file_size_bytes, begin_snapshot, end_snapshot, epoch) " +
+                            "SELECT 3000000 + i, ? + 1 + (i > 300), ?, 's3://hoglake-it/$c/dv' || i, 1, 3, " +
+                            "? - 1, CASE WHEN i = 300 THEN NULL ELSE ? END, (i - 1) % 300 + 1 FROM n",
+                        1_000_000L * table.tableId,
+                        table.tableId,
+                        at,
+                        at,
+                    )
+                },
+            )
+        }
+        val from = proxy.requests.size
+
+        val group = pstore.partitions.partitionStats(c, "ns", "p", 1).partitions.single()
+
+        assertThat(group.fileCount).isEqualTo(2L)
+        assertThat(group.dvCount).isEqualTo(1L)
+        // The newest epoch first, on the primary key: no sort, no scan.
+        val plan = plans(c, from, "r.partition_values_json").single()
+        assertThat(plan).anyMatch { "SEARCH d USING INDEX sqlite_autoindex_dvs_1 (data_file_id=?)" in it }
+        assertThat(plan).noneMatch { "TEMP B-TREE" in it }
     }
 
     @Test

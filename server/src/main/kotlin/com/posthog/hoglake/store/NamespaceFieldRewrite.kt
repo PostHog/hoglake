@@ -6,6 +6,7 @@ import com.fasterxml.jackson.core.JsonToken
 import com.fasterxml.jackson.core.StreamReadFeature
 import com.fasterxml.jackson.core.StreamWriteFeature
 import com.fasterxml.jackson.core.async.ByteArrayFeeder
+import com.posthog.hoglake.service.Identifiers
 import java.io.ByteArrayOutputStream
 
 /**
@@ -13,7 +14,10 @@ import java.io.ByteArrayOutputStream
  * ([MountHostClient.schemaNamespace], [MountHostClient.schemaTable]), made
  * while the answer streams: [field] of the top-level JSON object must be the
  * string [from], the schema's name on its host, and becomes [to], its local
- * name. Every other token is copied as it was read, a number by its text, so
+ * name. [from] is compared after the ASCII fold ([Identifiers.foldEquals]): a
+ * host resolves the name it was asked for by fold and answers with its stored
+ * spelling, which is still the schema asked for, and the alias replaces the
+ * spelling either way. Every other token is copied as it was read, a number by its text, so
  * `1e10`, `-0.0` and `1.10` stay as the host wrote them. Whitespace is
  * dropped and string escapes are written anew; no value changes.
  *
@@ -93,7 +97,7 @@ internal class NamespaceFieldRewrite(
         previous = token
         when {
             atField -> {
-                if (token != JsonToken.VALUE_STRING || parser.text != from) {
+                if (token != JsonToken.VALUE_STRING || !Identifiers.foldEquals(parser.text, from)) {
                     throw refuse("an object whose $field is not the schema's name on the host")
                 }
                 generator.writeString(to)
