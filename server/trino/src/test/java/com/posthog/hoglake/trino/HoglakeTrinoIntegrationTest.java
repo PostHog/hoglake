@@ -867,6 +867,11 @@ class HoglakeTrinoIntegrationTest
      * through its case-insensitive fallback; the row values prove the
      * binding. The server's own id-less binding (hydrator, compaction) is
      * not exercised here: the commit ships inline stats.
+     *
+     * <p>The listing and DESCRIBE assertions would pass against a server that
+     * compares names exactly, because the connector lowercases both; the
+     * query and the INSERT are what discriminate. The INSERT's registered
+     * paths are the one assertion on the write path.
      */
     @Test
     void mixedCaseNamesAreReadThroughTrinoInLowercase()
@@ -908,6 +913,25 @@ class HoglakeTrinoIntegrationTest
             assertThat(row.get("name")).isEqualTo(i == 13 ? null : String.format("row-%02d", i));
             assertThat(row.get("score")).isEqualTo(i % 5 == 0 ? null : i * 1.5);
         }
+
+        // The write path. Trino sends `mixedcase.events`; a connector that
+        // built its directory from those names would write under
+        // data/mixedcase/events/, beside the table's own files and invisible
+        // to anything reading by prefix. The connector takes the stored
+        // names from the table answer (PostHog/truffle#245), so every file
+        // hoglake registered for the table is under the stored spelling.
+        try (Connection connection = connect();
+                Statement statement = connection.createStatement()) {
+            statement.executeUpdate("INSERT INTO hoglake.mixedcase.events (id, name, score) VALUES (100, 'via-trino', 2.5)");
+        }
+        List<String> paths = new ArrayList<>();
+        for (JsonNode file : JSON.readTree(get("/v1/catalogs/lake/namespaces/MixedCase/tables/Events/files"))) {
+            paths.add(file.get("path").asText());
+        }
+        assertThat(paths).as("files registered for MixedCase.Events").hasSize(2)
+                .allSatisfy(path -> assertThat(path).startsWith(s3("data/MixedCase/Events/")));
+        assertThat(query("SELECT name, score FROM hoglake.mixedcase.events WHERE id = 100"))
+                .containsExactly(Map.of("name", "via-trino", "score", 2.5));
     }
 
     /** The sample parquet under the stored names' prefix, committed to MixedCase.Events. */
