@@ -371,6 +371,9 @@ class HogliteCatalogStore(
     /** Bytes of counts [partitionValues] holds at once; a test hook, so a test can force several walks. */
     internal var partitionValuesHeldBytes: Long = PARTITION_VALUES_HELD_BYTES
 
+    /** Bytes of groups and small-file sizes a partition report holds ([HoglitePartitions]); a test hook. */
+    internal var partitionReportHeldBytes: Long = PARTITION_REPORT_HELD_BYTES
+
     /** [partitionValues]'s bound per spec field on a request's walks; a test hook, so a test can run out of it. */
     internal var partitionValuesFieldDeadlineMs: Long = PARTITION_VALUES_FIELD_DEADLINE_MS
 
@@ -380,16 +383,23 @@ class HogliteCatalogStore(
     /**
      * The meta row of each (name, tenant) in [bound], in order: the row,
      * or null when that tenant does not exist (404) or has no meta row.
-     * Any other answer for an item is retried on its own through
-     * [HogliteClient.query] (which owns re-routing and the retry budget),
-     * and an item that still fails fails the call, as a single
-     * [getCatalog] would. That covers a whale-class tenant: the batch goes
-     * to the standard pool, which answers that item 421 with the class,
-     * and the retry follows the hint to the whale pool.
+     * A 403 fails the call. Any other answer for an item is retried on its
+     * own through [HogliteClient.query] (which owns re-routing and the
+     * retry budget), and an item that still fails fails the call, as a
+     * single [getCatalog] would. That covers a whale-class tenant: the
+     * batch goes to the standard pool, which answers that item 421 with the
+     * class, and the retry follows the hint to the whale pool. An item's
+     * 401 carries no `Date`, so the first such item is re-read alone, and
+     * its refusal fails the call with a `Date`. That is often a relaying
+     * pod's, not the verifier's, so [HogliteClient.authorityRefusal] judges
+     * each rule on the stricter of it and hoglake's clock. The other 401
+     * items are retried only when that re-read succeeds, so a refused token
+     * costs one read more, not one per item.
      */
     private fun readMetas(bound: List<Pair<String, String>>): List<List<Any?>?> {
         val out = arrayOfNulls<List<Any?>>(bound.size)
         val retry = mutableListOf<Int>()
+        val refused = mutableListOf<Int>()
         val sql = metaSql
         val chunks = bound.indices.chunked(listBatchSize.coerceIn(1, HogliteClient.MAX_BATCH_READS))
         // The chunks are independent requests: sent together, a list costs
@@ -410,11 +420,15 @@ class HogliteCatalogStore(
                 when {
                     a.status == 200 -> out[i] = a.result!!.firstRow()
                     a.status == 404 -> out[i] = null
-                    a.status == 401 || a.status == 403 ->
-                        throw mapRejected(bound[i].first, HogliteRejected(a.status, a.body))
+                    a.status == 403 -> throw mapRejected(bound[i].first, HogliteRejected(a.status, a.body))
+                    a.status == 401 -> refused += i
                     else -> retry += i
                 }
             }
+        }
+        refused.firstOrNull()?.let { i ->
+            out[i] = readMetaOne(bound[i].first, bound[i].second, sql)
+            retry += refused.drop(1)
         }
         if (retry.isNotEmpty()) {
             val rows = parallelReads(retry) { i -> readMetaOne(bound[i].first, bound[i].second, sql) }
@@ -1114,6 +1128,9 @@ class HogliteCatalogStore(
             if (System.nanoTime() - deadline > 0) throw unverified(null)
             return try {
                 read()
+            } catch (e: HoglakeException.BackendTokenNotYetValid) {
+                // The caller's token, not the scan: keep its Retry-After.
+                throw e
             } catch (e: HoglakeException.CommitOutcomeUnknown) {
                 // A request that partly applied, not a scan that ran out of time.
                 throw e
@@ -1499,62 +1516,99 @@ class HogliteCatalogStore(
             if (snapshot == null && atTimestamp == null) return headRetried(true) { headListing(catalog, namespace) }
             val m = meta(catalog)
             val at = resolveRead(catalog, m, snapshot, atTimestamp)
-            return retainedRead(catalog, at) {
-                // A pinned listing resolves the namespace incarnation at its snapshot.
-                val ns = namespaceAt(catalog, namespace, at)
-                // snapshotCount/earliestSnapshotId count RETAINED change rows, so
-                // the window opens at the expiry floor — read from meta so the
-                // day expiry lands the read is already right.
-                // Object ids overlap across tables, namespaces, and views.
-                val tableKinds = ChangeKind.TABLE_SCOPED.map { it.wire }.toTypedArray()
-                val kindParams = tableKinds.joinToString(",") { "?" }
-                // Columns 4-6 (the totals) are filled per page below, and
-                // column 9 (the head) and the table_totals join are unused
-                // here. They keep the pinned statement as it was before the
-                // head listing moved to its own transaction (#537). Keyset
-                // pages under hoglited's row cap (#686), all pinned at `at`.
-                return keysetPages(null) { last ->
-                    val page =
-                        queryCatalog(
-                            catalog,
-                            """SELECT t.id, t.table_uuid, v.name, v.comment, NULL, NULL, NULL,
-                                      (SELECT COUNT(DISTINCT c.snapshot_id) FROM changes c
-                                        WHERE c.object_id = t.id AND c.kind IN ($kindParams)
-                                          AND c.snapshot_id >= ? AND c.snapshot_id <= ?),
-                                      (SELECT MIN(c.snapshot_id) FROM changes c
-                                        WHERE c.object_id = t.id AND c.kind IN ($kindParams)
-                                          AND c.snapshot_id >= ? AND c.snapshot_id <= ?),
-                                      ${HogliteSchema.HEAD_SQL}
-                                 FROM tables t
-                                 JOIN table_versions v ON v.table_id = t.id
-                                  AND v.begin_snapshot <= ? AND (v.end_snapshot IS NULL OR v.end_snapshot > ?)
-                                 LEFT JOIN table_totals tt ON tt.table_id = t.id
-                                WHERE v.namespace_id = ?
-                                  AND t.created_snapshot <= ? AND (t.dropped_snapshot IS NULL OR t.dropped_snapshot > ?)
-                                  ${if (last == null) "" else "AND (v.name, t.id) > (?, ?)"}
-                                ORDER BY v.name, t.id LIMIT $LISTING_PAGE_SIZE""",
-                            *tableKinds,
-                            m.earliestSnapshotId,
-                            at,
-                            *tableKinds,
-                            m.earliestSnapshotId,
-                            at,
-                            at,
-                            at,
-                            ns.namespaceId,
-                            at,
-                            at,
-                            *(last?.let { arrayOf(it[2], it[0]) } ?: emptyArray()),
-                        ).rows
-                    // Totals are the files visible at `at`, as Postgres's
-                    // listing rolls them up at its snapshot: a PINNED listing
-                    // aggregates the manifest at `at`, never the head counters
-                    // (table_totals is exact at head only, see headListing).
-                    val totals = totalsAt(catalog, page.map { it[0].asLong() }, at)
-                    page.map { r -> r.take(4) + totals.getValue(r[0].asLong()) + r.drop(7) }
-                }.map { tableSummaryOf(it) }
+            return pinnedListing(catalog, namespace, at, m.earliestSnapshotId)
+        }
+
+    /**
+     * A pinned listTables at [at], in keyset pages. snapshotCount and
+     * earliestSnapshotId count retained change rows from the expiry
+     * floor ([floor] when [at] was resolved), so a sweep between two pages that moves the floor but keeps
+     * [at] leaves the later pages fewer to count (see
+     * [headListingPages]): [retainedRead] refuses a floor other than the
+     * first page's, and the listing reads [at] again in the new window,
+     * up to [HEAD_READ_ATTEMPTS] times. A sweep that passes [at] is
+     * final, as for any pinned read.
+     */
+    private fun pinnedListing(
+        catalog: String,
+        namespace: String,
+        at: Long,
+        floor: Long,
+    ): List<TableSummaryInfo> {
+        var attempt = 1
+        var window = floor
+        while (true) {
+            try {
+                return retainedRead(catalog, at, window) { pinnedListingPages(catalog, namespace, at, window) }
+            } catch (e: HoglakeException.Expired) {
+                val now = meta(catalog).earliestSnapshotId
+                if (attempt == HEAD_READ_ATTEMPTS || at < now) throw e
+                window = now
+                attempt++
             }
         }
+    }
+
+    /** [pinnedListing]'s pages at [at], counting retained change rows from [floor]. */
+    private fun pinnedListingPages(
+        catalog: String,
+        namespace: String,
+        at: Long,
+        floor: Long,
+    ): List<TableSummaryInfo> {
+        // A pinned listing resolves the namespace incarnation at its snapshot.
+        val ns = namespaceAt(catalog, namespace, at)
+        // snapshotCount/earliestSnapshotId count RETAINED change rows, so
+        // the window opens at the expiry floor [floor].
+        // Object ids overlap across tables, namespaces, and views.
+        val tableKinds = ChangeKind.TABLE_SCOPED.map { it.wire }.toTypedArray()
+        val kindParams = tableKinds.joinToString(",") { "?" }
+        // Columns 4-6 (the totals) are filled per page below, and
+        // column 9 (the head) and the table_totals join are unused
+        // here. They keep the pinned statement as it was before the
+        // head listing moved to its own transaction (#537). Keyset
+        // pages under hoglited's row cap (#686), all pinned at `at`.
+        return keysetPages(null) { last ->
+            val page =
+                queryCatalog(
+                    catalog,
+                    """SELECT t.id, t.table_uuid, v.name, v.comment, NULL, NULL, NULL,
+                              (SELECT COUNT(DISTINCT c.snapshot_id) FROM changes c
+                                WHERE c.object_id = t.id AND c.kind IN ($kindParams)
+                                  AND c.snapshot_id >= ? AND c.snapshot_id <= ?),
+                              (SELECT MIN(c.snapshot_id) FROM changes c
+                                WHERE c.object_id = t.id AND c.kind IN ($kindParams)
+                                  AND c.snapshot_id >= ? AND c.snapshot_id <= ?),
+                              ${HogliteSchema.HEAD_SQL}
+                         FROM tables t
+                         JOIN table_versions v ON v.table_id = t.id
+                          AND v.begin_snapshot <= ? AND (v.end_snapshot IS NULL OR v.end_snapshot > ?)
+                         LEFT JOIN table_totals tt ON tt.table_id = t.id
+                        WHERE v.namespace_id = ?
+                          AND t.created_snapshot <= ? AND (t.dropped_snapshot IS NULL OR t.dropped_snapshot > ?)
+                          ${if (last == null) "" else "AND (v.name, t.id) > (?, ?)"}
+                        ORDER BY v.name, t.id LIMIT $LISTING_PAGE_SIZE""",
+                    *tableKinds,
+                    floor,
+                    at,
+                    *tableKinds,
+                    floor,
+                    at,
+                    at,
+                    at,
+                    ns.namespaceId,
+                    at,
+                    at,
+                    *(last?.let { arrayOf(it[2], it[0]) } ?: emptyArray()),
+                ).rows
+            // Totals are the files visible at `at`, as Postgres's
+            // listing rolls them up at its snapshot: a PINNED listing
+            // aggregates the manifest at `at`, never the head counters
+            // (table_totals is exact at head only, see headListing).
+            val totals = totalsAt(catalog, page.map { it[0].asLong() }, at)
+            page.map { r -> r.take(4) + totals.getValue(r[0].asLong()) + r.drop(7) }
+        }.map { tableSummaryOf(it) }
+    }
 
     /**
      * A head listTables: meta, the live namespace and the listing in ONE
@@ -1711,7 +1765,9 @@ class HogliteCatalogStore(
     /**
      * Every row of a keyset-paged read. [page] gets the last row of the
      * page before ([after] for the first call) and returns at most
-     * [pageSize] rows; a shorter page is the last.
+     * [pageSize] rows; a shorter page is the last. A page that ends on the
+     * row it started after (a sort key that is not unique) fails the read
+     * rather than read the same page forever.
      */
     internal inline fun keysetPages(
         after: List<Any?>?,
@@ -1724,6 +1780,7 @@ class HogliteCatalogStore(
             val next = page(last)
             rows.addAll(next)
             if (next.size < pageSize) return rows
+            check(next.last() != last) { "keyset page ended on the row it started after: $last" }
             last = next.last()
         }
     }
@@ -2135,11 +2192,30 @@ class HogliteCatalogStore(
                         " AND EXISTS (SELECT 1 FROM json_each(f.partition_values_json) pv " +
                             "WHERE pv.key = $keyIndex AND pv.value = ?)"
                     }
+                // Ordering bounds read one stats entry, the sort order's leading
+                // field, and nothing reads split offsets: narrowing in the engine
+                // keeps a page of wide files inside its response cap (#685). The
+                // keyset subquery picks the page first, so the narrowing walks
+                // only the page's stats_json.
+                val sortSpec = sortSpecAt(catalog, t.tableId, at)
+                val leadingFieldId = sortSpec?.fields?.firstOrNull()?.sourceFieldId
+                val stats =
+                    if (leadingFieldId == null) {
+                        "NULL"
+                    } else {
+                        "(SELECT json_group_array(json(s.value)) FROM json_each(f.stats_json) s " +
+                            "WHERE json_extract(s.value, '\$.fieldId') = ?)"
+                    }
+                val projection =
+                    HogliteSql.FILE_COLUMNS
+                        .replace("f.stats_json", stats)
+                        .replace("f.split_offsets_json", "NULL")
                 val prefix =
-                    "SELECT ${HogliteSql.FILE_COLUMNS} FROM files f WHERE f.table_id = ? " +
+                    "SELECT $projection FROM (SELECT f.id AS fid FROM files f WHERE f.table_id = ? " +
                         "AND f.begin_snapshot <= ? AND (f.end_snapshot IS NULL OR f.end_snapshot > ?)" + partitionWhere
                 val baseArgs =
                     buildList<Any?> {
+                        if (leadingFieldId != null) add(leadingFieldId)
                         add(t.tableId)
                         add(at)
                         add(at)
@@ -2148,6 +2224,7 @@ class HogliteCatalogStore(
                 val page = mutableListOf<FileRow>()
                 var last: List<Any?>? = null
                 var remaining = limit ?: Int.MAX_VALUE
+                var pageSize = SCAN_PAGE_SIZE
                 while (remaining > 0) {
                     val cursor = last
                     val cursorArgs = mutableListOf<Any?>()
@@ -2173,20 +2250,30 @@ class HogliteCatalogStore(
                             val comparison = if (desc) "<" else ">"
                             " AND (${sortColumnSql(sort)} $comparison ? OR (${sortColumnSql(sort)} = ? AND f.id > ?))"
                         }
-                    val count = minOf(remaining, SCAN_PAGE_SIZE)
+                    val count = minOf(remaining, pageSize)
                     val initialOffset = if (last == null && limit != null) offset else 0
                     val rows =
-                        queryCatalog(
-                            catalog,
-                            prefix + after + " ORDER BY $orderBy LIMIT ? OFFSET ?",
-                            *(baseArgs + cursorArgs + listOf(count, initialOffset)).toTypedArray(),
-                        ).rows
+                        try {
+                            queryCatalog(
+                                catalog,
+                                prefix + after + " ORDER BY $orderBy LIMIT ? OFFSET ?) k " +
+                                    "JOIN files f ON f.id = k.fid ORDER BY $orderBy",
+                                *(baseArgs + cursorArgs + listOf(count, initialOffset)).toTypedArray(),
+                            ).rows
+                        } catch (tooLarge: HoglakeException.BackendResultTooLarge) {
+                            // One stats entry per file can still exceed the cap: wide
+                            // string bounds on the leading sort field. Narrow the next
+                            // statement from the same cursor, never retry the refused one.
+                            if (count == 1) throw tooLarge
+                            pageSize = maxOf(1, count / 2)
+                            continue
+                        }
                     page.addAll(rows.map { toFileRow(it) })
                     remaining -= rows.size
                     if (rows.size < count) break
                     last = rows.last()
                 }
-                return withOrderingBounds(catalog, t.tableId, at, page)
+                return withOrderingBounds(catalog, t.tableId, at, sortSpec, page)
             }
         }
 
@@ -2705,7 +2792,38 @@ class HogliteCatalogStore(
                 // that was live then.
                 // Only requested payload travels over the wire. Keyset pages share
                 // one logical snapshot AND the operation's immutable tenant binding.
-                val statsBytes = if (columnStats != null) "length(CAST(f.stats_json AS BLOB))" else "0"
+                // `stats_fields` narrows the stored stats IN the engine, so a
+                // one-field request over a wide table costs one entry per file,
+                // not the whole stats_json, against every budget below (#685).
+                val fieldIds = columnStats?.fieldIds
+                val wantedCte = if (fieldIds != null) "WITH wanted(id) AS (SELECT value FROM json_each(?)) " else ""
+                val wantedArgs: Array<Any?> = fieldIds?.let { arrayOf(json.writeValueAsString(it)) } ?: emptyArray()
+                val narrowFrom =
+                    "FROM json_each(f.stats_json) s " +
+                        "WHERE json_extract(s.value, '\$.fieldId') IN (SELECT id FROM wanted)"
+                val narrowedAgg = "json_group_array(json(s.value))"
+                val narrowed = if (fieldIds == null) "f.stats_json" else "(SELECT $narrowedAgg $narrowFrom)"
+                // Narrowing walks the file's whole stats_json, so it runs ONCE
+                // per row: the MATERIALIZED page keeps SQLite from copying it
+                // into the length check, the CASE and the length column, and
+                // its LIMITed keyset subquery from running it on rows past the
+                // page. A page of 256 files of a 1,000-column table still costs
+                // about 0.1 s of hoglited time, 10,000 columns about 1 s.
+                // The page holds a narrowed payload only up to the per-row
+                // share, and the length of a larger one in its place: never
+                // 256 full payloads the CASE below then drops (128 of 2 MiB
+                // took ~380 MiB of SQLite heap or temp files). SQLite computes
+                // the three identical aggregate calls once.
+                val pageNarrowed =
+                    "(SELECT CASE WHEN length(CAST($narrowedAgg AS BLOB)) <= $SCAN_MAX_ROW_JSON_BYTES " +
+                        "THEN $narrowedAgg ELSE length(CAST($narrowedAgg AS BLOB)) END $narrowFrom)"
+                val statsColumn = if (fieldIds == null) "f.stats_json" else "p.ns"
+                val statsBytes =
+                    when {
+                        columnStats == null -> "0"
+                        fieldIds == null -> "length(CAST(f.stats_json AS BLOB))"
+                        else -> "CASE WHEN typeof(p.ns) = 'integer' THEN p.ns ELSE length(CAST(p.ns AS BLOB)) END"
+                    }
                 val offsetBytes = if (splitOffsets) "length(CAST(f.split_offsets_json AS BLOB))" else "0"
 
                 fun boundedJson(
@@ -2717,9 +2835,51 @@ class HogliteCatalogStore(
                     } else {
                         "CASE WHEN $bytes <= $SCAN_MAX_ROW_JSON_BYTES THEN $column ELSE NULL END"
                     }
+
+                // A payload over the page's per-row share is not refused: it is
+                // read outside the page, so a page stays inside the engine's
+                // response cap and a file PostgreSQL serves (100k split offsets,
+                // stats of a wide table) is served here too (#685). The page's
+                // oversized payloads of one column share a query while their
+                // summed length stays under SCAN_ALONE_BATCH_BYTES: one round
+                // trip per batch, not per file.
+                fun oversized(
+                    column: String,
+                    lengths: Map<Long, Long>,
+                ): Map<Long, Any?> {
+                    val payloads = HashMap<Long, Any?>()
+                    val batch = mutableListOf<Long>()
+                    var batchBytes = 0L
+
+                    fun read() {
+                        if (batch.isEmpty()) return
+                        queryCatalog(
+                            catalog,
+                            "${wantedCte}SELECT f.id, $column FROM files f " +
+                                "WHERE f.id IN (SELECT value FROM json_each(?))",
+                            *wantedArgs,
+                            json.writeValueAsString(batch),
+                        ).rows.forEach { payloads[it[0].asLong()] = it[1] }
+                        // A page's file is never missing here unless expiry purged
+                        // it, which retainedRead reports as Expired; never read
+                        // a missing payload as null.
+                        check(payloads.keys.containsAll(batch)) {
+                            "scan plan read-alone payloads missing for files ${batch - payloads.keys}"
+                        }
+                        batch.clear()
+                        batchBytes = 0L
+                    }
+                    for ((fileId, length) in lengths) {
+                        if (batchBytes + length > SCAN_ALONE_BATCH_BYTES) read()
+                        batch += fileId
+                        batchBytes += length
+                    }
+                    read()
+                    return payloads
+                }
                 val projection =
                     HogliteSql.FILE_COLUMNS
-                        .replace("f.stats_json", boundedJson("f.stats_json", statsBytes))
+                        .replace("f.stats_json", boundedJson(statsColumn, statsBytes))
                         .replace("f.split_offsets_json", boundedJson("f.split_offsets_json", offsetBytes))
                 var afterRow = -1L
                 var afterId = -1L
@@ -2730,47 +2890,78 @@ class HogliteCatalogStore(
                     val rows =
                         queryCatalog(
                             catalog,
-                            """SELECT $projection,
+                            """${if (fieldIds != null) "$wantedCte," else "WITH"} page AS MATERIALIZED (
+                               SELECT f.id AS id, ${if (fieldIds != null) pageNarrowed else "NULL"} AS ns
+                                 FROM (SELECT f.id FROM files f
+                                        WHERE f.table_id = ? AND f.begin_snapshot <= ?
+                                          AND (f.end_snapshot IS NULL OR f.end_snapshot > ?)
+                                          AND (f.row_id_start, f.id) > (?, ?)
+                                        ORDER BY f.row_id_start, f.id LIMIT ?) k
+                                 JOIN files f ON f.id = k.id)
+                       SELECT $projection,
                               d.delete_file_id, d.path, d.delete_count, d.file_size_bytes, d.begin_snapshot,
                               $statsBytes, $offsetBytes
-                         FROM files f
+                         FROM page p
+                         JOIN files f ON f.id = p.id
                          LEFT JOIN dvs d ON d.data_file_id = f.id
                            AND d.begin_snapshot <= ? AND (d.end_snapshot IS NULL OR d.end_snapshot > ?)
                            AND d.epoch = (SELECT MAX(d2.epoch) FROM dvs d2
                                            WHERE d2.data_file_id = f.id AND d2.begin_snapshot <= ?
                                              AND (d2.end_snapshot IS NULL OR d2.end_snapshot > ?))
-                        WHERE f.table_id = ? AND f.begin_snapshot <= ?
-                          AND (f.end_snapshot IS NULL OR f.end_snapshot > ?)
-                          AND (f.row_id_start, f.id) > (?, ?)
-                        ORDER BY f.row_id_start, f.id LIMIT ?""",
-                            at,
-                            at,
-                            at,
-                            at,
+                        ORDER BY f.row_id_start, f.id""",
+                            *wantedArgs,
                             t.tableId,
                             at,
                             at,
                             afterRow,
                             afterId,
                             SCAN_PAGE_SIZE,
+                            at,
+                            at,
+                            at,
+                            at,
                         )
-                    for (r in rows.rows) {
-                        if ((r[20].asLongOrNull() ?: 0L) > SCAN_MAX_ROW_JSON_BYTES ||
-                            (r[21].asLongOrNull() ?: 0L) > SCAN_MAX_ROW_JSON_BYTES
-                        ) {
-                            throw HoglakeException.Validation(
-                                "scan plan file metadata exceeds maximum $SCAN_MAX_ROW_JSON_BYTES bytes",
-                            )
-                        }
+                    val statsAlone = LinkedHashMap<Long, Long>()
+                    val offsetsAlone = LinkedHashMap<Long, Long>()
+                    for (row in rows.rows) {
+                        val statsLength = row[20].asLongOrNull() ?: 0L
+                        val offsetsLength = row[21].asLongOrNull() ?: 0L
+                        if (statsLength > SCAN_MAX_ROW_JSON_BYTES) statsAlone[row[0].asLong()] = statsLength
+                        if (offsetsLength > SCAN_MAX_ROW_JSON_BYTES) offsetsAlone[row[0].asLong()] = offsetsLength
                         // Conservative UTF-8 + JSON envelope budget, independent of
-                        // HTTP timeouts. Refuse, never return a truncated scan.
+                        // HTTP timeouts. Refuse, never return a truncated scan. It
+                        // runs before a payload is read alone, so an unaffordable
+                        // one is never fetched.
                         budget.add(
-                            512L + json.writeValueAsBytes(r).size,
-                            (r[20].asLongOrNull() ?: 0L) + (r[21].asLongOrNull() ?: 0L),
+                            512L + json.writeValueAsBytes(row).size +
+                                (statsAlone[row[0].asLong()] ?: 0L) + (offsetsAlone[row[0].asLong()] ?: 0L),
+                            statsLength + offsetsLength,
                         )
                     }
+                    val stats = oversized(narrowed, statsAlone)
+                    val offsets = oversized("f.split_offsets_json", offsetsAlone)
+                    // The budget charged the lengths the page measured. A payload
+                    // rewritten in place since (a concurrent INT -> LONG promotion
+                    // widens stats_json) comes back longer: charge the difference
+                    // before the page is accepted, or the caps stop being caps.
+                    for ((charged, fetched) in listOf(statsAlone to stats, offsetsAlone to offsets)) {
+                        for ((fileId, length) in charged) {
+                            val payload = fetched[fileId] as? String ?: continue
+                            val grown = payload.toByteArray(Charsets.UTF_8).size - length
+                            if (grown > 0) budget.grow(grown, grown)
+                        }
+                    }
+                    val page =
+                        rows.rows.map { row ->
+                            val fileId = row[0].asLong()
+                            if (fileId !in statsAlone && fileId !in offsetsAlone) return@map row
+                            row.toMutableList().apply {
+                                if (fileId in statsAlone) this[12] = stats[fileId]
+                                if (fileId in offsetsAlone) this[13] = offsets[fileId]
+                            }
+                        }
                     collected.addAll(
-                        rows.rows.map { r ->
+                        page.map { r ->
                             val fr = toFileRow(r)
                             val dv =
                                 if (r[15] == null) {
@@ -3289,7 +3480,7 @@ class HogliteCatalogStore(
     }
 
     /** The namespace incarnation alive at [at]: created at or before it, not dropped by it. */
-    private fun namespaceAt(
+    internal fun namespaceAt(
         catalog: String,
         namespace: String,
         at: Long,
@@ -3611,10 +3802,10 @@ class HogliteCatalogStore(
         catalog: String,
         tableId: Long,
         at: Long,
+        sort: SortSpec?,
         page: List<FileRow>,
     ): List<DataFile> {
         if (page.isEmpty()) return emptyList()
-        val sort = sortSpecAt(catalog, tableId, at)
         if (sort == null || sort.fields.isEmpty()) {
             return page.map { fr ->
                 val f = fr.file
@@ -3984,7 +4175,7 @@ class HogliteCatalogStore(
         val detail = body?.get("error")?.asText() ?: r.body
         return when {
             // Only before a tx of the request applied: the client makes a later 401 CommitOutcomeUnknown.
-            r.status == 401 -> HoglakeException.Unauthenticated("invalid_token", "backend refused request authority")
+            r.status == 401 -> client.authorityRefusal(r.backendClockSeconds)
             r.status == 403 -> HoglakeException.Forbidden("backend refused request authority")
             r.status == 404 -> missingCatalog(catalog)
             code == "result_too_large" ->
@@ -4065,7 +4256,16 @@ class HogliteCatalogStore(
         internal const val SCAN_PAGE_SIZE = 256
         internal const val SCAN_MAX_FILES = 1_000_000
         internal const val SCAN_MAX_BYTES = 512L * 1024 * 1024
+
+        /** Largest payload a scan page carries inline; a larger one is read alone, never refused. */
         internal const val SCAN_MAX_ROW_JSON_BYTES = 64 * 1024
+
+        /**
+         * Summed stored length of the payloads one read-alone query carries:
+         * a quarter of hoglited's 64 MiB response cap, which leaves room for
+         * JSON escaping. A single larger payload still goes on its own query.
+         */
+        internal const val SCAN_ALONE_BATCH_BYTES = 16L * 1024 * 1024
         internal const val SCAN_MAX_METADATA_BYTES = 64L * 1024 * 1024
 
         /**
@@ -4103,6 +4303,23 @@ class HogliteCatalogStore(
 
         /** [partitionValues]'s estimate of a held count's heap beside its value's chars. */
         internal const val PARTITION_VALUE_ENTRY_BYTES = 96L
+
+        /**
+         * Heap estimate of the groups and small-file sizes one partition
+         * report ([HoglitePartitions]) holds; past it the report refuses
+         * instead of holding more of the manifest.
+         */
+        internal const val PARTITION_REPORT_HELD_BYTES = 64L * 1024 * 1024
+
+        /** A partition report's estimate of a held group's heap beside its partition values' chars. */
+        internal const val PARTITION_GROUP_ENTRY_BYTES = 256L
+
+        /**
+         * A partition report's estimate of a held small file's heap: its
+         * size, and the boxed, indexed copy the planner's pack sorts when
+         * the debt of its group is computed.
+         */
+        internal const val PARTITION_SMALL_FILE_BYTES = 64L
 
         /**
          * Wall-clock bound of one [partitionValues] request's walks per

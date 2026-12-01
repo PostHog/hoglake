@@ -945,6 +945,129 @@ class HogliteHeadReadRaceIntegrationTest {
         assertThat(proxy.requests.drop(from).count { "r.partition_values_json" in it }).isEqualTo(6)
     }
 
+    @Test
+    fun `an expiry floor that moves between pinned listing pages lists the snapshot again in the new window`() {
+        val (c, _) = setup("a0000")
+        fillers(c, HogliteCatalogStore.LISTING_PAGE_SIZE + 200)
+        append(c, "a0000", "a.parquet", 10)
+        append(c, "a0000", "b.parquet", 10)
+        val at = store.getCatalog(c).headSnapshotId
+        // A sweep that raises the floor to the pinned snapshot, which
+        // keeps it readable but deletes a0000's earlier changes.
+        val hook =
+            proxy.hook({ m, _, b -> m == "POST" && LATER_PINNED_TABLE_PAGE in b }) {
+                store.catalogOperation(c) {
+                    store.runTx(
+                        c,
+                        HogliteCatalogStore.freshTxid("test"),
+                        null,
+                        HogliteTx().apply {
+                            add("UPDATE meta SET earliest_snapshot_id = ? WHERE id = 1", at)
+                            add("DELETE FROM changes WHERE snapshot_id < ?", at)
+                        },
+                    )
+                }
+            }
+        val from = proxy.requests.size
+
+        val listing = pstore.listTables(c, "ns", at, null)
+
+        assertThat(hook.fired).isTrue()
+        assertThat(listing).isEqualTo(store.listTables(c, "ns", at, null))
+        assertThat(listing.single { it.name == "a0000" }.snapshotCount).isEqualTo(1L)
+        // The later page of both attempts.
+        assertThat(proxy.requests.drop(from).count { LATER_PINNED_TABLE_PAGE in it }).isEqualTo(2)
+    }
+
+    @Test
+    fun `table- and namespace-scoped partition reports find their tables by id`() {
+        val (c, _) = setup("a", "b")
+        val from = proxy.requests.size
+
+        pstore.partitions.partitionStats(c, "ns", "a", 10)
+        pstore.partitions.partitionStats(c, "ns", null, 10)
+
+        val (table, namespace) = plans(c, from, PARTITION_TABLES_PAGE)
+        assertThat(table).anyMatch { "SEARCH t USING INTEGER PRIMARY KEY (rowid=?)" in it }
+        assertThat(namespace).anyMatch { "USING INDEX table_versions_name (namespace_id=?" in it }
+        assertThat(table + namespace).noneMatch { it.startsWith("SCAN") }
+    }
+
+    @Test
+    fun `partition stats rank the top groups of the whole ranking`() {
+        val (c, _) = setup()
+        // 19 groups (the squares mod 37) of uneven file counts, so the debts differ.
+        partitioned(c, "p", 3000, "json_array('a' || (i * i % 37), NULL)")
+
+        val all = store.partitions.partitionStats(c, null, null, 500)
+        val top = store.partitions.partitionStats(c, null, null, 5)
+
+        assertThat(all.partitions).hasSize(19)
+        assertThat(all.truncated).isFalse()
+        assertThat(all.partitions.map { it.debtScore }.distinct()).hasSizeGreaterThan(1)
+        assertThat(top.partitions).isEqualTo(all.partitions.take(5))
+        assertThat(top.truncated).isTrue()
+    }
+
+    @Test
+    fun `catalog-wide partition stats read head specs by page and labels only for the rows returned`() {
+        val (c, _) = setup("a", "b", "c", "d", "e")
+        for ((i, t) in listOf("a", "b", "c", "d", "e").withIndex()) {
+            append(c, t, "$t.parquet", 10L + i)
+        }
+        // a's one group was written under the spec this replaces.
+        store.alters.alterTable(
+            c,
+            "ns",
+            "a",
+            listOf(AlterOp.SetPartitionSpec(listOf(PartitionFieldDef(1, Transform.IDENTITY)))),
+        )
+        val from = proxy.requests.size
+
+        val report = pstore.partitions.partitionStats(c, null, null, 1)
+
+        assertThat(report.partitions).hasSize(1)
+        assertThat(report.truncated).isTrue()
+        assertThat(report.staleSpecGroups).isEqualTo(1L)
+        // The head specs come with the tables page; the labels, one spec
+        // read and one column read, only for the one row returned.
+        val reads = proxy.requests.drop(from)
+        assertThat(reads.count { PER_TABLE_SPEC_READ in it }).isEqualTo(1)
+        assertThat(reads.count { PER_TABLE_COLUMN_READ in it }).isEqualTo(1)
+    }
+
+    @Test
+    fun `a partition report refuses once what it holds passes the held bytes, before reading further`() {
+        val (c, _) = setup()
+        partitioned(c, "p", 30_000, "json_array('a', 'b')")
+        val from = proxy.requests.size
+        pstore.partitionReportHeldBytes = 1_000_000
+        try {
+            assertThatThrownBy { pstore.partitions.partitionStats(c, null, null, 1) }
+                .isInstanceOf(HoglakeException.Validation::class.java)
+                .hasMessageContaining("partition report of catalog '$c' needs more than 1000000 bytes")
+                .hasMessageContaining("Narrow it with 'namespace' or 'table'.")
+            // One group and 64 bytes a small file: the 15,621st small file
+            // is in the second range of 10,000, and the third is never read.
+            assertThat(proxy.requests.drop(from).count { "r.partition_values_json" in it }).isEqualTo(2)
+
+            // A file at the threshold is held as its sums alone.
+            store.catalogOperation(c) {
+                store.runTx(
+                    c,
+                    HogliteCatalogStore.freshTxid("test"),
+                    null,
+                    HogliteTx().apply { add("UPDATE files SET file_size_bytes = ?", store.smallFileThresholdBytes) },
+                )
+            }
+            val group = pstore.partitions.partitionStats(c, "ns", "p", 1).partitions.single()
+            assertThat(group.fileCount).isEqualTo(30_000L)
+            assertThat(group.smallFileCount).isZero()
+        } finally {
+            pstore.partitionReportHeldBytes = HogliteCatalogStore.PARTITION_REPORT_HELD_BYTES
+        }
+    }
+
     private companion object {
         /** A request body's mark of a page of the live namespaces. */
         const val LIVE_NAMESPACE_PAGE = "FROM namespaces INDEXED BY namespaces_live"
@@ -954,5 +1077,17 @@ class HogliteHeadReadRaceIntegrationTest {
 
         /** A request body's mark of a head listing page after the first. */
         const val LATER_TABLE_PAGE = "f.end_snapshot > ? AND +f.begin_snapshot <= ?"
+
+        /** A request body's mark of a pinned listing page after the first. */
+        const val LATER_PINNED_TABLE_PAGE = "AND (v.name, t.id) > (?, ?)"
+
+        /** A request body's mark of a page of a partition report's tables. */
+        const val PARTITION_TABLES_PAGE = "SELECT t.id, v.namespace, v.name, t.table_uuid, (SELECT s.spec_id"
+
+        /** A request body's mark of a read of one table's partition specs. */
+        const val PER_TABLE_SPEC_READ = "FROM partition_specs WHERE table_id = ?"
+
+        /** A request body's mark of a read of one table's columns. */
+        const val PER_TABLE_COLUMN_READ = "FROM columns WHERE table_id = ?"
     }
 }
