@@ -3,6 +3,7 @@ package com.posthog.hoglake.hoglite
 import com.posthog.hoglake.api.ApiErrorDto
 import com.posthog.hoglake.api.errorBody
 import com.posthog.hoglake.commit.CommitService
+import com.posthog.hoglake.model.AlterOp
 import com.posthog.hoglake.model.ColType
 import com.posthog.hoglake.model.ColumnDef
 import com.posthog.hoglake.model.CommitRequest
@@ -11,6 +12,8 @@ import com.posthog.hoglake.model.FileRegistration
 import com.posthog.hoglake.model.HoglakeException
 import com.posthog.hoglake.model.TableAppend
 import com.posthog.hoglake.model.TableDeletes
+import com.posthog.hoglake.service.AlterBackend
+import com.posthog.hoglake.service.AlterService
 import com.posthog.hoglake.service.CatalogService
 import com.posthog.hoglake.service.ScanService
 import com.posthog.hoglake.store.CatalogStore
@@ -39,6 +42,10 @@ import java.util.UUID
  * control is the same shape over two unrelated names; the reverse is a
  * concurrent append to `events`, which the unchanged key did resolve to,
  * and which must still conflict.
+ *
+ * One more rule of the same read: a DDL row counts only for a table the
+ * request RESOLVED to (an alter of the pair's other member, which the read
+ * also took as a candidate, must not refuse an append to the exact one).
  */
 @Tag("integration")
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
@@ -48,16 +55,21 @@ class CommitPairConflictIntegrationTest {
     private var pg: PgTestSupport.TestDb? = null
     private var live: HogliteConformanceEngine? = null
     private lateinit var store: CatalogStore
+    private lateinit var alters: AlterBackend
 
     private fun select(backend: Backend) {
-        store =
-            when (backend) {
-                Backend.POSTGRES -> {
-                    val db = pg ?: PgTestSupport.freshDatabase().also { pg = it }
-                    PostgresCatalogStore(CatalogService(db.jdbi), CommitService(db.jdbi), ScanService(db.jdbi))
-                }
-                Backend.HOGLITE -> (live ?: HogliteConformanceEngine().also { live = it }).store
+        when (backend) {
+            Backend.POSTGRES -> {
+                val db = pg ?: PgTestSupport.freshDatabase().also { pg = it }
+                store = PostgresCatalogStore(CatalogService(db.jdbi), CommitService(db.jdbi), ScanService(db.jdbi))
+                alters = AlterService(db.jdbi)
             }
+            Backend.HOGLITE -> {
+                val engine = live ?: HogliteConformanceEngine().also { live = it }
+                store = engine.store
+                alters = HogliteAlters(engine.store)
+            }
+        }
     }
 
     @AfterAll
@@ -129,6 +141,35 @@ class CommitPairConflictIntegrationTest {
         }
     }
 
+    private fun newCatalog(): String {
+        val cat = "pairs" + UUID.randomUUID().toString().replace("-", "")
+        store.createCatalog(cat, "s3://hoglake-it/$cat")
+        return cat
+    }
+
+    /**
+     * `N.Events` and `N.events`, then an alter of [altered] after the read;
+     * returns the result of an append to `Events` at that read.
+     */
+    private fun appendAfterAlterOf(altered: String): Result<Long> {
+        val cat = newCatalog()
+        store.createNamespace(cat, "N")
+        store.createTable(cat, "N", "Events", columns)
+        store.createTable(cat, "N", "events", columns)
+        val read = head(cat)
+        alters.alterTable(cat, "N", altered, listOf(AlterOp.AddColumn(ColumnDef("w", ColType.LONG))))
+        return runCatching {
+            store.commit(
+                cat,
+                CommitRequest(
+                    readSnapshot = read,
+                    idempotencyKey = UUID.randomUUID(),
+                    appends = listOf(TableAppend("N", "Events", listOf(file(cat, "1.parquet")))),
+                ),
+            ).snapshotId
+        }
+    }
+
     private fun refusal(result: Result<Long>): Pair<Int, ApiErrorDto> {
         val e = result.exceptionOrNull()
         assertThat(e).describedAs("expected the commit to be refused").isInstanceOf(HoglakeException::class.java)
@@ -164,5 +205,16 @@ class CommitPairConflictIntegrationTest {
                     detail = "concurrent table change since snapshot 4 on table(s): N.events",
                 ),
         )
+    }
+
+    @ParameterizedTest(name = "{displayName} [{0}]")
+    @EnumSource(Backend::class)
+    fun `an alter of the other member of a pair does not refuse an append to the exact one`(backend: Backend) {
+        select(backend)
+        assertThat(appendAfterAlterOf("events").exceptionOrNull()).isNull()
+        // The reverse: an alter of the table the append resolved to still refuses it, naming it.
+        val (status, body) = refusal(appendAfterAlterOf("Events"))
+        assertThat(Triple(status, body.error, body.tables))
+            .isEqualTo(Triple(409, "ddl_since_read_snapshot", listOf("N.Events")))
     }
 }
