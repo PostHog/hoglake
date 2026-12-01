@@ -1,0 +1,126 @@
+# A signed assertion must be one value. Nginx joins repeated fields with a comma.
+map ${HOGLAKE_UI_AUTH_VALUE} $signed_identity {
+    default "";
+    "~^[^,[:space:]]+$" ${HOGLAKE_UI_AUTH_VALUE};
+}
+
+map "$request_method:$request_uri" $browser_route {
+    default @method_not_allowed;
+    ~^(GET|HEAD): $read_route;
+    # Only canonical identifiers can reach the read-only POST route.
+    "~^POST:/v1/catalogs/[a-z0-9][a-z0-9_-]*/namespaces/[A-Za-z_][A-Za-z0-9_-]*/tables/[A-Za-z_][A-Za-z0-9_-]*/partitions/lookup(?:\?.*)?$" @api;
+}
+
+map $uri $read_route {
+    default @static;
+    /health @not_found;
+    /index.html @index;
+    ~^(/v1/|/(healthz|metrics|openapi\.yaml)$) @api;
+}
+
+# auth_request accepts any 2xx. Require an exact 204 and a single Bearer value
+# before the request can reach either the API or the static files.
+map "$auth_status:$auth_bearer" $authenticated_route {
+    default @auth_contract_error;
+    "~^204:Bearer [A-Za-z0-9._~+/-]+=*$" $browser_route;
+}
+
+server {
+    listen 8080 default_server;
+    root /usr/share/nginx/html;
+    resolver ${HOGLAKE_DNS_RESOLVER} valid=30s;
+    resolver_timeout 3s;
+    set $hoglake_api "${HOGLAKE_API}";
+    set $hoglake_auth_endpoint "${HOGLAKE_UI_AUTH_URL}";
+
+    add_header Cache-Control "no-store" always;
+    # Do not log upstream headers. Upstream parser errors can contain credentials.
+    error_log /dev/stderr crit;
+
+    location / {
+        auth_request /__hoglake_ui_auth;
+        auth_request_set $auth_status $upstream_status;
+        auth_request_set $auth_bearer $upstream_http_authorization;
+        # try_files runs after auth_request. The empty file candidate cannot
+        # match the document root directory. Dispatch only to named locations.
+        try_files "" $authenticated_route;
+    }
+
+    location = /__hoglake_ui_auth {
+        internal;
+        if ($signed_identity = "") { return 403; }
+        proxy_method GET;
+        proxy_pass_request_body off;
+        proxy_pass_request_headers off;
+        proxy_set_header Content-Length "";
+        proxy_set_header ${HOGLAKE_UI_AUTH_HEADER} $signed_identity;
+        proxy_hide_header WWW-Authenticate;
+        proxy_ignore_headers X-Accel-Redirect;
+        # auth_request copies the upstream challenge on 401. Return a plain
+        # 403 instead so no challenge reaches the browser.
+        proxy_intercept_errors on;
+        error_page 401 = @auth_denied;
+        proxy_next_upstream off;
+        proxy_connect_timeout 3s;
+        proxy_send_timeout 3s;
+        proxy_read_timeout 3s;
+        proxy_pass $hoglake_auth_endpoint;
+    }
+
+    location @api {
+        proxy_pass_request_headers off;
+        proxy_set_header Authorization $auth_bearer;
+        proxy_set_header X-Hoglake-Auth-Profile operator_read_only;
+        proxy_set_header Accept $http_accept;
+        proxy_set_header Content-Type $http_content_type;
+        proxy_hide_header Authorization;
+        proxy_hide_header Cache-Control;
+        proxy_hide_header Location;
+        proxy_hide_header Refresh;
+        proxy_hide_header Set-Cookie;
+        proxy_hide_header WWW-Authenticate;
+        proxy_ignore_headers X-Accel-Redirect;
+        proxy_redirect off;
+        proxy_intercept_errors on;
+        error_page 300 301 302 303 305 306 307 308 = @auth_contract_error;
+        proxy_ssl_server_name on;
+        proxy_ssl_verify on;
+        proxy_ssl_trusted_certificate /etc/ssl/certs/ca-certificates.crt;
+        proxy_read_timeout 120s;
+        proxy_pass $hoglake_api;
+    }
+
+    location @static {
+        try_files $uri @index;
+    }
+
+    location @index {
+        root /usr/share/nginx/hoglake;
+        try_files /index.html =404;
+    }
+
+    location @auth_contract_error {
+        return 502;
+    }
+    location @auth_denied {
+        return 403;
+    }
+    location @method_not_allowed {
+        return 405;
+    }
+    location @not_found {
+        return 404;
+    }
+}
+
+server {
+    listen 8081 default_server;
+    location = /health {
+        if ($request_method !~ ^(GET|HEAD)$) { return 405; }
+        default_type text/plain;
+        return 200 "ok\n";
+    }
+    location / {
+        return 404;
+    }
+}

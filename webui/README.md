@@ -155,6 +155,44 @@ the hoglake server at `http://localhost:8080`, so start the server first
 and the app fetches same-origin (no CORS involved). Point the proxy at a
 different server with `HOGLAKE_API=http://host:port npm run dev`.
 
+## Console authentication
+
+The console image keeps its existing behavior unless you set `HOGLAKE_UI_AUTH_URL`.
+To enable managed authentication, configure these environment variables:
+
+| Variable | Value |
+| --- | --- |
+| `HOGLAKE_UI_AUTH_URL` | A trusted internal HTTP URL with a fixed path. |
+| `HOGLAKE_UI_AUTH_HEADER` | The name of the ingress header that carries the signed identity. |
+| `HOGLAKE_API` | The trusted Hoglake API origin. Do not include a path or trailing slash. |
+
+Only trusted ingress may reach the console. It must remove client copies of
+the identity header before it sets that header. The signed identity must be
+one value without commas or whitespace. Nginx sends a bodyless `GET` to the
+auth URL. It forwards only the configured identity header from the browser
+request. It keeps the same header name and value. It does not forward the
+browser URL, cookies, or credentials.
+
+The endpoint must verify the signature, audience, expiry, and role before it
+issues a token. It returns `204 No Content` with exactly one
+`Authorization: Bearer <token>` header on success. The token must be
+short-lived, read-only, and specific to the person. The endpoint should use
+`401` or `403` to deny access. An unexpected status or a missing or malformed
+bearer header fails closed. Nginx returns `403` for either denial.
+Nginx does not forward auth challenges or follow auth redirects.
+
+Nginx sends the bearer only to the configured Hoglake API. It also sends
+`X-Hoglake-Auth-Profile: operator_read_only` to require verification in every
+server auth mode. Use this option only with a Hoglake API that enforces that
+profile. The console does not accept pasted tokens in this mode. The proxy
+blocks write methods. It permits the read-only partition lookup `POST`.
+
+All browser resources on port `8080` require authentication, including
+static assets. Configure probes to use `GET /health` on port `8081` when
+managed authentication is enabled. Keep that port private. It only reports
+whether Nginx can serve HTTP. When managed authentication is disabled, the
+probe stays on port `8080`.
+
 ## Instance color theme
 
 Set `HOGLAKE_UI_THEME` on the **server**, beside `HOGLAKE_INSTANCE_NAME`:
@@ -269,6 +307,9 @@ quantile math, and `test/metricsHistory.test.ts` covers them.
 npm test               # vitest + testing-library, fetch mocked by hand
 npm run build          # tsc -b && vite build → dist/
 ```
+
+To test the console image against an auth endpoint and an API fixture, run
+`python3 webui/test/nginx_auth_smoke.py <webui-image>` from the repository root.
 
 ## Layout
 

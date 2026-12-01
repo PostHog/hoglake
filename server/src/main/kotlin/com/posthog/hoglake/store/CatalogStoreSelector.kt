@@ -14,6 +14,7 @@ import com.posthog.hoglake.auth.AuthPolicy
 import com.posthog.hoglake.auth.Caller
 import com.posthog.hoglake.auth.Jwt
 import com.posthog.hoglake.auth.JwtViolation
+import com.posthog.hoglake.auth.ReadOnlyOperator
 import com.posthog.hoglake.auth.ReadSessionProfile
 import com.posthog.hoglake.auth.ReadSessionTarget
 import com.posthog.hoglake.auth.Routing
@@ -162,11 +163,13 @@ class CatalogStoreSelector(
                 val result = outcome.value
                 val fields = checkNotNull(cfg).authPredicateFields.split(',').map { it.trim() }.toSet()
                 val mark = result.containment
-                if (mark.org != null || mark.field !in fields || mark.value <= 0) {
-                    throw HoglakeException.BackendUnavailable("hoglite scoped table read unavailable")
-                }
-                if (!caller.mayUseContained(target.catalog, mark.field, mark.value, null, Scope.READ)) {
-                    throw HoglakeException.NotFound("table")
+                if (mark != null) {
+                    if (mark.org != null || mark.field !in fields || mark.value <= 0) {
+                        throw HoglakeException.BackendUnavailable("hoglite scoped table read unavailable")
+                    }
+                    if (!caller.mayUseContained(target.catalog, mark.field, mark.value, null, Scope.READ)) {
+                        throw HoglakeException.NotFound("table")
+                    }
                 }
                 result.table
             }
@@ -226,9 +229,10 @@ class CatalogStoreSelector(
                 .readScopedNamespace(tenant, target.catalog, namespace) ?: return null
         val held = result.containment
         val fields = checkNotNull(cfg).authPredicateFields.split(',').map { it.trim() }.toSet()
-        if (result.name != namespace || result.namespaceId?.let { it > 0 } != true ||
-            result.remote != null || held == null || held.org != null || held.field !in fields || held.value <= 0
-        ) {
+        if (result.name != namespace || result.namespaceId?.let { it > 0 } != true || result.remote != null) {
+            throw HoglakeException.BackendUnavailable("scoped namespace unavailable")
+        }
+        if (held != null && (held.org != null || held.field !in fields || held.value <= 0)) {
             throw HoglakeException.BackendUnavailable("scoped namespace unavailable")
         }
         return result
@@ -449,7 +453,15 @@ class CatalogStoreSelector(
                 requirePlaced(call, catalog)
                 val routing = call.hoglakeAuth.callerOrNull?.routing
                 val routed = routing != null && routing.catalog == catalog
-                val store = if (routed) routed(call, checkNotNull(routing)) else fallback(catalog)
+                val store =
+                    when {
+                        call.hoglakeAuth.callerOrNull?.kind == Caller.Kind.OPERATOR_READ_ONLY ->
+                            defaultPostgres() ?: throw ReadOnlyOperator.refusal(
+                                "read-only operator catalog access requires PostgreSQL",
+                            )
+                        routed -> routed(call, checkNotNull(routing))
+                        else -> fallback(catalog)
+                    }
                 val hogliteVerified = routed && checkNotNull(routing).backend == BackendKind.HOGLITE
                 pathSchema(call, catalog, store, hogliteVerified) ?: CatalogBinding.Local(store)
             }
@@ -711,6 +723,10 @@ class CatalogStoreSelector(
     /** A hoglite listing must carry the token's single catalog as an explicit filter. */
     fun forListing(call: ApplicationCall): Listing {
         val caller = call.hoglakeAuth.callerOrNull
+        if (caller?.kind == Caller.Kind.OPERATOR_READ_ONLY) {
+            val store = defaultPostgres()
+            return Listing(listed(call, store), catalogs = null, usePostgresTotals = store != null)
+        }
         val routing = caller?.routing
         if (caller?.routingIgnored == true) {
             // No placement, so no catalog of this instance to list.

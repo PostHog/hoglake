@@ -1,10 +1,14 @@
 package com.posthog.hoglake.hoglite
 
+import com.fasterxml.jackson.databind.node.ObjectNode
+import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
 import com.posthog.hoglake.App
 import com.posthog.hoglake.Config
 import com.posthog.hoglake.auth.AuthMode
 import com.posthog.hoglake.auth.AuthService
+import com.posthog.hoglake.auth.ContractVectors
 import com.posthog.hoglake.auth.JwtVerifier
+import com.posthog.hoglake.auth.JwtViolation
 import com.posthog.hoglake.auth.StaticSigningKeys
 import com.posthog.hoglake.auth.TestTokens
 import com.posthog.hoglake.model.HoglakeException
@@ -83,6 +87,7 @@ class HogliteJwtIntegrationTest {
                         "hoglake",
                         StaticSigningKeys(TestTokens.KID, pair.public as ECPublicKey),
                         backends = cfg.backendKinds,
+                        readOnlyOperatorAudience = TestTokens.CONSOLE_AUDIENCE,
                     ),
                 )
             val now = Instant.now().epochSecond
@@ -103,6 +108,7 @@ class HogliteJwtIntegrationTest {
             val operator = token("operator", "admin")
             val reader = token("tenant", "read")
             val writer = token("tenant", "write")
+            val readOnlyOperator = TestTokens.mint(pair, TestTokens.readOnlyOperatorClaims())
             testApplication {
                 App.build(cfg).use { app ->
                     application { app.module(this, auth) }
@@ -113,6 +119,24 @@ class HogliteJwtIntegrationTest {
                             setBody("""{"name":"lake","data_path":"s3://hoglake-it/lake"}""")
                         }
                     assertThat(created.status).isEqualTo(HttpStatusCode.Created)
+                    val readOnlyList =
+                        client.get("/v1/catalogs") {
+                            header(HttpHeaders.Authorization, "Bearer $readOnlyOperator")
+                        }
+                    assertThat(readOnlyList.status).isEqualTo(HttpStatusCode.OK)
+                    assertThat(readOnlyList.bodyAsText()).isEqualTo("[]")
+                    val readOnlyDetail =
+                        client.get("/v1/catalogs/lake") {
+                            header(HttpHeaders.Authorization, "Bearer $readOnlyOperator")
+                        }
+                    assertThat(readOnlyDetail.status).isEqualTo(HttpStatusCode.Forbidden)
+                    assertThat(readOnlyDetail.bodyAsText()).contains("insufficient_scope", "requires PostgreSQL")
+                    val readOnlyWrite =
+                        client.delete("/v1/catalogs/lake") {
+                            header(HttpHeaders.Authorization, "Bearer $readOnlyOperator")
+                        }
+                    assertThat(readOnlyWrite.status).isEqualTo(HttpStatusCode.Forbidden)
+                    assertThat(readOnlyWrite.bodyAsText()).contains("insufficient_scope")
                     // The provisioning operator is bound to the catalog its rtg places
                     // (#667), as hoglite binds it to the tenant: another catalog is one
                     // it does not know, on the provisioning route (the body's name) and
@@ -187,7 +211,7 @@ class HogliteJwtIntegrationTest {
                             setBody("""{"namespace":"ns","name":"pending","columns":[{"name":"id","type":"long"}]}""")
                         }.status,
                     ).isEqualTo(HttpStatusCode.OK)
-                    val json = com.fasterxml.jackson.module.kotlin.jacksonObjectMapper()
+                    val json = jacksonObjectMapper()
                     val existing = client.get(statusPath) { header(HttpHeaders.Authorization, "Bearer $reader") }
                     assertThat(existing.status).isEqualTo(HttpStatusCode.OK)
                     assertThat(json.readTree(existing.bodyAsText())["state"].asText()).isEqualTo("prepared")
@@ -248,6 +272,102 @@ class HogliteJwtIntegrationTest {
                             header(HttpHeaders.Authorization, "Bearer not-verified")
                         }.status,
                     ).isEqualTo(HttpStatusCode.Unauthorized)
+                    // A third audience: hoglake accepts it, hoglite requires exactly two (#681).
+                    // Not a 401: a fresh token with the same claims would be refused again.
+                    val thirdAudience =
+                        TestTokens.mint(
+                            pair,
+                            """{"iss":"${TestTokens.ISSUER}","aud":["hoglake","hoglite","other"],""" +
+                                """"sub":"test-client","jti":"test-third-audience","ten":"tenant",""" +
+                                """"org":"org-not-the-tid","cat":{"lake":["read"]},"iat":$now,"nbf":$now,""" +
+                                """"exp":${now + 900},"rtg":{"b":"hoglite","be":"$id","t":"opaque_1"}}""",
+                        )
+                    val refused =
+                        client.get("/v1/catalogs/lake") {
+                            header(HttpHeaders.Authorization, "Bearer $thirdAudience")
+                        }
+                    assertThat(refused.status).isEqualTo(HttpStatusCode.Forbidden)
+                    assertThat(refused.headers[HttpHeaders.WWWAuthenticate]).isNull()
+                    assertThat(refused.bodyAsText()).contains("\"error\":\"backend_refused_authority\"")
+                    // Every contract vector's backend_expect, against this hoglited: the
+                    // vector's claims re-issued by this test's issuer, now, for tenant opaque_1.
+                    val vectors =
+                        json.readTree(javaClass.getResourceAsStream("/oauth/contract-vectors.json"))["vectors"]
+                    val placed = vectors.filter { it.has("backend_expect") }
+                    assertThat(placed).isNotEmpty()
+                    HogliteClient(engine.url()).use { shared ->
+                        for (vector in placed) {
+                            val claims = vector["claims"].deepCopy<ObjectNode>()
+                            assertThat(claims["rtg"]["be"].asText()).isEqualTo(id)
+                            claims.put("iss", TestTokens.ISSUER)
+                            (claims["rtg"] as ObjectNode).put("t", "opaque_1")
+                            for (time in listOf("exp", "iat", "nbf")) {
+                                claims[time]?.takeIf { it.isIntegralNumber }?.let {
+                                    claims.put(time, it.asLong() - ContractVectors.ISSUED_AT + now)
+                                }
+                            }
+                            val token = TestTokens.mint(pair, json.writeValueAsString(claims))
+                            val status =
+                                try {
+                                    shared.forRequest(token).query("opaque_1", "SELECT 1")
+                                    null
+                                } catch (rejected: HogliteRejected) {
+                                    rejected.status
+                                }
+                            val expect = vector["backend_expect"]
+                            assertThat(status).describedAs(vector["name"].asText()).isEqualTo(
+                                if (expect["verdict"].asText() == "accept") null else expect["status"].asInt(),
+                            )
+                        }
+                    }
+                }
+            }
+            // HOGLAKE_AUTH_CLOCK_SKEW_SECONDS above hoglite's fixed 60 s: a token issued
+            // 120 s ahead is hoglake's to accept and hoglite's to refuse until its clock
+            // catches up, so the caller retries the same token after the wait (#681).
+            testApplication {
+                App.build(cfg).use { app ->
+                    val skewed =
+                        AuthService(
+                            AuthMode.ENFORCE,
+                            JwtVerifier(
+                                TestTokens.ISSUER,
+                                "hoglake",
+                                StaticSigningKeys(TestTokens.KID, pair.public as ECPublicKey),
+                                skewSeconds = 300,
+                                backends = cfg.backendKinds,
+                            ),
+                        )
+                    application { app.module(this, skewed) }
+                    val ahead = Instant.now().epochSecond + 120
+                    val early =
+                        TestTokens.mint(
+                            pair,
+                            """{"iss":"${TestTokens.ISSUER}","aud":["hoglake","hoglite"],"sub":"test-client",""" +
+                                """"jti":"test-ahead","ten":"tenant","org":"org-not-the-tid",""" +
+                                """"cat":{"lake":["read"]},"iat":$ahead,"nbf":$ahead,"exp":${ahead + 900},""" +
+                                """"rtg":{"b":"hoglite","be":"$id","t":"opaque_1"}}""",
+                        )
+                    val refused =
+                        client.get("/v1/catalogs/lake") {
+                            header(HttpHeaders.Authorization, "Bearer $early")
+                        }
+                    assertThat(refused.status).isEqualTo(HttpStatusCode.ServiceUnavailable)
+                    assertThat(refused.headers[HttpHeaders.WWWAuthenticate]).isNull()
+                    assertThat(refused.headers[HttpHeaders.RetryAfter]?.toLong()).isBetween(50L, 60L)
+                    assertThat(refused.bodyAsText()).contains("\"error\":\"backend_unavailable\"")
+                    // The wait is read from hoglited's own clock: its 401 carries a Date.
+                    val direct =
+                        HttpClient.newHttpClient().send(
+                            HttpRequest.newBuilder(URI.create("${engine.url()}/v1/t/opaque_1/query"))
+                                .header("Authorization", "Bearer $early")
+                                .POST(HttpRequest.BodyPublishers.ofString("""{"sql":"SELECT 1"}"""))
+                                .build(),
+                            HttpResponse.BodyHandlers.discarding(),
+                        )
+                    assertThat(direct.statusCode()).isEqualTo(401)
+                    assertThat(HogliteClient.backendClock(direct.headers()))
+                        .isBetween(Instant.now().epochSecond - 5, Instant.now().epochSecond + 5)
                 }
             }
             // Warn mode bypasses generic policy refusals, not backend lifecycle capabilities.
@@ -367,11 +487,11 @@ class HogliteJwtIntegrationTest {
                 val failure = catchThrowable { request.listNamespaces("lake") }
                 assertThat(failure).isExactlyInstanceOf(HoglakeException.CommitOutcomeUnknown::class.java)
                 assertThat((failure as HoglakeException.CommitOutcomeUnknown).applied).isTrue()
-                // A request that applied nothing keeps the refusal a client re-mints for.
+                // A request that applied nothing keeps the refusal a client re-mints for (#681).
                 val fresh = HogliteCatalogStore(shared.forRequest(expiring), { "opaque_1" })
                 val refused = catchThrowable { fresh.listNamespaces("lake") }
                 assertThat(refused).isExactlyInstanceOf(HoglakeException.Unauthenticated::class.java)
-                assertThat((refused as HoglakeException.Unauthenticated).reason).isEqualTo("invalid_token")
+                assertThat((refused as HoglakeException.Unauthenticated).reason).isEqualTo(JwtViolation.EXPIRED)
                 // The write stands.
                 assertThat(operator.listNamespaces("lake").map { it.name }).contains("ns")
             }

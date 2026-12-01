@@ -1303,6 +1303,53 @@ internal suspend fun ApplicationCall.receiveReplacement(): ReplacementRequestDto
 internal fun CommitRequestDto.attributed(auth: AuthState): CommitRequestDto = copy(author = resolveActor(auth, author))
 
 private val CANONICAL_SNAPSHOT = Regex("^(0|[1-9][0-9]{0,18})$")
+private val CANONICAL_POSITIVE_ID = Regex("^[1-9][0-9]{0,18}$")
+private val LOCAL_ONLY_AFTER_CURSOR = Regex(Identifiers.PATTERN)
+
+/**
+ * Strictly parse and allowlist query parameters for forwarded `/v1/local-only/...`
+ * routes. Rejects empty `?`, duplicate keys, unexpected parameters, and non-canonical
+ * values with 400 Bad Request, returning a reconstructed canonical query string.
+ */
+private fun parseLocalOnlyForwardQuery(
+    method: HttpMethod,
+    pattern: String,
+    rawQuery: String?,
+): String? {
+    if (rawQuery == null) return null
+    if (rawQuery.isEmpty()) throw BadRequestException("invalid scoped metadata request")
+    val parts = rawQuery.split('&')
+    if (parts.size != 1) throw BadRequestException("invalid scoped metadata request")
+    val part = parts[0]
+    val separator = part.indexOf('=')
+    if (separator <= 0) throw BadRequestException("invalid scoped metadata request")
+    val key = part.substring(0, separator)
+    val value = part.substring(separator + 1)
+    return when (method to pattern) {
+        HttpMethod.Get to ReadSessionProfile.NAMESPACES_PATTERN,
+        HttpMethod.Get to ReadSessionProfile.TABLES_PATTERN,
+        -> {
+            if (key != "after" || !LOCAL_ONLY_AFTER_CURSOR.matches(value)) {
+                throw BadRequestException("invalid scoped metadata request")
+            }
+            "after=$value"
+        }
+        HttpMethod.Delete to ReadSessionProfile.NAMESPACE_PATTERN -> {
+            if (key != "namespace_id" || !CANONICAL_POSITIVE_ID.matches(value) || value.toLongOrNull() == null) {
+                throw BadRequestException("invalid scoped metadata request")
+            }
+            "namespace_id=$value"
+        }
+        HttpMethod.Delete to ReadSessionProfile.TABLE_PATTERN -> {
+            if (key != "table_uuid") throw BadRequestException("invalid scoped metadata request")
+            val uuid =
+                runCatching { UUID.fromString(value) }.getOrNull()?.takeIf { it.toString() == value }
+                    ?: throw BadRequestException("invalid scoped metadata request")
+            "table_uuid=$uuid"
+        }
+        else -> throw BadRequestException("invalid scoped metadata request")
+    }
+}
 
 private suspend fun requireEmptyScopedBody(
     call: ApplicationCall,
@@ -1349,21 +1396,13 @@ private suspend fun handleLocalOnlyForward(
             ReadSessionProfile.COMMIT_PATTERN -> "/namespaces/${target.namespace}/tables/${target.table}/commit"
             else -> throw HoglakeException.NotFound("namespace")
         }
+    val expectedPath = "${ReadSessionProfile.LOCAL_ONLY_PREFIX}/catalogs/${target.catalog}$subpath"
     val uri = call.request.uri
     val queryIndex = uri.indexOf('?')
+    val rawPath = if (queryIndex == -1) uri else uri.substring(0, queryIndex)
     val rawQuery = if (queryIndex == -1) null else uri.substring(queryIndex + 1)
-    if (method == HttpMethod.Post && rawQuery != null) {
-        throw BadRequestException("invalid scoped metadata request")
-    }
-    if (method == HttpMethod.Delete && rawQuery != null) {
-        val validDeleteQuery =
-            when (pattern) {
-                ReadSessionProfile.NAMESPACE_PATTERN -> rawQuery.startsWith("namespace_id=")
-                ReadSessionProfile.TABLE_PATTERN -> rawQuery.startsWith("table_uuid=")
-                else -> false
-            }
-        if (!validDeleteQuery) throw BadRequestException("invalid scoped metadata request")
-    }
+    if (rawPath != expectedPath) throw BadRequestException("invalid scoped metadata request")
+    val canonicalQuery = parseLocalOnlyForwardQuery(method, pattern, rawQuery)
     val requestBody =
         if (method == HttpMethod.Post) {
             val bytes = readBoundedLocalOnlyBody(call)
@@ -1382,7 +1421,7 @@ private suspend fun handleLocalOnlyForward(
                 method = method.value,
                 target = target,
                 subpath = subpath,
-                query = rawQuery,
+                query = canonicalQuery,
                 requestBody = requestBody,
                 isCommit = isCommit,
                 isCreateNamespace = isCreateNamespace,
@@ -1456,8 +1495,8 @@ private suspend fun handleLocalOnlyNamespaceGet(
         }
     val caller = call.hoglakeAuth.callerOrNull
     val mark = result?.containment
-    if (result == null || mark == null || caller == null ||
-        !caller.mayUseContained(target.catalog, mark.field, mark.value, null, required)
+    if (result == null || caller == null ||
+        (mark != null && !caller.mayUseContained(target.catalog, mark.field, mark.value, null, required))
     ) {
         val refusal = HoglakeException.NotFound("namespace")
         recordScopedRefusal(call, refusal)

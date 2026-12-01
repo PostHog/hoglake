@@ -90,9 +90,14 @@ data class Caller(
 
         /** PostHog-operated. Acts across catalogs; every use is audited separately. */
         OPERATOR,
+
+        /** Reads across catalogs. Does not confer full operator authority. */
+        OPERATOR_READ_ONLY,
         ;
 
         fun isOperator(): Boolean = this == OPERATOR
+
+        fun requiresEnforcement(): Boolean = this == SCOPED || this == OPERATOR_READ_ONLY
     }
 
     /**
@@ -101,7 +106,7 @@ data class Caller(
      * `resolveActor`.
      */
     val actor: String
-        get() = if (kind.isOperator()) "operator:$subject" else subject
+        get() = if (kind.isOperator() || kind == Kind.OPERATOR_READ_ONLY) "operator:$subject" else subject
 
     /**
      * An operator whose token names no catalog: it acts across the fleet, so
@@ -115,7 +120,7 @@ data class Caller(
      * binding with nothing in it".
      */
     val fleetWide: Boolean
-        get() = kind.isOperator() && catalogScopes.isEmpty()
+        get() = kind == Kind.OPERATOR_READ_ONLY || (kind.isOperator() && catalogScopes.isEmpty())
 
     /**
      * Is this caller entitled to see [catalog] at all?
@@ -133,6 +138,7 @@ data class Caller(
         catalog: String,
         scope: Scope,
     ): Boolean {
+        if (kind == Kind.OPERATOR_READ_ONLY) return scope == Scope.READ
         // An operator holds every scope on a catalog it knows: all of them for
         // a fleet-wide one, its bound catalogs' for a catalog-bound one.
         if (kind.isOperator()) return knowsCatalog(catalog)

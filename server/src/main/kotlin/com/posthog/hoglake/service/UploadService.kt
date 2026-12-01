@@ -1,6 +1,7 @@
 package com.posthog.hoglake.service
 
 import com.posthog.hoglake.model.HoglakeException
+import com.posthog.hoglake.model.pathStaysUnder
 import com.posthog.hoglake.persistence.CatalogRepo
 import com.posthog.hoglake.persistence.Pg
 import org.jdbi.v3.core.Handle
@@ -75,9 +76,7 @@ class UploadService(
             val cat = CatalogRepo.require(h, catalog)
             val path = "$normalized/trino-upload/${UUID.randomUUID()}.${if (kind == "data") "parquet" else "puffin"}"
             val root = cat.dataPath.trimEnd('/') + "/"
-            if (!path.startsWith(root) || path.any { it.isWhitespace() || it.isISOControl() } ||
-                path.removePrefix(root).split('/').any { it.isEmpty() || it == "." || it == ".." }
-            ) {
+            if (!pathStaysUnder(path, root)) {
                 throw HoglakeException.Validation("upload prefix must stay under the catalog data_path")
             }
             // The path is a fresh random UUID, so this INSERT races nothing;

@@ -23,6 +23,7 @@ import com.posthog.hoglake.model.HoglakeException
 import com.posthog.hoglake.model.MaintenanceTrigger
 import com.posthog.hoglake.model.ObjectPrefix
 import com.posthog.hoglake.model.allNodes
+import com.posthog.hoglake.model.pathStaysUnder
 import com.posthog.hoglake.observability.Audit
 import com.posthog.hoglake.observability.Metrics
 import com.posthog.hoglake.persistence.PartialResult
@@ -2116,6 +2117,35 @@ internal class CompactionExecutor(
     )
 
     /**
+     * Verify every input file and deletion vector path in [group] stays strictly
+     * under [ctx]'s catalog `data_path` before requesting credentials or issuing
+     * any object-store I/O.
+     */
+    private fun validateGroupPaths(
+        ctx: TableContext,
+        group: CompactionGroup,
+    ): String {
+        val dataPathPrefix = ctx.dataPath.trimEnd('/') + "/"
+        for (f in group.files) {
+            if (!pathStaysUnder(f.path, dataPathPrefix)) {
+                throw InvalidDataException(
+                    "input file ${f.dataFileId} (${f.path}) is not under catalog '${ctx.catalog}' " +
+                        "data_path '$dataPathPrefix'",
+                )
+            }
+            f.dv?.let { dv ->
+                if (!pathStaysUnder(dv.path, dataPathPrefix)) {
+                    throw InvalidDataException(
+                        "deletion vector ${dv.deleteFileId} (${dv.path}) is not under catalog '${ctx.catalog}' " +
+                            "data_path '$dataPathPrefix'",
+                    )
+                }
+            }
+        }
+        return dataPathPrefix
+    }
+
+    /**
      * Every input of [group] opened for its footer, [TableContext.inputOpenParallelism]
      * at a time, and read for its variant layouts: see [layoutParts].
      */
@@ -2123,6 +2153,7 @@ internal class CompactionExecutor(
         ctx: TableContext,
         group: CompactionGroup,
     ): List<VariantLayoutGroups.Probed> {
+        validateGroupPaths(ctx, group)
         // The SAME catalog-scoped view [compactGroup] rewrites through —
         // WRITE, not READ: under `broker` the base store holds no session
         // for the catalog's objects at all, and a READ view would mint and
@@ -2243,6 +2274,7 @@ internal class CompactionExecutor(
         spill: SortSpill? = ctx.sortSpill,
         onRewritten: (ParquetRewriter.RewriteResult) -> Unit = {},
     ): GroupOutcome {
+        val dataPathPrefix = validateGroupPaths(ctx, group)
         // The store scoped to THIS catalog's prefix: under `broker` a
         // write session the provider granted for exactly these objects,
         // under the unscoped providers the shared store itself. Every
@@ -2343,6 +2375,11 @@ internal class CompactionExecutor(
                 prefixValue,
                 containment = ctx.containment,
             )
+        if (!pathStaysUnder(outputPath, dataPathPrefix)) {
+            throw InvalidDataException(
+                "compaction output '$outputPath' is not under catalog '${ctx.catalog}' data_path '$dataPathPrefix'",
+            )
+        }
 
         // Claim ticket BEFORE the rewrite (its own committed
         // transaction): if this group never commits — skip, crash,

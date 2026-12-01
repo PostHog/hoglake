@@ -6,6 +6,7 @@ import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
 import com.posthog.hoglake.auth.AuthMode
 import com.posthog.hoglake.auth.JwtVerifier
 import com.posthog.hoglake.auth.RESERVED_CLIENT_CLASSES
+import com.posthog.hoglake.auth.ReadOnlyOperator
 import com.posthog.hoglake.auth.ReadSessionProfile
 import com.posthog.hoglake.hoglite.HogliteBackend
 import com.posthog.hoglake.hoglite.HogliteHydrator
@@ -177,6 +178,16 @@ data class Config(
      */
     val servedNamespacesFile: String = env("HOGLAKE_SERVED_NAMESPACES_FILE", ""),
     val port: Int = env("HOGLAKE_PORT", "8080").toInt(),
+    /**
+     * Whether to mount the HTTP catalog, mutation, maintenance, admin, and debug
+     * API routes on [port]. Default `true` for backwards compatibility.
+     *
+     * Set `false` on worker-only deployments (compaction, cleanup, expiry,
+     * hydrator, retirement, reindex) so the HTTP listener exposes only liveness
+     * and readiness probes (`/livez`, `/healthz`) plus `/metrics` (on [port] when
+     * [metricsPort] is 0, or on [metricsPort] when set).
+     */
+    val apiEnabled: Boolean = boolEnv("HOGLAKE_API_ENABLED", true),
     /**
      * The infra listener's port (docs/auth-tenancy.md §6.7): `GET /metrics`
      * and nothing else, with no auth plugin. 0 = no infra listener; the
@@ -396,6 +407,8 @@ data class Config(
      * that legitimately talks to whichever instance its catalog lives on.
      */
     val authAudience: String = env("HOGLAKE_AUTH_AUDIENCE", "hoglake"),
+    /** Opt in to a dedicated audience for read-only operator tokens on this instance. */
+    val authReadOnlyOperatorAudience: String = env(ReadOnlyOperator.AUDIENCE_ENV, ""),
     /**
      * A JWKS document on local disk — the in-cluster source.
      *
@@ -1620,6 +1633,7 @@ data class Config(
         }
 
     init {
+        ReadOnlyOperator.configuredAudience(authReadOnlyOperatorAudience, authAudience, storageBrokerAudience)
         require(hogliteDataPathTemplate.isEmpty() || HogliteHydrator.isDataPathTemplate(hogliteDataPathTemplate)) {
             "HOGLAKE_HOGLITE_DATA_PATH_TEMPLATE must be an s3:// URI containing ${HogliteHydrator.CATALOG}"
         }
@@ -1923,6 +1937,9 @@ data class Config(
         }
         require(metricsPort == 0 || (metricsPort in 1..65535 && metricsPort != port)) {
             "HOGLAKE_METRICS_PORT=$metricsPort must be 0 (off) or a port other than HOGLAKE_PORT=$port"
+        }
+        require(publicPort == 0 || apiEnabled) {
+            "HOGLAKE_PUBLIC_PORT=$publicPort cannot be enabled when HOGLAKE_API_ENABLED=false"
         }
         require(publicPort == 0 || (publicPort in 1..65535 && publicPort != port && publicPort != metricsPort)) {
             "HOGLAKE_PUBLIC_PORT=$publicPort must be 0 (off) or a port other than HOGLAKE_PORT=$port " +
