@@ -7,6 +7,8 @@ import com.fasterxml.jackson.module.kotlin.readValue
 import com.posthog.hoglake.RequestAdmission
 import com.posthog.hoglake.api.NamespaceDto
 import com.posthog.hoglake.api.ScanFileDto
+import com.posthog.hoglake.auth.Jwt
+import com.posthog.hoglake.auth.JwtViolation
 import com.posthog.hoglake.model.HoglakeException
 import com.posthog.hoglake.observability.Metrics
 import io.github.oshai.kotlinlogging.KotlinLogging
@@ -14,9 +16,12 @@ import java.net.ConnectException
 import java.net.URI
 import java.net.http.HttpClient
 import java.net.http.HttpConnectTimeoutException
+import java.net.http.HttpHeaders
 import java.net.http.HttpRequest
 import java.net.http.HttpResponse
 import java.time.Duration
+import java.time.ZonedDateTime
+import java.time.format.DateTimeFormatter
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Semaphore
@@ -81,6 +86,12 @@ class HogliteGuardFailure(
 class HogliteRejected(
     val status: Int,
     val body: String,
+    /**
+     * hoglite's clock when it answered, from the response's `Date`, in epoch
+     * seconds; set on a 401 only, null when the answer carried none. It is
+     * the verifier's clock unless a peer relayed the 401 (#681).
+     */
+    val backendClockSeconds: Long? = null,
 ) : RuntimeException("hoglite $status: $body")
 
 /*
@@ -402,6 +413,89 @@ class HogliteClient(
             sleeper, shared = shared ?: this, bearerToken = token, maxConcurrentCalls = maxConcurrentCalls,
         )
 
+    /**
+     * Whether the forwarded token's `exp` has passed by this pod's clock, or
+     * by more than [HOGLITE_CLOCK_SKEW_SECONDS] on [backendClockSeconds],
+     * where hoglite's exp rule refuses it. False with no token or no
+     * readable `exp`: hoglake verified the token it forwards, so neither is
+     * an expiry a re-mint would fix.
+     */
+    internal fun bearerExpired(
+        nowSeconds: Long = System.currentTimeMillis() / 1000,
+        backendClockSeconds: Long? = null,
+    ): Boolean {
+        val token = bearerToken ?: return false
+        val exp = runCatching { Jwt.seconds(Jwt.parse(token).claims, "exp") }.getOrNull() ?: return false
+        return nowSeconds >= exp ||
+            (backendClockSeconds != null && backendClockSeconds - HOGLITE_CLOCK_SKEW_SECONDS > exp)
+    }
+
+    /**
+     * The later of the forwarded token's integer `iat` and `nbf`, when it is
+     * more than [HOGLITE_CLOCK_SKEW_SECONDS] ahead of [clockSeconds]; null
+     * otherwise. hoglake admits such a token within
+     * `HOGLAKE_AUTH_CLOCK_SKEW_SECONDS`, hoglite within its fixed leeway, so
+     * only a token past that leeway by hoglite's clock is one its clock rule
+     * refuses. A token ahead by less was refused for another rule.
+     */
+    internal fun bearerIssuedAhead(clockSeconds: Long = System.currentTimeMillis() / 1000): Long? {
+        val token = bearerToken ?: return null
+        val claims = runCatching { Jwt.parse(token).claims }.getOrNull() ?: return null
+        return listOf("iat", "nbf")
+            .mapNotNull { name -> claims.get(name)?.takeIf { it.isIntegralNumber }?.asLong() }
+            .maxOrNull()
+            ?.takeIf { it - clockSeconds > HOGLITE_CLOCK_SKEW_SECONDS }
+    }
+
+    /**
+     * What hoglite's 401 for the forwarded token means to the caller. It does
+     * not say which rule failed: a token past its `exp` is renewed by a
+     * re-mint; a token issued beyond hoglite's leeway ahead of hoglite's
+     * clock is retried, unchanged, once that clock admits it; any other
+     * broke a rule hoglake does not apply, which a re-mint with the same
+     * claims cannot satisfy (#681).
+     *
+     * [backendClockSeconds] is hoglite's clock from the refusal's `Date`
+     * ([backendClock]). It is the clock of the pod that answered, which is
+     * not always the one that verified: a pod that relays the owner's 401
+     * stamps its own `Date`. Each rule is judged on the clock that reads it
+     * more strictly, so that neither pod's verdict is missed. `exp` has
+     * passed on either clock; `iat` and `nbf` lead the earlier of the two,
+     * since a trailing verifier is the one that refuses an early token.
+     * Measured from this pod's clock alone, a hoglite clock trailing it by a
+     * second turned the retry into a 403 (review of #724); from the `Date`
+     * alone, so did an owner behind the pod that relayed its 401. A wait
+     * the earlier clock overstates shrinks to 0 on the retries, and the
+     * answer then falls through to 403.
+     */
+    internal fun authorityRefusal(
+        backendClockSeconds: Long? = null,
+        nowSeconds: Long = System.currentTimeMillis() / 1000,
+    ): HoglakeException {
+        if (bearerExpired(nowSeconds, backendClockSeconds)) {
+            return HoglakeException.Unauthenticated(
+                JwtViolation.EXPIRED,
+                "backend refused request authority: expired",
+            )
+        }
+        val clock = minOf(backendClockSeconds ?: nowSeconds, nowSeconds)
+        val ahead = bearerIssuedAhead(clock)
+        if (ahead != null) {
+            // At least 1: bearerIssuedAhead answers only past hoglite's leeway.
+            val wait = (ahead - HOGLITE_CLOCK_SKEW_SECONDS - clock).coerceAtMost(MAX_NOT_YET_VALID_RETRY_SECONDS)
+            val whose = if (clock < nowSeconds) "hoglite's" else "hoglake's"
+            return HoglakeException.BackendTokenNotYetValid(
+                "hoglite refused a token issued ${ahead - clock}s ahead of $whose clock; " +
+                    "retry the same token after ${wait}s (docs/auth.md, Backends that verify the token themselves)",
+                retryAfterSeconds = wait,
+            )
+        }
+        return HoglakeException.BackendRefusedAuthority(
+            "hoglite refused a token hoglake accepted; a token with the same claims is refused again " +
+                "(docs/auth.md, Backends that verify the token themselves)",
+        )
+    }
+
     // ---- public API -------------------------------------------------------
 
     /**
@@ -418,7 +512,15 @@ class HogliteClient(
         val token = bearerToken
         if (shared == null || token == null) throw HogliteScopedNamespaceRead.unavailable()
         return scopedRead("GET scoped namespace read") { budgetMs ->
-            HogliteScopedNamespaceRead.read(http, standardUrl, token, tenant, catalog, namespace, budgetMs)
+            HogliteScopedNamespaceRead.read(
+                http,
+                standardUrl,
+                token,
+                tenant,
+                catalog,
+                namespace,
+                budgetMs,
+            ) { backendClock -> authorityRefusal(backendClock) }
         }
     }
 
@@ -505,7 +607,7 @@ class HogliteClient(
                 namespace,
                 table,
                 budgetMs,
-            )
+            ) { backendClock -> authorityRefusal(backendClock) }
         }
     }
 
@@ -536,7 +638,7 @@ class HogliteClient(
                 snapshot,
                 tableUuid,
                 budgetMs,
-            )
+            ) { backendClock -> authorityRefusal(backendClock) }
         }
     }
 
@@ -567,7 +669,7 @@ class HogliteClient(
                 query,
                 requestBody,
                 budgetMs,
-            )
+            ) { backendClock -> authorityRefusal(backendClock) }
         }
     }
 
@@ -580,7 +682,9 @@ class HogliteClient(
      *
      * Throws [HogliteGuardFailure] / [HogliteRejected] for deterministic
      * refusals and [HoglakeException.BackendUnavailable] when the retry
-     * budget is exhausted or the pool's breaker is open.
+     * budget is exhausted or the pool's breaker is open. A body over
+     * [MAX_TX_BODY_BYTES] is never sent: it throws
+     * [HoglakeException.Validation].
      */
     fun tx(
         tenant: String,
@@ -600,6 +704,7 @@ class HogliteClient(
                     put("statements", materialized)
                 },
             )
+        checkTxBodySize(body)
         try {
             return applyTx(tenant, txid, body, statementCount).also { appliedTx?.set(RequestTx(txid, certain = true)) }
         } catch (e: HoglakeException.CommitOutcomeUnknown) {
@@ -695,7 +800,8 @@ class HogliteClient(
      *
      * The txid is a fresh `read:` id (the endpoint requires one; the
      * engine records nothing for a read-only transaction) and stays fixed
-     * across the call's retries.
+     * across the call's retries. A body over [MAX_TX_BODY_BYTES] is never
+     * sent, as for [tx].
      */
     fun readTx(
         tenant: String,
@@ -718,6 +824,7 @@ class HogliteClient(
                     put("statements", statements.map { it.toWire() })
                 },
             )
+        checkTxBodySize(body)
         return call(tenant, "/v1/t/${tenantSegment(tenant)}/tx", body, readTimeoutMs) { status, bytes ->
             when {
                 status == 200 ->
@@ -729,6 +836,19 @@ class HogliteClient(
                 status == 422 && errorCode(bytes) == CODE_REFUSED -> throw HogliteRejected(409, String(bytes))
                 else -> throw HogliteRejected(status, String(bytes))
             }
+        }
+    }
+
+    /**
+     * hoglited refuses a `/tx` body over [MAX_TX_BODY_BYTES] only after
+     * reading that much of it. Never sent, it is a deterministic
+     * [HoglakeException.Validation], not an outcome to retry (#684).
+     */
+    private fun checkTxBodySize(body: ByteArray) {
+        if (body.size > MAX_TX_BODY_BYTES) {
+            throw HoglakeException.Validation(
+                "the hoglite transaction is ${body.size} bytes, over hoglited's $MAX_TX_BODY_BYTES-byte /tx limit",
+            )
         }
     }
 
@@ -1233,7 +1353,13 @@ class HogliteClient(
                     // Surface other statuses without another transport attempt.
                     // Operation-specific classification distinguishes request
                     // refusals, unknown read failures, and ambiguous writes.
-                    return finalAnswer(resp.statusCode(), resp.body())
+                    if (resp.statusCode() != 401) return finalAnswer(resp.statusCode(), resp.body())
+                    // A 401 carries hoglite's clock, which authorityRefusal reads (#681).
+                    try {
+                        return finalAnswer(401, resp.body())
+                    } catch (e: HogliteRejected) {
+                        throw if (e.status == 401) HogliteRejected(401, e.body, backendClock(resp.headers())) else e
+                    }
                 }
             }
         }
@@ -1591,6 +1717,26 @@ class HogliteClient(
         /** hoglite's label for a failure it knows did not apply (503). */
         const val CODE_NOT_APPLIED = "not_applied"
 
+        /** hoglite's fixed leeway on `iat`, `nbf` and `exp`; not configurable there. */
+        const val HOGLITE_CLOCK_SKEW_SECONDS = 60L
+
+        /**
+         * The most [authorityRefusal] asks a caller to wait for a token issued
+         * ahead of the clock. A longer wait is asked again on the retry.
+         */
+        const val MAX_NOT_YET_VALID_RETRY_SECONDS = 300L
+
+        /**
+         * hoglite's clock from an answer's `Date`, in epoch seconds; null when
+         * it carries none or one that does not parse. hoglited's Go server
+         * stamps every answer with it, at whole-second resolution.
+         */
+        internal fun backendClock(headers: HttpHeaders): Long? =
+            headers.firstValue("Date").orElse(null)?.let { date ->
+                runCatching { ZonedDateTime.parse(date, DateTimeFormatter.RFC_1123_DATE_TIME).toEpochSecond() }
+                    .getOrNull()
+            }
+
         /** The `client` half of hoglite's (client, txid) dedup key. */
         const val CLIENT_NAME = "hoglake"
 
@@ -1614,6 +1760,9 @@ class HogliteClient(
 
         /** The engine's bound on one `/v1/query-batch` request. */
         const val MAX_BATCH_READS = 1000
+
+        /** hoglited's bound on one `/tx` request body (`handleTx`'s MaxBytesReader). */
+        const val MAX_TX_BODY_BYTES = 64 shl 20
 
         /** How long an engine that lacks `/v1/query-batch` is believed before it is asked again. */
         const val BATCH_UNSUPPORTED_RECHECK_MS = 60_000L
