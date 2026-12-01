@@ -64,8 +64,13 @@ optional_ptr<CatalogEntry> HoglakeCatalog::CreateSchema(CatalogTransaction trans
 	auto schema_name = info.SchemaName().GetIdentifierName();
 	if (info.on_conflict == OnCreateConflict::IGNORE_ON_CONFLICT ||
 	    info.on_conflict == OnCreateConflict::ERROR_ON_CONFLICT) {
-		// no get-namespace probe: CREATE SCHEMA keeps its request lines
-		auto existing = hoglake_transaction.GetSchema(schema_name, false);
+		// IF NOT EXISTS probes a namespace the listing does not show: a
+		// server that resolves case answers `team_5` for `TEAM_5`, and
+		// creating `TEAM_5` beside it would make a twin that the next
+		// statement writes into. A plain CREATE SCHEMA keeps its request
+		// lines and leaves an existing namespace to the server's 409
+		auto existing = hoglake_transaction.GetSchema(
+		    schema_name, info.on_conflict == OnCreateConflict::IGNORE_ON_CONFLICT);
 		if (existing) {
 			if (info.on_conflict == OnCreateConflict::IGNORE_ON_CONFLICT) {
 				return existing.get();

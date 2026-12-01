@@ -317,24 +317,64 @@ commit wrong data.
 
 ## Identifier case
 
-DuckDB identifiers are case-insensitive and case-preserving; the
-hoglake server matches names case-sensitively (`tv.name = :name`). The
-bridge: table identifiers are resolved through the server listing —
-every lookup and every DDL/DML wire call CI-resolves the typed
-identifier to the server's exact name and sends THAT (never the typed
-case). Creates send the typed case (case-preserving); CI-equal names
-are duplicates, DuckDB-style. Two server tables whose names differ
-only by case are unaddressable from DuckDB and reported as ambiguous.
-Column identifiers resolve the same way against the wire columns, and
-DDL TARGETS are CI-conflict-checked before the eager server commit
-(ADD/RENAME COLUMN, RENAME TABLE — the server checks exact case only,
-and a committed CI column collision is unrepresentable in DuckDB's
-ColumnList; self case-change renames stay legal). Case-colliding
-pairs created by other clients error as ambiguous on lookup and are
-skipped in listings — for tables, columns (a targeted per-table
-error; the rest of the catalog stays browsable), and namespaces
-alike. `hoglake_case.test` covers cold-cache lookups, DDL, DML, the
-conflict checks, and the fixture-created ambiguous pairs.
+DuckDB identifiers are case-insensitive and case-preserving. hoglake
+is moving to the same rule ([identifier-case.md](../docs/identifier-case.md)):
+a server that advertises `case-insensitive-names-v1` compares names
+after folding ASCII `A`-`Z` and answers the STORED spelling; an older
+server matches names exactly. Object paths are bytes either way
+(`data/<namespace>/<table>/`), so every EXISTING object the extension
+names, writes into or builds a path from is named as the server
+returned it; a create sends the typed spelling. That holds against both
+servers, and the extension does not read the capability:
+
+- **Tables and namespaces resolve through the listings.** Every lookup
+  and every DDL/DML wire call CI-resolves the typed identifier to the
+  listed name and sends THAT. Listed namespaces and tables therefore
+  already carry the stored spelling.
+- **A namespace the listing does not show** (a `*` caller lists no
+  team schemas) is probed with `GET .../namespaces/{typed}`, once per
+  transaction, and its schema entry takes the ANSWER's `name`, so the
+  write paths, scan and commit URLs and commit names all use the stored
+  spelling. An answer whose name is not the typed name after folding
+  ASCII case is refused (`answered namespace "..."`), never adopted.
+  Against an exact-matching server the answer is the name asked for,
+  and another spelling is a 404 (`does not exist`).
+  `verify_append_guards.py`'s `test_unlisted_namespace_*` cover both:
+  its proxy forwards the typed spelling to the stored namespace, so the
+  stored-spelling test runs as against a folding server on any server,
+  through INSERT, DELETE, UPDATE, CREATE TABLE, CTAS and ALTER.
+- **Columns** resolve the same way against the wire columns; table
+  entries, write column names and partition directories come from the
+  table response.
+- **Creates send the typed case** (case-preserving), and the extension
+  still CI-conflict-checks DDL TARGETS itself before the eager server
+  commit (CREATE TABLE, ADD/RENAME COLUMN, RENAME TABLE; self
+  case-change renames stay legal): a committed CI column collision is
+  unrepresentable in DuckDB's ColumnList, and a server with
+  `HOGLAKE_REFUSE_COLLIDING_NAMES` off still accepts a case twin.
+  `CREATE SCHEMA IF NOT EXISTS` probes a namespace the listing does
+  not show and, when the server answers one, uses it instead of
+  creating `TEAM_5` beside `team_5`. A plain `CREATE SCHEMA` keeps its
+  request lines (no probe; `verify_remote_pin.py` pins them), so a twin
+  of an unlisted namespace reaches the server, which refuses it only
+  with that flag on.
+- **Case-colliding pairs** (legacy, or created by other clients while
+  the server's flag is off) error as ambiguous on lookup and are
+  skipped in listings — for tables, columns (a targeted per-table
+  error; the rest of the catalog stays browsable), and namespaces
+  alike. The extension never relies on the server's exact-match-first
+  rule for a pair. A probe the server answers 422 `ambiguous_name`
+  (a pair, neither spelled as typed, hidden from the listing) surfaces
+  as `Invalid Input Error: hoglake: GET namespace "..." failed:
+  ambiguous_name — ...`.
+
+`hoglake_case.test` covers cold-cache lookups, DDL, DML, the conflict
+checks, and the ambiguous pairs. The fixture creates only `ambig_t` and
+`ambigns`; the sqllogictests proxy (`verify_append_guards.py`) lists the
+twins `Ambig_T` and `AmbigNs` beside them and serves each twin from its
+real half. Ambiguity is decided from the listings alone, so the suite
+needs no fold-equal pair on the server and runs with
+`HOGLAKE_REFUSE_COLLIDING_NAMES` on or off.
 
 ## Read path
 
@@ -346,6 +386,65 @@ conflict checks, and the fixture-created ambiguous pairs.
    feeds a clone of `parquet_scan` through a `HoglakeMultiFileReader`
    (DuckLake's exact pattern), with field-id-based column mapping so
    renames/adds/drops bind correctly against old files.
+   **Fields without field ids** (an external writer's file, which the
+   hydrator marks `missing_field_ids`) bind by the rule of
+   [identifier-case.md](../docs/identifier-case.md) "Ingestion and file
+   registration", per field, so a file may mix the two:
+   - a field with an id binds by id, and a column some field carries by
+     id takes no id-less field;
+   - an id-less field binds to the column spelled exactly like it, else
+     to the column it equals after folding ASCII `A`-`Z`;
+   - two id-less fields that both match one column, both exactly or both
+     only after folding, refuse the file, naming the file, the column and
+     the fields. They are never read as NULL and never as the first
+     match;
+   - an id-less field binds only when the type DuckDB reads it as is the
+     column's, or a conversion that keeps every value
+     (`IdlessFieldFits`): a parquet int32, including the int8, int16,
+     uint8 and uint16 it carries, under `int` or `long`; an unsigned
+     int32 under `long`; `float` under `double`; a decimal of the same
+     scale and no more precision; a JSON-annotated field under `string`
+     (DuckDB's JSON is VARCHAR under an alias); an unannotated
+     FIXED_LEN_BYTE_ARRAY(16) under `uuid` (pyarrow before 20 writes a
+     uuid that way). Any other type refuses the file, naming the file,
+     the field, the column and both types: the mapper would otherwise
+     cast, and a `double` 1.5 under a `long` would read as 2. Every
+     column type in the form pyhoglake writes it reads
+     (`idless_alltypes`). The rule compares DuckDB types where the
+     server's compaction (`ParquetRewriter.copyMode`) compares parquet
+     ones, and they differ:
+     - refused here, accepted by the server, because DuckDB's cast
+       changes the value: an unannotated BYTE_ARRAY under `string`
+       (BLOB::VARCHAR escapes non-ASCII bytes, `é` reads as
+       `\xC3\xA9`); a STRING-annotated field under `binary`
+       (VARCHAR::BLOB parses escapes, `a\x41` reads as `aA`); a timestamp
+       adjusted to UTC under `timestamp`, and one not adjusted under
+       `timestamptz` (the cast depends on the session time zone when ICU
+       is loaded);
+     - accepted here, refused by the server, without changing a value:
+       MILLIS timestamps under `timestamp` or `timestamptz`, which DuckDB
+       reads as microseconds;
+     - refused by both: NANOS under `timestamp` (the cast rounds);
+       a variable-length BYTE_ARRAY under `uuid`.
+     Not tested: a `time` adjusted to UTC (pyarrow writes it not
+     adjusted). A field bound BY ID is still cast without this check (a
+     float64 2.5 under a `long` by id reads as 2): PostHog/hoglake#770
+     applies the same rule to fields with ids, and would meet the same
+     pairings on every file;
+   - a column no field matches reads NULL, like a column added after the
+     file was written.
+
+   `HoglakeMultiFileReader::CreateMapping` gives each such field its
+   column's id, or an id no column has, and then maps by id as for every
+   other file. The names it compares are the FOOTER's: DuckDB's parquet
+   reader renames a field that equals an earlier sibling ignoring case
+   (`USERID` beside `UserId` reads as `USERID_1`), so they are read from
+   the reader's parsed footer. The extension's types are flat, so there
+   are no struct children to bind. Before #761 the extension mapped such
+   files with DuckDB's by-name mapper, which looked each column up by its
+   field id rendered as a string, matched nothing and read every value
+   as NULL. `hoglake_idless.test` covers the cases, in its own catalog
+   (`duckext-idless`) because the suite compacts `duckext-sqltest`.
 3. **Prune**: partition pruning client-side from `spec_id` +
    `partition_values` on each file — identity transforms only;
    `bucket/year/month/day/hour` fields do not prune. Files whose
