@@ -204,23 +204,28 @@ def main() -> None:
         )
         print(f"fixture ready: {CATALOG}/ns1.part_bin")
 
-        # case-colliding pairs the EXTENSION refuses to create but other
-        # clients legally can: a table pair (ambiguity errors + listings
-        # must survive) and a namespace pair. Idempotent; namespaces
-        # cannot be dropped on the wire, so the pair persists.
-        for tname in ("ambig_t", "Ambig_T"):
-            try:
-                ns.table(tname).drop(author="duckdb-client-tests", message="drop test fixture")
-            except NotFoundError:
-                pass
-            ns.create_table(tname, pa.schema([pa.field("x", pa.int64())]))
-        print(f"fixture ready: {CATALOG}/ns1.ambig_t + Ambig_T (CI-colliding pair)")
-        for nsname in ("ambigns", "AmbigNs"):
-            try:
-                catalog.create_namespace(nsname)
-            except AlreadyExistsError:
-                pass
-        print(f"fixture ready: {CATALOG} namespaces ambigns + AmbigNs (CI-colliding pair)")
+        # case-colliding pairs (ambiguity errors + listings must survive):
+        # a table pair and a namespace pair. Only one half of each is
+        # real. The sqllogictests proxy (verify_append_guards.py,
+        # CommitProxy.poison_metadata) lists a twin `Ambig_T` / `AmbigNs`
+        # beside it and serves the twin from the real one, because a
+        # server with HOGLAKE_REFUSE_COLLIDING_NAMES on refuses to create
+        # a fold-equal pair. A legacy `Ambig_T` from an older fixture is
+        # dropped by its exact name, found in the listing (a server that
+        # resolves case would answer a drop of a missing `Ambig_T` with
+        # `ambig_t`). A legacy `AmbigNs` cannot be dropped on the wire;
+        # the proxy leaves a listing that already has one alone.
+        listed = {t.name for t in ns.list_tables()}
+        if "Ambig_T" in listed:
+            ns.table("Ambig_T").drop(author="duckdb-client-tests", message="drop test fixture")
+        if "ambig_t" not in listed:
+            ns.create_table("ambig_t", pa.schema([pa.field("x", pa.int64())]))
+        print(f"fixture ready: {CATALOG}/ns1.ambig_t (the proxy lists its twin Ambig_T)")
+        try:
+            catalog.create_namespace("ambigns")
+        except AlreadyExistsError:
+            pass
+        print(f"fixture ready: {CATALOG} namespace ambigns (the proxy lists its twin AmbigNs)")
 
         # ---- wire hardening: the proxy supplies metadata DuckDB cannot
         # represent for valid tables. Listings must skip them with

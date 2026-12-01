@@ -317,24 +317,64 @@ commit wrong data.
 
 ## Identifier case
 
-DuckDB identifiers are case-insensitive and case-preserving; the
-hoglake server matches names case-sensitively (`tv.name = :name`). The
-bridge: table identifiers are resolved through the server listing —
-every lookup and every DDL/DML wire call CI-resolves the typed
-identifier to the server's exact name and sends THAT (never the typed
-case). Creates send the typed case (case-preserving); CI-equal names
-are duplicates, DuckDB-style. Two server tables whose names differ
-only by case are unaddressable from DuckDB and reported as ambiguous.
-Column identifiers resolve the same way against the wire columns, and
-DDL TARGETS are CI-conflict-checked before the eager server commit
-(ADD/RENAME COLUMN, RENAME TABLE — the server checks exact case only,
-and a committed CI column collision is unrepresentable in DuckDB's
-ColumnList; self case-change renames stay legal). Case-colliding
-pairs created by other clients error as ambiguous on lookup and are
-skipped in listings — for tables, columns (a targeted per-table
-error; the rest of the catalog stays browsable), and namespaces
-alike. `hoglake_case.test` covers cold-cache lookups, DDL, DML, the
-conflict checks, and the fixture-created ambiguous pairs.
+DuckDB identifiers are case-insensitive and case-preserving. hoglake
+is moving to the same rule ([identifier-case.md](../docs/identifier-case.md)):
+a server that advertises `case-insensitive-names-v1` compares names
+after folding ASCII `A`-`Z` and answers the STORED spelling; an older
+server matches names exactly. Object paths are bytes either way
+(`data/<namespace>/<table>/`), so every EXISTING object the extension
+names, writes into or builds a path from is named as the server
+returned it; a create sends the typed spelling. That holds against both
+servers, and the extension does not read the capability:
+
+- **Tables and namespaces resolve through the listings.** Every lookup
+  and every DDL/DML wire call CI-resolves the typed identifier to the
+  listed name and sends THAT. Listed namespaces and tables therefore
+  already carry the stored spelling.
+- **A namespace the listing does not show** (a `*` caller lists no
+  team schemas) is probed with `GET .../namespaces/{typed}`, once per
+  transaction, and its schema entry takes the ANSWER's `name`, so the
+  write paths, scan and commit URLs and commit names all use the stored
+  spelling. An answer whose name is not the typed name after folding
+  ASCII case is refused (`answered namespace "..."`), never adopted.
+  Against an exact-matching server the answer is the name asked for,
+  and another spelling is a 404 (`does not exist`).
+  `verify_append_guards.py`'s `test_unlisted_namespace_*` cover both:
+  its proxy forwards the typed spelling to the stored namespace, so the
+  stored-spelling test runs as against a folding server on any server,
+  through INSERT, DELETE, UPDATE, CREATE TABLE, CTAS and ALTER.
+- **Columns** resolve the same way against the wire columns; table
+  entries, write column names and partition directories come from the
+  table response.
+- **Creates send the typed case** (case-preserving), and the extension
+  still CI-conflict-checks DDL TARGETS itself before the eager server
+  commit (CREATE TABLE, ADD/RENAME COLUMN, RENAME TABLE; self
+  case-change renames stay legal): a committed CI column collision is
+  unrepresentable in DuckDB's ColumnList, and a server with
+  `HOGLAKE_REFUSE_COLLIDING_NAMES` off still accepts a case twin.
+  `CREATE SCHEMA IF NOT EXISTS` probes a namespace the listing does
+  not show and, when the server answers one, uses it instead of
+  creating `TEAM_5` beside `team_5`. A plain `CREATE SCHEMA` keeps its
+  request lines (no probe; `verify_remote_pin.py` pins them), so a twin
+  of an unlisted namespace reaches the server, which refuses it only
+  with that flag on.
+- **Case-colliding pairs** (legacy, or created by other clients while
+  the server's flag is off) error as ambiguous on lookup and are
+  skipped in listings — for tables, columns (a targeted per-table
+  error; the rest of the catalog stays browsable), and namespaces
+  alike. The extension never relies on the server's exact-match-first
+  rule for a pair. A probe the server answers 422 `ambiguous_name`
+  (a pair, neither spelled as typed, hidden from the listing) surfaces
+  as `Invalid Input Error: hoglake: GET namespace "..." failed:
+  ambiguous_name — ...`.
+
+`hoglake_case.test` covers cold-cache lookups, DDL, DML, the conflict
+checks, and the ambiguous pairs. The fixture creates only `ambig_t` and
+`ambigns`; the sqllogictests proxy (`verify_append_guards.py`) lists the
+twins `Ambig_T` and `AmbigNs` beside them and serves each twin from its
+real half. Ambiguity is decided from the listings alone, so the suite
+needs no fold-equal pair on the server and runs with
+`HOGLAKE_REFUSE_COLLIDING_NAMES` on or off.
 
 ## Read path
 
