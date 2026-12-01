@@ -583,7 +583,10 @@ class HydratorIntegrationTest {
             // Outcome signals stay deferred and are discarded with the rollback...
             assertThat(hydratedCount(registry, "provided")).isZero()
             // ...the object-store event is not.
-            assertThat(registry.find("hoglake_hydrator_transient_errors_total").counter()?.count()).isEqualTo(1.0)
+            assertThat(
+                registry.find("hoglake_hydrator_transient_errors_total").tag("reason", "object_store")
+                    .counter()?.count(),
+            ).isEqualTo(1.0)
             assertThat(
                 capture.list.filter { it.level == Level.WARN }.map { it.formattedMessage },
             ).anyMatch { it.contains("transient object-store failure hydrating file 1") }

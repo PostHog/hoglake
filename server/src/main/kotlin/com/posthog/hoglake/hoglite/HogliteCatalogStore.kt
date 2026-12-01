@@ -3294,18 +3294,36 @@ class HogliteCatalogStore(
         val comment: String?,
     )
 
-    /** The column forest visible at [at], parents before children. */
+    /**
+     * The column forest visible at [at], parents before children. With [latestTypes], each column's type
+     * and type params are those of its field id's LATEST row, live or dropped: an id-less file's binding
+     * (the Hoglite half of [com.posthog.hoglake.hydrator.Hydrator]'s `catalogColumns`). The names must be
+     * [at]'s, but a width-changing promote after [at] re-encodes only the stats that existed when it ran,
+     * and a promote then a drop leaves no live row while a snapshot between the two reads the promoted
+     * type. One row per column visible at [at], each joined to its latest row by a primary-key probe, so
+     * the result is as large as that schema, not the table's whole column history.
+     */
     internal fun columnsAt(
         catalog: String,
         tableId: Long,
         at: Long,
+        latestTypes: Boolean = false,
     ): List<Column> {
         val rows =
             queryCatalog(
                 catalog,
-                "SELECT field_id, parent_field_id, ordinal, name, type, type_params_json, nullable, comment " +
-                    "FROM columns WHERE table_id = ? AND begin_snapshot <= ? " +
-                    "AND (end_snapshot IS NULL OR end_snapshot > ?)",
+                if (latestTypes) {
+                    "SELECT c.field_id, c.parent_field_id, c.ordinal, c.name, l.type, l.type_params_json, " +
+                        "c.nullable, c.comment FROM columns c JOIN columns l ON l.table_id = c.table_id " +
+                        "AND l.field_id = c.field_id AND l.begin_snapshot = (SELECT MAX(m.begin_snapshot) " +
+                        "FROM columns m WHERE m.table_id = c.table_id AND m.field_id = c.field_id) " +
+                        "WHERE c.table_id = ? AND c.begin_snapshot <= ? " +
+                        "AND (c.end_snapshot IS NULL OR c.end_snapshot > ?)"
+                } else {
+                    "SELECT field_id, parent_field_id, ordinal, name, type, type_params_json, nullable, comment " +
+                        "FROM columns WHERE table_id = ? AND begin_snapshot <= ? " +
+                        "AND (end_snapshot IS NULL OR end_snapshot > ?)"
+                },
                 tableId,
                 at,
                 at,

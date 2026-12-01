@@ -455,12 +455,23 @@ object Metrics {
     fun statsHydrated(result: String) = increment("hoglake_stats_hydrated_total", 1.0, "result", result)
 
     /**
-     * hoglake_hydrator_transient_errors_total — footer fetches that
-     * failed transiently (S3 throttle/5xx, connection/timeout): the
-     * file STAYS 'pending' and the next sweep retries it, so this is
-     * the only trace a throttle storm leaves.
+     * hoglake_hydrator_transient_errors_total{reason} — files the
+     * hydrator left 'pending' for the next sweep to retry, the ledger's
+     * `transient`, so this is the only trace a throttle storm leaves.
+     * `object_store`: a footer fetch failed transiently (S3
+     * throttle/5xx, connection/timeout). `backend_result_too_large`: a
+     * Hoglite catalog read the engine's result cap refused, which recurs
+     * every sweep until the catalog changes, so a steady rate is a file
+     * that never hydrates. `promote_fence`: a PostgreSQL sweep's files
+     * with bounds a promote could widen, while a promote held the
+     * catalog's promote stats fence. `staged_budget`: such files past
+     * the sweep's budget of their stats entries, footer read and
+     * discarded. The last two count only when the sweep commits.
      */
-    fun hydratorTransientError() = increment("hoglake_hydrator_transient_errors_total", 1.0)
+    fun hydratorTransientError(
+        reason: String,
+        files: Long = 1,
+    ) = increment("hoglake_hydrator_transient_errors_total", files.toDouble(), "reason", reason)
 
     /**
      * hoglake_mount_integrity_errors_total — mount reads refused because

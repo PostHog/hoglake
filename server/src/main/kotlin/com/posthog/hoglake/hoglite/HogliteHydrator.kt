@@ -9,7 +9,6 @@ import com.posthog.hoglake.hydrator.Hydrator
 import com.posthog.hoglake.hydrator.ObjectStore
 import com.posthog.hoglake.hydrator.TransientFetchException
 import com.posthog.hoglake.hydrator.asCatalogColumns
-import com.posthog.hoglake.hydrator.withLiveTypes
 import com.posthog.hoglake.model.ColumnStats
 import com.posthog.hoglake.model.HoglakeException
 import com.posthog.hoglake.model.HydratorSweepResult
@@ -37,9 +36,12 @@ import io.github.oshai.kotlinlogging.KotlinLogging
  * within [sweepBudgetMs], read in byte-bounded pages. The sweep starts after the highest file id the
  * requeue found `failed`, the previous sweep's failures, and wraps to the lowest ids after that, so
  * files that fail on every call rotate through the sweep instead of leading it, and no pending file
- * waits on them for more than a few calls. Per file it does [Hydrator]'s work on the same footer read
- * ([FooterFetch]) and aggregate: the record-count check, the field-id audit, split offsets, the
- * object-prefix proof and the [minFileBytes] floor. Unlike [Hydrator]'s, the read is held to the
+ * waits on them for more than a few calls. A file the engine's result cap refuses stays `pending`, so
+ * no `failed` row records it: when the previous sweep left one, the next starts after its last
+ * unresolved file instead ([refusalCursors]), and files refused on every call rotate the same way.
+ * Per file it does [Hydrator]'s work on the same footer read ([FooterFetch]) and aggregate: the
+ * record-count check, the field-id audit, split offsets, the object-prefix proof and the
+ * [minFileBytes] floor. Unlike [Hydrator]'s, the read is held to the
  * tenant's registration, whose sizes the tenant can rewrite: the tail to `maxFooterBytes`
  * (HOGLAKE_HOGLITE_MAX_FOOTER_BYTES) and both reads to `file_size_bytes`. Stats or split offsets over the scan's per-file
  * limit ([HogliteCatalogStore.SCAN_MAX_ROW_JSON_BYTES]) are not stored, since a scan asking for them
@@ -130,7 +132,7 @@ internal class HogliteHydrator(
                         }
                     scope = tableId
                     // Read before the flip makes them pending again: the sweep starts after these.
-                    if (objects != null) after = lastFailed(catalog, tableId)
+                    if (objects != null) after = refusalCursors[catalog to tableId] ?: lastFailed(catalog, tableId)
                     val tx = HogliteTx()
                     tx.add(
                         "UPDATE files SET stats_state = 'pending' " +
@@ -339,11 +341,16 @@ internal class HogliteHydrator(
     private class SweepFailed(cause: Throwable, override val partial: HydratorSweepResult) :
         RuntimeException(cause.message, cause), PartialResult
 
-    /** What the files of one page bind against, read after the page; caches span pages. */
+    /**
+     * What the files of one page bind against, read after the page; caches span pages. [lastUnresolved] is
+     * the last file, in sweep order, marked `failed` or left pending on a result-cap refusal ([refused]).
+     */
     private class SweepContext(
         val catalog: String,
         val reach: Reach,
         val tally: Tally,
+        var lastUnresolved: Long? = null,
+        var refused: Boolean = false,
         var head: Long = 0,
         var layouts: Map<Long, Long> = emptyMap(),
         // By (table, schema_version): a later page at a newer version reads its own.
@@ -386,6 +393,10 @@ internal class HogliteHydrator(
         } catch (e: Exception) {
             if (e is InterruptedException || tally.claimed == 0L) throw e
             throw SweepFailed(e, tally.result())
+        } finally {
+            val scope = catalog to tableId
+            val cursor = ctx.lastUnresolved
+            if (ctx.refused && cursor != null) refusalCursors[scope] = cursor else refusalCursors.remove(scope)
         }
         return tally.result()
     }
@@ -407,7 +418,7 @@ internal class HogliteHydrator(
                 tally.claimed--
                 throw e
             }
-            Metrics.hydratorTransientError()
+            Metrics.hydratorTransientError("object_store")
             log.warn(e) {
                 "transient object-store failure hydrating file ${file.id} (${file.path}) of catalog " +
                     "'$catalog'; leaving pending for the next run"
@@ -418,6 +429,17 @@ internal class HogliteHydrator(
             throw e
         } catch (e: HoglakeException.BackendQueryTimeout) {
             throw e
+        } catch (e: HoglakeException.BackendResultTooLarge) {
+            // The engine's cap on a catalog read, not this file's footer: marked failed it would never be retried, so it stays pending.
+            Metrics.hydratorTransientError("backend_result_too_large")
+            log.warn(e) {
+                "a catalog read for file ${file.id} (${file.path}) of catalog '$catalog' is over the engine's " +
+                    "result cap; leaving pending for the next run"
+            }
+            tally.transient++
+            // It can be refused on every run: the next starts past it, as past a failure.
+            ctx.refused = true
+            ctx.lastUnresolved = file.id
         } catch (e: Exception) {
             if (e is InterruptedException) throw e
             // One bad file must not wedge the sweep: in file-id order it would lead every later run.
@@ -454,16 +476,15 @@ internal class HogliteHydrator(
             return
         }
         // [Hydrator]'s binding: id-bearing files against the live columns, id-less files by name
-        // against the columns visible at their begin_snapshot, encoded under the live types.
-        val live =
-            ctx.liveColumns.getOrPut(file.tableId to file.schemaVersion) {
-                store.columnsAt(catalog, file.tableId, ctx.head).asCatalogColumns()
-            }
+        // against the columns visible at their begin_snapshot, encoded under each field id's latest
+        // type, live or dropped.
         val columns =
             if (FooterStats.usesFieldIds(schema)) {
-                live
+                ctx.liveColumns.getOrPut(file.tableId to file.schemaVersion) {
+                    store.columnsAt(catalog, file.tableId, ctx.head).asCatalogColumns()
+                }
             } else {
-                store.columnsAt(catalog, file.tableId, file.beginSnapshot).asCatalogColumns().withLiveTypes(live)
+                store.columnsAt(catalog, file.tableId, file.beginSnapshot, latestTypes = true).asCatalogColumns()
             }
         val prefixFieldId = ctx.layouts[file.tableId]
         val rawPrefix = prefixFieldId?.let { prefixValue(catalog, file, it, ctx.keyIndexes) }
@@ -584,6 +605,7 @@ internal class HogliteHydrator(
             return
         }
         ctx.tally.failed++
+        ctx.lastUnresolved = file.id
         Metrics.statsHydrated("failed")
     }
 
@@ -596,6 +618,17 @@ internal class HogliteHydrator(
 
         /** What a data path template ([HogliteHydrator.dataPathTemplate]) replaces with the catalog's name. */
         const val CATALOG = "{catalog}"
+
+        /**
+         * (catalog, requeue table scope) -> the last unresolved file ([SweepContext.lastUnresolved]) of the
+         * scope's previous sweep, when it left a result-cap refusal pending: the next requeue's sweep starts
+         * after it rather than after the highest `failed` id, since a refusal leaves no `failed` row to
+         * rotate on, and oldest files refused on every call would otherwise spend each sweep's budget ahead
+         * of every newer file. Process-wide, since each request builds its own hydrator, and per replica: a
+         * requeue on another replica, or after a restart, starts after the highest failure as before. Held
+         * only for scopes whose last sweep was refused; the next sweep without a refusal removes it.
+         */
+        private val refusalCursors = java.util.concurrent.ConcurrentHashMap<Pair<String, Long?>, Long>()
 
         /** Rows per pending page before the result cap narrows it. */
         private const val PAGE_ROWS = 100

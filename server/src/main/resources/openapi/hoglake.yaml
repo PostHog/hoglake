@@ -6318,11 +6318,19 @@ components:
           format: int64
           description: >
             Claimed files marked failed (structural: object missing,
-            unparseable footer, registration mismatch, over-cap).
+            unparseable footer, registration mismatch, or the file's own
+            bytes over a size cap; a catalog read over a Hoglite engine's
+            result cap is `transient`, not this).
         transient:
           type: integer
           format: int64
-          description: Claimed files left pending after a retryable object-store failure.
+          description: >
+            Claimed files left pending for the next sweep: after a
+            retryable object-store failure; on PostgreSQL, a file with
+            bounds a promote could widen while a promote holds the
+            catalog's promote stats fence, or past the sweep's budget of
+            such files' stats entries; on Hoglite, a catalog read the
+            engine's result cap refused.
         stats_skipped_below_floor:
           type: integer
           format: int64
