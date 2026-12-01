@@ -412,9 +412,13 @@ that has become ambiguous since prepare is a durable `rejected`, with
 - **The DuckDB extension binds id-less fields by the same rule**
   (PostHog/hoglake#766, fixing #761): by id, then by exact name, then by
   the one fold-equal id-less field; two candidates refuse the file. It
-  differs from the server in one case: two id-less fields spelled
-  identically (Parquet allows it) refuse the file in the extension,
-  where the server takes the first. Before #766 the extension read every
+  binds an id-less field only when the field's type is the column's or
+  a lossless widening of it, and refuses the file otherwise. Two id-less
+  fields spelled identically (Parquet allows it) refuse the file there
+  too, and the server agrees: the hydrator records no stats for a file
+  whose schema names two siblings the same (`FooterStats`,
+  `duplicateSiblingNames`), and compaction refuses it
+  (`ParquetRewriter.refuseDuplicateNames`). Before #766 the extension read every
   column of such a file as NULL, with no error, because its table
   columns carry field-id identifiers and DuckDB's by-name mapping
   matched none of them.
@@ -826,7 +830,9 @@ quiet (AGENT.md, Scale doctrine).
    contained namespace, and registers nothing under the wrong prefix.
    A request that would create a case-only pair, or a table and a view
    sharing a name, is still accepted, logged at WARN once per catalog,
-   kind and parent id per pod, and counted in
+   kind and parent per pod (the parent named by its kind, `catalog`,
+   `namespace` or `table`, and its id, because table and namespace ids
+   overlap), and counted in
    `hoglake_colliding_names_total{catalog,kind}`.
    `HOGLAKE_REFUSE_COLLIDING_NAMES` defaults to `false`. pyhoglake's
    change ships in the same release: its fallback would otherwise build
@@ -840,6 +846,17 @@ quiet (AGENT.md, Scale doctrine).
    has a fold-equal twin counts on every replacement, so a legacy pair
    that is still being replaced keeps the counter above zero until one
    of the pair is renamed or dropped.
+
+   While replicas of both builds serve, atomic table creation can cross
+   them. A creation prepared on a replica that resolves names by fold,
+   whose request spelled its namespace or replacement target in another
+   case, is rejected durably (`namespace_changed` or `target_changed`)
+   if a replica without fold resolution publishes it, because that
+   replica looks names up exactly. Nothing is written, the target stays
+   live, and the client prepares again. The other direction is safe: an
+   older replica refuses any other spelling at prepare, so a creation it
+   prepared names its target exactly and a newer replica publishes it
+   unchanged.
 4. **Refuse.** Set the flag per environment once the counter has stayed
    at zero and every replica that takes writes runs a build with the
    check. An older build does not read the flag and still accepts a

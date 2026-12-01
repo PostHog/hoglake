@@ -1199,7 +1199,8 @@ data class Config(
      * STAGED, as AGENT.md's scale doctrine requires of a new refusal on a
      * path deployed writers use. While this is false the request is
      * accepted, counted in `hoglake_colliding_names_total{catalog,kind}`
-     * and logged at WARN once per resolved parent per pod, quoting the
+     * and logged at WARN once per catalog, kind and resolved parent per
+     * pod (the parent named by its kind and id), quoting the
      * refusal it will get. Exact duplicates are refused as before; the
      * flag governs only what the fold adds.
      *

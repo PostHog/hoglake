@@ -2619,9 +2619,10 @@ were. What the fold adds is staged behind
 refusal on a deployed writer's path is:
 
 - off: the request is accepted, counted, and logged at WARN once per
-  catalog, kind and parent id per pod (the parent is the namespace for
-  a table or view, the table for a column, or its namespace while the
-  table is being created, and none for a namespace; at most 512 such
+  catalog, kind and parent per pod, the parent named by its kind and
+  id (`catalog` for a namespace, `namespace` for a table or view, and
+  for a column `table`, or `namespace` while the table is being
+  created), since table and namespace ids overlap; at most 512 such
   keys, then one WARN saying so, and the counter keeps counting),
   quoting the refusal it will get: `colliding <kind> name accepted in
   catalog '<catalog>': <refusal>. This request is refused once HOGLAKE_REFUSE_COLLIDING_NAMES
@@ -2695,6 +2696,15 @@ from an upgraded host gets 502 `mount_host_invalid_response` when the
 mount's name for the schema differs from the host's stored spelling
 only by case (before the host upgraded, that request was a 404). It
 clears when the replica upgrades.
+
+**Table creations during a rolling deploy.** A `/table-creations`
+operation prepared on an upgraded replica, whose request spelled its
+namespace or replacement target in another case, is rejected durably
+(`namespace_changed` or `target_changed`) if an old replica publishes
+it, because the old replica looks names up exactly. Nothing is written,
+the target stays live, and the client prepares again. One prepared on an
+old replica names its target exactly (the old replica refuses any other
+spelling at prepare), so an upgraded replica publishes it unchanged.
 
 **Rollout**, per environment:
 
