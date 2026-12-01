@@ -369,7 +369,7 @@ class AlterService(
         // total. Capping the addition alone would be no cap at all: the
         // caller simply adds again. The site stages the new subtree's own
         // fold collisions and a `_hog` prefix in another case.
-        val colliding = collidingNames.at(state.catalogName, tableId)
+        val colliding = collidingNames.at(state.catalogName, tableId, CollidingNames.Parent.TABLE)
         ColumnTrees.validate(
             listOf(op.def),
             depthOffset = parent?.let { depthOf(state, it) } ?: 0,
@@ -560,7 +560,7 @@ class AlterService(
         state: TableState,
         op: AlterOp.RenameColumn,
     ) {
-        val colliding = collidingNames.at(state.catalogName, tableId)
+        val colliding = collidingNames.at(state.catalogName, tableId, CollidingNames.Parent.TABLE)
         Identifiers.validateColumn(op.to, colliding = colliding)
         val located = requireColumn(state, op.from)
         val col = located.column

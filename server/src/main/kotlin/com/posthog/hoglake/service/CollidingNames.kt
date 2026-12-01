@@ -57,6 +57,10 @@ class CollidingNames(val refuse: Boolean = false) {
      * and for a column the table's id, or the namespace's id while the
      * table is still being created.
      *
+     * [parent] says which id space [parentId] is in. Its default is right
+     * for every site but a column on an existing table, which passes
+     * [Parent.TABLE]: table and namespace ids overlap.
+     *
      * The WARN dedupes on those and on nothing a caller supplies: a key
      * holding a requested name lets one client fill [MAX_WARNED] and
      * silence the line for everyone else (AGENT.md, invariant 12).
@@ -64,12 +68,21 @@ class CollidingNames(val refuse: Boolean = false) {
     fun at(
         catalog: String,
         parentId: Long?,
-    ): Site = Site(this, catalog, parentId)
+        parent: Parent = if (parentId == null) Parent.CATALOG else Parent.NAMESPACE,
+    ): Site = Site(this, catalog, parentId, parent)
+
+    /** What a [Site]'s parent id identifies, so the WARN's key does not mix id spaces. */
+    enum class Parent(val key: String) {
+        CATALOG("catalog"),
+        NAMESPACE("namespace"),
+        TABLE("table"),
+    }
 
     class Site internal constructor(
         private val policy: CollidingNames,
         private val catalog: String,
         private val parentId: Long?,
+        private val parent: Parent,
     ) {
         /**
          * Report one collision of [kind]. [refusal] builds the exception
@@ -85,7 +98,7 @@ class CollidingNames(val refuse: Boolean = false) {
             Metrics.collidingName(catalog, kind.wire)
             val error = refusal()
             if (policy.refuse) throw error
-            warnOnce("$catalog/${kind.wire}/${parentId ?: "-"}") {
+            warnOnce("$catalog/${kind.wire}/${parent.key}:${parentId ?: "-"}") {
                 "colliding ${kind.wire} name accepted in catalog '$catalog': ${error.message}. " +
                     "This request is refused once HOGLAKE_REFUSE_COLLIDING_NAMES is on"
             }
