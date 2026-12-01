@@ -5,6 +5,10 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  # The merge queue's run of the required checks. It fires only once the
+  # main ruleset requires the merge queue.
+  merge_group:
+    types: [checks_requested]
 
 permissions:
   contents: read
@@ -50,9 +54,12 @@ jobs:
               - "server/src/test/resources/vectors/**"
               - ".github/workflows/webui.yml"
 
+  # THE REQUIRED CHECK. It runs (and fails at its first step) when
+  # `changes` itself failed: a skipped required check passes the
+  # ruleset, so a broken filter must not read as "nothing to check".
   webui-test:
     needs: changes
-    if: needs.changes.outputs.webui == 'true'
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.webui == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     concurrency:
@@ -62,6 +69,12 @@ jobs:
       run:
         working-directory: webui
     steps:
+      - name: Change detection succeeded
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+        working-directory: .
+        run: test "$CHANGES_RESULT" = success
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -81,8 +94,9 @@ jobs:
       - name: Tests
         run: npm test
 
+      # PRs and the merge queue; a main push builds the image in `deploy`.
       - name: Docker build + boot smoke
-        if: github.event_name == 'pull_request'
+        if: github.event_name != 'push'
         working-directory: .
         run: |
           docker build -t hoglake-webui:ci webui/
