@@ -160,6 +160,21 @@ class HogliteClientTest {
     }
 
     @Test
+    fun `a tx or readTx body over the engine cap is refused before it is sent`() {
+        val (server, calls) = serve(Step(200, "{\"results\":[{\"cols\":[],\"rows\":[],\"affected\":1}]}"))
+        val c = client("http://127.0.0.1:${server.address.port}")
+        val over = listOf(HogliteStatement("SELECT ?", listOf("x".repeat(HogliteClient.MAX_TX_BODY_BYTES))))
+        assertThatThrownBy { c.tx("t", "tx-big", null, over) }
+            .isExactlyInstanceOf(HoglakeException.Validation::class.java)
+            .hasMessageContaining("over hoglited's 67108864-byte /tx limit")
+        assertThatThrownBy { c.readTx("t", over) }
+            .isExactlyInstanceOf(HoglakeException.Validation::class.java)
+            .hasMessageContaining("over hoglited's 67108864-byte /tx limit")
+        assertThat(calls.get()).isZero()
+        assertThat(sleeps).isEmpty()
+    }
+
+    @Test
     fun `malformed successful write arrays are unknown with the original txid`() {
         for (body in listOf(
             "{}", "{\"results\":null}", "{\"results\":[]}", "not-json",
@@ -497,6 +512,15 @@ class HogliteClientTest {
         assertThat(catchThrowable { c2.query("t", "SELECT 1") })
             .isInstanceOf(HoglakeException.BackendUnavailable::class.java)
             .isNotInstanceOf(HoglakeException.CommitOutcomeUnknown::class.java)
+    }
+
+    @Test
+    fun `a query result string past Jackson's default 20M-char cap decodes`() {
+        // One stored payload read alone by a scan arrives as one string (#685).
+        val payload = " ".repeat(21 * 1024 * 1024) + "[1]"
+        val (server, _) = serve(Step(200, "{\"cols\":[\"x\"],\"rows\":[[\"$payload\"]],\"affected\":0}"))
+        val c = client("http://127.0.0.1:${server.address.port}")
+        assertThat(c.query("t", "SELECT 1").rows.single().single()).isEqualTo(payload)
     }
 
     @Test

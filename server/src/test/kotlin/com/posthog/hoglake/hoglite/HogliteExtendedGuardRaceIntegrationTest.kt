@@ -19,6 +19,7 @@ import com.posthog.hoglake.model.Transform
 import com.posthog.hoglake.observability.Metrics
 import com.posthog.hoglake.service.CollidingNames
 import com.posthog.hoglake.service.PatchField
+import com.posthog.hoglake.stats.IcebergSingleValue
 import com.posthog.hoglake.wireObjectMapper
 import com.sun.net.httpserver.HttpServer
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry
@@ -1603,12 +1604,11 @@ class HogliteExtendedGuardRaceIntegrationTest {
         }
     }
 
-    @Test
-    fun `alter stats conflict never consumes a schema retry`() {
+    /** A table `t` with one INT column `id` and one file whose stats are [stats]; returns the catalog. */
+    private fun statsTable(stats: List<ColumnStats>): String {
         val c = freshCatalog()
         store.createNamespace(c, "ns")
         store.createTable(c, "ns", "t", listOf(ColumnDef("id", ColType.INT)))
-        val bound = com.posthog.hoglake.stats.IcebergSingleValue.encode(ColType.INT, 7)
         store.commit(
             c,
             CommitRequest(
@@ -1617,29 +1617,34 @@ class HogliteExtendedGuardRaceIntegrationTest {
                         TableAppend(
                             "ns",
                             "t",
-                            listOf(
-                                FileRegistration(
-                                    "s3://hoglake-it/$c/data/stats.parquet",
-                                    10,
-                                    100,
-                                    50,
-                                    listOf(ColumnStats(1, 10, 0, null, null, bound, bound)),
-                                ),
-                            ),
+                            listOf(FileRegistration("s3://hoglake-it/$c/data/stats.parquet", 10, 100, 50, stats)),
                         ),
                     ),
             ),
         )
+        return c
+    }
+
+    /** An alter hook that replaces every file's `stats_json` with [stats] before the alter's tx. */
+    private fun statsChange(
+        c: String,
+        stats: List<ColumnStats>,
+    ) = Hook(::isAlterTx, before = {
+        store.catalogOperation(c) {
+            val tx = HogliteTx()
+            tx.add("UPDATE files SET stats_json = ?", store.json.writeValueAsString(stats))
+            store.runTx(c, HogliteCatalogStore.freshTxid("stats"), null, tx)
+        }
+    })
+
+    @Test
+    fun `alter stats conflict never consumes a schema retry`() {
+        val bound = IcebergSingleValue.encode(ColType.INT, 7)
+        val c = statsTable(listOf(ColumnStats(1, 10, 0, null, null, bound, bound)))
         val before = head(c)
-        val changed = listOf(ColumnStats(1, 10, 1, null, null, bound, bound))
-        val hook =
-            Hook(::isAlterTx, before = {
-                store.catalogOperation(c) {
-                    val tx = HogliteTx()
-                    tx.add("UPDATE files SET stats_json = ?", store.json.writeValueAsString(changed))
-                    store.runTx(c, HogliteCatalogStore.freshTxid("stats"), null, tx)
-                }
-            })
+        // A changed bound of the promoted column: the widened patch's guard on the old one fails.
+        val changed = listOf(ColumnStats(1, 10, 0, null, null, IcebergSingleValue.encode(ColType.INT, 6), bound))
+        val hook = statsChange(c, changed)
         hooks += hook
         val start = seen.size
         assertThatThrownBy {
@@ -1652,6 +1657,99 @@ class HogliteExtendedGuardRaceIntegrationTest {
         assertThat(store.getTable(c, "ns", "t").columns.single().def.type).isEqualTo(ColType.INT)
         assertThat(q(c, "SELECT stats_json FROM files").firstRow()!![0].asString())
             .isEqualTo(store.json.writeValueAsString(changed))
+    }
+
+    @Test
+    fun `a stats entry moved under the promote rolls it back`() {
+        val bound = IcebergSingleValue.encode(ColType.INT, 7)
+        val c = statsTable(listOf(ColumnStats(1, 10, 0, null, null, bound, bound)))
+        val before = head(c)
+        // Another field's entry with the same bounds now sits at the patched
+        // index: only the patch's field id guard tells it apart.
+        val moved =
+            listOf(ColumnStats(2, 10, 0, null, null, bound, bound), ColumnStats(1, 10, 0, null, null, bound, bound))
+        val hook = statsChange(c, moved)
+        hooks += hook
+        assertThatThrownBy {
+            pstore.alters.alterTable(c, "ns", "t", listOf(AlterOp.PromoteColumn("id", ColType.LONG)))
+        }.isExactlyInstanceOf(HoglakeException.CommitConflict::class.java)
+            .hasMessage("file stats changed under the alter")
+        assertThat(hook.remaining).isZero()
+        assertThat(head(c)).isEqualTo(before)
+        assertThat(store.getTable(c, "ns", "t").columns.single().def.type).isEqualTo(ColType.INT)
+        assertThat(q(c, "SELECT stats_json FROM files").firstRow()!![0].asString())
+            .isEqualTo(store.json.writeValueAsString(moved))
+    }
+
+    @Test
+    fun `a multi-column promote writes each file's stats once per 25 widened entries`() {
+        val c = freshCatalog()
+        store.createNamespace(c, "ns")
+        val columns = (1..50).map { ColumnDef("c$it", ColType.INT) }
+        val created = store.createTable(c, "ns", "t", columns)
+        val ids = created.columns.map { it.fieldId }
+        store.commit(
+            c,
+            CommitRequest(
+                appends =
+                    listOf(
+                        TableAppend(
+                            "ns",
+                            "t",
+                            (1..3).map { file ->
+                                FileRegistration(
+                                    "s3://hoglake-it/$c/data/wide-$file.parquet",
+                                    10,
+                                    100,
+                                    50,
+                                    ids.map { id ->
+                                        val bound = IcebergSingleValue.encode(ColType.INT, (file * 100 + id).toInt())
+                                        ColumnStats(id, 10, 0, null, null, bound, bound)
+                                    },
+                                )
+                            },
+                        ),
+                    ),
+            ),
+        )
+        val start = seen.size
+        pstore.alters.alterTable(c, "ns", "t", columns.map { AlterOp.PromoteColumn(it.name, ColType.LONG) })
+        // 50 widened entries per file: two 25-entry writes, not one rewrite
+        // of the file's stats per promoted column. A file's second write
+        // has the same shape as its first but goes in a later statement:
+        // UPDATE ... FROM would apply only one of them.
+        val alter = seen.drop(start).single { "/tx " in it && "table_altered" in it }
+        assertThat(alter.windowed("json_set(stats_json".length).count { it == "json_set(stats_json" }).isEqualTo(2)
+        for (file in store.listFiles(c, "ns", "t")) {
+            val stats = store.fileStats(c, "ns", "t", file.dataFileId).columns
+            assertThat(stats).hasSize(50)
+            val n = file.path.substringAfterLast("wide-").substringBefore(".").toLong()
+            stats.forEach {
+                val expected = n * 100 + it.fieldId
+                assertThat(IcebergSingleValue.decode(ColType.LONG, it.stats.lowerBound!!)).isEqualTo(expected)
+                assertThat(IcebergSingleValue.decode(ColType.LONG, it.stats.upperBound!!)).isEqualTo(expected)
+            }
+        }
+    }
+
+    @Test
+    fun `a concurrent stats change outside the bounds survives the promote`() {
+        val bound = IcebergSingleValue.encode(ColType.INT, 7)
+        val c = statsTable(listOf(ColumnStats(1, 10, 0, null, null, bound, bound)))
+        val before = head(c)
+        // Same bounds, another null count: the promote patches only the
+        // bounds, so the concurrent write is not lost and is no conflict.
+        val hook = statsChange(c, listOf(ColumnStats(1, 10, 1, null, null, bound, bound)))
+        hooks += hook
+        val start = seen.size
+        val result = pstore.alters.alterTable(c, "ns", "t", listOf(AlterOp.PromoteColumn("id", ColType.LONG)))
+        assertThat(hook.remaining).isZero()
+        assertThat(seen.drop(start).count { "/tx " in it && "table_altered" in it }).isEqualTo(1)
+        assertThat(result.readSnapshotId).isEqualTo(before + 1)
+        assertThat(result.columns.single().def.type).isEqualTo(ColType.LONG)
+        val widened = IcebergSingleValue.encode(ColType.LONG, 7L)
+        assertThat(q(c, "SELECT stats_json FROM files").firstRow()!![0].asString())
+            .isEqualTo(store.json.writeValueAsString(listOf(ColumnStats(1, 10, 1, null, null, widened, widened))))
     }
 
     @Test

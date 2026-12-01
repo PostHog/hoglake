@@ -113,6 +113,7 @@ internal object HogliteScopedNamespaceRead {
         query: String?,
         requestBody: ByteArray?,
         timeoutMs: Long,
+        onUnauthorized: (backendClockSeconds: Long?) -> HoglakeException,
     ): ScopedForwardResult {
         val fullPath =
             "/v1/t/${segment(tenant, ::metadataUnavailable)}/metadata/v1/catalogs/" +
@@ -125,8 +126,9 @@ internal object HogliteScopedNamespaceRead {
             query = query,
             timeoutMs = timeoutMs,
             maxResponseBytes = MAX_TABLE_RESPONSE_BYTES,
-            acceptedStatuses = setOf(200, 201, 400, 403, 404, 409),
+            acceptedStatuses = setOf(200, 201, 400, 401, 403, 404, 409),
             onUnavailable = ::metadataUnavailable,
+            onUnauthorized = onUnauthorized,
             method = method,
             requestBody = requestBody,
         ) { status, body ->
@@ -143,6 +145,7 @@ internal object HogliteScopedNamespaceRead {
         catalog: String,
         namespace: String,
         timeoutMs: Long,
+        onUnauthorized: (backendClockSeconds: Long?) -> HoglakeException,
     ): NamespaceDto? =
         execute(
             http = http,
@@ -154,8 +157,9 @@ internal object HogliteScopedNamespaceRead {
             query = null,
             timeoutMs = timeoutMs,
             maxResponseBytes = MAX_NAMESPACE_RESPONSE_BYTES,
-            acceptedStatuses = setOf(200, 404),
+            acceptedStatuses = setOf(200, 401, 404),
             onUnavailable = ::unavailable,
+            onUnauthorized = onUnauthorized,
         ) { status, body ->
             decodeNamespace(status, body, namespace)
         }
@@ -169,6 +173,7 @@ internal object HogliteScopedNamespaceRead {
         namespace: String,
         table: String,
         timeoutMs: Long,
+        onUnauthorized: (backendClockSeconds: Long?) -> HoglakeException,
     ): ScopedReadOutcome<ScopedTableResult> =
         execute(
             http = http,
@@ -181,8 +186,9 @@ internal object HogliteScopedNamespaceRead {
             query = null,
             timeoutMs = timeoutMs,
             maxResponseBytes = MAX_TABLE_RESPONSE_BYTES,
-            acceptedStatuses = setOf(200, 403, 404),
+            acceptedStatuses = setOf(200, 401, 403, 404),
             onUnavailable = ::tableUnavailable,
+            onUnauthorized = onUnauthorized,
         ) { status, body ->
             decodeTable(status, body, namespace, table)
         }
@@ -198,6 +204,7 @@ internal object HogliteScopedNamespaceRead {
         snapshot: Long,
         tableUuid: UUID,
         timeoutMs: Long,
+        onUnauthorized: (backendClockSeconds: Long?) -> HoglakeException,
     ): ScopedReadOutcome<List<ScanFileDto>> {
         if (snapshot < 0) throw scanUnavailable()
         val query = "snapshot=$snapshot&table_uuid=$tableUuid"
@@ -212,8 +219,9 @@ internal object HogliteScopedNamespaceRead {
             query = query,
             timeoutMs = timeoutMs,
             maxResponseBytes = MAX_SCAN_RESPONSE_BYTES,
-            acceptedStatuses = setOf(200, 403, 404),
+            acceptedStatuses = setOf(200, 401, 403, 404),
             onUnavailable = ::scanUnavailable,
+            onUnauthorized = onUnauthorized,
         ) { status, body ->
             decodeScan(status, body, namespace, tableUuid, snapshot)
         }
@@ -229,6 +237,7 @@ internal object HogliteScopedNamespaceRead {
         maxResponseBytes: Int,
         acceptedStatuses: Set<Int>,
         onUnavailable: () -> HoglakeException.BackendUnavailable,
+        onUnauthorized: (backendClockSeconds: Long?) -> HoglakeException,
         method: String = "GET",
         requestBody: ByteArray? = null,
         decode: (Int, Body) -> T,
@@ -286,12 +295,21 @@ internal object HogliteScopedNamespaceRead {
             pending = responseFuture
             val response = responseFuture.get(remaining(deadline, onUnavailable), TimeUnit.NANOSECONDS)
             remaining(deadline, onUnavailable)
+            if (response.statusCode() == 401) {
+                // Only hoglite's exact refusal object; anything else under a 401 stays unavailable.
+                if (!decodeUtf8(response.body(), namespaceJson).hasCode("unauthorized")) throw onUnavailable()
+                throw Unauthorized(HogliteClient.backendClock(response.headers()))
+            }
             val result = decode(response.statusCode(), response.body())
             remaining(deadline, onUnavailable)
             return result
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
             throw onUnavailable()
+        } catch (e: Unauthorized) {
+            // Not an outage: onUnauthorized answers it from the token and hoglite's clock (#681).
+            // An outage's 503 would retry a refusal that no delay ends.
+            throw onUnauthorized(e.backendClockSeconds)
         } catch (_: Exception) {
             // Never retain a peer body, a target, or a credential in the exception chain.
             throw onUnavailable()
@@ -300,6 +318,11 @@ internal object HogliteScopedNamespaceRead {
             pending?.cancel(true)
         }
     }
+
+    /** hoglite's own verifier refused the forwarded token; carries only its `Date`, as epoch seconds. */
+    private class Unauthorized(
+        val backendClockSeconds: Long?,
+    ) : RuntimeException(null, null, false, false)
 
     private fun remaining(
         deadline: Long,

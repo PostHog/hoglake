@@ -114,6 +114,29 @@ class AuthPolicyTest {
         assertThat(publishedLocalOnly).isEqualTo(expectedLocalOnly)
     }
 
+    /**
+     * Each local-only read reaches the owner's verifier, whose 401 for a
+     * token hoglake accepted is 403 `backend_refused_authority` (#681), so
+     * each documents that 403.
+     */
+    @Test
+    fun `every local-only read documents the owner's 403`() {
+        val text =
+            checkNotNull(javaClass.getResourceAsStream("/openapi/hoglake.yaml")) {
+                "openapi/hoglake.yaml is not on the test classpath"
+            }.bufferedReader().readText()
+        val blocks =
+            Regex("""\n  (/local-only/\S*):\n""").findAll(text).map { header ->
+                val rest = text.substring(header.range.last + 1)
+                header.groupValues[1] to rest.substring(0, Regex("\n  /").find(rest)?.range?.first ?: rest.length)
+            }.toList()
+        val forbidden = "\"403\": { \$ref: \"#/components/responses/LocalOnlyForbidden\" }"
+        assertThat(blocks).hasSameSizeAs(ReadSessionProfile.LOCAL_ONLY_PATTERNS)
+        assertThat(blocks.filterNot { (_, block) -> forbidden in block })
+            .describedAs("local-only reads without the owner's 403")
+            .isEmpty()
+    }
+
     @Test
     fun `every policy names a route that is actually published`() {
         // The other direction: a rule for a path nobody serves is dead policy
