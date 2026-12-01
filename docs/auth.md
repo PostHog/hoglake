@@ -246,6 +246,83 @@ issuer that starts adding the backend audience to tokens it already mints
 should let the older single-audience tokens expire before the backend
 enforces.
 
+hoglite's rules are stricter than hoglake's. On the catalog and store
+routes, a token hoglake accepts is refused by hoglite when any of these hold.
+The last column names the vectors in the
+[contract vectors](../server/src/test/resources/oauth/contract-vectors.json)
+whose `backend_expect` pins the rule. The header, `kid` and clock rules have
+none: the vectors share one header and key, and a vector cannot set
+hoglite's clock.
+
+| rule | hoglite answers | the caller sees | vectors |
+| --- | --- | --- | --- |
+| `aud` is not exactly two values, hoglake's audience and `hoglite` | 401 | 403 `backend_refused_authority` | `tenant_routed_third_audience` |
+| `sub` or `jti` is the empty string | 401 | 403 `backend_refused_authority` | `operator_routed_empty_sub`, `tenant_routed_empty_jti` |
+| `iat` or `nbf` is present but not an integer (hoglake ignores it) | 401 | 403 `backend_refused_authority` | `tenant_routed_string_iat`, `tenant_routed_string_nbf` |
+| a routed token's `org` is absent or empty (hoglake requires `org` only on tenant and scoped tokens, and accepts an empty string) | 401 | 403 `backend_refused_authority` | `operator_routed_without_org`, `tenant_routed_empty_org` |
+| the header carries `b64` | 401 | 403 `backend_refused_authority` | none |
+| `kid` is over 256 characters; hoglite also refuses a JWKS that holds such a key | 401 | 403 `backend_refused_authority` | none |
+| `kid` names a key hoglite has not fetched yet: it refetches the JWKS at most once a minute, and retries a failed fetch after 30 s | 401 | 403 `backend_refused_authority` | none |
+| `iat` or `nbf` is more than 60 s ahead of hoglite's clock; only with `HOGLAKE_AUTH_CLOCK_SKEW_SECONDS` above 60, or with hoglite's clock behind hoglake's, as hoglite's skew is fixed at 60 s | 401 | 503 `backend_unavailable` with `Retry-After` | none |
+| `exp` passed more than 60 s ago; only with `HOGLAKE_AUTH_CLOCK_SKEW_SECONDS` above 60, or with hoglite's clock ahead of hoglake's | 401 | 401 `token_expired` | none |
+| `ten` is absent or `scoped` | 403 | 403 `forbidden` | `tenant_routed_without_ten`, `scoped_routed` |
+| the token carries `scope`, `usr` or `prd` | 403 | 403 `forbidden` | `tenant_routed_with_scope`, `tenant_routed_with_usr`, `tenant_routed_with_prd` |
+| a routed token has no scope hoglite knows on it | 403 | 403 `forbidden` | none: hoglake grants such a token nothing on the catalog, so it does not reach hoglite |
+
+The rules both apply are not in the table: `rtg` with keys other than `b`,
+`be` and `t` (`tenant_routed_extra_rtg_key`), an `rtg.t` that is not a
+valid tenant id, a routed token with other than one `cat` entry, and a
+routed `operator` whose binding lacks `admin` (`operator_routed_without_admin`)
+are refused by hoglake first. hoglite's
+32 KiB token limit is not reached: hoglake's listener refuses a request whose
+headers exceed 8 KiB.
+
+hoglite's 401 does not say which rule failed. This mapping holds until one
+of the request's transactions applies; after that, a 401 is 503
+`commit_outcome_unknown` (below). hoglake answers it as 401
+`token_expired` (with the bearer challenge) only when the forwarded token's
+`exp` has passed, which a new token fixes. hoglake reads hoglite's clock
+from the refusal's `Date` header. That is the clock of the pod that
+answered, which is not always the pod that verified: a hoglite pod that
+relays the request to the tenant's owner stamps its own `Date` on the
+owner's 401. So hoglake judges each rule on whichever of its own clock and
+the `Date` reads it more strictly. `exp` has passed when it has by hoglake's
+clock, or by more than hoglite's 60 s by the `Date`. When the token's
+integer `iat` or `nbf` is more than hoglite's 60 s ahead of the earlier of
+the two clocks, hoglake answers 503 `backend_unavailable` with no challenge
+and a `Retry-After` of the seconds until the later of the two is within
+those 60 s of that clock (at most 300): hoglite admits the same token once
+its clock catches up, so a client retries that token after the wait and
+does not re-mint. A retry that is still early, because a later answer came
+from a hoglite pod whose clock trails the first's, is answered the same way
+with the rest of the wait. A wait the earlier clock overstates is longer
+than needed; when another rule refused the token, the wait runs out on the
+retries and the answer is then 403. A token ahead by 60 s or less is inside
+hoglite's leeway, so another rule refused it. Two cases of the clock rule
+are answered as 403: a token exactly 60 s ahead by the `Date`, which is
+written after the verify, refused in the second before; and a token refused
+by an owner whose clock trails both hoglake's and the relaying pod's, when
+the token leads neither of those by more than 60 s. Any other hoglite 401 is
+403 `backend_refused_authority`, with no challenge. It is not a reason to
+re-mint: a new token with the same claims is refused again.
+Two rows of the table pass with time. A new signing key succeeds after
+hoglite's next JWKS refresh, and the answer does not tell it from the
+rest. A token issued ahead of hoglite's clock succeeds once that clock
+catches up, and the 503 says when.
+Both are deployment faults, fixed where they arise: an issuer publishes
+a key in the JWKS at least a minute before signing with it, and
+`HOGLAKE_AUTH_CLOCK_SKEW_SECONDS` stays at 60 or below in front of hoglite
+backends, with hoglake's and hoglite's clocks in sync, so hoglake refuses
+such a token itself. A client may retry the same token after a delay; it
+must not re-mint in answer to `backend_refused_authority`.
+
+The typed scoped reads below verify under their own rules, and hoglite answers
+404 for authority they do not support. Their 401 maps the same way: 401
+`token_expired` for a token past its `exp`, 503 `backend_unavailable` with
+the wait in `Retry-After` for one issued more than 60 s ahead of hoglite's
+clock, 403 `backend_refused_authority` otherwise, never the fixed 503 an
+outage gets.
+
 hoglite verifies the token on every call, where hoglake checks it once
 when the request starts, and accepts it until 60 seconds past `exp`. A
 request that makes many calls can outlive its token there and fail
@@ -369,6 +446,7 @@ The routes answer as follows:
 - Another path under `/v1/local-only` answers `422`.
 - A disallowed method on a valid route answers `405` with the route's `Allow` header.
 - A missing or refused token answers `401`.
+- The owner's `401` for a token hoglake accepted maps as in [Backends that verify the token themselves](#backends-that-verify-the-token-themselves): `401` `token_expired`, `503` `backend_unavailable` with `Retry-After`, or `403` `backend_refused_authority`.
 - A verified session that names an unentitled catalog, a reserved mount, or a reserved namespace (including a remote schema) answers `404`. The server does not call the owner.
 - An eligible local namespace, table, or scan answers as the owner answers. An absent object is `404`.
 
@@ -590,6 +668,14 @@ the JWKS: whoever can sign with them is an operator.
   where it is off (`profile_not_enabled`). The reason strings are part of the
   contract; clients branch on them.
 - `403` for a scope shortfall on a catalog the token can see.
+- `403` `backend_refused_authority` (no `WWW-Authenticate`) when a backend that
+  verifies the token itself refuses a token hoglake accepted; see
+  [Backends that verify the token themselves](#backends-that-verify-the-token-themselves).
+  Do not re-mint.
+- `503` `backend_unavailable` with `Retry-After` (no `WWW-Authenticate`) when
+  such a backend refuses a token hoglake accepted whose `iat` or `nbf` is more
+  than 60 s ahead of the backend's clock. Retry the same token after
+  `Retry-After`; do not re-mint.
 - `404` for a catalog the token cannot see.
 
 ## What hoglake does not do
