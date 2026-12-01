@@ -1799,6 +1799,9 @@ internal object HogliteCommit {
      * namespace, version and table predicates of [LIVE_TABLE_ID_SQL].
      * One JSON bind avoids 2N variables without adding read transactions or
      * changing result indexes. It does not bound rows, bytes or execution time.
+     * The inner ORDER BY refers to `requested.value` from two levels out:
+     * hoglited's SQLite (3.54.1) accepts that, SQLite 3.46.1 refuses it
+     * ("no such column"), so an older engine fails every planned commit.
      */
     private const val LIVE_TABLE_IDS_SQL =
         "SELECT (SELECT t.id FROM tables t WHERE t.namespace = (SELECT n.name FROM namespaces n " +
