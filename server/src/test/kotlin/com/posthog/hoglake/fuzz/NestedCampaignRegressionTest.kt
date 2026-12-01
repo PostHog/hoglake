@@ -388,15 +388,15 @@ class NestedCampaignRegressionTest {
                 Types.optional(PrimitiveType.PrimitiveTypeName.INT64).id(1).named("x"),
             )
         // By id: the SECOND field, whatever the order.
-        assertThat(FooterStats.bindIndex(fields, 1, "b", useFieldIds = true, siblingNames = listOf("b"))).isEqualTo(1)
+        assertThat(FooterStats.bindIndex(fields, 1, "b", useFieldIds = true)).isEqualTo(1)
         // With no id-bearing candidate, the id-less name match stands.
-        assertThat(FooterStats.bindIndex(fields, 7, "b", useFieldIds = true, siblingNames = listOf("b"))).isEqualTo(0)
+        assertThat(FooterStats.bindIndex(fields, 7, "b", useFieldIds = true)).isEqualTo(0)
         // An id-BEARING field never answers to a name — that is what
         // makes a rename safe on an id-bearing file.
-        assertThat(FooterStats.bindIndex(fields, 7, "x", useFieldIds = true, siblingNames = listOf("x"))).isEqualTo(-1)
+        assertThat(FooterStats.bindIndex(fields, 7, "x", useFieldIds = true)).isEqualTo(-1)
         // File-level gate off: names only, and still only id-less ones.
-        assertThat(FooterStats.bindIndex(fields, 1, "b", useFieldIds = false, siblingNames = listOf("b"))).isEqualTo(0)
-        assertThat(FooterStats.bindIndex(fields, 1, "x", useFieldIds = false, siblingNames = listOf("x"))).isEqualTo(-1)
+        assertThat(FooterStats.bindIndex(fields, 1, "b", useFieldIds = false)).isEqualTo(0)
+        assertThat(FooterStats.bindIndex(fields, 1, "x", useFieldIds = false)).isEqualTo(-1)
     }
 
     @Test

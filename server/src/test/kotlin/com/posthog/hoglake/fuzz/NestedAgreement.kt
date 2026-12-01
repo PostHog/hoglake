@@ -343,14 +343,17 @@ object NestedAgreement {
 
     /**
      * The binding rule, restated from the SPEC and deliberately not
-     * shared with the subject: field ids across all candidates first,
-     * then an exact name match among candidates that declare no id at
-     * all, then the one id-less candidate whose name equals the column's
-     * after lowering ASCII letters (docs/identifier-case.md §Ingestion
-     * and file registration). [AMBIGUOUS] when that last step has two
-     * candidates, or when another of [siblingNames] is fold-equal too;
-     * a field spelled exactly as a sibling column is that column's and
-     * no candidate.
+     * shared with the subject (docs/identifier-case.md §Ingestion and
+     * file registration), for the column [fieldId]/[name] among its
+     * [siblings] (field id, name), itself included.
+     *
+     * First phase, per column: the field carrying its id (when the file
+     * uses ids), else the id-less field spelled exactly as it. Second
+     * phase, for a column the first left unbound: the id-less fields no
+     * column took in the first phase whose name equals the column's after
+     * lowering ASCII letters. One such field binds, unless another column
+     * still unbound lowers to the same name; two bind nothing
+     * ([AMBIGUOUS]).
      *
      * A second, independent statement of the rule is the whole point.
      * Every other oracle in this file asks whether the two surfaces
@@ -361,31 +364,39 @@ object NestedAgreement {
      * column's NAME outranked the field carrying its ID — the reader
      * bounding one column and compaction copying it into the slot of
      * another. Its own ASCII lowering, too, rather than
-     * `Identifiers.fold`.
+     * `Identifiers.fold`, and scans rather than the subject's maps.
      */
     private fun expectedBindIndex(
         fields: List<Type>,
         fieldId: Long,
         name: String,
         useFieldIds: Boolean,
-        siblingNames: List<String>,
+        siblings: List<Pair<Long, String>>,
     ): Int {
-        if (useFieldIds) {
-            for ((i, f) in fields.withIndex()) {
-                if (f.id?.intValue()?.toLong() == fieldId) return i
+        fun firstPhase(
+            id: Long,
+            n: String,
+        ): Int {
+            if (useFieldIds) {
+                for ((i, f) in fields.withIndex()) {
+                    if (f.id?.intValue()?.toLong() == id) return i
+                }
             }
+            for ((i, f) in fields.withIndex()) {
+                if (f.id == null && f.name == n) return i
+            }
+            return -1
         }
-        for ((i, f) in fields.withIndex()) {
-            if (f.id == null && f.name == name) return i
-        }
+        val own = firstPhase(fieldId, name)
+        if (own >= 0) return own
+        val taken = siblings.map { (id, n) -> firstPhase(id, n) }.filter { it >= 0 }.toSet()
         val key = asciiLower(name)
         val candidates =
-            fields.indices.filter { i ->
-                fields[i].id == null && asciiLower(fields[i].name) == key && fields[i].name !in siblingNames
-            }
+            fields.indices.filter { i -> fields[i].id == null && i !in taken && asciiLower(fields[i].name) == key }
         if (candidates.isEmpty()) return -1
         if (candidates.size > 1) return AMBIGUOUS
-        if (siblingNames.count { asciiLower(it) == key } > 1) return AMBIGUOUS
+        val unboundTwins = siblings.count { (id, n) -> asciiLower(n) == key && firstPhase(id, n) < 0 }
+        if (unboundTwins > 1) return AMBIGUOUS
         return candidates.single()
     }
 
@@ -413,7 +424,7 @@ object NestedAgreement {
             fields: List<Type>,
             where: List<String>,
         ) {
-            val names = cols.map { it.name }
+            val names = cols.map { it.fieldId to it.name }
             for (col in cols) {
                 val want = expectedBindIndex(fields, col.fieldId, col.name, useFieldIds, names)
                 val got = FooterStats.bindIndex(fields, col.fieldId, col.name, useFieldIds, names)
@@ -471,7 +482,7 @@ object NestedAgreement {
             fields: List<Type>,
             path: List<String>,
         ) {
-            val names = cols.map { it.name }
+            val names = cols.map { it.fieldId to it.name }
             for (col in cols) {
                 val want = expectedBindIndex(fields, col.fieldId, col.name, useFieldIds, names)
                 if (want < 0) {
@@ -546,7 +557,7 @@ object NestedAgreement {
             cols: List<CatalogColumn>,
             fields: List<Type>,
         ): CatalogColumn? {
-            val names = cols.map { it.name }
+            val names = cols.map { it.fieldId to it.name }
             for (col in cols) {
                 val i = expectedBindIndex(fields, col.fieldId, col.name, useFieldIds, names)
                 if (i == AMBIGUOUS) return col
@@ -613,7 +624,7 @@ object NestedAgreement {
             fields: List<Type>,
             path: List<String>,
         ) {
-            val names = cols.map { it.def.name }
+            val names = cols.map { it.fieldId to it.def.name }
             for (c in cols) {
                 val i = expectedBindIndex(fields, c.fieldId, c.def.name, useFieldIds, names)
                 if (i < 0) continue
@@ -685,7 +696,7 @@ object NestedAgreement {
     ): Boolean {
         val useFieldIds = FooterStats.usesFieldIds(schema)
         // The rewrite this gates is of [col] alone, so it is its own only sibling.
-        val index = FooterStats.bindIndex(schema.fields, col.fieldId, col.def.name, useFieldIds, listOf(col.def.name))
+        val index = FooterStats.bindIndex(schema.fields, col.fieldId, col.def.name, useFieldIds)
         if (index < 0) return false
         return deferred(col, schema.fields[index], useFieldIds)
     }
@@ -718,7 +729,7 @@ object NestedAgreement {
         return when (col.def.type) {
             // Struct children bind by the ordinary rule, one level down.
             ColType.STRUCT -> {
-                val names = col.children.map { it.def.name }
+                val names = col.children.map { it.fieldId to it.def.name }
                 col.children.any { child ->
                     val i = FooterStats.bindIndex(group.fields, child.fieldId, child.def.name, useFieldIds, names)
                     i >= 0 && deferred(child, group.fields[i], useFieldIds)

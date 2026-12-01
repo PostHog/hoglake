@@ -2172,17 +2172,16 @@ object ParquetRewriter {
         inputPath: String,
         variants: VariantPolicy,
     ): List<Step?> {
-        val names = liveColumns.map { it.def.name }
-        val binder = FooterStats.Binder(srcFields, names, useFieldIds)
-        return liveColumns.map { column ->
-            val srcIndex = binder.bind(column.fieldId, column.def.name)
+        val binder = FooterStats.Binder(srcFields, liveColumns.map { it.fieldId to it.def.name }, useFieldIds)
+        return liveColumns.mapIndexed { s, column ->
+            val srcIndex = binder.bind(s)
             if (srcIndex == FooterStats.AMBIGUOUS) {
                 throw UnconvertibleSchemaException(
                     "column '${column.def.name}' (field ${column.fieldId}) cannot be bound in $inputPath: " +
-                        FooterStats.ambiguity(srcFields, column.def.name, names),
+                        binder.ambiguity(s),
                 )
             }
-            if (srcIndex < 0) return@map null
+            if (srcIndex < 0) return@mapIndexed null
             planNode(srcFields[srcIndex], srcIndex, column, useFieldIds, inputPath, variants)
         }
     }

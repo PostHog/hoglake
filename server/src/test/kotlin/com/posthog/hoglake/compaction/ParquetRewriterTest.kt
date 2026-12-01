@@ -1166,6 +1166,51 @@ class ParquetRewriterTest {
     }
 
     @Test
+    fun `a twin bound by its exact field leaves the one fold candidate to the other twin`() {
+        // Live `name` and `NAME`, file `NAME` and `Name`: NAME takes its
+        // own field, and `Name` is the one candidate of the one column
+        // left unbound. Refusing this file was a permanent skip for a
+        // binding with only one answer.
+        val twin = liveColumns + Column(4, 3, ColumnDef("NAME", ColType.STRING))
+        val f = idlessInput("fold-twin-exact.parquet", listOf("NAME", "Name"), listOf("theirs", "ours"))
+        val out = tmp.resolve("fold-twin-exact-out.parquet")
+        rewriteToLocal(listOf(localInput(f, 0)), twin, emptyList(), out)
+        val values = singleRowStrings(out)
+        assertThat(values[4]).isEqualTo("theirs")
+        assertThat(values[2]).isEqualTo("ours")
+    }
+
+    @Test
+    fun `a twin bound by id leaves its exactly-spelled id-less field to the other twin`() {
+        // Live `name` (2) and `Name` (4). Name binds by id to `x`, so no
+        // column takes the id-less `Name` field, and `name` does.
+        val twin = liveColumns + Column(4, 3, ColumnDef("Name", ColType.STRING))
+
+        fun str() = Types.optional(PrimitiveTypeName.BINARY).`as`(LogicalTypeAnnotation.stringType())
+        val schema =
+            Types.buildMessage()
+                .addField(Types.required(PrimitiveTypeName.INT64).named("id"))
+                .addField(str().id(4).named("x"))
+                .addField(str().named("Name"))
+                .named("t")
+        val f =
+            writeCustom(
+                "fold-twin-id.parquet",
+                schema,
+                listOf({ g ->
+                    g.add("id", 1L)
+                    g.add("x", "by-id")
+                    g.add("Name", "by-fold")
+                }),
+            )
+        val out = tmp.resolve("fold-twin-id-out.parquet")
+        rewriteToLocal(listOf(localInput(f, 0)), twin, emptyList(), out)
+        val values = singleRowStrings(out)
+        assertThat(values[4]).isEqualTo("by-id")
+        assertThat(values[2]).isEqualTo("by-fold")
+    }
+
+    @Test
     fun `re-compacting an explicit-row-id input keeps its ids, never positional`() {
         val a = writeInput("r-a.parquet", listOf(TestRow(1, "a", 1.0), TestRow(2, "b", 2.0)))
         val out1 = tmp.resolve("first.parquet")

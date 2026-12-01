@@ -315,39 +315,49 @@ object FooterStats {
      * exact-only binding left that column with no stats here and wrote it
      * as nulls in compaction while truffle read its values.
      *
+     * The fold step runs in a second phase, after every column under the
+     * parent has had its id and exact passes: a field another column took
+     * there is that column's, and a column bound there is out of the fold
+     * step. So with columns `userid` and `UserId`, a file holding only
+     * `UserId` gives it to `UserId` and leaves `userid` absent; and when
+     * `UserId` binds by id to some other field, the id-less `UserId` is
+     * nobody's and `userid` takes it, as truffle does.
+     *
      * A fold match is a guess unless it is the only one, so it binds
      * nothing ([AMBIGUOUS]) when either side has a second candidate:
-     *  - two id-less fields fold-equal to the column (`UserId`, `USERID`
-     *    for `userid`);
-     *  - another of [siblingNames] fold-equal to the field — a legacy
-     *    case-only pair of columns and a file spelling the name a third
-     *    way.
-     * A field spelled exactly as one of [siblingNames] belongs to that
-     * column, so it is no fold candidate for any other: with columns
-     * `userid` and `UserId` and a file holding only `UserId`, `userid` is
-     * absent from the file, not ambiguous.
+     *  - two untaken id-less fields fold-equal to the column (`UserId`,
+     *    `USERID` for `userid`);
+     *  - another column still unbound after the first phase that is
+     *    fold-equal to it — a legacy case-only pair of columns, neither
+     *    spelled as the file spells the name.
      *
-     * [siblingNames] are the catalog names of every column under the same
-     * parent as this one, itself included — the second kind of ambiguity
-     * is across columns, which one column's name cannot see.
+     * [siblings] are the (field id, catalog name) of every column under
+     * the same parent, this one included: the second phase depends on
+     * which of them the first one bound, which one column cannot see.
+     * Defaults to the column alone.
      *
-     * One column at a time, so it costs O(fields + siblings) per call:
-     * a caller binding every column of a parent builds one [Binder]
-     * instead, as the hydrator and the rewriter do.
+     * Builds a [Binder] per call: a caller binding every column of a
+     * parent builds one [Binder] instead, as the hydrator and the
+     * rewriter do.
      */
     fun bindIndex(
         fields: List<Type>,
         fieldId: Long,
         name: String,
         useFieldIds: Boolean,
-        siblingNames: Collection<String>,
-    ): Int = Binder(fields, siblingNames, useFieldIds).bind(fieldId, name)
+        siblings: List<Pair<Long, String>> = listOf(fieldId to name),
+    ): Int {
+        val i = siblings.indexOf(fieldId to name)
+        require(i >= 0) { "column $fieldId '$name' is not among its siblings $siblings" }
+        return Binder(fields, siblings, useFieldIds).bind(i)
+    }
 
     /**
      * [bindIndex] for every column of one parent: [fields] are the file's
-     * fields under it, [siblingNames] the catalog names of its columns.
-     * Built once per parent in O(fields + siblings), then O(name length)
-     * per column, so binding a parent is linear in its width. Scanning
+     * fields under it, [siblings] the (field id, catalog name) of its
+     * columns, and [bind] takes a column's position in [siblings]. Every
+     * answer is computed at construction, in O(fields + siblings) map
+     * operations, so binding a parent is linear in its width. Scanning
      * [fields] once per column, as [bindIndex] did before it, was
      * quadratic, and the case it was worst at — every catalog name
      * missing the exact pass — is the ordinary case for the files the
@@ -363,64 +373,75 @@ object FooterStats {
      * 2,500: 259 -> 0.94 ms. With every name exact, 2,500 columns went
      * from 15 to 0.39 ms, because the id and exact passes were per-column
      * scans too.
-     *
-     * Every answer is [bindIndex]'s rule unchanged, a map lookup in place
-     * of each scan. The first field wins wherever the scans took the
-     * first (an id, an exact name); the fold map holds [AMBIGUOUS] once a
-     * second fold candidate arrives; [foldSpellings] keeps the first
-     * catalog spelling of each folded name and [respelled] the folded
-     * names with two, which is the second kind of ambiguity.
      */
     class Binder(
-        fields: List<Type>,
-        siblingNames: Collection<String>,
-        private val useFieldIds: Boolean,
+        private val fields: List<Type>,
+        private val siblings: List<Pair<Long, String>>,
+        useFieldIds: Boolean,
     ) {
-        private val byId = HashMap<Long, Int>()
-        private val byName = HashMap<String, Int>()
-        private val byFold = HashMap<String, Int>()
-        private val foldSpellings = HashMap<String, String>()
-        private val respelled = HashSet<String>()
+        private val answers = IntArray(siblings.size)
 
         init {
-            val siblings = siblingNames.toHashSet()
+            val byId = HashMap<Long, Int>()
+            val byName = HashMap<String, Int>()
             for ((i, field) in fields.withIndex()) {
                 val id = field.id
-                if (id != null) {
-                    if (useFieldIds) byId.putIfAbsent(id.intValue().toLong(), i)
-                    continue
+                if (id == null) {
+                    byName.putIfAbsent(field.name, i)
+                } else if (useFieldIds) {
+                    byId.putIfAbsent(id.intValue().toLong(), i)
                 }
-                byName.putIfAbsent(field.name, i)
-                // A field spelled exactly as a sibling column is that
-                // column's, and no fold candidate for any other.
-                if (field.name in siblings) continue
+            }
+            // Phase 1: ids, then exact names. Field ids are unique among
+            // siblings and exact duplicate names are refused before
+            // binding, so no field is taken twice here.
+            val taken = BooleanArray(fields.size)
+            for ((s, sibling) in siblings.withIndex()) {
+                val (fieldId, name) = sibling
+                val i = (if (useFieldIds) byId[fieldId] else null) ?: byName[name] ?: -1
+                answers[s] = i
+                if (i >= 0) taken[i] = true
+            }
+            // Phase 2: the fold, over the fields nobody took and the
+            // columns nobody bound.
+            val byFold = HashMap<String, Int>()
+            for ((i, field) in fields.withIndex()) {
+                if (field.id != null || taken[i]) continue
                 byFold.merge(Identifiers.fold(field.name), i) { _, _ -> AMBIGUOUS }
             }
-            for (sibling in siblings) {
-                val key = Identifiers.fold(sibling)
-                val first = foldSpellings.putIfAbsent(key, sibling)
-                if (first != null && first != sibling) respelled += key
+            val unbound = HashMap<String, Int>()
+            for ((s, sibling) in siblings.withIndex()) {
+                if (answers[s] < 0) unbound.merge(Identifiers.fold(sibling.second), 1, Int::plus)
+            }
+            for ((s, sibling) in siblings.withIndex()) {
+                if (answers[s] >= 0) continue
+                val key = Identifiers.fold(sibling.second)
+                val folded = byFold[key] ?: continue
+                answers[s] = if (folded == AMBIGUOUS || unbound.getValue(key) > 1) AMBIGUOUS else folded
             }
         }
 
-        /** The index of the field the column [fieldId]/[name] binds to, -1, or [AMBIGUOUS]. */
-        fun bind(
-            fieldId: Long,
-            name: String,
-        ): Int {
-            if (useFieldIds) byId[fieldId]?.let { return it }
-            byName[name]?.let { return it }
-            val key = Identifiers.fold(name)
-            val folded = byFold[key] ?: return -1
-            if (folded == AMBIGUOUS) return AMBIGUOUS
-            // Another sibling column, spelled otherwise, folds to the same
-            // name. With [name] among the siblings, as every caller passes
-            // it, [respelled] alone decides; the spelling check keeps
-            // [bindIndex]'s answer for a name that is not.
-            if (key in respelled) return AMBIGUOUS
-            val spelling = foldSpellings[key]
-            if (spelling != null && spelling != name) return AMBIGUOUS
-            return folded
+        /** The index of the field the column at [sibling] in [siblings] binds to, -1, or [AMBIGUOUS]. */
+        fun bind(sibling: Int): Int = answers[sibling]
+
+        /**
+         * Why the column at [sibling] is [AMBIGUOUS], naming both sides:
+         * the untaken id-less fields and the unbound columns that fold to
+         * its name. For the reader's warning and the rewriter's refusal.
+         */
+        fun ambiguity(sibling: Int): String {
+            val key = Identifiers.fold(siblings[sibling].second)
+            val taken = answers.filter { it >= 0 }.toSet()
+            val files =
+                fields.withIndex()
+                    .filter { (i, f) -> f.id == null && i !in taken && Identifiers.fold(f.name) == key }
+                    .map { it.value.name }
+            val columns =
+                siblings.withIndex()
+                    .filter { (s, c) -> answers[s] < 0 && Identifiers.fold(c.second) == key }
+                    .map { it.value.second }
+            return "the binding by name is ambiguous: id-less file fields $files and catalog columns $columns " +
+                "differ only by case, and neither has a field id or an exact match, so none of them binds"
         }
     }
 
@@ -548,12 +569,11 @@ object FooterStats {
         }
 
         val matched = LinkedHashMap<Long, Pair<CatalogColumn, Leaf>>()
-        val names = columns.map { it.name }
-        val binder = Binder(schema.fields, names, useFieldIds)
-        for (col in columns) {
-            val index = binder.bind(col.fieldId, col.name)
+        val binder = Binder(schema.fields, columns.map { it.fieldId to it.name }, useFieldIds)
+        for ((s, col) in columns.withIndex()) {
+            val index = binder.bind(s)
             if (index == AMBIGUOUS) {
-                warnAmbiguous(col, schema.fields, names, emptyList(), filePath)
+                warnAmbiguous(col, binder.ambiguity(s), emptyList(), filePath)
                 continue
             }
             val field = schema.fields.getOrNull(index)
@@ -756,12 +776,11 @@ object FooterStats {
                     )
                     return
                 }
-                val names = col.children.map { it.name }
-                val binder = Binder(group.fields, names, useFieldIds)
-                for (child in col.children) {
-                    val index = binder.bind(child.fieldId, child.name)
+                val binder = Binder(group.fields, col.children.map { it.fieldId to it.name }, useFieldIds)
+                for ((s, child) in col.children.withIndex()) {
+                    val index = binder.bind(s)
                     if (index == AMBIGUOUS) {
-                        warnAmbiguous(child, group.fields, names, path, filePath)
+                        warnAmbiguous(child, binder.ambiguity(s), path, filePath)
                         continue
                     }
                     val sub = group.fields.getOrNull(index)
@@ -910,31 +929,14 @@ object FooterStats {
      */
     private fun warnAmbiguous(
         col: CatalogColumn,
-        fields: List<Type>,
-        siblingNames: List<String>,
+        why: String,
         parentPath: List<String>,
         filePath: String,
     ) {
         val where = if (parentPath.isEmpty()) "" else " under ${parentPath.joinToString(".")}"
         log.warn {
-            "column ${col.name} (field ${col.fieldId})$where in $filePath: " +
-                "${ambiguity(fields, col.name, siblingNames)}; no stats for it or any field under it"
+            "column ${col.name} (field ${col.fieldId})$where in $filePath: $why; no stats for it or any field under it"
         }
-    }
-
-    /**
-     * Why [name]'s fold match among [fields] is ambiguous, naming both
-     * sides, for the reader's warning and the rewriter's refusal.
-     */
-    fun ambiguity(
-        fields: List<Type>,
-        name: String,
-        siblingNames: Collection<String>,
-    ): String {
-        val files = fields.filter { it.id == null && Identifiers.foldEquals(it.name, name) }.map { it.name }
-        val columns = siblingNames.filter { Identifiers.foldEquals(it, name) }
-        return "the binding by name is ambiguous: id-less file fields $files and catalog columns $columns " +
-            "differ only by case, with no exact match, so neither binds"
     }
 
     /**
