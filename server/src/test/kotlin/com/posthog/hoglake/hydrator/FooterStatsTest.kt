@@ -287,35 +287,97 @@ class FooterStatsTest {
         // UserId's, and userid is simply absent from this file.
         val f = leaf("UserId", PrimitiveType.PrimitiveTypeName.INT64)
         val m = meta(schema(f), 10, listOf(chunk(f, 10, stats(f, le(1L), le(2L)))))
-        val out =
-            agg(
-                m,
-                CatalogColumn(1, "userid", ColType.LONG, null),
-                CatalogColumn(2, "UserId", ColType.LONG, null),
-            )
+        lateinit var out: Map<Long, FooterStats.ColumnAgg>
+        val warnings =
+            warningsDuring {
+                out =
+                    agg(
+                        m,
+                        CatalogColumn(1, "userid", ColType.LONG, null),
+                        CatalogColumn(2, "UserId", ColType.LONG, null),
+                    )
+            }
         assertThat(out).containsOnlyKeys(2L)
+        // Absent, not ambiguous: the two give the same stats here, and
+        // only the rewriter (null-fill or refuse) and the log tell them apart.
+        assertThat(warnings).noneSatisfy { assertThat(it).contains("ambiguous") }
+        val siblings = listOf(1L to "userid", 2L to "UserId")
+        assertThat(
+            FooterStats.bindIndex(listOf(f), 1, "userid", useFieldIds = false, siblings = siblings),
+        ).isEqualTo(-1)
     }
 
-    @Test
-    fun `the fold is ASCII only, so a Kelvin sign is not a k`() {
-        // U+212A lowercases to `k` under Kotlin's lowercase(); the
-        // identifier fold leaves it alone.
-        val f = leaf("\u212Aey", PrimitiveType.PrimitiveTypeName.INT64)
+    // The fold is ASCII only, but truffle's reader lowercases with
+    // Locale.ENGLISH and then compares ignoring case, so it binds these
+    // three id-less spellings. Binding nothing would leave the server
+    // null-filling what Trino reads; each is ambiguous instead, so the
+    // column gets no stats and the rewriter refuses the input.
+    private fun assertTruffleOnlySpellingGetsNoStats(
+        fileName: String,
+        column: String,
+    ) {
+        val f = leaf(fileName, PrimitiveType.PrimitiveTypeName.INT64)
         val m = meta(schema(f), 10, listOf(chunk(f, 10, stats(f, le(1L), le(2L)))))
-        assertThat(agg(m, CatalogColumn(1, "key", ColType.LONG, null))).isEmpty()
+        lateinit var out: Map<Long, FooterStats.ColumnAgg>
+        val warnings = warningsDuring { out = agg(m, CatalogColumn(1, column, ColType.LONG, null)) }
+        assertThat(out).isEmpty()
+        assertThat(warnings).anySatisfy { assertThat(it).contains("column $column (field 1)").contains(fileName) }
+        assertThat(
+            FooterStats.bindIndex(listOf(f), 1, column, useFieldIds = false),
+        ).isEqualTo(FooterStats.AMBIGUOUS)
     }
 
     @Test
-    fun `bindIndex for a name outside the siblings is ambiguous when a sibling spelled otherwise folds to it`() {
-        // bindIndex's rule: a fold match binds nothing when another of
-        // siblingNames is fold-equal to the field. Here `userid` is asked
-        // about without being among the siblings, the one id-less field
-        // `UserId` folds to it and is no sibling's exact spelling, and the
-        // sibling `USERID` folds to the same name: two catalog spellings
-        // for one field, so neither binds.
-        val fields = listOf(leaf("UserId", PrimitiveType.PrimitiveTypeName.INT64))
-        val got = FooterStats.bindIndex(fields, 1, "userid", useFieldIds = false, siblingNames = listOf("USERID"))
-        assertThat(got).isEqualTo(FooterStats.AMBIGUOUS)
+    fun `a Kelvin sign that Trino reads as k binds nothing and records no stats`() =
+        assertTruffleOnlySpellingGetsNoStats("\u212Aey", "key")
+
+    @Test
+    fun `a long s that Trino reads as s binds nothing and records no stats`() =
+        assertTruffleOnlySpellingGetsNoStats("\u017Fid", "sid")
+
+    @Test
+    fun `a dotless i that Trino reads as i binds nothing and records no stats`() =
+        assertTruffleOnlySpellingGetsNoStats("\u0131d", "id")
+
+    @Test
+    fun `a twin bound by id leaves its exactly-spelled id-less field to the other twin`() {
+        // Columns userid (1) and UserId (2). UserId binds by id to `x`,
+        // so nothing takes the id-less `UserId` field, and its one
+        // unbound fold-equal column, userid, does (truffle binds it too).
+        val x = leaf("x", PrimitiveType.PrimitiveTypeName.INT64, fieldId = 2)
+        val f = leaf("UserId", PrimitiveType.PrimitiveTypeName.INT64)
+        val m =
+            meta(
+                schema(x, f),
+                10,
+                listOf(chunk(x, 10, stats(x, le(1L), le(2L))), chunk(f, 10, stats(f, le(30L), le(40L)))),
+            )
+        val out = agg(m, CatalogColumn(1, "userid", ColType.LONG, null), CatalogColumn(2, "UserId", ColType.LONG, null))
+        assertThat(out).containsOnlyKeys(1L, 2L)
+        assertThat(out[1L]!!.lowerBound).isEqualTo(le(30L))
+        assertThat(out[2L]!!.lowerBound).isEqualTo(le(1L))
+    }
+
+    @Test
+    fun `a twin bound by id or by its exact field leaves the one fold candidate to the other twin`() {
+        // Columns userid (1) and USERID (2); USERID takes its own field,
+        // by id in the first file and by exact name in the second. Only
+        // userid is unbound, and `UserId` is its one candidate.
+        for (withId in listOf(true, false)) {
+            val exact = leaf("USERID", PrimitiveType.PrimitiveTypeName.INT64, fieldId = if (withId) 2 else null)
+            val f = leaf("UserId", PrimitiveType.PrimitiveTypeName.INT64)
+            val m =
+                meta(
+                    schema(exact, f),
+                    10,
+                    listOf(chunk(exact, 10, stats(exact, le(1L), le(2L))), chunk(f, 10, stats(f, le(30L), le(40L)))),
+                )
+            val out =
+                agg(m, CatalogColumn(1, "userid", ColType.LONG, null), CatalogColumn(2, "USERID", ColType.LONG, null))
+            assertThat(out).describedAs("USERID with id: $withId").containsOnlyKeys(1L, 2L)
+            assertThat(out[1L]!!.lowerBound).isEqualTo(le(30L))
+            assertThat(out[2L]!!.lowerBound).isEqualTo(le(1L))
+        }
     }
 
     @Test

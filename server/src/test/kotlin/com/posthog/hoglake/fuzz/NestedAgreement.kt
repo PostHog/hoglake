@@ -23,6 +23,7 @@ import org.apache.parquet.schema.GroupType
 import org.apache.parquet.schema.LogicalTypeAnnotation
 import org.apache.parquet.schema.MessageType
 import org.apache.parquet.schema.Type
+import java.util.Locale
 
 /** One oracle violation. [kind] is the dedupe key. */
 class Finding(
@@ -99,7 +100,12 @@ object NestedAgreement {
 
         val canonical = e.int(0, 9) < 3
         val derived = NestedFuzz.deriveSchema(e, live, if (canonical) 0 else e.int(5, 40))
-        val schema = derived.schema
+        // The Trino import path's files: no field ids, names in the
+        // source's case (docs/identifier-case.md §Ingestion and file
+        // registration). Drawn after the schema, so it changes no shape
+        // the draws before it make.
+        val respelled = e.int(0, 99) < 20
+        val schema = if (respelled) NestedFuzz.idlessRespelled(e, derived.schema) else derived.schema
 
         // The generated file lives in MEMORY, never in a temp directory.
         // Production never stages a parquet object to local disk — the
@@ -245,7 +251,7 @@ object NestedAgreement {
                         ),
                     )
                 }
-                if (canonical && !dataRefused && duplicates.isEmpty() && duplicateNames.isEmpty() &&
+                if (canonical && !respelled && !dataRefused && duplicates.isEmpty() && duplicateNames.isEmpty() &&
                     !documentedDeferral(col, schema)
                 ) {
                     sink(
@@ -343,14 +349,20 @@ object NestedAgreement {
 
     /**
      * The binding rule, restated from the SPEC and deliberately not
-     * shared with the subject: field ids across all candidates first,
-     * then an exact name match among candidates that declare no id at
-     * all, then the one id-less candidate whose name equals the column's
-     * after lowering ASCII letters (docs/identifier-case.md §Ingestion
-     * and file registration). [AMBIGUOUS] when that last step has two
-     * candidates, or when another of [siblingNames] is fold-equal too;
-     * a field spelled exactly as a sibling column is that column's and
-     * no candidate.
+     * shared with the subject (docs/identifier-case.md §Ingestion and
+     * file registration), for the column [fieldId]/[name] among its
+     * [siblings] (field id, name), itself included.
+     *
+     * First phase, per column: the field carrying its id (when the file
+     * uses ids), else the id-less field spelled exactly as it. Second
+     * phase, for a column the first left unbound: the id-less fields no
+     * column took in the first phase whose name equals the column's after
+     * lowering ASCII letters. One such field binds, unless another column
+     * still unbound lowers to the same name; two bind nothing
+     * ([AMBIGUOUS]). Third, a column still unbound whose name truffle
+     * matches (Unicode case mapping, [trinoEquals]) to an id-less field
+     * nobody bound is [AMBIGUOUS] too: the server's fold is ASCII, and
+     * binding nothing would null-fill what Trino reads.
      *
      * A second, independent statement of the rule is the whole point.
      * Every other oracle in this file asks whether the two surfaces
@@ -361,38 +373,147 @@ object NestedAgreement {
      * column's NAME outranked the field carrying its ID — the reader
      * bounding one column and compaction copying it into the slot of
      * another. Its own ASCII lowering, too, rather than
-     * `Identifiers.fold`.
+     * `Identifiers.fold`, and scans rather than the subject's maps.
      */
     private fun expectedBindIndex(
         fields: List<Type>,
         fieldId: Long,
         name: String,
         useFieldIds: Boolean,
-        siblingNames: List<String>,
-    ): Int {
-        if (useFieldIds) {
+        siblings: List<Pair<Long, String>>,
+    ): Int = expectedBindings(fields, useFieldIds, siblings)[siblings.indexOf(fieldId to name)]
+
+    private fun expectedBindings(
+        fields: List<Type>,
+        useFieldIds: Boolean,
+        siblings: List<Pair<Long, String>>,
+    ): IntArray {
+        fun firstPhase(
+            id: Long,
+            n: String,
+        ): Int {
+            if (useFieldIds) {
+                for ((i, f) in fields.withIndex()) {
+                    if (f.id?.intValue()?.toLong() == id) return i
+                }
+            }
             for ((i, f) in fields.withIndex()) {
-                if (f.id?.intValue()?.toLong() == fieldId) return i
+                if (f.id == null && f.name == n) return i
+            }
+            return -1
+        }
+        val first = IntArray(siblings.size) { s -> firstPhase(siblings[s].first, siblings[s].second) }
+        val taken = first.filter { it >= 0 }.toSet()
+        val second =
+            IntArray(siblings.size) { s ->
+                if (first[s] >= 0) {
+                    first[s]
+                } else {
+                    val key = asciiLower(siblings[s].second)
+                    val candidates =
+                        fields.indices.filter { i ->
+                            fields[i].id == null && i !in taken && asciiLower(fields[i].name) == key
+                        }
+                    val unboundTwins =
+                        siblings.indices.count {
+                                t ->
+                            first[t] < 0 && asciiLower(siblings[t].second) == key
+                        }
+                    when {
+                        candidates.isEmpty() -> -1
+                        candidates.size > 1 || unboundTwins > 1 -> AMBIGUOUS
+                        else -> candidates.single()
+                    }
+                }
+            }
+        // Third: a column still unbound whose name truffle would match to
+        // an id-less field nobody bound is refused, not left absent.
+        val bound = second.filter { it >= 0 }.toSet()
+        return IntArray(siblings.size) { s ->
+            if (second[s] != -1) {
+                second[s]
+            } else if (fields.indices.any { i ->
+                    fields[i].id == null && i !in bound && trinoEquals(fields[i].name, siblings[s].second)
+                }
+            ) {
+                AMBIGUOUS
+            } else {
+                -1
             }
         }
-        for ((i, f) in fields.withIndex()) {
-            if (f.id == null && f.name == name) return i
-        }
-        val key = asciiLower(name)
-        val candidates =
-            fields.indices.filter { i ->
-                fields[i].id == null && asciiLower(fields[i].name) == key && fields[i].name !in siblingNames
-            }
-        if (candidates.isEmpty()) return -1
-        if (candidates.size > 1) return AMBIGUOUS
-        if (siblingNames.count { asciiLower(it) == key } > 1) return AMBIGUOUS
-        return candidates.single()
     }
+
+    /**
+     * Whether truffle's reader takes [a] and [b] for one name: it lowers
+     * both with `Locale.ENGLISH` and compares with `equalsIgnoreCase`.
+     * Stated with the JDK's own comparison, not the subject's key.
+     */
+    private fun trinoEquals(
+        a: String,
+        b: String,
+    ): Boolean = a.lowercase(Locale.ENGLISH).equals(b.lowercase(Locale.ENGLISH), ignoreCase = true)
 
     private const val AMBIGUOUS = -2
 
     private fun asciiLower(s: String): String =
         String(CharArray(s.length) { i -> if (s[i] in 'A'..'Z') (s[i].code + 32).toChar() else s[i] })
+
+    /**
+     * The struct whose members [col]'s next level binds against, with the
+     * file path down to it: [field] itself for a STRUCT; the element of a
+     * 3-level LIST, or the value of a MAP's key/value group, when that
+     * element or value is a catalog STRUCT. Null otherwise, and for any
+     * container shape the encoding does not admit. Stated from the
+     * parquet LIST/MAP encoding (one repeated group; the element, or the
+     * key then the value, by POSITION, an id only verifying), not from the
+     * subject, so the name rule is checked inside a list or a map's value
+     * and not only along chains of structs.
+     */
+    private fun <C> structBelow(
+        type: ColType,
+        children: List<C>,
+        childId: (C) -> Long,
+        childType: (C) -> ColType,
+        field: Type,
+        useFieldIds: Boolean,
+    ): Triple<C?, GroupType, List<String>>? {
+        if (field.isPrimitive) return null
+        val group = field.asGroupType()
+        if (type == ColType.STRUCT) return Triple(null, group, listOf(field.name))
+        if (type != ColType.LIST && type != ColType.MAP) return null
+        val layer = group.fields.singleOrNull() ?: return null
+        if (layer.isPrimitive || !layer.isRepetition(Type.Repetition.REPEATED)) return null
+        val entry = layer.asGroupType()
+        val slot = if (type == ColType.LIST) 0 else 1
+        if (entry.fieldCount != slot + 1 || children.size != slot + 1) return null
+        if (type == ColType.MAP && !entry.getType(0).isRepetition(Type.Repetition.REQUIRED)) return null
+        for (i in 0..slot) {
+            val id = entry.getType(i).id
+            if (useFieldIds && id != null && id.intValue().toLong() != childId(children[i])) return null
+        }
+        val inner = entry.getType(slot)
+        val child = children[slot]
+        if (childType(child) != ColType.STRUCT || inner.isPrimitive) return null
+        return Triple(child, inner.asGroupType(), listOf(field.name, layer.name, inner.name))
+    }
+
+    private fun structBelow(
+        col: CatalogColumn,
+        field: Type,
+        useFieldIds: Boolean,
+    ): Pair<List<CatalogColumn>, Pair<GroupType, List<String>>>? =
+        structBelow(col.type, col.children, { it.fieldId }, { it.type }, field, useFieldIds)?.let { (c, g, p) ->
+            (c?.children ?: col.children) to (g to p)
+        }
+
+    private fun structBelow(
+        col: Column,
+        field: Type,
+        useFieldIds: Boolean,
+    ): Pair<List<Column>, Pair<GroupType, List<String>>>? =
+        structBelow(col.def.type, col.children, { it.fieldId }, { it.def.type }, field, useFieldIds)?.let { (c, g, p) ->
+            (c?.children ?: col.children) to (g to p)
+        }
 
     /**
      * Every sibling group of the catalog forest, checked against the
@@ -413,7 +534,7 @@ object NestedAgreement {
             fields: List<Type>,
             where: List<String>,
         ) {
-            val names = cols.map { it.name }
+            val names = cols.map { it.fieldId to it.name }
             for (col in cols) {
                 val want = expectedBindIndex(fields, col.fieldId, col.name, useFieldIds, names)
                 val got = FooterStats.bindIndex(fields, col.fieldId, col.name, useFieldIds, names)
@@ -430,10 +551,8 @@ object NestedAgreement {
                     continue
                 }
                 if (want < 0 || col.children.isEmpty()) continue
-                val bound = fields[want]
-                if (!bound.isPrimitive) {
-                    walk(col.children, bound.asGroupType().fields, where + col.name)
-                }
+                val (kids, below) = structBelow(col, fields[want], useFieldIds) ?: continue
+                walk(kids, below.first.fields, where + col.name)
             }
         }
         walk(columns, group.fields, path)
@@ -471,7 +590,7 @@ object NestedAgreement {
             fields: List<Type>,
             path: List<String>,
         ) {
-            val names = cols.map { it.name }
+            val names = cols.map { it.fieldId to it.name }
             for (col in cols) {
                 val want = expectedBindIndex(fields, col.fieldId, col.name, useFieldIds, names)
                 if (want < 0) {
@@ -493,11 +612,12 @@ object NestedAgreement {
                 val field = fields[want]
                 val here = path + field.name
                 if (!field.isPrimitive) {
-                    // Struct interiors only, for the same reason the
-                    // binding walk stops there: a list/map child's path
-                    // runs through the synthetic repetition layer, which
-                    // this does not model.
-                    if (col.type == ColType.STRUCT) walk(col.children, field.asGroupType().fields, here)
+                    // Into a struct, a list's struct element or a map's
+                    // struct value; the path runs through the repetition
+                    // layer the footer's chunk paths carry.
+                    structBelow(col, field, useFieldIds)?.let { (kids, below) ->
+                        walk(kids, below.first.fields, path + below.second)
+                    }
                     continue
                 }
                 val agg = byId[col.fieldId] ?: continue
@@ -546,12 +666,13 @@ object NestedAgreement {
             cols: List<CatalogColumn>,
             fields: List<Type>,
         ): CatalogColumn? {
-            val names = cols.map { it.name }
+            val names = cols.map { it.fieldId to it.name }
             for (col in cols) {
                 val i = expectedBindIndex(fields, col.fieldId, col.name, useFieldIds, names)
                 if (i == AMBIGUOUS) return col
-                if (i < 0 || col.type != ColType.STRUCT || fields[i].isPrimitive) continue
-                ambiguous(col.children, fields[i].asGroupType().fields)?.let { return it }
+                if (i < 0) continue
+                val (kids, below) = structBelow(col, fields[i], useFieldIds) ?: continue
+                ambiguous(kids, below.first.fields)?.let { return it }
             }
             return null
         }
@@ -588,8 +709,8 @@ object NestedAgreement {
 
     /**
      * Ground truth for an accepted rewrite of [col]: every catalog leaf
-     * the rule binds through a chain of structs — by id, exact name or
-     * fold — holds as many non-null values in the output as the FOOTER
+     * the rule binds through structs, list elements and map values — by
+     * id, exact name or fold — holds as many non-null values in the output as the FOOTER
      * says the field it binds to holds in the input.
      *
      * The counts come from the input's own chunk statistics at the path
@@ -613,15 +734,17 @@ object NestedAgreement {
             fields: List<Type>,
             path: List<String>,
         ) {
-            val names = cols.map { it.def.name }
+            val names = cols.map { it.fieldId to it.def.name }
             for (c in cols) {
                 val i = expectedBindIndex(fields, c.fieldId, c.def.name, useFieldIds, names)
                 if (i < 0) continue
                 val field = fields[i]
-                when {
-                    !c.def.type.isNested && field.isPrimitive -> wanted[c.fieldId] = path + field.name
-                    c.def.type == ColType.STRUCT && !field.isPrimitive ->
-                        walk(c.children, field.asGroupType().fields, path + field.name)
+                if (!c.def.type.isNested && field.isPrimitive) {
+                    wanted[c.fieldId] = path + field.name
+                } else {
+                    structBelow(c, field, useFieldIds)?.let { (kids, below) ->
+                        walk(kids, below.first.fields, path + below.second)
+                    }
                 }
             }
         }
@@ -685,7 +808,7 @@ object NestedAgreement {
     ): Boolean {
         val useFieldIds = FooterStats.usesFieldIds(schema)
         // The rewrite this gates is of [col] alone, so it is its own only sibling.
-        val index = FooterStats.bindIndex(schema.fields, col.fieldId, col.def.name, useFieldIds, listOf(col.def.name))
+        val index = FooterStats.bindIndex(schema.fields, col.fieldId, col.def.name, useFieldIds)
         if (index < 0) return false
         return deferred(col, schema.fields[index], useFieldIds)
     }
@@ -718,7 +841,7 @@ object NestedAgreement {
         return when (col.def.type) {
             // Struct children bind by the ordinary rule, one level down.
             ColType.STRUCT -> {
-                val names = col.children.map { it.def.name }
+                val names = col.children.map { it.fieldId to it.def.name }
                 col.children.any { child ->
                     val i = FooterStats.bindIndex(group.fields, child.fieldId, child.def.name, useFieldIds, names)
                     i >= 0 && deferred(child, group.fields[i], useFieldIds)

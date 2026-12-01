@@ -388,15 +388,15 @@ class NestedCampaignRegressionTest {
                 Types.optional(PrimitiveType.PrimitiveTypeName.INT64).id(1).named("x"),
             )
         // By id: the SECOND field, whatever the order.
-        assertThat(FooterStats.bindIndex(fields, 1, "b", useFieldIds = true, siblingNames = listOf("b"))).isEqualTo(1)
+        assertThat(FooterStats.bindIndex(fields, 1, "b", useFieldIds = true)).isEqualTo(1)
         // With no id-bearing candidate, the id-less name match stands.
-        assertThat(FooterStats.bindIndex(fields, 7, "b", useFieldIds = true, siblingNames = listOf("b"))).isEqualTo(0)
+        assertThat(FooterStats.bindIndex(fields, 7, "b", useFieldIds = true)).isEqualTo(0)
         // An id-BEARING field never answers to a name — that is what
         // makes a rename safe on an id-bearing file.
-        assertThat(FooterStats.bindIndex(fields, 7, "x", useFieldIds = true, siblingNames = listOf("x"))).isEqualTo(-1)
+        assertThat(FooterStats.bindIndex(fields, 7, "x", useFieldIds = true)).isEqualTo(-1)
         // File-level gate off: names only, and still only id-less ones.
-        assertThat(FooterStats.bindIndex(fields, 1, "b", useFieldIds = false, siblingNames = listOf("b"))).isEqualTo(0)
-        assertThat(FooterStats.bindIndex(fields, 1, "x", useFieldIds = false, siblingNames = listOf("x"))).isEqualTo(-1)
+        assertThat(FooterStats.bindIndex(fields, 1, "b", useFieldIds = false)).isEqualTo(0)
+        assertThat(FooterStats.bindIndex(fields, 1, "x", useFieldIds = false)).isEqualTo(-1)
     }
 
     @Test
@@ -1589,18 +1589,21 @@ class NestedCampaignRegressionTest {
     }
 
     @Test
-    fun `agreement seeds 3 and 960 bind id-less fields by fold and refuse the ambiguous ones`(
+    fun `agreement seeds bind id-less fields by fold at every level and refuse the ambiguous ones`(
         @TempDir tmp: Path,
     ) {
         // Fold binding (docs/identifier-case.md §Ingestion and file
-        // registration), replayed through the entry the soak runs. Seed 3
-        // holds an id-less field spelled in another case than its column
-        // beside a case twin in the catalog; seed 960 two id-less fields
-        // fold-equal to one column. With the fold step dropped, seed 3's
-        // rewrite wrote the column as nulls; with either ambiguity bound
-        // to a candidate, the rewrite accepted what it must refuse
-        // (seed 3: two columns; seed 960: two fields).
-        for (seed in listOf(3L, 960L)) {
+        // registration), replayed through the entry the soak runs.
+        //  - 3: an id-less field spelled with a Kelvin sign, which only
+        //    truffle's Unicode case mapping binds; with that phase dropped,
+        //    the rewrite accepted what it must refuse.
+        //  - 960: two id-less fields fold-equal to one column; bound to the
+        //    first candidate, the rewrite accepted what it must refuse.
+        //  - 120 and 278: an id-less, respelled file (the Trino import
+        //    shape) whose fold-bound leaf sits in a list's struct element
+        //    (120) or a map's struct value (278); with the fold dropped,
+        //    the rewrite wrote it as nulls.
+        for (seed in listOf(3L, 120L, 278L, 960L)) {
             val findings = NestedFuzzSoak.runSeed("agreement", seed, tmp)
             assertThat(findings.map { "${it.kind}: ${it.detail}" }).describedAs("seed %d", seed).isEmpty()
         }
