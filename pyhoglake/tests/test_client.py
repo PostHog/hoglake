@@ -285,6 +285,67 @@ def test_an_answer_for_another_name_is_refused(client, httpx_mock):
     with pytest.raises(MalformedResponseError, match="'ns2'"):
         Namespace(cat, "ns1", remote=False).table("events")
 
+    # A table or view answered under another name is refused too, on a
+    # lookup and on a create: adopting it would commit to `billing` and
+    # upload under data/ns1/billing/.
+    ns = Namespace(cat, "ns1", remote=False)
+    view_wire = {
+        "name": "billing",
+        "namespace": "ns1",
+        "view_uuid": "9d2a2c40-58c8-45f2-8b39-8a8f5a4d9a01",
+        "dialect": "trino",
+        "sql": "SELECT 1",
+    }
+    httpx_mock.add_response(
+        method="GET",
+        url=f"{BASE}/v1/catalogs/cat/namespaces/ns1/tables/events",
+        json=dict(TABLE_WIRE, name="billing"),
+    )
+    with pytest.raises(MalformedResponseError, match="'billing'"):
+        ns.table("events")
+    httpx_mock.add_response(
+        method="POST",
+        url=f"{BASE}/v1/catalogs/cat/namespaces/ns1/tables",
+        json=dict(TABLE_WIRE, name="billing"),
+        status_code=201,
+    )
+    with pytest.raises(MalformedResponseError, match="'billing'"):
+        ns.create_table("events", pa.schema([pa.field("id", pa.int64())]))
+    httpx_mock.add_response(
+        method="GET",
+        url=f"{BASE}/v1/catalogs/cat/namespaces/ns1/views/v1",
+        json=view_wire,
+    )
+    with pytest.raises(MalformedResponseError, match="'billing'"):
+        ns.view("v1")
+    httpx_mock.add_response(
+        method="POST",
+        url=f"{BASE}/v1/catalogs/cat/namespaces/ns1/views",
+        json=view_wire,
+        status_code=201,
+    )
+    with pytest.raises(MalformedResponseError, match="'billing'"):
+        ns.create_view("v1", "SELECT 1")
+
+    # Fold-equal is the same name: adopted, in the stored spelling.
+    httpx_mock.add_response(
+        method="GET",
+        url=f"{BASE}/v1/catalogs/cat/namespaces/ns1/tables/EVENTS",
+        json=TABLE_WIRE,
+    )
+    t = ns.table("EVENTS")
+    assert t.name == "events"
+    # A head re-read adopts its answer as the table's shape, so it is held
+    # to the same rule.
+    httpx_mock.add_response(
+        method="GET",
+        url=f"{BASE}/v1/catalogs/cat/namespaces/ns1/tables/events",
+        json=dict(TABLE_WIRE, name="billing"),
+    )
+    with pytest.raises(MalformedResponseError, match="'billing'"):
+        t.info()
+    assert t.name == "events"
+
 
 def test_list_namespaces(client, httpx_mock):
     cat = _catalog(client, httpx_mock)
@@ -377,10 +438,12 @@ def test_create_table_body_shape_for_nested_columns(client, httpx_mock):
     cat = _catalog(client, httpx_mock)
     from pyhoglake.client import Namespace
 
+    # The answer names the table created: a create answered under another
+    # name is refused (test_an_answer_for_another_name_is_refused).
     httpx_mock.add_response(
         method="POST",
         url=f"{BASE}/v1/catalogs/cat/namespaces/ns1/tables",
-        json=TABLE_WIRE,
+        json=dict(TABLE_WIRE, name="nested"),
         status_code=201,
     )
     schema = pa.schema(

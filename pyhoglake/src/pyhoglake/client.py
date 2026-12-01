@@ -504,12 +504,19 @@ def _stored_name(body: Any, requested: str) -> str:
     name = body.get("name") if isinstance(body, Mapping) else None
     if not isinstance(name, str):
         return requested
-    if not fold_equals(name, requested):
+    return _fold_checked(name, requested)
+
+
+def _fold_checked(answered: str, requested: str) -> str:
+    """``answered``, refused unless it is ``requested`` after folding ASCII
+    case: any other name is another object, and adopting it would build
+    URLs, commits and object paths for that object."""
+    if not fold_equals(answered, requested):
         raise MalformedResponseError(
-            f"asked for {requested!r} and the server answered {name!r}, "
+            f"asked for {requested!r} and the server answered {answered!r}, "
             "which is not the same name after folding ASCII case"
         )
-    return name
+    return answered
 
 
 def _seg(name: object) -> str:
@@ -1508,7 +1515,7 @@ class Namespace:
                     **_operation_metadata(author, message),
                 },
             )
-            return Table(self, TableInfo.from_wire(body))
+            return self._answered_table(body, name)
         # Each list needs its own capability: a partition spec the
         # partitioned one, a sort order the sorted one. A sort-only
         # creation rides the sorted endpoint and needs only that.
@@ -1568,7 +1575,17 @@ class Namespace:
         body = self._catalog._client._request(
             "GET", self._path(f"/tables/{_seg(name)}")
         )
-        return Table(self, TableInfo.from_wire(body))
+        return self._answered_table(body, name)
+
+    def _answered_table(self, body: Any, requested: str) -> Table:
+        info = TableInfo.from_wire(body)
+        _fold_checked(info.name, requested)
+        return Table(self, info)
+
+    def _answered_view(self, body: Any, requested: str) -> View:
+        info = ViewInfo.from_wire(body)
+        _fold_checked(info.name, requested)
+        return View(self, info)
 
     def list_tables(
         self,
@@ -1613,11 +1630,11 @@ class Namespace:
                 **_operation_metadata(author, message),
             },
         )
-        return View(self, ViewInfo.from_wire(body))
+        return self._answered_view(body, name)
 
     def view(self, name: str) -> View:
         body = self._catalog._client._request("GET", self._path(f"/views/{_seg(name)}"))
-        return View(self, ViewInfo.from_wire(body))
+        return self._answered_view(body, name)
 
     def list_views(self) -> list[ViewInfo]:
         body = self._catalog._client._request("GET", self._path("/views"))
@@ -1849,6 +1866,7 @@ class Table:
         )
         info = TableInfo.from_wire(body)
         if snapshot is None and at_timestamp is None:
+            _fold_checked(info.name, self.name)
             self._adopt(info)
         return info
 
