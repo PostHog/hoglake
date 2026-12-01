@@ -386,18 +386,37 @@ class ServedNamespacesIntegrationTest {
     }
 
     @Test
-    fun `a source namespace stored in another case is served under its stored name, at head and pinned`() {
+    fun `a source namespace stored in another case is served under the served name, at head and pinned`() {
         // Names resolve by fold (docs/identifier-case.md): the canonical `team_60` finds `Team_60`, whose mark
-        // proves the team, at head and in the pinned listing alike.
+        // proves the team, at head and in the pinned listing alike. The answer names the SERVED namespace, as the
+        // stream half does: only the canonical path is served, and a client builds its next request from the answer.
         catalogs.createNamespace(source, "Team_60")
         catalogs.setNamespaceContainment(source, "Team_60", NamespaceContainment("team_id", 60, orgA))
+        catalogs.createTable(source, "Team_60", "Visits", listOf(ColumnDef("v", ColType.LONG)))
         val token = scoped(prd = """{"team_id":{"60":"read"}}""")
         val path = "/v1/catalogs/$cust/namespaces/team_60"
         // MUTATION: pick the pinned namespace by exact name and the pinned reads are a 404.
+        // MUTATION: answer the source's stored name and these read Team_60.
         for (pin in listOf("", "?snapshot=${head()}", "?at_timestamp=${java.time.Instant.now().plusSeconds(3600)}")) {
             val response = send("GET", "$path$pin", token)
             assertThat(response.statusCode()).describedAs("%s: %s", pin, response.body()).isEqualTo(200)
-            assertThat(mapper.readTree(response.body())["name"].asText()).describedAs(pin).isEqualTo("Team_60")
+            assertThat(mapper.readTree(response.body())["name"].asText()).describedAs(pin).isEqualTo("team_60")
+        }
+        // Every later request is built from the answers' own names, and is served.
+        val namespace = mapper.readTree(send("GET", path, token).body())["name"].asText()
+        val listed = send("GET", "/v1/catalogs/$cust/namespaces/$namespace/tables", token)
+        assertThat(listed.statusCode()).describedAs(listed.body()).isEqualTo(200)
+        assertThat(mapper.readTree(listed.body()).map { it["name"].asText() }).containsExactly("Visits")
+        // MUTATION: answer the source's stored namespace on the import table and this reads Team_60.
+        val table = send("GET", "/v1/catalogs/$cust/namespaces/$namespace/tables/visits", token)
+        assertThat(table.statusCode()).describedAs(table.body()).isEqualTo(200)
+        val info = mapper.readTree(table.body())
+        assertThat(info["namespace"].asText()).isEqualTo("team_60")
+        assertThat(info["name"].asText()).isEqualTo("Visits")
+        val tablePath = "/v1/catalogs/$cust/namespaces/${info["namespace"].asText()}/tables/${info["name"].asText()}"
+        for (suffix in listOf("", "/scan")) {
+            val response = send("GET", "$tablePath$suffix", token)
+            assertThat(response.statusCode()).describedAs("%s: %s", suffix, response.body()).isEqualTo(200)
         }
     }
 

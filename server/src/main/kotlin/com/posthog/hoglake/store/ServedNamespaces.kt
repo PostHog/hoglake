@@ -130,7 +130,10 @@ class ServedNamespaceReader(
     private val stream: StreamHalf? = null,
 ) {
     /**
-     * The stored namespace without its containment. A head read is the one
+     * The namespace under its served name, without its containment. Only the
+     * canonical name is served (`CatalogStoreSelector.servedBinding`), so the
+     * source's stored spelling, which may differ in case, would name a path
+     * that is not; a client builds its next request from this answer. A head read is the one
      * single-namespace lookup; only a pinned read lists the namespaces of that
      * snapshot, and resolves [namespace] among them as the head read does, by
      * fold ([NameResolution]).
@@ -148,7 +151,7 @@ class ServedNamespaceReader(
                     namespace,
                     store.listNamespaces(sourceCatalog, snapshot, atTimestamp),
                 ) { it.name } ?: throw HoglakeException.NotFound("namespace")
-            }.copy(containment = null)
+            }.copy(name = namespace, containment = null)
         }
 
     /**
@@ -176,10 +179,11 @@ class ServedNamespaceReader(
         totals: Boolean = true,
     ): TableInfo =
         translated(tableMissing(table)) {
+            // The served name, never the source's stored spelling or the stream's own namespace.
             val (half, published) =
                 streamFor(table)
                     ?: return@translated store.getTable(sourceCatalog, namespace, table, snapshot, atTimestamp, totals)
-            // The served name, never the stream's own namespace.
+                        .copy(namespace = namespace)
             half.service.streamTable(half, published, snapshot, atTimestamp).copy(namespace = namespace)
         }
 
