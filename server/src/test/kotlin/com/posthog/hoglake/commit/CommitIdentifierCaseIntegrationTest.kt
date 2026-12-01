@@ -298,6 +298,20 @@ class CommitIdentifierCaseIntegrationTest {
             }
         assertThat(owner).isEqualTo("plain")
 
+        // The namespace probe reads two of three the same way: `NS3`, `Ns3`
+        // and `ns3`, the exact one last by bytes.
+        for (ns in listOf("NS3", "Ns3", "ns3_twin")) catalogs.createNamespace(cat, ns)
+        db.jdbi.useHandleUnchecked { h ->
+            h.execute(
+                "UPDATE hog_namespace n SET name = 'ns3' FROM hog_catalog c " +
+                    "WHERE c.name = ? AND n.catalog_id = c.catalog_id AND n.name = 'ns3_twin'",
+                cat,
+            )
+        }
+        catalogs.createTable(cat, "ns3", "t", columns)
+        append(cat, "ns3", "t", plainFile(data(cat, "ns3.parquet")))
+        assertThat(registered(cat, "%/ns3.parquet")).isEqualTo(1)
+
         // The namespace resolves first, by the same rule.
         catalogs.createNamespace(cat, "ingest_twin")
         db.jdbi.useHandleUnchecked { h ->

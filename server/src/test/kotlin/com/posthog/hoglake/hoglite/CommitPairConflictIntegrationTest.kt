@@ -43,9 +43,11 @@ import java.util.UUID
  * concurrent append to `events`, which the unchanged key did resolve to,
  * and which must still conflict.
  *
- * One more rule of the same read: a DDL row counts only for a table the
+ * Two more rules of the same read: a DDL row counts only for a table the
  * request RESOLVED to (an alter of the pair's other member, which the read
- * also took as a candidate, must not refuse an append to the exact one).
+ * also took as a candidate, must not refuse an append to the exact one),
+ * and among three fold-equal namespaces the exact one is read first, so the
+ * namespace probe's `LIMIT 2` keeps it.
  */
 @Tag("integration")
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
@@ -216,5 +218,29 @@ class CommitPairConflictIntegrationTest {
         val (status, body) = refusal(appendAfterAlterOf("Events"))
         assertThat(Triple(status, body.error, body.tables))
             .isEqualTo(Triple(409, "ddl_since_read_snapshot", listOf("N.Events")))
+    }
+
+    @ParameterizedTest(name = "{displayName} [{0}]")
+    @EnumSource(Backend::class)
+    fun `a commit resolves the exact namespace among three fold-equal ones`(backend: Backend) {
+        select(backend)
+        val cat = newCatalog()
+        // `ingest` is last by bytes: ordered by bytes alone, the probe's two
+        // candidates are `INGEST` and `Ingest`, and the commit is refused as
+        // ambiguous.
+        for (ns in listOf("INGEST", "Ingest", "ingest")) store.createNamespace(cat, ns)
+        store.createTable(cat, "ingest", "t", columns)
+        val result =
+            runCatching {
+                store.commit(
+                    cat,
+                    CommitRequest(
+                        idempotencyKey = UUID.randomUUID(),
+                        appends = listOf(TableAppend("ingest", "t", listOf(file(cat, "1.parquet")))),
+                    ),
+                )
+            }
+        assertThat(result.exceptionOrNull()).isNull()
+        assertThat(store.listFiles(cat, "ingest", "t").map { it.path }).containsExactly(file(cat, "1.parquet").path)
     }
 }
