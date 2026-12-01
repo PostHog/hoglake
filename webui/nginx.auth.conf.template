@@ -4,12 +4,12 @@ map ${HOGLAKE_UI_AUTH_VALUE} $signed_identity {
     "~^[^,[:space:]]+$" ${HOGLAKE_UI_AUTH_VALUE};
 }
 
-# Profile defaults to operator_read_only when omitted; any other value fails closed.
+# Profile defaults to operator_read_only when omitted; any other value (including case variants) fails closed.
 map $auth_profile $effective_profile {
     default "";
     "" operator_read_only;
-    "operator_read_only" operator_read_only;
-    "operator_read_write" operator_read_write;
+    "~^operator_read_only$" operator_read_only;
+    "~^operator_read_write$" operator_read_write;
 }
 
 map $effective_profile $ui_access {
