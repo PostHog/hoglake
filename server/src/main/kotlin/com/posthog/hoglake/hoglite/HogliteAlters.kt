@@ -94,8 +94,8 @@ internal class HogliteAlters(
                         original = target
                     } else if (target != first) {
                         throw HoglakeException.TableRecreated(
-                            "table '$namespace.$table' was recreated under the alter; re-read and retry",
-                            table = "$namespace.$table",
+                            "table '${ns.name}.${t.name}' was recreated under the alter; re-read and retry",
+                            table = "${ns.name}.${t.name}",
                             expectedTableUuid = first.third,
                             currentTableUuid = t.tableUuid,
                         )
@@ -109,9 +109,9 @@ internal class HogliteAlters(
                     // later DDL trips the fence.
                     if (expectedTableUuid != null && t.tableUuid != expectedTableUuid) {
                         throw HoglakeException.TableRecreated(
-                            "table '$namespace.$table' no longer has the expected UUID: it was " +
+                            "table '${ns.name}.${t.name}' no longer has the expected UUID: it was " +
                                 "recreated; re-read it before retrying",
-                            table = "$namespace.$table",
+                            table = "${ns.name}.${t.name}",
                             expectedTableUuid = expectedTableUuid,
                             currentTableUuid = t.tableUuid,
                         )
@@ -126,9 +126,9 @@ internal class HogliteAlters(
                         if (ddlChangedSince(catalog, t.tableId, readSnapshot)) {
                             throw HoglakeException.DdlSinceReadSnapshot(
                                 "concurrent DDL since snapshot $readSnapshot on table(s): " +
-                                    "$namespace.$table; re-read the table and re-issue the alter, " +
+                                    "${ns.name}.${t.name}; re-read the table and re-issue the alter, " +
                                     "replaying this request cannot succeed",
-                                tables = listOf("$namespace.$table"),
+                                tables = listOf("${ns.name}.${t.name}"),
                                 readSnapshot = readSnapshot,
                             )
                         }
@@ -217,8 +217,8 @@ internal class HogliteAlters(
                         t.tableUuid.toString(),
                     ) {
                         HoglakeException.TableRecreated(
-                            "table '$namespace.$table' was recreated under the alter",
-                            table = "$namespace.$table",
+                            "table '${ns.name}.${t.name}' was recreated under the alter",
+                            table = "${ns.name}.${t.name}",
                             expectedTableUuid = t.tableUuid,
                             currentTableUuid = t.tableUuid,
                         )
@@ -231,9 +231,9 @@ internal class HogliteAlters(
                             readSnapshot,
                         ) {
                             HoglakeException.DdlSinceReadSnapshot(
-                                "concurrent DDL since snapshot $readSnapshot on table(s): $namespace.$table; " +
+                                "concurrent DDL since snapshot $readSnapshot on table(s): ${ns.name}.${t.name}; " +
                                     "re-read the table and re-issue the alter",
-                                tables = listOf("$namespace.$table"),
+                                tables = listOf("${ns.name}.${t.name}"),
                                 readSnapshot = readSnapshot,
                             )
                         }
@@ -307,7 +307,7 @@ internal class HogliteAlters(
                                     fileSetReplans++
                                 e === ALTER_SCHEMA_CHANGED || e === ALTER_FILE_SET_CHANGED ->
                                     throw HoglakeException.CommitConflict(
-                                        "table $namespace.$table changed under the alter; re-read and retry",
+                                        "table ${ns.name}.${t.name} changed under the alter; re-read and retry",
                                     )
                                 else -> throw e
                             }

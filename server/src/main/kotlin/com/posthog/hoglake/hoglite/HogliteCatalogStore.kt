@@ -822,11 +822,11 @@ class HogliteCatalogStore(
             val ns = liveNamespace(catalog, namespace)
             if (expectedNamespaceId != null && ns.namespaceId != expectedNamespaceId) {
                 throw HoglakeException.CommitConflict(
-                    "namespace '$namespace' no longer has the expected identity",
+                    "namespace '${ns.name}' no longer has the expected identity",
                 )
             }
             val containedRefusal = {
-                HoglakeException.Forbidden("namespace '$namespace' is contained; only an operator may drop it")
+                HoglakeException.Forbidden("namespace '${ns.name}' is contained; only an operator may drop it")
             }
             if (ns.containment != null && !mayDropContained) throw containedRefusal()
             val tx = HogliteTx()
@@ -839,23 +839,37 @@ class HogliteCatalogStore(
             }
             // Emptiness under hoglite's per-tenant serialization: the guard
             // runs IN the transaction that flips the flag, so the live set
-            // it counts is the live set the drop commits against.
+            // it counts is the live set the drop commits against. The
+            // refusal is worded after the rollback, as CatalogService words
+            // it: the stored name and both counts, re-read.
+            val notEmpty = {
+                val counts =
+                    queryCatalog(
+                        catalog,
+                        "SELECT (SELECT COUNT(*) FROM tables WHERE namespace_id = ? AND dropped_snapshot IS NULL), " +
+                            "(SELECT COUNT(*) FROM views WHERE namespace_id = ? AND dropped_snapshot IS NULL)",
+                        ns.namespaceId,
+                        ns.namespaceId,
+                    ).firstRow()!!
+                val what =
+                    buildList {
+                        if (counts[0].asLong() > 0) add("${counts[0].asLong()} table(s)")
+                        if (counts[1].asLong() > 0) add("${counts[1].asLong()} view(s)")
+                    }.joinToString(" and ").ifEmpty { "live table(s) or view(s)" }
+                HoglakeException.NamespaceNotEmpty(
+                    "namespace '${ns.name}' in catalog '$catalog' is not empty: $what remain",
+                )
+            }
             tx.expectZero(
                 "SELECT COUNT(*) FROM tables WHERE namespace_id = ? AND dropped_snapshot IS NULL",
                 ns.namespaceId,
-            ) {
-                HoglakeException.NamespaceNotEmpty(
-                    "namespace '$namespace' in catalog '$catalog' is not empty: live table(s) remain",
-                )
-            }
+                failure = notEmpty,
+            )
             tx.expectZero(
                 "SELECT COUNT(*) FROM views WHERE namespace_id = ? AND dropped_snapshot IS NULL",
                 ns.namespaceId,
-            ) {
-                HoglakeException.NamespaceNotEmpty(
-                    "namespace '$namespace' in catalog '$catalog' is not empty: live view(s) remain",
-                )
-            }
+                failure = notEmpty,
+            )
             tx.expectOne(
                 "SELECT COUNT(*) FROM namespaces WHERE id = ? AND dropped_snapshot IS NULL",
                 ns.namespaceId,
@@ -1058,7 +1072,7 @@ class HogliteCatalogStore(
             } else {
                 val notEmpty = {
                     HoglakeException.NamespaceNotEmpty(
-                        "namespace '$namespace' still holds tables or views; containment can only be " +
+                        "namespace '${ns.name}' still holds tables or views; containment can only be " +
                             "cleared from an empty namespace",
                     )
                 }
@@ -1726,9 +1740,9 @@ class HogliteCatalogStore(
             val t = liveTable(catalog, namespace, table)
             if (expectedTableUuid != null && t.tableUuid != expectedTableUuid) {
                 throw HoglakeException.TableRecreated(
-                    "table '$namespace.$table' was dropped and recreated: expected incarnation " +
-                        "$expectedTableUuid, live incarnation is ${t.tableUuid}",
-                    table = "$namespace.$table",
+                    "table '${t.namespace}.${t.name}' no longer has the expected UUID: it was " +
+                        "recreated; re-read it before retrying",
+                    table = "${t.namespace}.${t.name}",
                     expectedTableUuid = expectedTableUuid,
                     currentTableUuid = t.tableUuid,
                 )
@@ -1782,9 +1796,9 @@ class HogliteCatalogStore(
             val t = liveTable(catalog, namespace, table)
             if (t.tableUuid != expectedTableUuid) {
                 throw HoglakeException.TableRecreated(
-                    "table '$namespace.$table' was dropped and recreated: expected incarnation " +
-                        "$expectedTableUuid, live incarnation is ${t.tableUuid}",
-                    table = "$namespace.$table",
+                    "table '${t.namespace}.${t.name}' no longer has the expected UUID: it was " +
+                        "recreated; re-read it before retrying",
+                    table = "${t.namespace}.${t.name}",
                     expectedTableUuid = expectedTableUuid,
                     currentTableUuid = t.tableUuid,
                 )
@@ -1796,8 +1810,8 @@ class HogliteCatalogStore(
                 expectedTableUuid.toString(),
             ) {
                 HoglakeException.TableRecreated(
-                    "table '$namespace.$table' was recreated under the truncate",
-                    table = "$namespace.$table",
+                    "table '${t.namespace}.${t.name}' was recreated under the truncate",
+                    table = "${t.namespace}.${t.name}",
                     expectedTableUuid = expectedTableUuid,
                     currentTableUuid = t.tableUuid,
                 )
@@ -1879,7 +1893,7 @@ class HogliteCatalogStore(
                     val bad = partitionFilter.keys.firstOrNull { it < 0 || it >= arity }
                     if (bad != null) {
                         throw HoglakeException.Validation(
-                            "partition key_index $bad is out of range for table '$namespace.$table' " +
+                            "partition key_index $bad is out of range for table '${t.namespace}.${t.name}' " +
                                 "($arity partition keys)",
                         )
                     }
@@ -2106,7 +2120,8 @@ class HogliteCatalogStore(
                 ).firstRow()
             if (truncated != null) {
                 throw HoglakeException.ReconciliationRequired(
-                    "table '$namespace.$table' was truncated or replaced at snapshot ${truncated[0].asLong()}; " +
+                    "table '${t.namespace}.${t.name}' was truncated or replaced at snapshot " +
+                        "${truncated[0].asLong()}; " +
                         "changefeed window ($fromSnapshot, $to] cannot represent this deletion. " +
                         "Reconcile the destination from a full snapshot before advancing its checkpoint.",
                 )

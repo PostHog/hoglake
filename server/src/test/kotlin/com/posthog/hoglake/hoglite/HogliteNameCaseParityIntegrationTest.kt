@@ -1068,8 +1068,49 @@ class HogliteNameCaseParityIntegrationTest {
         store.createNamespace(cat, "Analytics")
         val uuid = store.createTable(cat, "Analytics", "Events", listOf(col("id"))).tableUuid
         store.commit(cat, append(cat, "Analytics", "Events", file("s3://hoglake-it/$cat/a.parquet")))
+        // The refusals on the way name the table as stored, in the detail
+        // and in the machine-read `tables`, whatever spelling was asked for.
+        val stale = UUID.randomUUID()
+        val recreated =
+            409 to
+                ApiErrorDto(
+                    error = "table_recreated",
+                    detail =
+                        "table 'Analytics.Events' no longer has the expected UUID: it was recreated; " +
+                            "re-read it before retrying",
+                    tables = listOf("Analytics.Events"),
+                    retry = "re-prepare",
+                )
+        assertThat(answer { store.truncateTable(cat, "ANALYTICS", "EVENTS", stale, author = "t", message = "m") })
+            .isEqualTo(recreated)
+        assertThat(answer { store.dropTable(cat, "analytics", "events", stale, author = "t", message = "m") })
+            .isEqualTo(recreated)
+        assertThat(
+            answer {
+                accept.alters.alterTable(
+                    cat,
+                    "analytics",
+                    "EVENTS",
+                    listOf(AlterOp.SetTableComment("c")),
+                    expectedTableUuid = stale,
+                )
+            },
+        ).isEqualTo(recreated)
+        assertThat(answer { store.listFiles(cat, "analytics", "events", partitionFilter = mapOf(5 to "x")) })
+            .isEqualTo(invalid("partition key_index 5 is out of range for table 'Analytics.Events' (0 partition keys)"))
+        val beforeTruncate = head(cat)
         store.truncateTable(cat, "analytics", "events", uuid, author = "tester", message = "m")
         assertThat(store.listFiles(cat, "Analytics", "Events")).isEmpty()
+        assertThat(answer { store.changes(cat, "ANALYTICS", "events", beforeTruncate) }).isEqualTo(
+            409 to
+                ApiErrorDto(
+                    error = "reconciliation_required",
+                    detail =
+                        "table 'Analytics.Events' was truncated or replaced at snapshot ${beforeTruncate + 1}; " +
+                            "changefeed window ($beforeTruncate, ${beforeTruncate + 1}] cannot represent this " +
+                            "deletion. Reconcile the destination from a full snapshot before advancing its checkpoint.",
+                ),
+        )
         store.dropTable(cat, "ANALYTICS", "EVENTS", expectedTableUuid = uuid, author = "tester", message = "m")
         assertThat(tables(cat, "Analytics")).isEmpty()
     }
@@ -1110,8 +1151,57 @@ class HogliteNameCaseParityIntegrationTest {
         val cat = catalog()
         val id = store.createNamespace(cat, "Analytics").namespaceId
         store.createNamespace(cat, "other")
+        // The refusals on the way name the namespace as stored.
+        assertThat(answer { store.dropNamespace(cat, "ANALYTICS", id + 99, author = "t", message = "m") })
+            .isEqualTo(conflict("namespace 'Analytics' no longer has the expected identity"))
+        store.createTable(cat, "Analytics", "Events", listOf(col("id")))
+        accept.views.create(cat, "Analytics", "Daily", "SELECT 1")
+        assertThat(answer { store.dropNamespace(cat, "analytics", id, author = "t", message = "m") }).isEqualTo(
+            409 to
+                ApiErrorDto(
+                    error = "namespace_not_empty",
+                    detail = "namespace 'Analytics' in catalog '$cat' is not empty: 1 table(s) and 1 view(s) remain",
+                ),
+        )
+        store.dropTable(cat, "Analytics", "Events", author = "t", message = "m")
+        assertThat(answer { store.dropNamespace(cat, "analytics", id, author = "t", message = "m") }).isEqualTo(
+            409 to
+                ApiErrorDto(
+                    error = "namespace_not_empty",
+                    detail = "namespace 'Analytics' in catalog '$cat' is not empty: 1 view(s) remain",
+                ),
+        )
+        accept.views.drop(cat, "Analytics", "Daily", author = "t", message = "m")
         store.dropNamespace(cat, "analytics", expectedNamespaceId = id, author = "tester", message = "m")
         assertThat(namespaces(cat)).containsExactly("other")
+    }
+
+    /** A contained namespace's refusals, requested in another spelling, name it as stored. */
+    @ParameterizedTest(name = "{displayName} [{0}]")
+    @EnumSource(Backend::class)
+    fun `a contained namespace's refusals through another spelling name the stored namespace`(backend: Backend) {
+        select(backend)
+        val cat = catalog()
+        store.createNamespace(cat, "Acme")
+        store.setNamespaceContainment(cat, "Acme", NamespaceContainment("team_id", 7))
+        store.createTable(cat, "Acme", "t", listOf(col("id")))
+        assertThat(answer { store.dropNamespace(cat, "ACME", author = "t", message = "m", mayDropContained = false) })
+            .isEqualTo(
+                403 to
+                    ApiErrorDto(
+                        error = "forbidden",
+                        detail = "namespace 'Acme' is contained; only an operator may drop it",
+                    ),
+            )
+        assertThat(answer { store.setNamespaceContainment(cat, "acme", null) }).isEqualTo(
+            409 to
+                ApiErrorDto(
+                    error = "namespace_not_empty",
+                    detail =
+                        "namespace 'Acme' still holds tables or views; containment can only be cleared from an " +
+                            "empty namespace",
+                ),
+        )
     }
 
     // ---- paths: a commit spelled otherwise registers under the stored spelling ----
