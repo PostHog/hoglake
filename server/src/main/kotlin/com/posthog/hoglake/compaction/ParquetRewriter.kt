@@ -2216,7 +2216,12 @@ object ParquetRewriter {
      * finds nothing, [planChildren] yields null, and the renamed column
      * NULL-FILLS in the compacted output, permanently; after an
      * add_column that reuses a dropped name, the input's old values
-     * bind to the new column. Binding id-less inputs at their
+     * bind to the new column. The fold step widens that second hazard to
+     * every spelling of the name: over an id-less field `UserId`, drop
+     * column `UserId` and add `userid`, and the input's `UserId` values
+     * fold-bind to `userid` and are copied into it (a rename that changes
+     * only case, by the same step, keeps its values rather than
+     * null-filling). Binding id-less inputs at their
      * `begin_snapshot` schema, as the hydrator does, is the fix, and a
      * separate issue.
      */
