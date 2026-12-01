@@ -188,17 +188,21 @@ class Hydrator(
     private data class PrefixClaim(val fieldId: Long, val rawValue: String?)
 
     /**
-     * One stats row this sweep wrote with a 4-byte bound, under [type], a
-     * type a promote can widen; [rewidenAfterPromote] re-checks it.
+     * One claimed file's footer, read and resolved by [prepare] and not
+     * yet written; [write] upserts its stats rows and flips it to
+     * `provided`. [narrow] is field id -> the type a 4-byte bound of
+     * [aggs] was encoded in, for each a promote could still widen
+     * ([BOUND_WIDENING_TYPES]); a file with any is written last, by
+     * [writeNarrow].
      */
-    private class NarrowBound(
-        val catalogId: Long,
-        val tableId: Long,
-        val dataFileId: Long,
-        val fieldId: Long,
-        val type: ColType,
-        val lower: ByteArray?,
-        val upper: ByteArray?,
+    private data class Prepared(
+        val file: PendingFile,
+        val missingFieldIds: Boolean,
+        val aggs: List<FooterStats.ColumnAgg>,
+        val splitOffsets: List<Long>?,
+        val mismatch: String?,
+        val belowFloor: Boolean,
+        val narrow: Map<Long, ColType>,
     )
 
     /**
@@ -399,7 +403,6 @@ class Hydrator(
         // A rollback discards [signals]: those files stayed pending (#488).
         val tallies = mutableMapOf<Long, MutableList<Long>>()
         val signals = CommittedSignals(startedAt)
-        val narrow = ArrayList<NarrowBound>()
         val processed =
             try {
                 jdbi.inTransaction<Int, Exception> { h ->
@@ -415,52 +418,27 @@ class Hydrator(
                     val stores = HashMap<Long, ObjectStore>()
                     val prefixFields = prefixFields(h, pending)
                     val keyIndexes = HashMap<Triple<Long, Long, Long>, Int?>()
+                    // Files with bounds a promote could still widen: read,
+                    // resolved, and written last, by [writeNarrow].
+                    val narrow = ArrayList<Prepared>()
                     for (file in pending) {
-                        // [claimed, hydrated, failed, transient, stats skipped below floor, quarantined]
-                        val tally = tallies.getValue(file.catalogId)
-                        h.savepoint(FILE_SAVEPOINT)
-                        try {
+                        attempt(h, file, tallies.getValue(file.catalogId), signals) {
                             val prefix =
                                 prefixFields[file.catalogId to file.tableId]?.let { fieldId ->
                                     PrefixClaim(fieldId, prefixValue(h, file, fieldId, keyIndexes))
                                 }
-                            val outcome =
-                                hydrate(h, file, prefix, storeFor(h, file.catalogId, stores), signals, narrow)
-                            if (outcome == Outcome.FAILED) {
-                                tally[2]++
+                            val prepared =
+                                prepare(h, file, prefix, storeFor(h, file.catalogId, stores), signals)
+                                    ?: return@attempt Outcome.FAILED
+                            if (prepared.narrow.isEmpty()) {
+                                write(h, prepared, signals)
                             } else {
-                                tally[1]++
-                                if (outcome.withoutStats) tally[4]++
-                                if (outcome.quarantined) tally[5]++
+                                narrow += prepared
+                                null
                             }
-                        } catch (e: TransientFetchException) {
-                            h.rollbackToSavepoint(FILE_SAVEPOINT)
-                            // Transient: the file STAYS pending; the next sweep
-                            // retries it. The counter and the warning describe an
-                            // object-store event (a throttle or 5xx), not database
-                            // state: the attempt really happened, so they are
-                            // immediate and a rolled-back sweep still shows the
-                            // throttle storm (#488).
-                            Metrics.hydratorTransientError()
-                            log.warn(e) {
-                                "transient object-store failure hydrating file ${file.dataFileId} " +
-                                    "(${file.path}); leaving pending for the next sweep"
-                            }
-                            tally[3]++
-                        } catch (e: Exception) {
-                            h.rollbackToSavepoint(FILE_SAVEPOINT)
-                            // Structural: one bad file must not wedge the sweep.
-                            signals.afterCommit {
-                                log.error(e) {
-                                    "hydration failed for file ${file.dataFileId} (${file.path}); marking failed " +
-                                        "(sweep started ${signals.sweepStartedAt})"
-                                }
-                            }
-                            markFailed(h, file, signals = signals)
-                            tally[2]++
                         }
                     }
-                    rewidenAfterPromote(h, narrow)
+                    writeNarrow(h, narrow, tallies, signals)
                     pending.size
                 }
             } catch (e: Throwable) {
@@ -493,6 +471,58 @@ class Hydrator(
         // skipped because a deferred signal threw.
         signals.emit()
         return processed
+    }
+
+    /**
+     * [step] for [file] under its own savepoint, its [Outcome] counted in
+     * [tally] ([claimed, hydrated, failed, transient, stats skipped below
+     * floor, quarantined]); a null outcome counts nothing (the file is
+     * [writeNarrow]'s). A transient object-store failure leaves the file
+     * pending; any other failure rolls back its writes and marks it
+     * failed, so one bad file never wedges the sweep.
+     */
+    private fun attempt(
+        h: Handle,
+        file: PendingFile,
+        tally: MutableList<Long>,
+        signals: CommittedSignals,
+        step: () -> Outcome?,
+    ) {
+        h.savepoint(FILE_SAVEPOINT)
+        try {
+            val outcome = step() ?: return
+            if (outcome == Outcome.FAILED) {
+                tally[2]++
+            } else {
+                tally[1]++
+                if (outcome.withoutStats) tally[4]++
+                if (outcome.quarantined) tally[5]++
+            }
+        } catch (e: TransientFetchException) {
+            h.rollbackToSavepoint(FILE_SAVEPOINT)
+            // Transient: the file STAYS pending; the next sweep
+            // retries it. The counter and the warning describe an
+            // object-store event (a throttle or 5xx), not database
+            // state: the attempt really happened, so they are
+            // immediate and a rolled-back sweep still shows the
+            // throttle storm (#488).
+            Metrics.hydratorTransientError()
+            log.warn(e) {
+                "transient object-store failure hydrating file ${file.dataFileId} " +
+                    "(${file.path}); leaving pending for the next sweep"
+            }
+            tally[3]++
+        } catch (e: Exception) {
+            h.rollbackToSavepoint(FILE_SAVEPOINT)
+            signals.afterCommit {
+                log.error(e) {
+                    "hydration failed for file ${file.dataFileId} (${file.path}); marking failed " +
+                        "(sweep started ${signals.sweepStartedAt})"
+                }
+            }
+            markFailed(h, file, signals = signals)
+            tally[2]++
+        }
     }
 
     /**
@@ -637,7 +667,7 @@ class Hydrator(
             }
         }
 
-    /** How one claimed file resolved; see [hydrate]. Every outcome but [FAILED] is `provided`. */
+    /** How one claimed file resolved; see [prepare] and [write]. Every outcome but [FAILED] is `provided`. */
     private enum class Outcome(val withoutStats: Boolean = false, val quarantined: Boolean = false) {
         HYDRATED,
         HYDRATED_WITHOUT_STATS(withoutStats = true),
@@ -647,22 +677,22 @@ class Hydrator(
     }
 
     /**
-     * Read [file]'s footer and resolve it: `provided` with its stats rows,
-     * `provided` with none when it is under [minFileBytes] (class KDoc),
-     * or `failed`. Everything but the row inserts is the same for both
+     * Read [file]'s footer and resolve it, writing nothing but a `failed`
+     * flip: null when it failed, else what [write] makes `provided` with
+     * its stats rows, or with none when it is under [minFileBytes] (class
+     * KDoc). Everything but the row inserts is the same for both
      * `provided` outcomes — the field-id verdict, the split offsets, and
      * the aggregate itself, whose structural refusals still fail a file
      * of any size. [prefix] is non-null on a table with the object-prefix
      * layout, and a file its footer does not prove is quarantined.
      */
-    private fun hydrate(
+    private fun prepare(
         h: Handle,
         file: PendingFile,
         prefix: PrefixClaim?,
         objects: ObjectStore,
         signals: CommittedSignals,
-        narrow: MutableList<NarrowBound>,
-    ): Outcome {
+    ): Prepared? {
         val footer = readFooter(file, objects)
         // The field-id contract check rides the footer we already hold.
         val missingFieldIds = FooterStats.missingFieldIds(footer.fileMetaData.schema)
@@ -677,7 +707,7 @@ class Hydrator(
                 }
             }
             markFailed(h, file, missingFieldIds, signals)
-            return Outcome.FAILED
+            return null
         }
         // Column binding: id-bearing files map by field id, a stable
         // identity — the LIVE column set is correct at any time. Id-less
@@ -686,10 +716,10 @@ class Hydrator(
         // never live-at-hydration: a drop+add-same-name between commit and
         // this sweep would otherwise land the old incarnation's stats
         // under the NEW field id, poisoning pruning on the new column.
-        // Their TYPES are the live ones ([catalogColumns] joins them by
-        // field id): a promote after the commit must not leave this file's
-        // bounds in the old width. A promote after THIS read is
-        // [rewidenAfterPromote]'s.
+        // Their TYPES are each field id's latest ([catalogColumns] joins
+        // them by field id): a promote after the commit must not leave this
+        // file's bounds in the old width. A promote after THIS read is
+        // [writeNarrow]'s.
         val columns =
             if (FooterStats.usesFieldIds(footer.fileMetaData.schema)) {
                 catalogColumns(h, file, at = null)
@@ -705,34 +735,10 @@ class Hydrator(
         // THE OBJECT-PREFIX PROOF, ahead of the floor: a file under it
         // skips its stats rows, never the check of its tenant boundary.
         val mismatch = prefix?.let { prefixMismatch(it.fieldId, it.rawValue, columns, aggs) }
-        val quarantined = mismatch != null
         // THE SIZE FLOOR (#432): below it the aggregate is computed and
         // discarded. Strictly below: a file of exactly [minFileBytes]
         // gets its rows.
         val belowFloor = file.fileSizeBytes < minFileBytes
-        // Bounds a promote could still widen before the sweep commits, for
-        // [rewidenAfterPromote]; handed over only once this file is done,
-        // so a file whose savepoint rolls back leaves none behind.
-        val narrowHere = ArrayList<NarrowBound>()
-        if (!belowFloor) {
-            val widenable = widenableTypes(columns)
-            for (agg in aggs) {
-                upsertStats(h, file, agg)
-                val type = widenable[agg.fieldId] ?: continue
-                if (agg.lowerBound?.size == 4 || agg.upperBound?.size == 4) {
-                    narrowHere +=
-                        NarrowBound(
-                            file.catalogId,
-                            file.tableId,
-                            file.dataFileId,
-                            agg.fieldId,
-                            type,
-                            agg.lowerBound,
-                            agg.upperBound,
-                        )
-                }
-            }
-        }
         // Row-group start offsets ride the same footer and the same flip,
         // so a file is never `provided` in one statement and offset-less
         // in the next. The FOOTER is authoritative: it overwrites any
@@ -751,6 +757,37 @@ class Hydrator(
                 }
             }
         }
+        // Bounds a promote could still widen before the sweep commits:
+        // this file is then [writeNarrow]'s.
+        val narrow =
+            if (belowFloor) {
+                emptyMap()
+            } else {
+                val widenable = widenableTypes(columns)
+                aggs.filter { it.lowerBound?.size == 4 || it.upperBound?.size == 4 }
+                    .mapNotNull { agg -> widenable[agg.fieldId]?.let { agg.fieldId to it } }
+                    .toMap()
+            }
+        return Prepared(file, missingFieldIds, aggs, splitOffsets, mismatch, belowFloor, narrow)
+    }
+
+    /**
+     * [prepared]'s writes: its stats rows (none under the floor) and the
+     * flip to `provided`, with its split offsets, field-id verdict and
+     * quarantine flag.
+     */
+    private fun write(
+        h: Handle,
+        prepared: Prepared,
+        signals: CommittedSignals,
+    ): Outcome {
+        val file = prepared.file
+        val aggs = prepared.aggs
+        val belowFloor = prepared.belowFloor
+        val mismatch = prepared.mismatch
+        val quarantined = mismatch != null
+        val missingFieldIds = prepared.missingFieldIds
+        if (!belowFloor) for (agg in aggs) upsertStats(h, file, agg)
         val flipped =
             h.createUpdate(
                 """
@@ -762,7 +799,7 @@ class Hydrator(
                 """,
             )
                 .bind("missingFieldIds", missingFieldIds)
-                .bindBigintArrayOrNull("splitOffsets", splitOffsets)
+                .bindBigintArrayOrNull("splitOffsets", prepared.splitOffsets)
                 .bind("quarantined", quarantined)
                 .bind("catalogId", file.catalogId)
                 .bind("dataFileId", file.dataFileId)
@@ -802,7 +839,6 @@ class Hydrator(
                 }
             }
         }
-        narrow += narrowHere
         return when {
             quarantined && belowFloor -> Outcome.QUARANTINED_WITHOUT_STATS
             quarantined -> Outcome.QUARANTINED
@@ -863,75 +899,114 @@ class Hydrator(
 
     /**
      * THE PROMOTE RACE (#729). A file's bounds are encoded in the type
-     * [hydrate] read, and a width-changing promote re-encodes only the
+     * [prepare] read, and a width-changing promote re-encodes only the
      * stats rows its own scan can see. One that commits after that read
      * and before this sweep does sees none of this sweep's rows, so
      * without this they would commit 4-byte bounds under a live 8-byte
      * type, the file `provided` and never revisited.
      *
-     * So, last thing before the COMMIT, per catalog with [narrow] rows:
-     * take the promote stats fence SHARED
-     * ([Locks.acquirePromoteStatsFenceShared]), read the live types of
-     * those fields, and widen each row whose type has since been promoted
-     * ([IcebergSingleValue.widen], the promote's own rule). The fence is
-     * held to the COMMIT, so a promote either committed before the read
-     * here (which sees its type) or waits for this sweep's COMMIT (and its
-     * scan sees these rows). Only this sweep's own rows are written, and
-     * claims are disjoint, so replicas never touch the same row.
+     * So the files with such bounds ([narrow]) are written last, per
+     * catalog, under the promote stats fence taken SHARED
+     * ([Locks.tryAcquirePromoteStatsFenceShared]): read each narrow
+     * field's latest type, widen each bound whose type has since been
+     * promoted ([IcebergSingleValue.widen], the promote's own rule), then
+     * [write] the file. The fence is held to the COMMIT, so a promote
+     * either committed before the read here (which sees its type) or
+     * waits for this sweep's COMMIT (and its scan sees these rows). The
+     * sweep takes it only for these statements, never across a footer
+     * read, so that wait is short.
+     *
+     * TRIED, NOT AWAITED. A promote holds the fence to its own COMMIT,
+     * under its catalog's commit lock; a sweep waiting there would hold
+     * every other catalog's claimed files and fences behind that one
+     * catalog's DDL, and a promote in a catalog whose fence the sweep
+     * already held would queue behind it in turn. A catalog whose fence
+     * is taken leaves its narrow files pending for the next sweep instead
+     * (counted `transient`); its other files, and every other catalog's,
+     * are written as usual.
+     *
+     * The LATEST type, not the live one: a promote then a drop leaves no
+     * live row, but a snapshot pinned between them still reads the field
+     * as the promoted type, and the file is in that snapshot.
      *
      * Cost when nothing was promoted: per catalog with narrow bounds, one
-     * shared lock and one `hog_column_live` read, no writes.
+     * try-lock and one read of `hog_column` for those fields' latest
+     * rows, then the writes [write] would have made anyway.
      */
-    private fun rewidenAfterPromote(
+    private fun writeNarrow(
         h: Handle,
-        narrow: List<NarrowBound>,
+        narrow: List<Prepared>,
+        tallies: Map<Long, MutableList<Long>>,
+        signals: CommittedSignals,
     ) {
-        for ((catalogId, bounds) in narrow.groupBy { it.catalogId }.toSortedMap()) {
-            Locks.acquirePromoteStatsFenceShared(h, catalogId)
-            val live =
-                h.createQuery(
-                    """
-                    SELECT table_id, field_id, col_type
-                    FROM hog_column
-                    WHERE catalog_id = :catalogId AND table_id = ANY(:tableIds)
-                      AND end_snapshot IS NULL
-                    """,
-                )
-                    .bind("catalogId", catalogId)
-                    .bindArray("tableIds", Long::class.javaObjectType, bounds.map { it.tableId }.distinct())
-                    .map { rs, _ ->
-                        (rs.getLong("table_id") to rs.getLong("field_id")) to ColType.fromWire(rs.getString("col_type"))
+        for ((catalogId, files) in narrow.groupBy { it.file.catalogId }) {
+            val tally = tallies.getValue(catalogId)
+            if (!Locks.tryAcquirePromoteStatsFenceShared(h, catalogId)) {
+                tally[3] += files.size.toLong()
+                signals.afterCommit {
+                    log.info {
+                        "${files.size} file(s) in catalog $catalogId left pending for the next sweep: " +
+                            "a promote holds the catalog's promote stats fence"
                     }
-                    .list()
-                    .toMap()
-            val batch =
-                h.prepareBatch(
-                    """
-                    UPDATE hog_file_column_stats
-                       SET lower_bound = :lower, upper_bound = :upper
-                     WHERE catalog_id = :catalogId AND data_file_id = :dataFileId AND field_id = :fieldId
-                    """,
-                )
+                }
+                continue
+            }
+            val latest = latestTypes(h, catalogId, files)
             var widened = 0
-            for (b in bounds) {
-                // No live row: the field was dropped, and no reader decodes it.
-                val now = live[b.tableId to b.fieldId] ?: continue
-                val reencode = boundReencodeFor(b.type, now)
-                if (reencode == BoundReencode.NONE) continue
-                batch
-                    .bind("lower", b.lower?.let { IcebergSingleValue.widen(reencode, it) })
-                    .bind("upper", b.upper?.let { IcebergSingleValue.widen(reencode, it) })
-                    .bind("catalogId", catalogId)
-                    .bind("dataFileId", b.dataFileId)
-                    .bind("fieldId", b.fieldId)
-                    .add()
-                widened++
+            for (prepared in files) {
+                var widenedHere = 0
+                val aggs =
+                    prepared.aggs.map { agg ->
+                        val from = prepared.narrow[agg.fieldId] ?: return@map agg
+                        val now = latest[prepared.file.tableId to agg.fieldId] ?: return@map agg
+                        val reencode = boundReencodeFor(from, now)
+                        if (reencode == BoundReencode.NONE) return@map agg
+                        widenedHere++
+                        agg.copy(
+                            lowerBound = agg.lowerBound?.let { IcebergSingleValue.widen(reencode, it) },
+                            upperBound = agg.upperBound?.let { IcebergSingleValue.widen(reencode, it) },
+                        )
+                    }
+                attempt(h, prepared.file, tally, signals) {
+                    write(h, prepared.copy(aggs = aggs), signals).also { widened += widenedHere }
+                }
             }
             if (widened > 0) {
-                batch.execute()
-                log.info { "re-widened $widened bound row(s) in catalog $catalogId after a concurrent promote" }
+                signals.afterCommit {
+                    log.info { "widened $widened bound row(s) in catalog $catalogId after a concurrent promote" }
+                }
             }
         }
+    }
+
+    /**
+     * (table, field id) -> the type of that field's LATEST `hog_column`
+     * row, live or dropped, for the narrow fields of [files]: the
+     * primary key's last row per field id.
+     */
+    private fun latestTypes(
+        h: Handle,
+        catalogId: Long,
+        files: List<Prepared>,
+    ): Map<Pair<Long, Long>, ColType> {
+        val wanted = files.flatMap { p -> p.narrow.keys.map { p.file.tableId to it } }.toSet()
+        return h.createQuery(
+            """
+            SELECT DISTINCT ON (table_id, field_id) table_id, field_id, col_type
+            FROM hog_column
+            WHERE catalog_id = :catalogId AND table_id = ANY(:tableIds) AND field_id = ANY(:fieldIds)
+            ORDER BY table_id, field_id, begin_snapshot DESC
+            """,
+        )
+            .bind("catalogId", catalogId)
+            .bindArray("tableIds", Long::class.javaObjectType, wanted.map { it.first }.distinct())
+            .bindArray("fieldIds", Long::class.javaObjectType, wanted.map { it.second }.distinct())
+            .map { rs, _ ->
+                (rs.getLong("table_id") to rs.getLong("field_id")) to ColType.fromWire(rs.getString("col_type"))
+            }
+            .list()
+            .filter { it.first in wanted }
+            .toMap()
     }
 
     /**
@@ -1025,12 +1100,14 @@ class Hydrator(
      * The table's catalog columns for stats binding: [at] null = the LIVE
      * set (end_snapshot IS NULL — field-id binding); [at] non-null = the
      * set visible at that snapshot (the versioned-row rule — name-fallback
-     * binding at the file's begin_snapshot), each with its LIVE type and
-     * scale where its field id still has a live row (a promote is the only
-     * change that keeps a field id and changes its type) and its own where
-     * it does not. One query either way: the live row is a LEFT JOIN on
-     * field id, the same binding as [withLiveTypes], the Hoglite
-     * hydrator's.
+     * binding at the file's begin_snapshot), each with the type and scale
+     * of its field id's LATEST row (a promote is the only change that
+     * keeps a field id and changes its type). Latest, not live: a field
+     * promoted and then dropped has no live row, but a snapshot between
+     * the two reads it as the promoted type, and this file is in that
+     * snapshot. One query either way: the latest row is a lateral probe
+     * of the primary key per field id. The Hoglite hydrator binds the
+     * same types through [withLatestTypes].
      */
     private fun catalogColumns(
         h: Handle,
@@ -1052,13 +1129,15 @@ class Hydrator(
                 } else {
                     """
                     SELECT c.field_id, c.parent_field_id, c.ordinal, c.name,
-                           COALESCE(l.col_type, c.col_type) AS col_type,
-                           (CASE WHEN l.field_id IS NULL THEN c.type_params
-                                 ELSE l.type_params END)::text AS type_params
+                           l.col_type, l.type_params::text AS type_params
                     FROM hog_column c
-                    LEFT JOIN hog_column l
-                      ON l.catalog_id = c.catalog_id AND l.table_id = c.table_id
-                     AND l.field_id = c.field_id AND l.end_snapshot IS NULL
+                    CROSS JOIN LATERAL (
+                        SELECT col_type, type_params FROM hog_column
+                        WHERE catalog_id = c.catalog_id AND table_id = c.table_id
+                          AND field_id = c.field_id
+                        ORDER BY begin_snapshot DESC
+                        LIMIT 1
+                    ) l
                     WHERE c.catalog_id = :catalogId AND c.table_id = :tableId
                       AND c.begin_snapshot <= :at
                       AND (c.end_snapshot IS NULL OR :at < c.end_snapshot)

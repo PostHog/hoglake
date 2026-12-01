@@ -3426,7 +3426,10 @@ class CompactionService(
      * or runs after this COMMIT (and its scan sees these rows).
      *
      * Cost: nothing unless some bound is 4 bytes under a widenable type,
-     * then one `hog_column_live` read of those fields.
+     * then one `hog_column` read of those fields' live rows. Live, not
+     * latest (the hydrator's rule): the output is visible only from its
+     * own snapshot, after any drop, so no reader decodes a dropped
+     * field's bounds on it.
      */
     private fun widenToLiveTypes(
         h: Handle,

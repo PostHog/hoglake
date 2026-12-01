@@ -24,6 +24,7 @@ import org.apache.parquet.schema.PrimitiveType
 import org.apache.parquet.schema.Types
 import org.assertj.core.api.Assertions.assertThat
 import org.awaitility.Awaitility.await
+import org.jdbi.v3.core.Handle
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
@@ -316,17 +317,69 @@ class UnsignedPromotionHydrationIntegrationTest {
     @Test
     fun `a promote that commits mid-sweep still leaves the sweep's bounds at 8 bytes`() {
         // The race the promote stats fence closes (#729): file a is bound
-        // under INT and its 4-byte bounds written, then the promote commits
-        // before the sweep does, so its stats scan never sees them. The
-        // sweep's re-check before its COMMIT must widen them; file b, read
-        // after the promote, binds the LONG directly.
+        // under INT and its 4-byte bounds aggregated, then the promote
+        // commits before the sweep does, so its stats scan never sees them.
+        // The sweep's type read before its COMMIT must widen them; file b,
+        // read after the promote, binds the LONG directly.
         val cat = "promote-mid-sweep"
+        val (fieldId, a, b) = promoteMidSweep(cat, listOf(AlterOp.PromoteColumn("v", ColType.LONG)))
+        assertLongBounds(boundsOf(cat, fieldId, a), -3L, 7L)
+        assertLongBounds(boundsOf(cat, fieldId, b), 1L, 2L)
+    }
+
+    @Test
+    fun `a promote then a drop mid-sweep still widens the bounds a pinned snapshot reads`() {
+        // P2 of the #729 review: once v is dropped it has no live row, but a
+        // snapshot between the promote and the drop reads v as LONG, and
+        // file a is in it. The sweep must widen by v's LATEST type.
+        val cat = "promote-drop-mid-sweep"
+        val (fieldId, a, _) =
+            promoteMidSweep(
+                cat,
+                listOf(AlterOp.PromoteColumn("v", ColType.LONG)),
+                listOf(AlterOp.DropColumn("v")),
+            )
+        assertLongBounds(boundsOf(cat, fieldId, a), -3L, 7L)
+    }
+
+    @Test
+    fun `an id-less file pending across a promote then a drop gets 8-byte bounds`() {
+        // The same P2 on the binding itself: the file binds v by name at
+        // its begin_snapshot, where v is still an INT, and v has no live
+        // row by the sweep. Its type must be v's latest, the LONG. The
+        // sweep's end-of-sweep type read takes the latest too, so only a
+        // live-only lookup in BOTH places fails this.
+        val cat = "idless-promote-drop"
         catalogs.createCatalog(cat, "s3://$BUCKET/")
         catalogs.createNamespace(cat, "ns")
-        catalogs.createTable(cat, "ns", "t", listOf(ColumnDef("v", ColType.INT)))
-        val fieldId = catalogs.getTable(cat, "ns", "t").columns.single().fieldId
-        val a = "s3://$BUCKET/t5/a.parquet"
-        val b = "s3://$BUCKET/t5/b.parquet"
+        catalogs.createTable(cat, "ns", "t", listOf(ColumnDef("v", ColType.INT), ColumnDef("w", ColType.STRING)))
+        val fieldId = catalogs.getTable(cat, "ns", "t").columns.first { it.def.name == "v" }.fieldId
+
+        commitDeferred(cat, mapOf("s3://$BUCKET/t8/idless.parquet" to idlessInts(-3, 7)))
+        val alter = AlterService(jdbi)
+        alter.alterTable(cat, "ns", "t", listOf(AlterOp.PromoteColumn("v", ColType.LONG)))
+        alter.alterTable(cat, "ns", "t", listOf(AlterOp.DropColumn("v")))
+
+        assertThat(hydrator.runOnce()).isEqualTo(1)
+
+        assertLongBounds(boundsOf(cat, fieldId), -3L, 7L)
+    }
+
+    /**
+     * Two id-less files a and b of `v INT` in [cat], swept with each of
+     * [alters] committed, in order, between a's footer read and b's.
+     * Returns v's field id and the two paths.
+     */
+    private fun promoteMidSweep(
+        cat: String,
+        vararg alters: List<AlterOp>,
+    ): Triple<Long, String, String> {
+        catalogs.createCatalog(cat, "s3://$BUCKET/")
+        catalogs.createNamespace(cat, "ns")
+        catalogs.createTable(cat, "ns", "t", listOf(ColumnDef("v", ColType.INT), ColumnDef("w", ColType.STRING)))
+        val fieldId = catalogs.getTable(cat, "ns", "t").columns.first { it.def.name == "v" }.fieldId
+        val a = "s3://$BUCKET/$cat/a.parquet"
+        val b = "s3://$BUCKET/$cat/b.parquet"
         commitDeferred(cat, linkedMapOf(a to idlessInts(-3, 7), b to idlessInts(1, 2)))
 
         val fetched = mutableListOf<String>()
@@ -337,9 +390,7 @@ class UnsignedPromotionHydrationIntegrationTest {
                         // On another connection, bounded: a promote that waited
                         // on this sweep would never return and fail here.
                         CompletableFuture.runAsync {
-                            AlterService(
-                                jdbi,
-                            ).alterTable(cat, "ns", "t", listOf(AlterOp.PromoteColumn("v", ColType.LONG)))
+                            for (ops in alters) AlterService(jdbi).alterTable(cat, "ns", "t", ops)
                         }.get(30, TimeUnit.SECONDS)
                     }
                     fetched += pathUri
@@ -362,12 +413,11 @@ class UnsignedPromotionHydrationIntegrationTest {
         assertThat(Hydrator(jdbi, racing).runOnce()).isEqualTo(2)
 
         assertThat(fetched).containsExactly(a, b)
-        assertLongBounds(boundsOf(cat, fieldId, a), -3L, 7L)
-        assertLongBounds(boundsOf(cat, fieldId, b), 1L, 2L)
+        return Triple(fieldId, a, b)
     }
 
     @Test
-    fun `a promote that reaches its stats scan during a sweep's re-check waits for the sweep's commit`() {
+    fun `a promote that reaches its stats scan during a sweep's narrow writes waits for the sweep's commit`() {
         // The other order: the sweep holds the fence for its re-check and has
         // not committed its 4-byte row, which the promote's scan cannot see
         // yet. The promote must wait for that COMMIT, then widen the row.
@@ -389,7 +439,7 @@ class UnsignedPromotionHydrationIntegrationTest {
         lateinit var promote: CompletableFuture<Void>
         jdbi.useTransaction<Exception> { h ->
             // The sweep's tail, by hand: the shared fence, then its row.
-            Locks.acquirePromoteStatsFenceShared(h, catalogId)
+            assertThat(Locks.tryAcquirePromoteStatsFenceShared(h, catalogId)).isTrue()
             h.createUpdate(
                 """
                 INSERT INTO hog_file_column_stats
@@ -416,63 +466,140 @@ class UnsignedPromotionHydrationIntegrationTest {
     }
 
     @Test
-    fun `a sweep whose re-check reaches a promote's stats scan waits for the promote's commit`() {
+    fun `a sweep that finds a promote holding the fence leaves its narrow file pending`() {
         // The hydrator's side of the fence: the promote holds it and has
         // run its stats scan, which could not see the sweep's uncommitted
         // 4-byte row, and its LONG is not committed yet either, so the
-        // sweep binds the INT. The sweep's re-check must wait for that
-        // COMMIT and then read the LONG; a re-check without the fence, or
-        // with the live read before it, commits the 4-byte row.
-        val cat = "sweep-waits"
+        // sweep binds the INT. The sweep must not wait for that COMMIT
+        // (#729 review P1) nor write the 4-byte row: the file stays
+        // pending, and the next sweep binds the LONG.
+        val cat = "sweep-defers"
         catalogs.createCatalog(cat, "s3://$BUCKET/")
         catalogs.createNamespace(cat, "ns")
         catalogs.createTable(cat, "ns", "t", listOf(ColumnDef("v", ColType.INT)))
         val fieldId = catalogs.getTable(cat, "ns", "t").columns.single().fieldId
-        commitDeferred(cat, mapOf("s3://$BUCKET/t7/a.parquet" to idlessInts(-3, 7)))
+        val path = "s3://$BUCKET/t7/a.parquet"
+        commitDeferred(cat, mapOf(path to idlessInts(-3, 7)))
         val catalogId = catalogs.getCatalog(cat).catalogId
 
-        lateinit var sweep: CompletableFuture<Int>
         jdbi.useTransaction<Exception> { h ->
-            // The promote, by hand: the exclusive fence, then the column's
-            // INT row ended and its LONG row begun at the next snapshot.
-            Locks.acquirePromoteStatsFence(h, catalogId)
-            val snapshot =
-                h.createQuery("SELECT last_snapshot_id + 1 FROM hog_catalog WHERE catalog_id = :catalogId")
-                    .bind("catalogId", catalogId)
-                    .mapTo(Long::class.javaObjectType)
-                    .one()
-            h.createUpdate(
-                """
-                UPDATE hog_column SET end_snapshot = :snapshot
-                WHERE catalog_id = :catalogId AND field_id = :fieldId AND end_snapshot IS NULL
-                """,
-            )
-                .bind("snapshot", snapshot)
-                .bind("catalogId", catalogId)
-                .bind("fieldId", fieldId)
-                .execute()
-            h.createUpdate(
-                """
-                INSERT INTO hog_column (catalog_id, table_id, field_id, begin_snapshot, name, col_type,
-                                        type_params, nullable, ordinal, parent_field_id)
-                SELECT catalog_id, table_id, field_id, :snapshot, name, 'long',
-                       type_params, nullable, ordinal, parent_field_id
-                FROM hog_column
-                WHERE catalog_id = :catalogId AND field_id = :fieldId AND end_snapshot = :snapshot
-                """,
-            )
-                .bind("snapshot", snapshot)
-                .bind("catalogId", catalogId)
-                .bind("fieldId", fieldId)
-                .execute()
-            sweep = CompletableFuture.supplyAsync { hydrator.runOnce() }
-            await().atMost(Duration.ofSeconds(30)).until { fenceWaiters(catalogId) == 1 }
-            assertThat(sweep).isNotDone()
+            promoteByHand(h, catalogId, fieldId)
+            // Bounded: a sweep that waited on this transaction would
+            // never return and fail here.
+            assertThat(CompletableFuture.supplyAsync { hydrator.runOnce() }.get(30, TimeUnit.SECONDS)).isEqualTo(1)
+            assertThat(statsStateOf(path)).isEqualTo("pending")
+            assertThat(statsRows(path)).isZero()
         }
 
-        assertThat(sweep.get(30, TimeUnit.SECONDS)).isEqualTo(1)
+        assertThat(hydrator.runOnce()).isEqualTo(1)
+        assertThat(statsStateOf(path)).isEqualTo("provided")
         assertLongBounds(boundsOf(cat, fieldId), -3L, 7L)
     }
+
+    @Test
+    fun `a promote holding one catalog's fence holds back only that catalog's narrow files`() {
+        // #729 review P1: a sweep that WAITED on catalog A's fence held
+        // every catalog's claimed files, and their commit, behind A's DDL.
+        // With A's fence held by an uncommitted promote, the sweep must
+        // return at once, write catalog B's narrow file and A's file
+        // without narrow bounds, and leave only A's narrow file pending.
+        val catA = "fence-held"
+        val catB = "fence-free"
+        for (cat in listOf(catA, catB)) {
+            // Data paths must be disjoint across catalogs.
+            catalogs.createCatalog(cat, "s3://$BUCKET/$cat/")
+            catalogs.createNamespace(cat, "ns")
+            catalogs.createTable(cat, "ns", "t", listOf(ColumnDef("v", ColType.INT)))
+            catalogs.createTable(cat, "ns", "u", listOf(ColumnDef("v", ColType.LONG)))
+        }
+        val fieldA = catalogs.getTable(catA, "ns", "t").columns.single().fieldId
+        val fieldB = catalogs.getTable(catB, "ns", "t").columns.single().fieldId
+        val narrowA = "s3://$BUCKET/$catA/narrow.parquet"
+        val wideA = "s3://$BUCKET/$catA/wide.parquet"
+        val narrowB = "s3://$BUCKET/$catB/narrow.parquet"
+        commitDeferred(catA, mapOf(narrowA to idlessInts(-3, 7)))
+        commitDeferred(catA, mapOf(wideA to idlessInts(4, 5)), table = "u")
+        commitDeferred(catB, mapOf(narrowB to idlessInts(-1, 9)))
+        val catalogIdA = catalogs.getCatalog(catA).catalogId
+
+        jdbi.useTransaction<Exception> { h ->
+            promoteByHand(h, catalogIdA, fieldA)
+            assertThat(CompletableFuture.supplyAsync { hydrator.runOnce() }.get(30, TimeUnit.SECONDS)).isEqualTo(3)
+            assertThat(statsStateOf(narrowA)).isEqualTo("pending")
+            assertThat(statsStateOf(wideA)).isEqualTo("provided")
+            assertThat(statsStateOf(narrowB)).isEqualTo("provided")
+        }
+        val (lowerB, upperB) = boundsOf(catB, fieldB, narrowB)
+        assertThat(lowerB).isEqualTo(IcebergSingleValue.encode(ColType.INT, -1))
+        assertThat(upperB).isEqualTo(IcebergSingleValue.encode(ColType.INT, 9))
+
+        assertThat(hydrator.runOnce()).isEqualTo(1)
+        assertLongBounds(boundsOf(catA, fieldA, narrowA), -3L, 7L)
+    }
+
+    /**
+     * A width-changing promote of [fieldId] to LONG, by hand on [h] and
+     * left uncommitted: the exclusive fence, then the column's INT row
+     * ended and its LONG row begun at the next snapshot.
+     */
+    private fun promoteByHand(
+        h: Handle,
+        catalogId: Long,
+        fieldId: Long,
+    ) {
+        Locks.acquirePromoteStatsFence(h, catalogId)
+        val snapshot =
+            h.createQuery("SELECT last_snapshot_id + 1 FROM hog_catalog WHERE catalog_id = :catalogId")
+                .bind("catalogId", catalogId)
+                .mapTo(Long::class.javaObjectType)
+                .one()
+        h.createUpdate(
+            """
+            UPDATE hog_column SET end_snapshot = :snapshot
+            WHERE catalog_id = :catalogId AND field_id = :fieldId AND end_snapshot IS NULL
+            """,
+        )
+            .bind("snapshot", snapshot)
+            .bind("catalogId", catalogId)
+            .bind("fieldId", fieldId)
+            .execute()
+        h.createUpdate(
+            """
+            INSERT INTO hog_column (catalog_id, table_id, field_id, begin_snapshot, name, col_type,
+                                    type_params, nullable, ordinal, parent_field_id)
+            SELECT catalog_id, table_id, field_id, :snapshot, name, 'long',
+                   type_params, nullable, ordinal, parent_field_id
+            FROM hog_column
+            WHERE catalog_id = :catalogId AND field_id = :fieldId AND end_snapshot = :snapshot
+            """,
+        )
+            .bind("snapshot", snapshot)
+            .bind("catalogId", catalogId)
+            .bind("fieldId", fieldId)
+            .execute()
+    }
+
+    private fun statsStateOf(path: String): String =
+        jdbi.withHandle<String, Exception> { h ->
+            h.createQuery("SELECT stats_state FROM hog_data_file WHERE path = :path")
+                .bind("path", path)
+                .mapTo(String::class.java)
+                .one()
+        }
+
+    private fun statsRows(path: String): Int =
+        jdbi.withHandle<Int, Exception> { h ->
+            h.createQuery(
+                """
+                SELECT count(*) FROM hog_file_column_stats s
+                JOIN hog_data_file f ON f.catalog_id = s.catalog_id AND f.data_file_id = s.data_file_id
+                WHERE f.path = :path
+                """,
+            )
+                .bind("path", path)
+                .mapTo(Int::class.javaObjectType)
+                .one()
+        }
 
     /** [bounds] are [lower]..[upper] in the 8-byte LONG encoding. */
     private fun assertLongBounds(
@@ -503,12 +630,13 @@ class UnsignedPromotionHydrationIntegrationTest {
 
     /**
      * Registers [files] (path -> bytes, in order, [rows] rows each) in one
-     * append to `ns.t`, stats deferred to the hydrator.
+     * append to `ns.<table>`, stats deferred to the hydrator.
      */
     private fun commitDeferred(
         catalog: String,
         files: Map<String, ByteArray>,
         rows: Long = 2,
+        table: String = "t",
     ) {
         for ((path, bytes) in files) store.put(path, bytes)
         commits.commit(
@@ -518,7 +646,7 @@ class UnsignedPromotionHydrationIntegrationTest {
                     listOf(
                         TableAppend(
                             "ns",
-                            "t",
+                            table,
                             files.map { (path, bytes) ->
                                 FileRegistration(path, rows, bytes.size.toLong(), footerSizeOf(bytes))
                             },

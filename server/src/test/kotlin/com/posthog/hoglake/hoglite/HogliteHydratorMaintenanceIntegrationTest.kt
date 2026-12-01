@@ -23,6 +23,7 @@ import com.posthog.hoglake.model.PartitionFieldDef
 import com.posthog.hoglake.model.TableAppend
 import com.posthog.hoglake.model.Transform
 import com.posthog.hoglake.service.ScanService
+import com.posthog.hoglake.stats.IcebergSingleValue
 import com.posthog.hoglake.storage.StorageAccess
 import com.posthog.hoglake.storage.StorageCredentialException
 import com.posthog.hoglake.storage.StorageCredentialProvider
@@ -496,6 +497,82 @@ class HogliteHydratorMaintenanceIntegrationTest {
         assertThat(row[0]).isEqualTo("provided")
         val id = stats(row).single { it.fieldId == 1L }
         assertThat(listOf(id.lowerBound, id.upperBound)).containsExactly(le8(1), le8(2))
+    }
+
+    @Test
+    fun `an id-less file pending across a promote then a drop gets 8-byte bounds`() {
+        val c = HogliteConformanceEngine.uniqueName("hydrate")
+        store.createCatalog(c, "s3://hoglake-it/$c")
+        store.createNamespace(c, "ns")
+        store.createTable(c, "ns", "t", listOf(ColumnDef("id", ColType.INT), ColumnDef("v", ColType.LONG)))
+        val path = "s3://hoglake-it/$c/data/ns/t/idless.parquet"
+        append(c, "t", FileRegistration(path, 2, putParquet(path, listOf(1, 2), INT_IDLESS)))
+        // id has no live row by the sweep, but a snapshot between the promote and the drop reads it as a
+        // LONG, and the file is in it: bound by name at its begin_snapshot, it takes id's latest type.
+        for (op in listOf(AlterOp.PromoteColumn("id", ColType.LONG), AlterOp.DropColumn("id"))) {
+            store.alters.alterTable(c, "ns", "t", listOf(op), null, null, "test", "promote-drop")
+        }
+        assertThat(hydrator().hydratePending(c, null).hydrated).isEqualTo(1)
+        val row = fileRow(c, 1)
+        assertThat(row[0]).isEqualTo("provided")
+        val id = stats(row).single { it.fieldId == 1L }
+        assertThat(listOf(id.lowerBound, id.upperBound)).containsExactly(le8(1), le8(2))
+    }
+
+    @Test
+    fun `an id-less file pending across a nested float to double promote gets 8-byte bounds`() {
+        val c = HogliteConformanceEngine.uniqueName("hydrate")
+        store.createCatalog(c, "s3://hoglake-it/$c")
+        store.createNamespace(c, "ns")
+        store.createTable(
+            c,
+            "ns",
+            "t",
+            listOf(ColumnDef("s", ColType.STRUCT, children = listOf(ColumnDef("f", ColType.FLOAT)))),
+        )
+        val fieldId = store.getTable(c, "ns", "t").columns.single().children.single().fieldId
+        val type = org.apache.parquet.schema.MessageTypeParser.parseMessageType(NESTED_FLOAT_IDLESS)
+        val tmp = Files.createTempFile(dir, "nested", ".parquet")
+        Files.delete(tmp)
+        org.apache.parquet.hadoop.example.ExampleParquetWriter
+            .builder(org.apache.parquet.io.LocalOutputFile(tmp))
+            .withType(type)
+            .build()
+            .use { w ->
+                val factory = org.apache.parquet.example.data.simple.SimpleGroupFactory(type)
+                for (v in listOf(1.5f, -2.25f)) {
+                    w.write(factory.newGroup().also { it.addGroup("s").append("f", v) })
+                }
+            }
+        val path = "s3://hoglake-it/$c/data/ns/t/idless-nested.parquet"
+        val bytes = Files.readAllBytes(tmp)
+        engine.s3Client().use { s3 ->
+            s3.putObject(
+                { it.bucket(HogliteConformanceEngine.DATA_BUCKET).key(path.removePrefix("s3://hoglake-it/")) },
+                RequestBody.fromBytes(bytes),
+            )
+        }
+        append(c, "t", FileRegistration(path, 2, bytes.size.toLong()))
+        // The latest types are one flat list; the struct leaf takes its own by field id at any depth. A
+        // retype of top-level columns only leaves these bounds at 4 bytes under a DOUBLE.
+        store.alters.alterTable(
+            c,
+            "ns",
+            "t",
+            listOf(AlterOp.PromoteColumn("s.f", ColType.DOUBLE)),
+            null,
+            null,
+            "test",
+            "promote",
+        )
+        assertThat(hydrator().hydratePending(c, null).hydrated).isEqualTo(1)
+        val row = fileRow(c, 1)
+        assertThat(row[0]).isEqualTo("provided")
+        val f = stats(row).single { it.fieldId == fieldId }
+        assertThat(listOf(f.lowerBound, f.upperBound)).containsExactly(
+            IcebergSingleValue.encode(ColType.DOUBLE, -2.25),
+            IcebergSingleValue.encode(ColType.DOUBLE, 1.5),
+        )
     }
 
     @Test
@@ -1126,5 +1203,6 @@ class HogliteHydratorMaintenanceIntegrationTest {
         const val WITH_IDS = "message t { required int64 id = 1; required int64 v = 2; }"
         const val INT_ID = "message t { required int32 id = 1; required int64 v = 2; }"
         const val INT_IDLESS = "message t { required int32 id; required int64 v; }"
+        const val NESTED_FLOAT_IDLESS = "message t { optional group s { optional float f; } }"
     }
 }

@@ -69,20 +69,23 @@ fun List<Column>.asCatalogColumns(): List<CatalogColumn> =
 /**
  * An id-less file's binding: [this] (the columns visible at its
  * begin_snapshot, which it binds to BY NAME) with each column's type and
- * scale taken from [live] by field id.
+ * scale taken from [latest] by field id: each field id's LATEST column
+ * row, live or dropped, flat or nested.
  *
  * The names must be the begin_snapshot's, but the bounds must be the
- * live type's encoding: a reader decodes them under the live type, and a
+ * latest type's encoding: a reader decodes them under that type, and a
  * width-changing promote between the file's commit and its hydration
  * re-encodes only the stats that existed when it ran. Bound at the old
- * `int`/`float`, the file's 4-byte bounds would land under a live
- * `long`/`double` that decodes 8. A promote is the only change that
- * keeps a field id and changes its type, and [FooterStats] reads the
- * narrow physical type under the wide catalog type (as it does for an
- * id-bearing file written before the promote). A field id with no live
- * column keeps its begin_snapshot type.
+ * `int`/`float`, the file's 4-byte bounds would land under a `long`/
+ * `double` that decodes 8. A promote is the only change that keeps a
+ * field id and changes its type, and [FooterStats] reads the narrow
+ * physical type under the wide catalog type (as it does for an
+ * id-bearing file written before the promote). Latest, not live: a field
+ * promoted and then dropped has no live row, but a snapshot between the
+ * two reads it as the promoted type, and the file is in that snapshot.
+ * A field id with no row in [latest] keeps its begin_snapshot type.
  */
-fun List<CatalogColumn>.withLiveTypes(live: List<CatalogColumn>): List<CatalogColumn> {
+fun List<CatalogColumn>.withLatestTypes(latest: List<CatalogColumn>): List<CatalogColumn> {
     val byId = HashMap<Long, CatalogColumn>()
 
     fun index(cols: List<CatalogColumn>) {
@@ -91,7 +94,7 @@ fun List<CatalogColumn>.withLiveTypes(live: List<CatalogColumn>): List<CatalogCo
             index(c.children)
         }
     }
-    index(live)
+    index(latest)
 
     fun retype(cols: List<CatalogColumn>): List<CatalogColumn> =
         cols.map { col ->

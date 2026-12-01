@@ -83,6 +83,7 @@ class HogliteJwtIntegrationTest {
                         "hoglake",
                         StaticSigningKeys(TestTokens.KID, pair.public as ECPublicKey),
                         backends = cfg.backendKinds,
+                        readOnlyOperatorAudience = TestTokens.CONSOLE_AUDIENCE,
                     ),
                 )
             val now = Instant.now().epochSecond
@@ -103,6 +104,7 @@ class HogliteJwtIntegrationTest {
             val operator = token("operator", "admin")
             val reader = token("tenant", "read")
             val writer = token("tenant", "write")
+            val readOnlyOperator = TestTokens.mint(pair, TestTokens.readOnlyOperatorClaims())
             testApplication {
                 App.build(cfg).use { app ->
                     application { app.module(this, auth) }
@@ -113,6 +115,24 @@ class HogliteJwtIntegrationTest {
                             setBody("""{"name":"lake","data_path":"s3://hoglake-it/lake"}""")
                         }
                     assertThat(created.status).isEqualTo(HttpStatusCode.Created)
+                    val readOnlyList =
+                        client.get("/v1/catalogs") {
+                            header(HttpHeaders.Authorization, "Bearer $readOnlyOperator")
+                        }
+                    assertThat(readOnlyList.status).isEqualTo(HttpStatusCode.OK)
+                    assertThat(readOnlyList.bodyAsText()).isEqualTo("[]")
+                    val readOnlyDetail =
+                        client.get("/v1/catalogs/lake") {
+                            header(HttpHeaders.Authorization, "Bearer $readOnlyOperator")
+                        }
+                    assertThat(readOnlyDetail.status).isEqualTo(HttpStatusCode.Forbidden)
+                    assertThat(readOnlyDetail.bodyAsText()).contains("insufficient_scope", "requires PostgreSQL")
+                    val readOnlyWrite =
+                        client.delete("/v1/catalogs/lake") {
+                            header(HttpHeaders.Authorization, "Bearer $readOnlyOperator")
+                        }
+                    assertThat(readOnlyWrite.status).isEqualTo(HttpStatusCode.Forbidden)
+                    assertThat(readOnlyWrite.bodyAsText()).contains("insufficient_scope")
                     // The provisioning operator is bound to the catalog its rtg places
                     // (#667), as hoglite binds it to the tenant: another catalog is one
                     // it does not know, on the provisioning route (the body's name) and
@@ -252,7 +272,8 @@ class HogliteJwtIntegrationTest {
             }
             // Warn mode bypasses generic policy refusals, not backend lifecycle capabilities.
             testApplication {
-                App.build(cfg).use { app ->
+                val catalog = "warnlake"
+                App.build(cfg.copy(operatorTeamNamespaceCatalogs = setOf(catalog))).use { app ->
                     val warn =
                         AuthService(
                             AuthMode.WARN,
@@ -265,7 +286,6 @@ class HogliteJwtIntegrationTest {
                         )
                     application { app.module(this, warn) }
                     val tenant = "opaque_warn_1"
-                    val catalog = "warnlake"
                     val warnOperator = token("operator", "admin", tenant, catalog)
                     val warnAdmin = token("tenant", "admin", tenant, catalog)
                     val warnWriter = token("tenant", "write", tenant, catalog)
@@ -274,6 +294,21 @@ class HogliteJwtIntegrationTest {
                             header(HttpHeaders.Authorization, "Bearer $warnOperator")
                             contentType(ContentType.Application.Json)
                             setBody("""{"name":"$catalog","data_path":"s3://hoglake-it/warnlake"}""")
+                        }.status,
+                    ).isEqualTo(HttpStatusCode.Created)
+                    val refused =
+                        client.post("/v1/catalogs/$catalog/namespaces") {
+                            header(HttpHeaders.Authorization, "Bearer $warnWriter")
+                            contentType(ContentType.Application.Json)
+                            setBody("""{"name":"team_41"}""")
+                        }
+                    assertThat(refused.status).isEqualTo(HttpStatusCode.Forbidden)
+                    assertThat(refused.bodyAsText()).contains("\"error\":\"forbidden\"")
+                    assertThat(
+                        client.post("/v1/catalogs/$catalog/namespaces") {
+                            header(HttpHeaders.Authorization, "Bearer $warnOperator")
+                            contentType(ContentType.Application.Json)
+                            setBody("""{"name":"team_41"}""")
                         }.status,
                     ).isEqualTo(HttpStatusCode.Created)
                     for (credential in listOf(warnAdmin, warnWriter)) {

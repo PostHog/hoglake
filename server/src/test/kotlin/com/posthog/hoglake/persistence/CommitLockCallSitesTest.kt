@@ -56,7 +56,8 @@ class CommitLockCallSitesTest {
         assertThat(hits).allSatisfy { assertThat(it).startsWith("com/posthog/hoglake/persistence/Locks.kt:") }
         val locks = sources().single { it.first.endsWith("persistence/Locks.kt") }.second
         // The one other xact-scoped class, the promote stats fence (#729),
-        // has its own two takers; everything else is the commit lock's.
+        // has its own blocking taker (the hydrator's side only tries);
+        // everything else is the commit lock's.
         val byFunction = hits.map { enclosingFunction(locks, it.substringAfterLast(':').toInt() - 1) }
         assertThat(byFunction.filterNot { it in PROMOTE_STATS_FENCE_TAKERS }).containsExactly("lockStatement")
         for ((hit, fn) in hits.zip(byFunction)) {
@@ -143,7 +144,7 @@ class CommitLockCallSitesTest {
 
     private companion object {
         /** [Locks]' functions taking the promote stats fence, not the commit lock. */
-        val PROMOTE_STATS_FENCE_TAKERS = setOf("acquirePromoteStatsFence", "acquirePromoteStatsFenceShared")
+        val PROMOTE_STATS_FENCE_TAKERS = setOf("acquirePromoteStatsFence")
 
         /** `File.function` -> the path it passes. One entry per call site. */
         val EXPECTED: Map<String, String> =

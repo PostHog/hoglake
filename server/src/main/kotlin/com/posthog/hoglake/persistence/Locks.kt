@@ -56,13 +56,14 @@ object Locks {
      * Discriminator for the per-catalog PROMOTE STATS fence (#729):
      * EXCLUSIVE for a width-changing promote's stats re-encode
      * ([acquirePromoteStatsFence]), SHARED for the hydrator's
-     * end-of-sweep re-check of the narrow bounds it wrote
-     * ([acquirePromoteStatsFenceShared]). Transaction-scoped on both
+     * end-of-sweep write of the files whose bounds a promote could widen
+     * ([tryAcquirePromoteStatsFenceShared]). Transaction-scoped on both
      * sides, so whichever runs second sees the other's commit: the
      * promote's stats scan sees the sweep's bounds, or the sweep's
-     * re-check sees the promoted type. The sweep takes it only for the
+     * type read sees the promoted type. The sweep takes it only for the
      * statements before its COMMIT, never across its footer reads, so a
-     * promote waits on a re-check, not on a sweep.
+     * promote waits on those statements, not on a sweep; and it only
+     * tries, so a sweep never waits on a promote.
      */
     const val PROMOTE_STATS_FENCE_LOCK_CLASS: Int = 4740875
 
@@ -334,7 +335,7 @@ object Locks {
     /**
      * The promote's side of [PROMOTE_STATS_FENCE_LOCK_CLASS], taken under
      * the commit lock and before the stats scan; held to the end of the
-     * transaction. It waits only on a sweep's end-of-sweep re-check.
+     * transaction. It waits only on a sweep's end-of-sweep writes.
      */
     fun acquirePromoteStatsFence(
         handle: Handle,
@@ -351,21 +352,21 @@ object Locks {
 
     /**
      * The hydrator's side of [PROMOTE_STATS_FENCE_LOCK_CLASS]: shared, so
-     * replicas' sweeps never wait on each other; held to the end of the
-     * sweep transaction. It waits only on a promote's transaction.
+     * replicas' sweeps never wait on each other, and tried, so a sweep
+     * never waits on a promote (false while one holds it); held to the
+     * end of the sweep transaction when taken.
      */
-    fun acquirePromoteStatsFenceShared(
+    fun tryAcquirePromoteStatsFenceShared(
         handle: Handle,
         catalogId: Long,
-    ) {
+    ): Boolean =
         handle.createQuery(
-            "SELECT pg_advisory_xact_lock_shared(($PROMOTE_STATS_FENCE_LOCK_CLASS::bigint << 32) | " +
+            "SELECT pg_try_advisory_xact_lock_shared(($PROMOTE_STATS_FENCE_LOCK_CLASS::bigint << 32) | " +
                 "(?::bigint & 4294967295))",
         )
             .bind(0, catalogId)
-            .mapToMap()
+            .mapTo(Boolean::class.javaObjectType)
             .one()
-    }
 
     /** Release what [tryAcquireCatalogRetirementLock] took, on the same session. */
     fun releaseCatalogRetirementLock(

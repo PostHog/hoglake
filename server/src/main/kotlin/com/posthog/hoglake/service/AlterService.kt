@@ -731,9 +731,10 @@ class AlterService(private val jdbi: Jdbi) : AlterBackend {
      * catalog lock — promote is rare DDL. A hydrator sweep that read the
      * old type and has not committed its bounds is invisible to the scan
      * below; the promote stats fence ([Locks.acquirePromoteStatsFence],
-     * #729) makes that sweep re-check them against the promoted type
-     * before its COMMIT (`Hydrator.rewidenAfterPromote`), and makes this
-     * scan wait out a re-check already under way. A compaction group
+     * #729) makes that sweep check them against the promoted type
+     * before its COMMIT, or leave them pending if it cannot take the
+     * fence (`Hydrator.writeNarrow`), and makes this scan wait out a
+     * sweep's writes already under way. A compaction group
      * aggregated under the old type commits under the catalog lock too,
      * after this transaction, and widens its own bounds to the live type
      * there (`CompactionService.widenToLiveTypes`).

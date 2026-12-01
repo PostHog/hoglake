@@ -606,9 +606,9 @@ fun boundReencodeFor(
 /**
  * The types whose 4-byte bounds some permitted promotion widens to 8
  * ([boundReencodeFor] not NONE). A stats writer that bound one of them
- * before a promote committed re-checks its bounds against the live type
- * before its own COMMIT (#729): the hydrator's sweep and compaction's
- * group commit.
+ * before a promote committed re-checks its bounds against the field's
+ * current type before its own COMMIT (#729): the hydrator's sweep and
+ * compaction's group commit.
  */
 val BOUND_WIDENING_TYPES: Set<ColType> =
     PROMOTIONS
@@ -2803,6 +2803,9 @@ sealed class HoglakeException(message: String) : RuntimeException(message) {
      * is its own.
      */
     class Forbidden(detail: String) : HoglakeException(detail)
+
+    /** A read-only operator token cannot authorize this operation: HTTP 403 `insufficient_scope`. */
+    class InsufficientScope(detail: String) : HoglakeException(detail)
 
     class OffsetRegression(detail: String) : HoglakeException(detail)
 

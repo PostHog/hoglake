@@ -66,7 +66,7 @@ internal class BoundUploads(
         catalog: String,
         owner: UUID,
     ): Int {
-        grant.open(catalog)
+        grant.mutation(catalog, scopedAllowed = true)
         return inner.renew(catalog, owner)
     }
 
@@ -76,7 +76,7 @@ internal class BoundUploads(
         owner: UUID,
         paths: List<String>,
     ): Int {
-        grant.open(catalog)
+        grant.mutation(catalog, scopedAllowed = true)
         return inner.abandon(catalog, owner, paths)
     }
 
@@ -84,7 +84,7 @@ internal class BoundUploads(
         catalog: String,
         limit: Int,
     ): Int {
-        grant.closed(catalog)
+        grant.mutation(catalog)
         return inner.scheduleExpired(catalog, limit)
     }
 }
@@ -107,7 +107,8 @@ internal class BoundTableCreations(
         catalog: String,
         operationId: UUID,
     ): TableCreation {
-        grant.open(catalog)
+        // The PostgreSQL status operation can expire a table creation.
+        grant.mutation(catalog, scopedAllowed = true)
         val creation = inner.status(catalog, operationId)
         grant.read(catalog, operationId, creation.definition.namespace)
         return creation
@@ -268,7 +269,7 @@ internal class BoundOptions(
         author: String?,
         message: String?,
     ): CatalogOptions {
-        grant.closed(catalog)
+        grant.mutation(catalog)
         return inner.patch(catalog, snapshotRetentionSeconds, consumerFloor, author, message)
     }
 }
@@ -282,7 +283,7 @@ internal class BoundExpiry(
         batchSize: Int,
         trigger: MaintenanceTrigger,
     ): ExpiryResult {
-        grant.closed(catalog)
+        grant.mutation(catalog)
         return inner.runOnce(catalog, batchSize, trigger)
     }
 }
@@ -296,7 +297,7 @@ internal class BoundCleanup(
         batchSize: Int,
         trigger: MaintenanceTrigger,
     ): CleanupResult {
-        grant.closed(catalog)
+        grant.mutation(catalog)
         return inner.runOnce(catalog, batchSize, trigger)
     }
 }
@@ -310,7 +311,7 @@ internal class BoundCompaction(
         batchOverride: Int?,
         trigger: MaintenanceTrigger,
     ): CompactionResult {
-        grant.closed(catalog)
+        grant.mutation(catalog)
         return inner.runOnce(catalog, batchOverride, trigger)
     }
 }
@@ -323,7 +324,7 @@ internal class BoundRetirement(
         catalog: String,
         trigger: MaintenanceTrigger,
     ): RetirementResult {
-        grant.closed(catalog)
+        grant.mutation(catalog)
         return inner.runOnce(catalog, trigger)
     }
 }
@@ -337,7 +338,7 @@ internal class BoundHydratorMaintenance(
         namespace: String?,
         table: String?,
     ): RehydrateResult {
-        grant.closed(catalog)
+        grant.mutation(catalog)
         return inner.rehydrateFailed(catalog, namespace, table)
     }
 }
