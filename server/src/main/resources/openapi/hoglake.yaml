@@ -4390,7 +4390,8 @@ components:
         namespace create (a write that reaches the catalog's fence)
         answers 404 "being dropped", and DELETE again finishes that drop.
         When the drop's delete of the catalog's storage may itself have
-        applied before a later attempt failed (with 401 or 403 too), the
+        applied before a later attempt failed (with 401 or 403 too), or
+        it answered 500 or 502 (which may follow the delete), the
         detail says the catalog may already be gone: a GET that answers
         404 means the drop finished; otherwise POST a namespace create to
         it: only a 404 whose detail says "being dropped" means the

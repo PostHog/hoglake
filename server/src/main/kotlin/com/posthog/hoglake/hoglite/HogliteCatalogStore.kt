@@ -538,7 +538,8 @@ class HogliteCatalogStore(
      * unless a tenant DELETE whose answer was lost came before it
      * ([HogliteDeleteOutcomeUnknown]): then the catalog may be gone, and
      * the unknown outcome says to probe a catalog under the name with a
-     * namespace create before any DELETE again.
+     * namespace create before any DELETE again. A DELETE answered 500 or
+     * 502 (which may follow the delete) ends in that same outcome.
      */
     override fun dropCatalog(
         catalog: String,
@@ -702,9 +703,10 @@ class HogliteCatalogStore(
                 )
             }
         } catch (e: HogliteDeleteOutcomeUnknown) {
-            // A DELETE whose answer was lost may have removed the tenant, so
-            // whatever ended its retries (a 401 or 403 included) says nothing
-            // about the fence: the catalog may be gone, and a catalog under
+            // A DELETE whose answer was lost, or that answered 500 or 502,
+            // may have removed the tenant, so whatever ended the call (a 401
+            // or 403 on a retry included) says nothing about the fence: the
+            // catalog may be gone, and a catalog under
             // the name now may be a replacement that a DELETE with fresh
             // authority would drop. No read tells the two apart (the
             // tenant, and a templated data_path, are functions of the
@@ -719,14 +721,14 @@ class HogliteCatalogStore(
             throw HoglakeException.CommitOutcomeUnknown(
                 fenceTxid,
                 "the catalog was fenced and the delete of its tenant may have applied: an attempt's answer was " +
-                    "lost and the retry ended with: ${failure.message}. If GET of the catalog answers 404 the " +
-                    "drop finished. Otherwise POST a namespace create to it (a write that reaches the catalog's " +
-                    "fence): only a 404 whose detail says 'being dropped' means it is this catalog, still " +
-                    "fenced, and sending DELETE again finishes the drop. Any other answer (a 201, or a 409 " +
-                    "because the namespace already exists) means it is a replacement created since: do not " +
-                    "send DELETE for the catalog, and drop the probe namespace only if the probe answered 201. " +
-                    "The probe and the DELETE are not atomic: a replacement created between them is refused " +
-                    "by the DELETE only if it is not empty (409 catalog_not_empty)",
+                    "lost or did not say, and the call ended with: ${failure.message}. If GET of the catalog " +
+                    "answers 404 the drop finished. Otherwise POST a namespace create to it (a write that reaches " +
+                    "the catalog's fence): only a 404 whose detail says 'being dropped' means it is this catalog, " +
+                    "still fenced, and sending DELETE again finishes the drop. Any other answer (a 201, or a 409 " +
+                    "because the namespace already exists) means it is a replacement created since: do not send " +
+                    "DELETE for the catalog, and drop the probe namespace only if the probe answered 201. The " +
+                    "probe and the DELETE are not atomic: a replacement created between them is refused by the " +
+                    "DELETE only if it is not empty (409 catalog_not_empty)",
                 WriteReplay.DDL,
                 applied = true,
                 tokenLapsed =

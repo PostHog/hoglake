@@ -111,8 +111,10 @@ class HogliteCatalogStoreTest {
     /**
      * The statuses the next tenant DELETEs answer, in order, before the
      * fake serves them normally: a 504 deletes the tenant and loses the
-     * answer (`outcome_unknown`), a [RESET] deletes it and drops the
-     * connection after the request arrived, any other status refuses.
+     * answer (`outcome_unknown`), a 500 or 502 deletes it and then
+     * fails (an engine or proxy after the delete), a [RESET] deletes it
+     * and drops the connection after the request arrived, any other
+     * status refuses.
      */
     private val deleteScript = ArrayDeque<Int>()
 
@@ -175,6 +177,10 @@ class HogliteCatalogStoreTest {
                         504 -> {
                             tenants.remove(tenantId)
                             504 to mapOf("code" to "outcome_unknown", "error" to "answer lost")
+                        }
+                        500, 502 -> {
+                            tenants.remove(tenantId)
+                            scripted to mapOf("error" to "failed after the delete")
                         }
                         RESET -> {
                             tenants.remove(tenantId)
@@ -1210,6 +1216,46 @@ class HogliteCatalogStoreTest {
             ).doesNotContain("with valid authority", "while it stays fenced", "data_path", "a 201 means")
         assertThat(tenants).doesNotContainKey("t-wh-1")
         assertThat(requests.count { it.startsWith("DELETE") }).isEqualTo(2)
+    }
+
+    /**
+     * An initial 500 or 502 on the tenant DELETE (an engine or a proxy
+     * failing after the delete took effect) is not retried and cannot
+     * say the catalog is still fenced: it is the same unknown outcome as
+     * a lost answer, with the namespace-create probe in its detail.
+     *
+     * MUTATION: in HogliteClient.deleteTenant, drop the `500, 502` arm
+     * and both rows red: the drop's cause is the bare status, and its
+     * detail says "while it stays fenced".
+     */
+    @ParameterizedTest
+    @ValueSource(ints = [500, 502])
+    fun `an initial 500 or 502 on the tenant DELETE is an unknown outcome, not a fence`(status: Int) {
+        seed("t-wh-1", "wh")
+        deleteScript += status
+        val failure = catchThrowable { store.dropCatalog("wh", null, null) }
+
+        assertThat(failure).isExactlyInstanceOf(HoglakeException.CommitOutcomeUnknown::class.java)
+        val unknown = failure as HoglakeException.CommitOutcomeUnknown
+        assertThat(unknown.txid).startsWith("drop-fence:")
+        assertThat(unknown.replay).isEqualTo(WriteReplay.DDL)
+        assertThat(unknown.replaySafe).isFalse()
+        assertThat(unknown.applied).isTrue()
+        assertThat(unknown.tokenLapsed).isFalse()
+        assertThat(unknown.cause).isInstanceOf(HogliteDeleteOutcomeUnknown::class.java)
+        assertThat((unknown.cause as HogliteDeleteOutcomeUnknown).failure)
+            .isInstanceOf(HogliteRejected::class.java)
+            .extracting { (it as HogliteRejected).status }
+            .isEqualTo(status)
+        assertThat(unknown.message)
+            .contains(
+                "may have applied",
+                "answers 404 the drop finished",
+                "POST a namespace create",
+                "only a 404 whose detail says 'being dropped' means it is this catalog",
+                "means it is a replacement created since: do not send DELETE for the catalog",
+            ).doesNotContain("while it stays fenced", "with valid authority")
+        assertThat(requests.count { it.startsWith("DELETE") }).isEqualTo(1)
     }
 
     /** A 401 or 403 on a DELETE with no lost answer before it: the tenant is there, fenced. */

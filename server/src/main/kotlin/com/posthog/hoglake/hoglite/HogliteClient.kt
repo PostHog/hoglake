@@ -100,9 +100,11 @@ class HogliteRejected(
 /**
  * A [HogliteClient.deleteTenant] that ended in [failure] after an attempt
  * that may have deleted the tenant: a timeout or transport failure after
- * the request was sent, a 504, or a 503 not labelled `not_applied`. The
- * client retries the DELETE, and a retry after one that applied answers
- * 404 (success); any other ending, a 401 or 403 included, cannot tell
+ * the request was sent, a 504, a 503 not labelled `not_applied`, or a
+ * 500 or 502 (an engine or proxy failure that may follow the delete, as
+ * on `/tx`). The client retries the DELETE after any of these but a 500
+ * or 502, which end the call at once, and a retry after one that applied
+ * answers 404 (success); any other ending, a 401 or 403 included, cannot tell
  * whether the tenant is gone, so the caller must not read it as "nothing
  * was deleted". [failure] is what the call would have thrown.
  */
@@ -1076,8 +1078,9 @@ class HogliteClient(
      * still answers 409 for a live remote owner; callers tolerate and
      * retry it as transitional during rolling upgrades.)
      *
-     * Any failure after an attempt that may have applied is
-     * [HogliteDeleteOutcomeUnknown], whatever ended the call: a 401 or 403
+     * A 500 or 502 is final (not retried) but may have followed the
+     * delete, as on `/tx`. Any failure after an attempt that may have
+     * applied is [HogliteDeleteOutcomeUnknown], whatever ended the call: a 401 or 403
      * on the retry of a DELETE whose first answer was lost cannot say the
      * tenant still exists.
      */
@@ -1095,6 +1098,13 @@ class HogliteClient(
             ) { status, bytes ->
                 when (status) {
                     200, 404 -> Unit
+                    // A 500 or 502 from the engine or a proxy in front of it
+                    // may have followed the delete, as on `/tx`: final, not
+                    // retried, but not "nothing was deleted" either.
+                    500, 502 -> {
+                        mayHaveDeleted.set(true)
+                        throw HogliteRejected(status, String(bytes))
+                    }
                     else -> throw HogliteRejected(status, String(bytes))
                 }
             }

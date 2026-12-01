@@ -190,8 +190,10 @@ authority refusal there (a token that expired inside the drop, #680)
 keeps its 401 or 403, and its detail says the catalog is fenced, unless
 a tenant DELETE whose answer was lost (a timeout or 504 the client
 retried) came before it: that DELETE may have removed the tenant, so the
-refusal is the unknown outcome too, and its detail says a GET that
-answers 404 means the drop finished, and that otherwise a namespace
+refusal is the unknown outcome too (as is a DELETE answered 500 or 502,
+an engine or proxy failure that may follow the delete), and its detail
+says a GET that answers 404 means the drop finished, and that otherwise
+a namespace
 create (POST, a write that reaches the catalog's fence) tells the two
 apart: only a 404 whose detail says "being dropped" means this catalog,
 still fenced, and DELETE again finishes the drop. Any other answer (a
