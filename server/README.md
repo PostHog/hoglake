@@ -355,7 +355,13 @@ renaming would silently NULL that column's history in readers, and an
 added name could adopt an old column's values. A name is matched
 exactly first, and then by the one id-less field that differs from it
 only in ASCII case (`UserId` in a footer for column `userid`), which is
-how truffle matches it. When two candidates remain on either side (two
+how truffle matches it. truffle also matches a few non-ASCII
+spellings (it lowercases with `Locale.ENGLISH` and compares ignoring
+case, so a footer's `\u212Aey`, `\u017Fid` and `\u0131d` (Kelvin
+sign, long s, dotless i) read as `key`, `sid` and `id`); the server's
+fold stays ASCII, and such a column binds nothing here either, with the
+same consequences as below, rather than null-filling what Trino reads.
+When two candidates remain on either side (two
 such fields, or two live columns for one field) nothing binds: the
 hydrator records no stats for that column, and compaction skips the
 group as `unconvertible_schema` instead of null-filling the column

@@ -21,6 +21,7 @@ import org.apache.parquet.schema.Type
 import java.math.BigInteger
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.Locale
 
 /**
  * A live catalog column (hog_column, end_snapshot IS NULL) as the
@@ -329,7 +330,14 @@ object FooterStats {
      *    `USERID` for `userid`);
      *  - another column still unbound after the first phase that is
      *    fold-equal to it — a legacy case-only pair of columns, neither
-     *    spelled as the file spells the name.
+     *    spelled as the file spells the name;
+     *  - an id-less field nobody bound whose name matches the column's
+     *    only under Unicode case mapping, which truffle applies
+     *    (`Locale.ENGLISH` lowercase, then `equalsIgnoreCase`) and the
+     *    fold does not: `\u212Aey` (Kelvin sign) for `key`, `\u017Fid`
+     *    (long s) for `sid`, `\u0131d` (dotless i) for `id`. The fold stays
+     *    ASCII; binding nothing would null-fill in compaction what Trino
+     *    reads, so the column is refused rather than guessed.
      *
      * [siblings] are the (field id, catalog name) of every column under
      * the same parent, this one included: the second phase depends on
@@ -419,6 +427,19 @@ object FooterStats {
                 val folded = byFold[key] ?: continue
                 answers[s] = if (folded == AMBIGUOUS || unbound.getValue(key) > 1) AMBIGUOUS else folded
             }
+            // Phase 3: a column still unbound whose name matches a field
+            // nobody bound under Trino's key, not the fold, is AMBIGUOUS.
+            // truffle's reader binds it (\u212Aey to key, \u017Fid to sid,
+            // \u0131d to id), so binding nothing would have the rewriter
+            // null-fill values Trino reads. The fold stays ASCII.
+            val bound = answers.filter { it >= 0 }.toSet()
+            val trinoKeys = HashSet<String>()
+            for ((i, field) in fields.withIndex()) {
+                if (field.id == null && i !in bound) trinoKeys += trinoKey(field.name)
+            }
+            for ((s, sibling) in siblings.withIndex()) {
+                if (answers[s] == -1 && trinoKey(sibling.second) in trinoKeys) answers[s] = AMBIGUOUS
+            }
         }
 
         /** The index of the field the column at [sibling] in [siblings] binds to, -1, or [AMBIGUOUS]. */
@@ -440,6 +461,16 @@ object FooterStats {
                 siblings.withIndex()
                     .filter { (s, c) -> answers[s] < 0 && Identifiers.fold(c.second) == key }
                     .map { it.value.second }
+            if (files.isEmpty()) {
+                val name = siblings[sibling].second
+                val trino =
+                    fields.withIndex()
+                        .filter { (i, f) -> f.id == null && i !in taken && trinoKey(f.name) == trinoKey(name) }
+                        .map { it.value.name }
+                return "the binding by name is ambiguous: id-less file fields $trino match column $name only " +
+                    "under Unicode case mapping, which Trino's reader applies and the ASCII identifier fold " +
+                    "does not, so it does not bind"
+            }
             return "the binding by name is ambiguous: id-less file fields $files and catalog columns $columns " +
                 "differ only by case, and neither has a field id or an exact match, so none of them binds"
         }
@@ -452,6 +483,17 @@ object FooterStats {
      * null-filling the column.
      */
     const val AMBIGUOUS = -2
+
+    /**
+     * The key truffle's reader compares id-less names by: lowercased with
+     * `Locale.ENGLISH`, then compared ignoring case, which is
+     * `toLowerCase(toUpperCase(c))` per char. Used only to find what
+     * Trino would bind and the fold would not; never to bind.
+     */
+    private fun trinoKey(name: String): String =
+        buildString {
+            for (c in name.lowercase(Locale.ENGLISH)) append(Character.toLowerCase(Character.toUpperCase(c)))
+        }
 
     private fun anyBindingNodeWithoutId(fields: List<Type>): Boolean =
         fields.any { field ->

@@ -1106,6 +1106,37 @@ class ParquetRewriterTest {
         assertThat(tmp.resolve("fold-two-fields-out.parquet")).doesNotExist()
     }
 
+    // Trino's reader binds these id-less spellings (Locale.ENGLISH
+    // lowercase, then equalsIgnoreCase) and the ASCII fold does not, so
+    // null-filling the column would end-snapshot values Trino reads.
+    private fun assertTruffleOnlySpellingRefused(
+        fileName: String,
+        column: String,
+        tag: String,
+    ) {
+        val live = liveColumns + Column(4, 3, ColumnDef(column, ColType.STRING))
+        val f = idlessInput("truffle-$tag.parquet", listOf(fileName), listOf("a"))
+        val out = tmp.resolve("truffle-$tag-out.parquet")
+        assertThatThrownBy {
+            rewriteToLocal(listOf(localInput(f, 0)), live, emptyList(), out)
+        }.isInstanceOf(UnconvertibleSchemaException::class.java)
+            .hasMessageContaining("'$column'")
+            .hasMessageContaining(fileName)
+        assertThat(out).doesNotExist()
+    }
+
+    @Test
+    fun `a Kelvin sign that Trino reads as k refuses the input rather than null-fill it`() =
+        assertTruffleOnlySpellingRefused("\u212Aey", "key", "kelvin")
+
+    @Test
+    fun `a long s that Trino reads as s refuses the input rather than null-fill it`() =
+        assertTruffleOnlySpellingRefused("\u017Fid", "sid", "long-s")
+
+    @Test
+    fun `a dotless i that Trino reads as i refuses the input rather than null-fill it`() =
+        assertTruffleOnlySpellingRefused("\u0131dx", "idx", "dotless-i")
+
     @Test
     fun `two live columns fold-equal to one id-less field refuse the input rather than null-fill it`() {
         val twin = liveColumns + Column(4, 3, ColumnDef("NAME", ColType.STRING))

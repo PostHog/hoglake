@@ -307,14 +307,37 @@ class FooterStatsTest {
         ).isEqualTo(-1)
     }
 
-    @Test
-    fun `the fold is ASCII only, so a Kelvin sign is not a k`() {
-        // U+212A lowercases to `k` under Kotlin's lowercase(); the
-        // identifier fold leaves it alone.
-        val f = leaf("\u212Aey", PrimitiveType.PrimitiveTypeName.INT64)
+    // The fold is ASCII only, but truffle's reader lowercases with
+    // Locale.ENGLISH and then compares ignoring case, so it binds these
+    // three id-less spellings. Binding nothing would leave the server
+    // null-filling what Trino reads; each is ambiguous instead, so the
+    // column gets no stats and the rewriter refuses the input.
+    private fun assertTruffleOnlySpellingGetsNoStats(
+        fileName: String,
+        column: String,
+    ) {
+        val f = leaf(fileName, PrimitiveType.PrimitiveTypeName.INT64)
         val m = meta(schema(f), 10, listOf(chunk(f, 10, stats(f, le(1L), le(2L)))))
-        assertThat(agg(m, CatalogColumn(1, "key", ColType.LONG, null))).isEmpty()
+        lateinit var out: Map<Long, FooterStats.ColumnAgg>
+        val warnings = warningsDuring { out = agg(m, CatalogColumn(1, column, ColType.LONG, null)) }
+        assertThat(out).isEmpty()
+        assertThat(warnings).anySatisfy { assertThat(it).contains("column $column (field 1)").contains(fileName) }
+        assertThat(
+            FooterStats.bindIndex(listOf(f), 1, column, useFieldIds = false),
+        ).isEqualTo(FooterStats.AMBIGUOUS)
     }
+
+    @Test
+    fun `a Kelvin sign that Trino reads as k binds nothing and records no stats`() =
+        assertTruffleOnlySpellingGetsNoStats("\u212Aey", "key")
+
+    @Test
+    fun `a long s that Trino reads as s binds nothing and records no stats`() =
+        assertTruffleOnlySpellingGetsNoStats("\u017Fid", "sid")
+
+    @Test
+    fun `a dotless i that Trino reads as i binds nothing and records no stats`() =
+        assertTruffleOnlySpellingGetsNoStats("\u0131d", "id")
 
     @Test
     fun `a twin bound by id leaves its exactly-spelled id-less field to the other twin`() {
