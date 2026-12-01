@@ -352,7 +352,24 @@ gauged as `hoglake_missing_field_id_files{catalog}`; the reserved
 columns by name, so while a FLAGGED file is LIVE the table's
 `add_column` and `rename_column` fail with 409 `idless_files_present` —
 renaming would silently NULL that column's history in readers, and an
-added name could adopt an old column's values. The flag is an
+added name could adopt an old column's values — in any spelling of the
+name, since the case-insensitive step below binds them: over an id-less
+`UserId`, dropping column `UserId` and adding `userid` has compaction
+copy the old values into the new column. A name is matched
+exactly first, and then by the one id-less field that differs from it
+only in ASCII case (`UserId` in a footer for column `userid`), which is
+how truffle matches it. truffle also matches a few non-ASCII
+spellings (it lowercases with `Locale.ENGLISH` and compares ignoring
+case, so a footer's `\u212Aey`, `\u017Fid` and `\u0131d` (Kelvin
+sign, long s, dotless i) read as `key`, `sid` and `id`); the server's
+fold stays ASCII, and such a column binds nothing here either, with the
+same consequences as below, rather than null-filling what Trino reads.
+When two candidates remain on either side (two
+such fields, or two live columns for one field) nothing binds: the
+hydrator records no stats for that column, and compaction skips the
+group as `unconvertible_schema` instead of null-filling the column
+([identifier-case.md](../docs/identifier-case.md), "Ingestion and file
+registration"). The flag is an
 after-the-fact audit, not a timely guard: a file is trusted until the
 sweep reaches it, and the sweep is a queue (each catalog's pending
 files in `data_file_id` order, `Hydrator.DEFAULT_SWEEP_LIMIT` per
