@@ -44,7 +44,7 @@ class PostgresCatalogStore(
         this({ catalogs }, { commits }, { scans })
 
     constructor(jdbi: () -> Jdbi, cfg: Config) : this(
-        { CatalogService(jdbi()) },
+        { CatalogService(jdbi(), com.posthog.hoglake.service.CollidingNames(cfg.refuseCollidingNames)) },
         { CommitService(jdbi(), cfg.commitLockTimeoutMs, cfg.refuseBlindPartitionedAppends) },
         { ScanService(jdbi()) },
     )
@@ -111,6 +111,18 @@ class PostgresCatalogStore(
         catalog: String,
         namespace: String,
     ): NamespaceContainment? = catalogs.liveContainment(catalog, namespace)
+
+    override fun liveContainedNamespace(
+        catalog: String,
+        namespace: String,
+    ): NamespaceInfo? = catalogs.liveContainedNamespace(catalog, namespace)
+
+    override fun namespaceIdAt(
+        catalog: String,
+        namespace: String,
+        snapshot: Long?,
+        atTimestamp: Instant?,
+    ): Long? = catalogs.namespaceIdAt(catalog, namespace, snapshot, atTimestamp)
 
     override fun liveContainedFor(
         catalog: String,

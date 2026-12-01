@@ -178,6 +178,9 @@ class RemoteSchemaClientTest {
                         NamespaceInfo(4, "other"),
                     )
                 "liveContainment" -> team.takeUnless { args!![1] == "nope" }
+                "liveContainedNamespace" ->
+                    (args!![1] as String).takeUnless { it == "nope" }?.let { NamespaceInfo(2, it, team) }
+                "namespaceIdAt" -> 2L.takeUnless { args!![1] == "nope" }
                 "getNamespace" -> NamespaceInfo(2, args!![1] as String, team)
                 // The local `posthog` holds one live table; consumers hold offsets on it and on others.
                 "listTables" ->
@@ -1467,7 +1470,7 @@ class RemoteSchemaClientTest {
                 for (body in listOf(
                     """{"name":"other"}""",
                     """{"name":"posthog"}""",
-                    """{"name":"SHARED"}""",
+                    """{"name":"sharedx"}""",
                     """{"name":7}""",
                     """{"namespace":"shared"}""",
                     """{"name":"shared"} {"name":"shared"}""",
@@ -1485,6 +1488,12 @@ class RemoteSchemaClientTest {
                     assertThat(code(response.bodyAsText())).isEqualTo("mount_host_invalid_response")
                     assertThat(response.bodyAsText()).describedAs(body).doesNotContain("shared")
                 }
+                // A host resolves the name it was asked for by fold and answers its stored spelling, which is
+                // still that schema (docs/identifier-case.md): rewritten to the local name, not refused.
+                host.answer = { it.json(200, """{"name":"SHARED"}""") }
+                val folded = get(schema, sharedReader())
+                assertThat(folded.status).isEqualTo(HttpStatusCode.OK)
+                assertThat(folded.bodyAsText()).isEqualTo("""{"name":"posthog"}""")
                 // The table's field is `namespace`: a `name` that is the host's name does not stand in for it.
                 host.answer = { it.json(200, """{"name":"shared","table_uuid":"$hiddenTable"}""") }
                 assertThat(get("$schema/tables/events", sharedReader()).status).isEqualTo(HttpStatusCode.BadGateway)

@@ -349,6 +349,58 @@ def test_append_extra_column_rejected(table, httpx_mock):
         table.append(pa.table({"id": [1], "name": ["a"], "ghost": [1]}))
 
 
+def test_append_column_spelled_in_another_case_is_refused_naming_the_pair(
+    table, httpx_mock
+):
+    # Arrow columns match EXACTLY, case included (docs/identifier-case.md,
+    # open question 3); the refusal says which data column was meant.
+    httpx_mock.add_response(method="GET", url=_WRITER_TABLES_URL, json=TABLE_WIRE)
+    with pytest.raises(ValidationError, match="missing table columns") as err:
+        table.append(pa.table({"ID": [1], "name": ["a"]}))
+    assert "differ only by case: 'ID' for table column 'id'" in str(err.value)
+
+
+def test_append_builds_url_commit_and_paths_from_the_stored_names(httpx_mock, fake_s3):
+    # A server that resolves names after folding ASCII case answers the
+    # table asked for as NS1.EVENTS with its stored names, Ns1.Events.
+    # Every later request, the commit's names and the object path are
+    # spelled as stored: paths are compared as bytes, and on an
+    # object-prefix table or in a contained namespace a file under the
+    # caller's spelling is refused.
+    stored = dict(TABLE_WIRE, namespace="Ns1", name="Events")
+    client = HoglakeClient(BASE)
+    client.s3 = fake_s3
+    httpx_mock.add_response(
+        method="GET", url=f"{BASE}/v1/catalogs/cat", json=CATALOG_WIRE
+    )
+    cat = client.catalog("cat")
+    httpx_mock.add_response(
+        method="GET",
+        url=f"{BASE}/v1/catalogs/cat/namespaces/NS1/tables/EVENTS",
+        json=stored,
+    )
+    t = Namespace(cat, "NS1").table("EVENTS")
+    assert (t.namespace, t.name) == ("Ns1", "Events")
+
+    httpx_mock.add_response(
+        method="GET",
+        url=f"{BASE}/v1/catalogs/cat/namespaces/Ns1/tables/Events?totals=false",
+        json=stored,
+    )
+    httpx_mock.add_response(
+        method="POST",
+        url=f"{BASE}/v1/catalogs/cat/commit",
+        json={"snapshot_id": 6, "schema_version": 2},
+    )
+    t.append(pa.table({"id": [1], "name": ["a"]}), read_snapshot=5)
+    (append,) = json.loads(httpx_mock.get_requests()[-1].content)["appends"]
+    assert (append["namespace"], append["table"]) == ("Ns1", "Events")
+    (key,) = fake_s3.files.keys()
+    assert key.startswith("bkt/lake/data/Ns1/Events/")
+    assert append["files"][0]["path"] == "s3://" + key
+    client.close()
+
+
 # -- incarnation guard (BUG-1 regression: name-rebind race; the guard is
 # -- now ATOMIC at commit — expected_table_uuid on the commit body, 409
 # -- with zero writes on mismatch — with one pre-flight kept as an

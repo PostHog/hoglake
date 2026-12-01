@@ -6,6 +6,7 @@ import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
@@ -64,6 +65,16 @@ import java.util.concurrent.atomic.AtomicLong
  *   for the reason `HealthProbe` gives: an attempt hung below the
  *   client's own timeouts would otherwise pin the series for the rest
  *   of the pod's life.
+ * - **An abandoned attempt is cancelled.** Unlike `HealthProbe`'s JDBC
+ *   call, the probe here unwinds on interrupt: `HogliteClient.reachable()`
+ *   waits on `sendAsync` and cancels the exchange when its thread is
+ *   interrupted, and bounds the body itself besides (#767). So the
+ *   abandon interrupts the attempt, which frees its slot as soon as it
+ *   unwinds, and two attempts stalled on their bodies cannot hold the
+ *   cap over a backend that answers again. It stays counted until it
+ *   actually exits. One cancelled before its thread started never runs
+ *   at all, so the canceller frees its slot instead: each attempt's slot
+ *   is freed exactly once, by whichever side claims it first.
  * - **The deadline is enforced on the series, not only on the tick.**
  *   A probe that outlasted its deadline is a failed probe, which is how
  *   `HealthProbe` reads its own, so [reachable] reads 0 from the moment
@@ -78,7 +89,8 @@ import java.util.concurrent.atomic.AtomicLong
  *   the fresh attempt's true, or the reverse: the series carries the
  *   newest attempt's result.
  * - **A cap of [MAX_CONCURRENT_PROBES] outstanding attempts per
- *   backend.** With two already hung nothing more is started, so a
+ *   backend**, the fallback for a probe that does not unwind when
+ *   cancelled. With two already hung nothing more is started, so a
  *   permanent hang costs two parked threads per backend and never
  *   leaks more. The expired attempt stays the one in flight and the
  *   series reads 0; the parked attempts are
@@ -95,18 +107,33 @@ import java.util.concurrent.atomic.AtomicLong
  * exist at any moment, so the pool never holds more threads than that
  * and idle ones time out.
  */
-class HogliteBackendHealth(
+class HogliteBackendHealth internal constructor(
     /** The configured backends and, for each, the age at which an attempt of its probe is abandoned. */
     deadlinesMs: Map<UUID, Long>,
+    /** Runs the attempts; a test's can delay a task's start past its deadline. */
+    private val executor: ExecutorService,
     /** The probe itself: `HogliteClient.reachable()` of the backend, one bounded attempt, past the breaker. */
     private val probe: (UUID) -> Boolean,
 ) : AutoCloseable {
+    constructor(
+        deadlinesMs: Map<UUID, Long>,
+        probe: (UUID) -> Boolean,
+    ) : this(deadlinesMs, probeExecutor(), probe)
+
     private val log = KotlinLogging.logger {}
 
-    /** [answered] is set, under the backend's lock, when the attempt's own answer has been taken. */
+    /**
+     * [answered] is set, under the backend's lock, when the attempt's own
+     * answer has been taken. [claimed] is taken by the task when it starts,
+     * or by a launch that cancels it first: whoever takes it owns the
+     * attempt's decrement of [Backend.running]. A task cancelled while
+     * still queued never runs its body, so without the claim its slot
+     * would stay counted for the life of the pod.
+     */
     private class Attempt(val startedNanos: Long) {
         lateinit var task: Future<*>
         var answered = false
+        val claimed = AtomicBoolean()
     }
 
     private class Backend(val deadlineMs: Long) {
@@ -131,13 +158,6 @@ class HogliteBackendHealth(
     }
 
     private val backends: Map<UUID, Backend> = deadlinesMs.mapValues { Backend(it.value) }
-
-    private val probeThreads = AtomicInteger()
-
-    private val executor: ExecutorService =
-        Executors.newCachedThreadPool { r ->
-            Thread(r, "hoglake-hoglite-healthz-${probeThreads.incrementAndGet()}").apply { isDaemon = true }
-        }
 
     /** The backends sampled, for the gauge registration. */
     val backendIds: Set<UUID> get() = backends.keys
@@ -195,6 +215,11 @@ class HogliteBackendHealth(
             if (ageMs != null) {
                 if (ageMs <= backend.deadlineMs) return
                 backend.reachable = 0.0
+                // Interrupt it: the probe cancels its exchange and unwinds,
+                // freeing its slot. Its decrement still runs when it exits.
+                // One whose task has not started never will: free its slot here.
+                current?.task?.cancel(true)
+                if (current?.claimed?.compareAndSet(false, true) == true) backend.running.decrementAndGet()
             }
             if (backend.running.get() >= MAX_CONCURRENT_PROBES) {
                 backend.reachable = 0.0
@@ -205,9 +230,9 @@ class HogliteBackendHealth(
                 // restart, so the line has to be one an alert can key on.
                 // Once per stall, not per tick: the state is the gauge's.
                 log.error {
-                    "$MAX_CONCURRENT_PROBES hoglite health probe attempts of backend $id are hung and cannot be " +
-                        "interrupted; hoglake_hoglite_backend_reachable reads 0 until one returns, or until " +
-                        "this pod restarts (see hoglake_hoglite_health_probe_attempts_hung)"
+                    "$MAX_CONCURRENT_PROBES hoglite health probe attempts of backend $id are hung and did not " +
+                        "unwind when cancelled; hoglake_hoglite_backend_reachable reads 0 until one returns, " +
+                        "or until this pod restarts (see hoglake_hoglite_health_probe_attempts_hung)"
                 }
                 return
             }
@@ -227,6 +252,8 @@ class HogliteBackendHealth(
             val attempt = Attempt(System.nanoTime())
             attempt.task =
                 executor.submit {
+                    // Cancelled before it started: the canceller freed the slot.
+                    if (!attempt.claimed.compareAndSet(false, true)) return@submit
                     var answer = 0.0
                     try {
                         answer = if (probeQuietly(id)) 1.0 else 0.0
@@ -264,9 +291,8 @@ class HogliteBackendHealth(
 
     /**
      * Stop probing. `shutdown()` and a bounded wait before `shutdownNow()`,
-     * as `HealthProbe` does: an attempt blocked in the HTTP client is
-     * left to its own timeout rather than interrupted for a stack nobody
-     * needs to read.
+     * as `HealthProbe` does: an attempt in flight gets the wait to answer
+     * before it is interrupted, which cancels its exchange.
      */
     override fun close() {
         executor.shutdown()
@@ -277,6 +303,13 @@ class HogliteBackendHealth(
 
     companion object {
         private const val SHUTDOWN_WAIT_SECONDS = 2L
+
+        private fun probeExecutor(): ExecutorService {
+            val probeThreads = AtomicInteger()
+            return Executors.newCachedThreadPool { r ->
+                Thread(r, "hoglake-hoglite-healthz-${probeThreads.incrementAndGet()}").apply { isDaemon = true }
+            }
+        }
 
         /**
          * Attempts that may be outstanding per backend: the one that is

@@ -7,6 +7,7 @@ import com.posthog.hoglake.auth.JwtVerifier
 import com.posthog.hoglake.auth.StaticSigningKeys
 import com.posthog.hoglake.auth.TestTokens
 import com.posthog.hoglake.auth.installAuth
+import com.posthog.hoglake.auth.scopedClaimRefusal
 import com.posthog.hoglake.configureHoglakeWire
 import com.posthog.hoglake.model.CommitRequest
 import com.posthog.hoglake.model.HoglakeException
@@ -39,6 +40,7 @@ import io.ktor.server.routing.routing
 import io.ktor.server.testing.testApplication
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry
 import org.assertj.core.api.Assertions.assertThat
+import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.assertj.core.api.Assertions.entry
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Test
@@ -92,6 +94,7 @@ class BoundStoreTest {
                     TestTokens.AUDIENCE,
                     StaticSigningKeys(TestTokens.KID, pair.public as ECPublicKey),
                     predicateFields = setOf("team_id"),
+                    readOnlyOperatorAudience = TestTokens.CONSOLE_AUDIENCE,
                 ) { 1_700_000_100L },
             )
         }
@@ -172,7 +175,7 @@ class BoundStoreTest {
             assertThat(type.declaredMemberFunctions.map { it.name }).describedAs(type.simpleName)
                 .containsExactlyInAnyOrderElementsOf(byName.keys)
         }
-        assertThat(ops).hasSize(55)
+        assertThat(ops).hasSize(57)
         // Every sub-backend interface the selector hands out per catalog is one of them.
         val handedOut =
             CatalogStoreSelector::class.java.methods
@@ -201,6 +204,56 @@ class BoundStoreTest {
                 assertThat(stores.calls).isEmpty()
             }
         }
+    }
+
+    @Test
+    fun `a read-only operator cannot change the store through an allowed read route in warn`() {
+        val readOnly = TestTokens.mint(pair, TestTokens.readOnlyOperatorClaims())
+        val stores = RecordingStores(contained)
+        val mutations =
+            setOf(
+                "CatalogStore.createCatalog",
+                "CatalogStore.dropCatalog",
+                "CatalogStore.createNamespace",
+                "CatalogStore.dropNamespace",
+                "CatalogStore.setNamespaceContainment",
+                "CatalogStore.commitOffset",
+                "OptionsBackend.patch",
+                "ExpiryBackend.runOnce",
+                "CleanupBackend.runOnce",
+                "CompactionBackend.runOnce",
+                "RetirementBackend.runOnce",
+                "HydratorMaintenanceBackend.rehydrateFailed",
+                "UploadBackend.renew",
+                "UploadBackend.abandon",
+                "UploadBackend.scheduleExpired",
+                "TableCreationBackend.status",
+            )
+        val writes = ops.filter { it.name in mutations || it.rule in setOf(Rule.WRITE, Rule.BODY, Rule.ID_WRITE) }
+        assertThat(writes.map { it.name }).containsAll(mutations)
+        request(AuthMode.WARN, readOnly, stores) { views ->
+            for (op in writes) {
+                val refusal = BoundStoreCalls.call(views.getValue(op.type), op, arguments(op, "alpha", "mine"))
+                assertThat(refusal).describedAs(op.name).isInstanceOf(HoglakeException.Forbidden::class.java)
+            }
+            val emptyCommit = CommitRequest()
+            assertThatThrownBy { views.view<CatalogStore>().commit("alpha", emptyCommit, null) }
+                .isInstanceOf(HoglakeException.Forbidden::class.java)
+        }
+        assertThat(stores.calls).isEmpty()
+    }
+
+    @Test
+    fun `a read-only operator store grant is bound to the named catalog in warn`() {
+        val readOnly = TestTokens.mint(pair, TestTokens.readOnlyOperatorClaims())
+        val stores = RecordingStores(contained)
+        val (status, body) =
+            serve(AuthMode.WARN, readOnly, stores, namespaces) { selector, call ->
+                selector.forCatalog(call, "beta")
+            }
+        assertThat(status).isEqualTo(HttpStatusCode.Forbidden)
+        assertThat(body).contains("insufficient_scope")
+        assertThat(stores.calls).isEmpty()
     }
 
     @Test
@@ -401,6 +454,7 @@ class BoundStoreTest {
         val lookups =
             setOf(
                 "CatalogStore.liveContainment",
+                "CatalogStore.liveContainedNamespace",
                 "CatalogStore.liveContainedFor",
                 "CatalogStore.getCatalog",
                 "TableCreationBackend.status",
@@ -587,6 +641,24 @@ class BoundStoreTest {
     }
 
     @Test
+    fun `an upload claim must spell the stored name of its namespace, which the lookup answers`() {
+        // The caller's `mine` is stored as `Mine`: a lookup of either spelling resolves it.
+        val stores = RecordingStores(contained, stored = mapOf("mine" to "Mine"))
+        val id = UUID(0, 1)
+        var refused: Throwable? = null
+        request(AuthMode.ENFORCE, scoped(), stores) { views ->
+            val uploads = views.view<UploadBackend>()
+            // MUTATION: drop the stored-name comparison (scopedClaimNamespace) and this is claimed.
+            refused = runCatching { uploads.claim("alpha", id, id, "$DATA_PATH/data/mine/", "data") }.exceptionOrNull()
+            uploads.claim("alpha", id, id, "$DATA_PATH/data/Mine/", "data")
+        }
+        assertThat(refused).isInstanceOf(HoglakeException.Forbidden::class.java)
+            .hasMessage(scopedClaimRefusal(DATA_PATH))
+        assertThat(stores.calls.filter { it.name == "UploadBackend.claim" }.map { it.arguments[3] })
+            .containsExactly("$DATA_PATH/data/Mine/")
+    }
+
+    @Test
     fun `an upload claim is held to the namespace its prefix spells`() {
         val stores = RecordingStores(contained)
         val refusals = mutableListOf<Throwable?>()
@@ -693,7 +765,7 @@ class BoundStoreTest {
             repeat(2) { runCatching { store.getTable("alpha", "theirs", "t") } }
         }
         // MUTATION: read the containment in each check and this is one per call.
-        assertThat(stores.calls.filter { it.name == "CatalogStore.liveContainment" }.map { it.arguments })
+        assertThat(stores.calls.filter { it.name == "CatalogStore.liveContainedNamespace" }.map { it.arguments })
             .containsExactly(listOf("alpha", "mine"), listOf("alpha", "theirs"))
     }
 
@@ -704,11 +776,11 @@ class BoundStoreTest {
         val claimed = RecordingStores(contained)
         request(AuthMode.ENFORCE, scoped(), claimed) { views ->
             views.view<CatalogStore>().getCatalog("alpha")
-            views.view<CatalogStore>().liveContainment("alpha", "mine")
+            views.view<CatalogStore>().liveContainedNamespace("alpha", "mine")
             views.view<UploadBackend>().claim("alpha", id, id, "$DATA_PATH/data/mine", "data")
         }
         assertThat(claimed.calls.map { it.name })
-            .containsExactly("CatalogStore.getCatalog", "CatalogStore.liveContainment", "UploadBackend.claim")
+            .containsExactly("CatalogStore.getCatalog", "CatalogStore.liveContainedNamespace", "UploadBackend.claim")
 
         // The handler's order (api/TableCreationRoutes.kt): `requireScopedCreation` reads the creation's
         // namespace through the selector and checks it, then the handler publishes through its view.
@@ -724,7 +796,7 @@ class BoundStoreTest {
         assertThat(published.calls.map { it.name })
             .containsExactly(
                 "TableCreationBackend.status",
-                "CatalogStore.liveContainment",
+                "CatalogStore.liveContainedNamespace",
                 "TableCreationBackend.publish",
             )
 
@@ -738,7 +810,7 @@ class BoundStoreTest {
         assertThat(alone.calls.map { it.name })
             .containsExactly(
                 "TableCreationBackend.status",
-                "CatalogStore.liveContainment",
+                "CatalogStore.liveContainedNamespace",
                 "TableCreationBackend.publish",
                 "TableCreationBackend.abort",
             )

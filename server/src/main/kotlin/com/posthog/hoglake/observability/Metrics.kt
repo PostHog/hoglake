@@ -394,6 +394,27 @@ object Metrics {
     fun statsRepaired(source: String) = increment("hoglake_stats_repaired_total", 1.0, "source", source)
 
     /**
+     * hoglake_colliding_names_total{catalog,kind} — requests that would
+     * create a name colliding with a live sibling after ASCII case
+     * folding, counted per occurrence whether the request was then
+     * accepted or refused (docs/identifier-case.md, "Rollout").
+     *
+     * The flip signal for HOGLAKE_REFUSE_COLLIDING_NAMES, and a counter
+     * for the reason the blind-append one below is: the WARN beside it
+     * fires once per parent per pod, so only a rate can say that the
+     * fleet has stopped. `kind` is `CollidingNames.Kind.wire`: what
+     * collided, which is also who has to act (`namespace`, `table`,
+     * `view`, `table_view` for a table and a view sharing a name,
+     * `column`, `reserved_column` for the `_hog` prefix in another case).
+     * No name is a label: a name is caller-supplied, and one series per
+     * spelling a client cares to send is unbounded.
+     */
+    fun collidingName(
+        catalog: String,
+        kind: String,
+    ) = increment("hoglake_colliding_names_total", 1.0, "catalog", catalog, "kind", kind)
+
+    /**
      * hoglake_blind_partitioned_appends_total{catalog,namespace,table} —
      * prepared appends that carried partition values with NO
      * read_snapshot, counted per occurrence.
@@ -1175,10 +1196,27 @@ object Metrics {
      */
     fun requestShed() = increment("hoglake_requests_shed_total", 1.0)
 
+    /**
+     * `hoglake_hoglite_bulkhead_refusals_total` — hoglite calls refused
+     * because the backend already held its `max_concurrent_calls`
+     * request threads (#679): the 503 `backend_unavailable` a caller
+     * saw instead of a wait. Rising while `hoglake_request_pool_active`
+     * is below `_max` is the bulkhead working — PostgreSQL is still
+     * being served — and the sign to look at the hoglite side (tenant
+     * stalls, owner churn) rather than at the dispatcher.
+     */
+    fun hogliteBulkheadRefused() = increment("hoglake_hoglite_bulkhead_refusals_total", 1.0)
+
     /** The commit counter's result tag for a failed commit. */
     fun commitFailureResult(e: HoglakeException): String? =
         when (e) {
             is HoglakeException.CommitOutcomeUnknown -> "commit_outcome_unknown"
+            // A caller's clock or hoglake's skew, not the database failing to
+            // answer: its own outcome, though the wire code is backend_unavailable.
+            // Before BackendUnavailable: it is one. Only Hoglite raises it, and
+            // Hoglite commits do not reach this counter yet (#677): the arm
+            // keeps the outcome apart for then.
+            is HoglakeException.BackendTokenNotYetValid -> "backend_token_not_yet_valid"
             is HoglakeException.BackendUnavailable -> "backend_unavailable"
             is HoglakeException.BackendResultTooLarge -> "backend_result_too_large"
             is HoglakeException.BackendQueryTimeout -> "backend_query_timeout"
@@ -1205,6 +1243,11 @@ object Metrics {
             is HoglakeException.PartitionSpecMismatch -> "partition_spec_mismatch"
             is HoglakeException.CommitConflict -> "conflict"
             is HoglakeException.Validation -> "validation"
+            // A 422 the caller fixes by spelling a name exactly, as it
+            // fixes "unknown table" (a Validation). Not a Validation
+            // subclass, so without this arm it fell to the `else` and the
+            // refused commit was not counted at all.
+            is HoglakeException.AmbiguousName -> "validation"
             // Distinct, so "which writers still miss the object-prefix
             // layout" is a series rather than a slice of `validation`.
             is HoglakeException.ObjectPrefixViolation -> "object_prefix_violation"

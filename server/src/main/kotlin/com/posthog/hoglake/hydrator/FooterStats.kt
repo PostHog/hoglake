@@ -6,6 +6,7 @@ import com.posthog.hoglake.model.ColumnStats
 import com.posthog.hoglake.model.StatsSanity
 import com.posthog.hoglake.model.maxUnsignedParquetWidth
 import com.posthog.hoglake.observability.Metrics
+import com.posthog.hoglake.service.Identifiers
 import com.posthog.hoglake.stats.IcebergSingleValue
 import io.github.oshai.kotlinlogging.KotlinLogging
 import org.apache.parquet.column.statistics.Statistics
@@ -20,6 +21,7 @@ import org.apache.parquet.schema.Type
 import java.math.BigInteger
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.Locale
 
 /**
  * A live catalog column (hog_column, end_snapshot IS NULL) as the
@@ -65,6 +67,45 @@ fun List<Column>.asCatalogColumns(): List<CatalogColumn> =
             children = col.children.asCatalogColumns(),
         )
     }
+
+/**
+ * An id-less file's binding: [this] (the columns visible at its
+ * begin_snapshot, which it binds to BY NAME) with each column's type and
+ * scale taken from [live] by field id.
+ *
+ * The names must be the begin_snapshot's, but the bounds must be the
+ * live type's encoding: a reader decodes them under the live type, and a
+ * width-changing promote between the file's commit and its hydration
+ * re-encodes only the stats that existed when it ran. Bound at the old
+ * `int`/`float`, the file's 4-byte bounds would land under a live
+ * `long`/`double` that decodes 8. A promote is the only change that
+ * keeps a field id and changes its type, and [FooterStats] reads the
+ * narrow physical type under the wide catalog type (as it does for an
+ * id-bearing file written before the promote). A field id with no live
+ * column keeps its begin_snapshot type.
+ */
+fun List<CatalogColumn>.withLiveTypes(live: List<CatalogColumn>): List<CatalogColumn> {
+    val byId = HashMap<Long, CatalogColumn>()
+
+    fun index(cols: List<CatalogColumn>) {
+        for (c in cols) {
+            byId[c.fieldId] = c
+            index(c.children)
+        }
+    }
+    index(live)
+
+    fun retype(cols: List<CatalogColumn>): List<CatalogColumn> =
+        cols.map { col ->
+            val now = byId[col.fieldId]
+            col.copy(
+                type = now?.type ?: col.type,
+                decimalScale = if (now != null) now.decimalScale else col.decimalScale,
+                children = retype(col.children),
+            )
+        }
+    return retype(this)
+}
 
 /**
  * Pure footer-to-stats aggregation: takes a parquet footer
@@ -192,7 +233,7 @@ object FooterStats {
      * Leaves alone was wrong, and wrong in the direction that loses
      * data quietly. A file with ids on its container WRAPPERS and none
      * on its leaves answered false here, which sent it down the
-     * name-binding path — where [findField]'s fallback requires
+     * name-binding path — where [bindIndex]'s fallback requires
      * `id == null` and the wrapper HAS one, so nothing matched and the
      * whole subtree produced ZERO stats. Meanwhile the rewriter, which
      * had no file-level gate at all, bound the same file happily and
@@ -265,19 +306,194 @@ object FooterStats {
      * rewriter both call it. Unifying them behind the PREDICATE alone
      * was what made both of them wrong in the same way, which is
      * precisely what an agreement check cannot see.
+     *
+     * **Then the one id-less field whose name is fold-equal**
+     * ([Identifiers.foldEquals], ASCII case only), which is truffle's
+     * third step (`HoglakeParquetFields.bind`) and
+     * docs/identifier-case.md §Ingestion and file registration. Trino
+     * creates a table with lowercased columns over a source whose footers
+     * keep the source's spelling — catalog `userid`, file `UserId` — and
+     * exact-only binding left that column with no stats here and wrote it
+     * as nulls in compaction while truffle read its values.
+     *
+     * The fold step runs in a second phase, after every column under the
+     * parent has had its id and exact passes: a field another column took
+     * there is that column's, and a column bound there is out of the fold
+     * step. So with columns `userid` and `UserId`, a file holding only
+     * `UserId` gives it to `UserId` and leaves `userid` absent; and when
+     * `UserId` binds by id to some other field, the id-less `UserId` is
+     * nobody's and `userid` takes it, as truffle does.
+     *
+     * A fold match is a guess unless it is the only one, so it binds
+     * nothing ([AMBIGUOUS]) when either side has a second candidate:
+     *  - two untaken id-less fields fold-equal to the column (`UserId`,
+     *    `USERID` for `userid`);
+     *  - another column still unbound after the first phase that is
+     *    fold-equal to it — a legacy case-only pair of columns, neither
+     *    spelled as the file spells the name;
+     *  - an id-less field nobody bound whose name matches the column's
+     *    only under Unicode case mapping, which truffle applies
+     *    (`Locale.ENGLISH` lowercase, then `equalsIgnoreCase`) and the
+     *    fold does not: `\u212Aey` (Kelvin sign) for `key`, `\u017Fid`
+     *    (long s) for `sid`, `\u0131d` (dotless i) for `id`. The fold stays
+     *    ASCII; binding nothing would null-fill in compaction what Trino
+     *    reads, so the column is refused rather than guessed.
+     *
+     * [siblings] are the (field id, catalog name) of every column under
+     * the same parent, this one included: the second phase depends on
+     * which of them the first one bound, which one column cannot see.
+     * Defaults to the column alone.
+     *
+     * Builds a [Binder] per call: a caller binding every column of a
+     * parent builds one [Binder] instead, as the hydrator and the
+     * rewriter do.
      */
     fun bindIndex(
         fields: List<Type>,
         fieldId: Long,
         name: String,
         useFieldIds: Boolean,
+        siblings: List<Pair<Long, String>> = listOf(fieldId to name),
     ): Int {
-        if (useFieldIds) {
-            val byId = fields.indexOfFirst { it.id?.intValue()?.toLong() == fieldId }
-            if (byId >= 0) return byId
-        }
-        return fields.indexOfFirst { it.id == null && it.name == name }
+        val i = siblings.indexOf(fieldId to name)
+        require(i >= 0) { "column $fieldId '$name' is not among its siblings $siblings" }
+        return Binder(fields, siblings, useFieldIds).bind(i)
     }
+
+    /**
+     * [bindIndex] for every column of one parent: [fields] are the file's
+     * fields under it, [siblings] the (field id, catalog name) of its
+     * columns, and [bind] takes a column's position in [siblings]. Every
+     * answer is computed at construction, in O(fields + siblings) map
+     * operations, so binding a parent is linear in its width. Scanning
+     * [fields] once per column, as [bindIndex] did before it, was
+     * quadratic, and the case it was worst at — every catalog name
+     * missing the exact pass — is the ordinary case for the files the
+     * fold step exists for (a table created through Trino over footers
+     * that keep the source's spelling).
+     *
+     * Measured on 2026-11-30, a flat parent of N INT64 columns over N
+     * id-less fields, every file name spelled in another case than the
+     * catalog's (`Column_Number_i` for `column_number_i`), binding all N
+     * columns once per file (a scratch JUnit timing on an x64 orb, mean of
+     * 5 repetitions after 3 warm-ups), per-column scans -> this class:
+     * N = 25: 0.28 -> 0.023 ms; 250: 5.1 -> 0.098 ms; 1,000: 64 -> 0.35 ms;
+     * 2,500: 259 -> 0.94 ms. With every name exact, 2,500 columns went
+     * from 15 to 0.39 ms, because the id and exact passes were per-column
+     * scans too.
+     */
+    class Binder(
+        private val fields: List<Type>,
+        private val siblings: List<Pair<Long, String>>,
+        useFieldIds: Boolean,
+    ) {
+        private val answers = IntArray(siblings.size)
+
+        init {
+            val byId = HashMap<Long, Int>()
+            val byName = HashMap<String, Int>()
+            for ((i, field) in fields.withIndex()) {
+                val id = field.id
+                if (id == null) {
+                    byName.putIfAbsent(field.name, i)
+                } else if (useFieldIds) {
+                    byId.putIfAbsent(id.intValue().toLong(), i)
+                }
+            }
+            // Phase 1: ids, then exact names. Field ids are unique among
+            // siblings and exact duplicate names are refused before
+            // binding, so no field is taken twice here.
+            val taken = BooleanArray(fields.size)
+            for ((s, sibling) in siblings.withIndex()) {
+                val (fieldId, name) = sibling
+                val i = (if (useFieldIds) byId[fieldId] else null) ?: byName[name] ?: -1
+                answers[s] = i
+                if (i >= 0) taken[i] = true
+            }
+            // Phase 2: the fold, over the fields nobody took and the
+            // columns nobody bound.
+            val byFold = HashMap<String, Int>()
+            for ((i, field) in fields.withIndex()) {
+                if (field.id != null || taken[i]) continue
+                byFold.merge(Identifiers.fold(field.name), i) { _, _ -> AMBIGUOUS }
+            }
+            val unbound = HashMap<String, Int>()
+            for ((s, sibling) in siblings.withIndex()) {
+                if (answers[s] < 0) unbound.merge(Identifiers.fold(sibling.second), 1, Int::plus)
+            }
+            for ((s, sibling) in siblings.withIndex()) {
+                if (answers[s] >= 0) continue
+                val key = Identifiers.fold(sibling.second)
+                val folded = byFold[key] ?: continue
+                answers[s] = if (folded == AMBIGUOUS || unbound.getValue(key) > 1) AMBIGUOUS else folded
+            }
+            // Phase 3: a column still unbound whose name matches a field
+            // nobody bound under Trino's key, not the fold, is AMBIGUOUS.
+            // truffle's reader binds it (\u212Aey to key, \u017Fid to sid,
+            // \u0131d to id), so binding nothing would have the rewriter
+            // null-fill values Trino reads. The fold stays ASCII.
+            val bound = answers.filter { it >= 0 }.toSet()
+            val trinoKeys = HashSet<String>()
+            for ((i, field) in fields.withIndex()) {
+                if (field.id == null && i !in bound) trinoKeys += trinoKey(field.name)
+            }
+            for ((s, sibling) in siblings.withIndex()) {
+                if (answers[s] == -1 && trinoKey(sibling.second) in trinoKeys) answers[s] = AMBIGUOUS
+            }
+        }
+
+        /** The index of the field the column at [sibling] in [siblings] binds to, -1, or [AMBIGUOUS]. */
+        fun bind(sibling: Int): Int = answers[sibling]
+
+        /**
+         * Why the column at [sibling] is [AMBIGUOUS], naming both sides:
+         * the untaken id-less fields and the unbound columns that fold to
+         * its name. For the reader's warning and the rewriter's refusal.
+         */
+        fun ambiguity(sibling: Int): String {
+            val key = Identifiers.fold(siblings[sibling].second)
+            val taken = answers.filter { it >= 0 }.toSet()
+            val files =
+                fields.withIndex()
+                    .filter { (i, f) -> f.id == null && i !in taken && Identifiers.fold(f.name) == key }
+                    .map { it.value.name }
+            val columns =
+                siblings.withIndex()
+                    .filter { (s, c) -> answers[s] < 0 && Identifiers.fold(c.second) == key }
+                    .map { it.value.second }
+            if (files.isEmpty()) {
+                val name = siblings[sibling].second
+                val trino =
+                    fields.withIndex()
+                        .filter { (i, f) -> f.id == null && i !in taken && trinoKey(f.name) == trinoKey(name) }
+                        .map { it.value.name }
+                return "the binding by name is ambiguous: id-less file fields $trino match column $name only " +
+                    "under Unicode case mapping, which Trino's reader applies and the ASCII identifier fold " +
+                    "does not, so it does not bind"
+            }
+            return "the binding by name is ambiguous: id-less file fields $files and catalog columns $columns " +
+                "differ only by case, and neither has a field id or an exact match, so none of them binds"
+        }
+    }
+
+    /**
+     * [bindIndex]'s answer when a column's only candidates are fold-equal
+     * names and there is more than one of them. Not "absent": the reader
+     * records no stats, and the rewriter refuses the input rather than
+     * null-filling the column.
+     */
+    const val AMBIGUOUS = -2
+
+    /**
+     * The key truffle's reader compares id-less names by: lowercased with
+     * `Locale.ENGLISH`, then compared ignoring case, which is
+     * `toLowerCase(toUpperCase(c))` per char. Used only to find what
+     * Trino would bind and the fold would not; never to bind.
+     */
+    private fun trinoKey(name: String): String =
+        buildString {
+            for (c in name.lowercase(Locale.ENGLISH)) append(Character.toLowerCase(Character.toUpperCase(c)))
+        }
 
     private fun anyBindingNodeWithoutId(fields: List<Type>): Boolean =
         fields.any { field ->
@@ -395,8 +611,14 @@ object FooterStats {
         }
 
         val matched = LinkedHashMap<Long, Pair<CatalogColumn, Leaf>>()
-        for (col in columns) {
-            val field = findField(schema.fields, col, useFieldIds)
+        val binder = Binder(schema.fields, columns.map { it.fieldId to it.name }, useFieldIds)
+        for ((s, col) in columns.withIndex()) {
+            val index = binder.bind(s)
+            if (index == AMBIGUOUS) {
+                warnAmbiguous(col, binder.ambiguity(s), emptyList(), filePath)
+                continue
+            }
+            val field = schema.fields.getOrNull(index)
             if (field == null) {
                 // WARN, not debug, when a CONTAINER goes unmatched: an
                 // absent scalar is ordinary (a column added after the
@@ -596,8 +818,14 @@ object FooterStats {
                     )
                     return
                 }
-                for (child in col.children) {
-                    val sub = findField(group.fields, child, useFieldIds)
+                val binder = Binder(group.fields, col.children.map { it.fieldId to it.name }, useFieldIds)
+                for ((s, child) in col.children.withIndex()) {
+                    val index = binder.bind(s)
+                    if (index == AMBIGUOUS) {
+                        warnAmbiguous(child, binder.ambiguity(s), path, filePath)
+                        continue
+                    }
+                    val sub = group.fields.getOrNull(index)
                     if (sub == null) {
                         // Same rule one level down: a missing scalar
                         // field is ordinary schema evolution, a missing
@@ -737,17 +965,21 @@ object FooterStats {
             annotation is LogicalTypeAnnotation.MapKeyValueTypeAnnotation
 
     /**
-     * The parquet field for [col] among [fields] — [bindIndex]'s search,
-     * ids before names. Per-node rather than per-file, because a nested
-     * file can carry ids on its leaves and none on a synthesized
-     * container group.
+     * The log line for a column [bindIndex] answered [AMBIGUOUS] for. WARN,
+     * because the column and everything under it go without stats, and
+     * the same file is one compaction refuses.
      */
-
-    private fun findField(
-        fields: List<Type>,
+    private fun warnAmbiguous(
         col: CatalogColumn,
-        useFieldIds: Boolean,
-    ): Type? = bindIndex(fields, col.fieldId, col.name, useFieldIds).takeIf { it >= 0 }?.let { fields[it] }
+        why: String,
+        parentPath: List<String>,
+        filePath: String,
+    ) {
+        val where = if (parentPath.isEmpty()) "" else " under ${parentPath.joinToString(".")}"
+        log.warn {
+            "column ${col.name} (field ${col.fieldId})$where in $filePath: $why; no stats for it or any field under it"
+        }
+    }
 
     /**
      * Sibling names repeated at any level — the same question

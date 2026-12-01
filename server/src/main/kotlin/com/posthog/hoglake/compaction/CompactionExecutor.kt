@@ -1,5 +1,6 @@
 package com.posthog.hoglake.compaction
 
+import com.posthog.hoglake.RequestAdmission
 import com.posthog.hoglake.compaction.CompactionService.Companion.MAX_NAMED_INPUT_PATHS
 import com.posthog.hoglake.compaction.CompactionService.Companion.SHUTDOWN_WAIT_SECONDS
 import com.posthog.hoglake.compaction.CompactionService.Companion.wasInterrupt
@@ -23,6 +24,7 @@ import com.posthog.hoglake.model.HoglakeException
 import com.posthog.hoglake.model.MaintenanceTrigger
 import com.posthog.hoglake.model.ObjectPrefix
 import com.posthog.hoglake.model.allNodes
+import com.posthog.hoglake.model.pathStaysUnder
 import com.posthog.hoglake.observability.Audit
 import com.posthog.hoglake.observability.Metrics
 import com.posthog.hoglake.persistence.PartialResult
@@ -1474,10 +1476,30 @@ internal class CompactionExecutor(
             for (item in items) tally += terminalAwareGroup(catalog, item, cfg, heapExhausted)
             return tally
         }
+        // Null for PostgreSQL, and outside a request: the workers run as
+        // background work ([CompactionStorage.carriesRequestAdmission]).
+        val admission = if (storage.carriesRequestAdmission) RequestAdmission.current() else null
+        // Workers inside the carried admission right now, and whether
+        // the sweep has stopped waiting for them: see [awaitCarried].
+        val carried = java.util.concurrent.atomic.AtomicInteger()
+        val abandoned = java.util.concurrent.atomic.AtomicBoolean()
         val futures =
             items.map { item ->
                 pool.submit(
-                    java.util.concurrent.Callable { terminalAwareGroup(catalog, item, cfg, heapExhausted) },
+                    java.util.concurrent.Callable {
+                        carried.incrementAndGet()
+                        try {
+                            if (abandoned.get()) {
+                                GroupTally.NOT_ATTEMPTED
+                            } else {
+                                RequestAdmission.carrying(admission) {
+                                    terminalAwareGroup(catalog, item, cfg, heapExhausted)
+                                }
+                            }
+                        } finally {
+                            carried.decrementAndGet()
+                        }
+                    },
                 )
             }
         return try {
@@ -1490,8 +1512,36 @@ internal class CompactionExecutor(
             // was redundant — removing it changed nothing any test could
             // see, which is how it was found — and two places that must
             // agree about a thread's interrupt state is one too many.
+            abandoned.set(true)
             futures.forEach { it.cancel(true) }
+            if (admission != null) awaitCarried(carried)
             throw e
+        }
+    }
+
+    /**
+     * Wait, through further interrupts, until no worker of an
+     * interrupted manual sweep is still inside its request's carried
+     * admission. That admission is only good while the request holds
+     * its bulkhead permit, which it gives back once this thread
+     * unwinds: a worker left running past that (object-store I/O that
+     * ignores the interrupt `cancel(true)` sent) would take a permit of
+     * its own on a thread that is no request's, and a sibling would run
+     * under none. A worker that had not started skips its group, as
+     * `HogliteCatalogStore.parallelReads`' do. The pool's own
+     * [shutdown] wait after this is bounded and ends at a further
+     * interrupt; this one is neither, because the thread it holds is
+     * the request's own, under the permit it is accounted to. A
+     * background sweep carries no admission and does not wait.
+     */
+    private fun awaitCarried(carried: java.util.concurrent.atomic.AtomicInteger) {
+        while (carried.get() > 0) {
+            try {
+                Thread.sleep(10)
+            } catch (_: InterruptedException) {
+                // Still the sweep's cancellation; the caller restores
+                // the flag.
+            }
         }
     }
 
@@ -2116,6 +2166,35 @@ internal class CompactionExecutor(
     )
 
     /**
+     * Verify every input file and deletion vector path in [group] stays strictly
+     * under [ctx]'s catalog `data_path` before requesting credentials or issuing
+     * any object-store I/O.
+     */
+    private fun validateGroupPaths(
+        ctx: TableContext,
+        group: CompactionGroup,
+    ): String {
+        val dataPathPrefix = ctx.dataPath.trimEnd('/') + "/"
+        for (f in group.files) {
+            if (!pathStaysUnder(f.path, dataPathPrefix)) {
+                throw InvalidDataException(
+                    "input file ${f.dataFileId} (${f.path}) is not under catalog '${ctx.catalog}' " +
+                        "data_path '$dataPathPrefix'",
+                )
+            }
+            f.dv?.let { dv ->
+                if (!pathStaysUnder(dv.path, dataPathPrefix)) {
+                    throw InvalidDataException(
+                        "deletion vector ${dv.deleteFileId} (${dv.path}) is not under catalog '${ctx.catalog}' " +
+                            "data_path '$dataPathPrefix'",
+                    )
+                }
+            }
+        }
+        return dataPathPrefix
+    }
+
+    /**
      * Every input of [group] opened for its footer, [TableContext.inputOpenParallelism]
      * at a time, and read for its variant layouts: see [layoutParts].
      */
@@ -2123,6 +2202,7 @@ internal class CompactionExecutor(
         ctx: TableContext,
         group: CompactionGroup,
     ): List<VariantLayoutGroups.Probed> {
+        validateGroupPaths(ctx, group)
         // The SAME catalog-scoped view [compactGroup] rewrites through —
         // WRITE, not READ: under `broker` the base store holds no session
         // for the catalog's objects at all, and a READ view would mint and
@@ -2243,6 +2323,7 @@ internal class CompactionExecutor(
         spill: SortSpill? = ctx.sortSpill,
         onRewritten: (ParquetRewriter.RewriteResult) -> Unit = {},
     ): GroupOutcome {
+        val dataPathPrefix = validateGroupPaths(ctx, group)
         // The store scoped to THIS catalog's prefix: under `broker` a
         // write session the provider granted for exactly these objects,
         // under the unscoped providers the shared store itself. Every
@@ -2343,6 +2424,11 @@ internal class CompactionExecutor(
                 prefixValue,
                 containment = ctx.containment,
             )
+        if (!pathStaysUnder(outputPath, dataPathPrefix)) {
+            throw InvalidDataException(
+                "compaction output '$outputPath' is not under catalog '${ctx.catalog}' data_path '$dataPathPrefix'",
+            )
+        }
 
         // Claim ticket BEFORE the rewrite (its own committed
         // transaction): if this group never commits — skip, crash,

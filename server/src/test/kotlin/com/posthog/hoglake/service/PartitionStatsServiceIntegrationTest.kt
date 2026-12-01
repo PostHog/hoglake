@@ -407,6 +407,11 @@ class PartitionStatsServiceIntegrationTest {
         val one = svc.partitionStats(cat, "ns1", "t1", 50)
         assertThat(one.partitions.map { it.table }).containsExactly("t1")
 
+        // Names resolve after folding ASCII case, and the rows carry the
+        // stored spelling (docs/identifier-case.md).
+        val folded = svc.partitionStats(cat, "NS1", "T1", 50)
+        assertThat(folded.partitions.map { it.namespace to it.table }).containsExactly("ns1" to "t1")
+
         assertThatThrownBy { svc.partitionStats(cat, null, "t1", 50) }
             .isInstanceOf(HoglakeException.Validation::class.java)
         assertThatThrownBy { svc.partitionStats(cat, "nope", null, 50) }

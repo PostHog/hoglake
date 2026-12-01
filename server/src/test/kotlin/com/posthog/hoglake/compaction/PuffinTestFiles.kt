@@ -19,8 +19,13 @@ object PuffinTestFiles {
     private val PUFFIN_MAGIC = byteArrayOf(0x50, 0x46, 0x41, 0x31)
     private val DV_MAGIC = byteArrayOf(0xD1.toByte(), 0xD3.toByte(), 0x39, 0x64)
 
-    fun deletionVector(positions: Collection<Long>): ByteArray {
-        val vector = portableBitmap(positions)
+    fun deletionVector(positions: Collection<Long>): ByteArray = withVector(portableBitmap(positions), positions.size)
+
+    /** A well-formed puffin + blob (lengths, magic, CRC) around arbitrary [vector] bytes. */
+    fun withVector(
+        vector: ByteArray,
+        cardinality: Int = 0,
+    ): ByteArray {
         val blob = ByteArrayOutputStream()
         DataOutputStream(blob).use { out ->
             out.writeInt(4 + vector.size) // BE: magic + vector
@@ -35,7 +40,7 @@ object PuffinTestFiles {
         val payload =
             """{"blobs":[{"type":"deletion-vector-v1","fields":[],"snapshot-id":0,""" +
                 """"sequence-number":0,"offset":4,"length":${blobBytes.size},""" +
-                """"properties":{"cardinality":"${positions.size}"}}],"properties":{}}"""
+                """"properties":{"cardinality":"$cardinality"}}],"properties":{}}"""
         val payloadBytes = payload.toByteArray(StandardCharsets.UTF_8)
 
         val file = ByteArrayOutputStream()

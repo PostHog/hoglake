@@ -643,7 +643,13 @@ optional_ptr<HoglakeSchemaEntry> HoglakeTransaction::GetSchema(const string &nam
 		return entry->second.get();
 	}
 	// not listed (a `*` caller lists no team schemas): ask once, and let
-	// the answer, never the name, say whether the schema is remote
+	// the answer, never the name, say whether the schema is remote AND
+	// how the namespace is spelled: a server that resolves case finds
+	// `team_5` for `TEAM_5`, and every path, URL and commit name built
+	// from the entry must use the stored spelling (object paths are
+	// bytes). The key is the typed name in a case-insensitive map, so
+	// every spelling reaches the one entry; TryGetNamespace refuses an
+	// answer that is not fold-equal to the request
 	auto probed = probed_schemas.find(name);
 	if (probed == probed_schemas.end()) {
 		if (!probe) {
@@ -652,7 +658,7 @@ optional_ptr<HoglakeSchemaEntry> HoglakeTransaction::GetSchema(const string &nam
 		unique_ptr<HoglakeSchemaEntry> schema;
 		auto info = Api().TryGetNamespace(name);
 		if (info) {
-			schema = NewSchemaEntry(hoglake_catalog, *this, name, info->remote);
+			schema = NewSchemaEntry(hoglake_catalog, *this, info->name, info->remote);
 		}
 		probed = probed_schemas.emplace(name, std::move(schema)).first;
 	}
