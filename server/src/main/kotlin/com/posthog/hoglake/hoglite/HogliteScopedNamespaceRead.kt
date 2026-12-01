@@ -276,17 +276,24 @@ internal object HogliteScopedNamespaceRead {
                 }
             val responseFuture =
                 http.sendAsync(request) { info ->
+                    val status = info.statusCode()
+                    val limit =
+                        if (status == 421) {
+                            minOf(maxResponseBytes, MAX_NAMESPACE_RESPONSE_BYTES)
+                        } else {
+                            maxResponseBytes
+                        }
                     val lengths = info.headers().allValues("Content-Length")
                     val length = lengths.singleOrNull()?.toLongOrNull()
                     val unsupported =
-                        info.statusCode() !in acceptedStatuses ||
+                        (status !in acceptedStatuses && status != 421) ||
                             (
                                 lengths.isNotEmpty() &&
-                                    (lengths.size != 1 || length == null || length !in 0..maxResponseBytes.toLong())
+                                    (lengths.size != 1 || length == null || length !in 0..limit.toLong())
                             )
                     BoundedBodySubscriber(
                         rejected = unsupported,
-                        maxBytes = maxResponseBytes,
+                        maxBytes = limit,
                         initialBytes = length?.toInt() ?: 0,
                         onUnavailable = onUnavailable,
                     ).also { subscriber.set(it) }
@@ -299,6 +306,9 @@ internal object HogliteScopedNamespaceRead {
                 if (!decodeUtf8(response.body(), namespaceJson).hasCode("unauthorized")) throw onUnavailable()
                 throw Unauthorized(HogliteClient.backendClock(response.headers()))
             }
+            if (response.statusCode() == 421) {
+                throw Misdirected(response.body().bytes)
+            }
             val result = decode(response.statusCode(), response.body())
             remaining(deadline, onUnavailable)
             return result
@@ -309,6 +319,8 @@ internal object HogliteScopedNamespaceRead {
             // Not an outage: onUnauthorized answers it from the token and hoglite's clock (#681).
             // An outage's 503 would retry a refusal that no delay ends.
             throw onUnauthorized(e.backendClockSeconds)
+        } catch (e: Misdirected) {
+            throw e
         } catch (_: Exception) {
             // Never retain a peer body, a target, or a credential in the exception chain.
             throw onUnavailable()
@@ -321,6 +333,11 @@ internal object HogliteScopedNamespaceRead {
     /** hoglite's own verifier refused the forwarded token; carries only its `Date`, as epoch seconds. */
     private class Unauthorized(
         val backendClockSeconds: Long?,
+    ) : RuntimeException(null, null, false, false)
+
+    /** A non-owner hoglite replica returned 421 with a routing hint body for [HogliteClient.repin]. */
+    internal class Misdirected(
+        val body: ByteArray,
     ) : RuntimeException(null, null, false, false)
 
     private fun remaining(

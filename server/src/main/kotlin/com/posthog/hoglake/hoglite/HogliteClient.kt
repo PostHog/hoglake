@@ -515,8 +515,7 @@ class HogliteClient(
     /**
      * Read one namespace through the typed metadata protocol.
      * The caller supplies verified request authority and a trusted local placement.
-     * This operation does not use SQL, routing pins, retries, or circuit breakers.
-     * It does hold the request thread, so it runs under [scopedRead].
+     * Uses the per-tenant owner pin and re-routes on 421 hints inside [scopedRead].
      */
     internal fun readScopedNamespace(
         tenant: String,
@@ -525,10 +524,16 @@ class HogliteClient(
     ): NamespaceDto? {
         val token = bearerToken
         if (shared == null || token == null) throw HogliteScopedNamespaceRead.unavailable()
-        return scopedRead("GET scoped namespace read") { budgetMs ->
+        return scopedRouted(
+            tenant = tenant,
+            what = "GET scoped namespace read",
+            capped = true,
+            retryOnStalePin = true,
+            onUnavailable = HogliteScopedNamespaceRead::unavailable,
+        ) { baseUrl, budgetMs ->
             HogliteScopedNamespaceRead.read(
                 http,
-                standardUrl,
+                baseUrl,
                 token,
                 tenant,
                 catalog,
@@ -537,6 +542,56 @@ class HogliteClient(
             ) { backendClock -> authorityRefusal(backendClock) }
         }
     }
+
+    /**
+     * Execute one typed scoped metadata call under [scopedRead], honoring
+     * [tenantRoutes] pins and bounded 421 owner re-routing.
+     *
+     * A 421 answer proves the non-owner replica never applied the request,
+     * so re-routing is safe for both reads and mutations. A failure on a
+     * pinned [Route.Owner] clears the stale pin; only safe reads
+     * ([retryOnStalePin]) retry once through [standardUrl].
+     */
+    private inline fun <T> scopedRouted(
+        tenant: String,
+        what: String,
+        capped: Boolean,
+        retryOnStalePin: Boolean,
+        noinline onUnavailable: () -> HoglakeException.BackendUnavailable,
+        block: (baseUrl: String, timeoutMs: Long) -> T,
+    ): T =
+        scopedRead(what, capped = capped) { budgetMs ->
+            val deadline = System.nanoTime() + budgetMs * 1_000_000
+            var reroutes = 0
+            var retriedStalePin = false
+            while (true) {
+                val pin = tenantRoutes[tenant]
+                val (_, baseUrl) = routeFor(pin)
+                val remainingMs = (deadline - System.nanoTime()) / 1_000_000
+                if (remainingMs <= 0) throw onUnavailable()
+                try {
+                    return@scopedRead block(baseUrl, remainingMs)
+                } catch (e: HogliteScopedNamespaceRead.Misdirected) {
+                    repin(tenant, e.body)
+                    val (_, nextUrl) = routeFor(tenantRoutes[tenant])
+                    if (reroutes >= MAX_SCOPED_REROUTES || nextUrl == baseUrl) {
+                        throw onUnavailable()
+                    }
+                    reroutes++
+                } catch (e: HoglakeException.BackendUnavailable) {
+                    if (pin is Route.Owner) {
+                        tenantRoutes.remove(tenant, pin)
+                        if (retryOnStalePin && !retriedStalePin) {
+                            retriedStalePin = true
+                            continue
+                        }
+                    }
+                    throw e
+                }
+            }
+            @Suppress("UNREACHABLE_CODE")
+            throw onUnavailable()
+        }
 
     /**
      * Run one typed scoped read, [read] given its timeout: under a
@@ -600,8 +655,7 @@ class HogliteClient(
 
     /**
      * Read one table through the typed metadata protocol.
-     * This operation does not use SQL, routing pins, retries, or circuit breakers.
-     * It does hold the request thread, so it runs under [scopedRead].
+     * Uses the per-tenant owner pin and re-routes on 421 hints inside [scopedRead].
      */
     internal fun readScopedTable(
         tenant: String,
@@ -611,10 +665,16 @@ class HogliteClient(
     ): ScopedReadOutcome<ScopedTableResult> {
         val token = bearerToken
         if (shared == null || token == null) throw HogliteScopedNamespaceRead.tableUnavailable()
-        return scopedRead("GET scoped table read") { budgetMs ->
+        return scopedRouted(
+            tenant = tenant,
+            what = "GET scoped table read",
+            capped = true,
+            retryOnStalePin = true,
+            onUnavailable = HogliteScopedNamespaceRead::tableUnavailable,
+        ) { baseUrl, budgetMs ->
             HogliteScopedNamespaceRead.readTable(
                 http,
-                standardUrl,
+                baseUrl,
                 token,
                 tenant,
                 catalog,
@@ -627,8 +687,7 @@ class HogliteClient(
 
     /**
      * Read one pinned scan through the typed metadata protocol.
-     * This operation does not use SQL, routing pins, retries, or circuit breakers.
-     * It does hold the request thread, so it runs under [scopedRead].
+     * Uses the per-tenant owner pin and re-routes on 421 hints inside [scopedRead].
      */
     internal fun readScopedScan(
         tenant: String,
@@ -640,10 +699,16 @@ class HogliteClient(
     ): ScopedReadOutcome<List<ScanFileDto>> {
         val token = bearerToken
         if (shared == null || token == null) throw HogliteScopedNamespaceRead.scanUnavailable()
-        return scopedRead("GET scoped scan read") { budgetMs ->
+        return scopedRouted(
+            tenant = tenant,
+            what = "GET scoped scan read",
+            capped = true,
+            retryOnStalePin = true,
+            onUnavailable = HogliteScopedNamespaceRead::scanUnavailable,
+        ) { baseUrl, budgetMs ->
             HogliteScopedNamespaceRead.readScan(
                 http,
-                standardUrl,
+                baseUrl,
                 token,
                 tenant,
                 catalog,
@@ -659,7 +724,8 @@ class HogliteClient(
     /**
      * Forward one typed local-only metadata list or mutation to the Hoglite owner with the caller's token.
      * It holds the request thread, so it runs under [scopedRead]: a list (GET) capped like the reads,
-     * a create, commit or delete under the permit but not the cap.
+     * a create, commit or delete under the permit but not the cap. Uses per-tenant owner pins and
+     * re-routes on 421 hints.
      */
     internal fun forwardScopedMetadata(
         method: String,
@@ -671,10 +737,16 @@ class HogliteClient(
     ): ScopedForwardResult {
         val token = bearerToken
         if (shared == null || token == null) throw HogliteScopedNamespaceRead.metadataUnavailable()
-        return scopedRead("$method scoped metadata forward", capped = method == "GET") { budgetMs ->
+        return scopedRouted(
+            tenant = tenant,
+            what = "$method scoped metadata forward",
+            capped = method == "GET",
+            retryOnStalePin = method == "GET",
+            onUnavailable = HogliteScopedNamespaceRead::metadataUnavailable,
+        ) { baseUrl, budgetMs ->
             HogliteScopedNamespaceRead.forwardMetadata(
                 http,
-                standardUrl,
+                baseUrl,
                 token,
                 method,
                 tenant,
@@ -1793,6 +1865,8 @@ class HogliteClient(
          * Not a valid tenant id, so it can never collide with one.
          */
         private const val BATCH_ROUTE_KEY = "\u0000batch"
+
+        private const val MAX_SCOPED_REROUTES = 2
 
         private val STMT_INDEX_REGEX = Regex("expectation failed at statement (\\d+)")
     }
