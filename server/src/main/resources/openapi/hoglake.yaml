@@ -101,7 +101,12 @@ info:
       fold-equal to it: `GET .../tables/events` reads the table created
       as `Events`, and `DELETE .../tables/events` drops it.
     - Every response carries the STORED spelling in `name` and
-      `namespace`, whatever the request spelled. Build object paths
+      `namespace`, whatever the request spelled, except three answers
+      that carry the name of the path instead: a served namespace
+      answers with the served `team_<id>` (its `name`, and its tables'
+      `namespace`), a stream table with the served namespace and its
+      published name, and a remote schema with the mount's local alias
+      in `namespace`. Build object paths
       (`<data_path>/data/<namespace>/<table>/`) from the response, never
       from the request: paths are compared as bytes, and where a prefix
       is enforced (an object-prefix table, a contained namespace) a file
@@ -113,8 +118,8 @@ info:
       into one, is 409 `already_exists` (namespace, table, view) or 422
       `validation` (column), naming the stored spelling; a rename that
       changes only the case of the object itself is allowed. (There is
-      no namespace or view rename.) The `_hog` column prefix is reserved in any
-      case. These refusals are staged: until the server sets
+      no namespace or view rename.) The `_hog` column prefix is
+      reserved in any case. These refusals are staged: until the server sets
       `HOGLAKE_REFUSE_COLLIDING_NAMES` such a request is accepted and
       counted. A name that is an exact duplicate is refused regardless.
     - A catalog may hold siblings that were fold-equal before the rule
@@ -123,7 +128,9 @@ info:
       `detail` names both. Listings show both.
     - A scoped caller is never told a name is ambiguous: for its
       namespace on a namespace-gated route, in a write body or on an
-      upload claim it gets the 404 a missing namespace gets. An upload
+      upload claim it gets the 404 a missing namespace gets, status and
+      body. Comparing answers across spellings can still reveal that a
+      fold-equal twin exists, and its spelling. An upload
       claim's `data/<segment>/` must spell the stored namespace name
       byte for byte; another spelling of the caller's own namespace is
       403.
@@ -135,6 +142,11 @@ info:
       its target that holds a fold-equal name is a staged collision for
       it too, and once the flag is on its receipt is `rejected` with
       `target_exists`.
+    - The capability is advertised for every catalog, and three places
+      still match names exactly: a Hoglite read session's scoped reads,
+      the served `team_<id>` path (only that canonical lowercase name is
+      served; the source lookup behind it folds), and a remote schema
+      whose host runs a build without the rule.
 servers:
   - url: /v1
 security:

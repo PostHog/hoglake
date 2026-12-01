@@ -32,7 +32,9 @@ hoglake identifiers become **case-preserving and case-insensitive**
    is one, otherwise the one fold-equal name. Two fold-equal names and
    no exact match is a typed refusal, never a guess.
 4. **Returned as stored.** A response carries the stored spelling,
-   whatever the request spelled.
+   whatever the request spelled, except where the path names the
+   object under another name of its own: a served namespace, a stream
+   table and a remote schema ([What a response carries](#what-a-response-carries)).
 5. **The fold is ASCII only.** It is the same function in Kotlin,
    Python, C++, Java, PostgreSQL and SQLite. That holds because the
    identifier alphabet is ASCII; widening the alphabet reopens this
@@ -324,6 +326,17 @@ that has become ambiguous since prepare is a durable `rejected`, with
   table stored as `Events` answers `"name": "Events"`. Lakekeeper echoes
   the requested spelling instead; hoglake cannot, because clients build
   object paths from the names in the response.
+- **Three answers carry the name of the path instead**, because the
+  object is reached there under a name of hoglake's own:
+  - a served namespace (`team_<id>`) answers with the served name in
+    `name` and in its tables' `namespace`, not the source namespace's
+    spelling, since the served path is matched exactly (below);
+  - a stream table answers with the served namespace and the
+    published table name (`ServedNamespaces`, `.copy(namespace = ...)`);
+  - a remote schema answers with the mount's local alias in
+    `namespace` (`NamespaceFieldRewrite`).
+
+  Each is the spelling the next request on that path must use.
 - **Paths are spelled with the stored name.** `data/<namespace>/<table>/`
   and `<field>=<value>/` are compared as bytes. A client that builds
   them from its own spelling writes to the wrong prefix. Where the
@@ -396,15 +409,15 @@ that has become ambiguous since prepare is a durable `rejected`, with
   legacy shapes, as read from its source and not run: it refuses a file
   with two fold-equal fields and binds the first match for two
   fold-equal columns.
-- **The DuckDB extension does not read an id-less file's values
-  today.** It asks DuckDB to map such a file by name
-  (`HoglakeMultiFileReader::CreateMapping`), but the table's columns
-  carry field-id identifiers, so no name matches and every column reads
-  as NULL, with no error. Measured against a live server on 2026-11-30,
-  for a footer name spelled exactly like the column and for one that
-  differs by case. This predates this design and needs its own fix;
-  until then the agreement between readers does not cover the
-  extension.
+- **The DuckDB extension binds id-less fields by the same rule**
+  (PostHog/hoglake#766, fixing #761): by id, then by exact name, then by
+  the one fold-equal id-less field; two candidates refuse the file. It
+  differs from the server in one case: two id-less fields spelled
+  identically (Parquet allows it) refuse the file in the extension,
+  where the server takes the first. Before #766 the extension read every
+  column of such a file as NULL, with no error, because its table
+  columns carry field-id identifiers and DuckDB's by-name mapping
+  matched none of them.
 - **Writers match their input to columns by exact name**, as now:
   pyhoglake's Arrow columns (`_align_table`), millrace's payload keys
   (`doc.get(column.name)`), hedgerow's projection. A payload key is
@@ -459,7 +472,7 @@ writer, or one written under a table that already held such a pair.
 | Create a table whose definition holds two fold-equal sibling columns | 422 `validation` |
 | A column name starting with `_hog` in any case | 422 `validation` |
 | A lookup with two candidates and neither exact | 422 `ambiguous_name`, naming the two it read |
-| The same lookup by a scoped caller, for a namespace on a namespace-gated route, in a write body or on an upload claim, or by a served or stream reader | 404, as a missing namespace or table answers: a scoped caller must not learn what exists outside its own |
+| The same lookup by a scoped caller, for a namespace on a namespace-gated route, in a write body or on an upload claim, or by a served or stream reader | 404, with the status and body a missing namespace or table gets. That is what this guarantees; comparing answers across spellings can still reveal a fold-equal twin ([Authorization](#authorization)) |
 | A scoped upload claim under `data/<segment>/` whose segment is another spelling of the caller's namespace | 403: a prefix is bytes, and the claim is under no namespace's prefix |
 
 `ambiguous_name` is a new typed `HoglakeException`. The rows about
@@ -660,6 +673,15 @@ statements outside the Hoglite store.
   namespace is and counted once in the auth refusal series as
   `not_entitled`. A caller that is not scoped gets the 422
   `ambiguous_name`, the read-only operator included.
+
+  What this guarantees is the status and the body: an ambiguous
+  namespace answers exactly as a missing one. It does not hide that a
+  twin exists. With `team_5` the caller's own and another team's
+  `TEAM_5` live, `Team_5` answers 404 where it answered 200 before the
+  twin existed, and `TEAM_5` answers 404 while `team_5` answers 200, so
+  comparing answers across spellings reveals the twin and its spelling.
+  This follows from the resolution rule; the remedy is the uniqueness
+  rule, which stops such twins being made once the flag is on.
 - **Path prefixes stay literal.** Containment compares prefixes as
   bytes, and `data/Team_5/` and `data/team_5/` are different prefixes
   on S3, whose keys are case-sensitive. A scoped upload claim under
@@ -667,8 +689,12 @@ statements outside the Hoglite store.
   of the namespace it resolves to, byte for byte
   (`CatalogStore.liveContainedNamespace`); another spelling of the
   caller's own namespace is 403.
-- **Served namespaces and streams resolve by fold.** `ServedNamespaces`
-  resolves a pinned namespace among the source catalog's with
+- **Served namespaces: the source lookup folds, the path does not.**
+  The served path is matched exactly: only the canonical lowercase
+  `team_<id>` is served (`CatalogStoreSelector.servedBinding` through
+  `TeamNamespaces.id`, whose pattern is case-sensitive), so `TEAM_5`
+  is not a served path. Behind it, `ServedNamespaces` resolves the
+  pinned namespace among the source catalog's with
   `NameResolution.among`, a published stream table name matches the
   request by fold, and `MountReadService` finds the stream table through
   `TableRepo.findAt`. Their readers are scoped, so ambiguity is a
@@ -738,7 +764,10 @@ Two more rules fall out of keying on the resolved id:
   stored spelling.
 - **A capability**, `case-insensitive-names-v1`, in the catalog's
   `capabilities`, so a client can tell a server that resolves case from
-  one that does not.
+  one that does not. It is advertised for every catalog, and three
+  places still match exactly: a Hoglite read session's scoped reads
+  (hoglited), the served `team_<id>` path, and a remote schema whose
+  host runs a build without the rule.
 - **A new error code**, `ambiguous_name`.
 - **A shared vector file**, `pyhoglake/tests/vectors/identifier_case_vectors.json`,
   in the style of the bounds and shredding vectors: names, their folds,
@@ -754,7 +783,7 @@ Two more rules fall out of keying on the resolved id:
 | Server: hydrator and compaction | Bind a file field without an id by exact name only (`FooterStats.bindIndex`) | Exact name, then the one fold-equal id-less sibling; an ambiguous match binds nothing ([Ingestion](#ingestion-and-file-registration)) |
 | Trino harness (`server/trino/`) | No mixed-case case | A namespace, table and column created in mixed case through the REST API, read through Trino in lowercase. A file without field ids whose column is spelled in another case, read before and after compaction. Both are in `HoglakeTrinoIntegrationTest` (`mixedCaseNamesAreReadThroughTrinoInLowercase`, `idlessColumnSpelledInAnotherCaseReadsTheSameAfterCompaction`) |
 | pyhoglake | Exact names. `Catalog.namespace()` keeps the caller's spelling on its fallback path; table paths come from `TableInfo` | Takes namespace, table and view names from responses, and builds URLs, commit names and object paths from them; 422 `ambiguous_name` is `AmbiguousNameError`. Ships with the server at step 3: its fallback would otherwise build paths from the caller's spelling. Arrow columns keep matching exactly, and the refusal names a column that differs only by case ([open question 3](#open-questions)) |
-| duckdb-client | Resolves through listings; conflict-checks DDL itself | Has truffle's hazard: for a namespace its listing does not show, it builds the write path from the name the user typed (`HoglakeTransaction::GetSchema`'s probe). The fix is PostHog/hoglake#762, which, like truffle's, ships before step 3 reaches a server the extension writes to. Two gaps remain: `CREATE SCHEMA` checks only the listing, not the server, for a fold-equal namespace; and a file without field ids reads as all NULL (#761, [Ingestion](#ingestion-and-file-registration)). With the capability it can later send the typed name and drop the listing round trip |
+| duckdb-client | Resolves through listings; conflict-checks DDL itself | Has truffle's hazard: for a namespace its listing does not show, it builds the write path from the name the user typed (`HoglakeTransaction::GetSchema`'s probe). The fix is PostHog/hoglake#762, which, like truffle's, ships before step 3 reaches a server the extension writes to. It binds a file without field ids by the server's rule from PostHog/hoglake#766 on, which fixes #761 ([Ingestion](#ingestion-and-file-registration)). One gap remains: `CREATE SCHEMA` checks only the listing, not the server, for a fold-equal namespace. With the capability it may later drop the listing round trip, and it still takes the namespace's and table's spelling from the server's answer (#762 makes that a rule in `duckdb-client/DESIGN.md`) |
 | hedgerow | Matches source and destination columns by exact name | None |
 | millrace | Looks configured columns up by exact name | None |
 | webui | Routes by names from listings | None required |
@@ -796,8 +825,8 @@ quiet (AGENT.md, Scale doctrine).
    lowercased names is refused on an object-prefix table or in a
    contained namespace, and registers nothing under the wrong prefix.
    A request that would create a case-only pair, or a table and a view
-   sharing a name, is still accepted, logged at WARN once per kind and
-   resolved parent per pod, and counted in
+   sharing a name, is still accepted, logged at WARN once per catalog,
+   kind and parent id per pod, and counted in
    `hoglake_colliding_names_total{catalog,kind}`.
    `HOGLAKE_REFUSE_COLLIDING_NAMES` defaults to `false`. pyhoglake's
    change ships in the same release: its fallback would otherwise build
@@ -819,7 +848,8 @@ quiet (AGENT.md, Scale doctrine).
    `true` the default in a later release. From here
    the uniqueness rule holds for everything new.
 5. **Other clients.** The DuckDB extension may drop its listing round
-   trip. (pyhoglake was planned here and moved to step 3.)
+   trip; it still builds paths from the spelling the server answers
+   (#762). (pyhoglake was planned here and moved to step 3.)
 6. **Enforce in the database.** Once the flag is on and three audits
    are empty in every environment (case-only pairs, tables and views
    that share a name, live version rows on dropped tables), a later

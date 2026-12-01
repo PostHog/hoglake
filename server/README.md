@@ -2555,10 +2555,12 @@ guard against acting on the wrong incarnation. Two fold-equal siblings
 exist only where they were created before the rule (or while the flag
 below is off); the exact spelling of either always reaches it, and
 listings show both. A scoped caller on a namespace-gated route is
-answered 404 for an ambiguous namespace, as for a missing one, so it
-learns nothing about names outside its grant. The same holds in a write
-that names its namespaces in the body, on an upload claim, and for a
-served-namespace or stream reader; the refusal is counted once as
+answered 404 for an ambiguous namespace, with the status and body a
+missing one gets. That is the guarantee: by comparing answers across
+spellings (`Team_5` answers 404 once another team's `TEAM_5` exists)
+a scoped caller can still infer a fold-equal twin and its spelling. The
+same 404 holds in a write that names its namespaces in the body, on an
+upload claim, and for a served-namespace or stream reader; the refusal is counted once as
 `not_entitled` in the auth refusal series. A caller that is not scoped,
 the read-only operator included, gets the 422.
 
@@ -2570,7 +2572,11 @@ in another spelling is a different payload: 422 `idempotency_key reused
 with a different request`.
 
 **Responses carry the stored spelling**, in `name` and `namespace`,
-whatever the request spelled. Clients build object paths
+whatever the request spelled, with three exceptions that carry the
+name of the path instead: a served namespace answers with the served
+`team_<id>` (in `name`, and in its tables' `namespace`), a stream table
+with the served namespace and its published name, and a remote schema
+with the mount's local alias in `namespace`. Clients build object paths
 (`<data_path>/data/<namespace>/<table>/`) from the response: paths are
 bytes on S3, and on an object-prefix table or in a contained namespace
 the commit checks registered paths against the stored names, so a file
@@ -2595,6 +2601,11 @@ PostgreSQL-only series, #677) and audited as `ambiguous_name`.
 **The capability** `case-insensitive-names-v1` is in every catalog's
 `capabilities`. It gates no write; a client reads it to tell a server
 that resolves names this way from one that compares them exactly.
+Three places match exactly although the catalog advertises it: a
+Hoglite read session's scoped reads (resolved by hoglited), the served
+path, which is the canonical lowercase `team_<id>` only (the lookup in
+the source catalog behind it folds), and a remote schema whose host
+runs an older build.
 
 **Uniqueness, staged.** Among live siblings no two names may be
 fold-equal: the namespaces of a catalog, the tables AND views of a
@@ -2608,10 +2619,12 @@ were. What the fold adds is staged behind
 refusal on a deployed writer's path is:
 
 - off: the request is accepted, counted, and logged at WARN once per
-  catalog, kind and resolved parent id per pod (at most 512 such keys,
-  then one WARN saying so; the counter keeps counting), quoting the refusal it will
-  get: `colliding <kind> name accepted in catalog '<catalog>':
-  <refusal>. This request is refused once HOGLAKE_REFUSE_COLLIDING_NAMES
+  catalog, kind and parent id per pod (the parent is the namespace for
+  a table or view, the table for a column, or its namespace while the
+  table is being created, and none for a namespace; at most 512 such
+  keys, then one WARN saying so, and the counter keeps counting),
+  quoting the refusal it will get: `colliding <kind> name accepted in
+  catalog '<catalog>': <refusal>. This request is refused once HOGLAKE_REFUSE_COLLIDING_NAMES
   is on`;
 - on: the refusal, in the words an exact duplicate has always had, naming
   the stored spelling that holds the name (against a legacy pair, the
