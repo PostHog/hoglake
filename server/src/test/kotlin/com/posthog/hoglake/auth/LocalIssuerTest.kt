@@ -258,6 +258,19 @@ class LocalIssuerTest {
             // An operator carrying scope: this issuer never sets scope on an operator.
             "operator_scope",
             "operator_blank_scope",
+            // Tokens hoglake accepts and hoglite refuses (docs/auth.md), and one both refuse.
+            "tenant_routed_third_audience",
+            "tenant_routed_string_iat",
+            "operator_routed_without_org",
+            "operator_routed_empty_sub",
+            "tenant_routed_without_ten",
+            "tenant_routed_extra_rtg_key",
+            "tenant_routed_empty_org",
+            "tenant_routed_empty_jti",
+            "tenant_routed_string_nbf",
+            "tenant_routed_with_scope",
+            "tenant_routed_with_usr",
+            "tenant_routed_with_prd",
         )
     }
 }

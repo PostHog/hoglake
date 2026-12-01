@@ -362,16 +362,23 @@ class HogliteCatalogStore(
     /**
      * The meta row of each (name, tenant) in [bound], in order: the row,
      * or null when that tenant does not exist (404) or has no meta row.
-     * Any other answer for an item is retried on its own through
-     * [HogliteClient.query] (which owns re-routing and the retry budget),
-     * and an item that still fails fails the call, as a single
-     * [getCatalog] would. That covers a whale-class tenant: the batch goes
-     * to the standard pool, which answers that item 421 with the class,
-     * and the retry follows the hint to the whale pool.
+     * A 403 fails the call. Any other answer for an item is retried on its
+     * own through [HogliteClient.query] (which owns re-routing and the
+     * retry budget), and an item that still fails fails the call, as a
+     * single [getCatalog] would. That covers a whale-class tenant: the
+     * batch goes to the standard pool, which answers that item 421 with the
+     * class, and the retry follows the hint to the whale pool. An item's
+     * 401 carries no `Date`, so the first such item is re-read alone, and
+     * its refusal fails the call with a `Date`. That is often a relaying
+     * pod's, not the verifier's, so [HogliteClient.authorityRefusal] judges
+     * each rule on the stricter of it and hoglake's clock. The other 401
+     * items are retried only when that re-read succeeds, so a refused token
+     * costs one read more, not one per item.
      */
     private fun readMetas(bound: List<Pair<String, String>>): List<List<Any?>?> {
         val out = arrayOfNulls<List<Any?>>(bound.size)
         val retry = mutableListOf<Int>()
+        val refused = mutableListOf<Int>()
         val sql = metaSql
         val chunks = bound.indices.chunked(listBatchSize.coerceIn(1, HogliteClient.MAX_BATCH_READS))
         // The chunks are independent requests: sent together, a list costs
@@ -392,11 +399,15 @@ class HogliteCatalogStore(
                 when {
                     a.status == 200 -> out[i] = a.result!!.firstRow()
                     a.status == 404 -> out[i] = null
-                    a.status == 401 || a.status == 403 ->
-                        throw mapRejected(bound[i].first, HogliteRejected(a.status, a.body))
+                    a.status == 403 -> throw mapRejected(bound[i].first, HogliteRejected(a.status, a.body))
+                    a.status == 401 -> refused += i
                     else -> retry += i
                 }
             }
+        }
+        refused.firstOrNull()?.let { i ->
+            out[i] = readMetaOne(bound[i].first, bound[i].second, sql)
+            retry += refused.drop(1)
         }
         if (retry.isNotEmpty()) {
             val rows = parallelReads(retry) { i -> readMetaOne(bound[i].first, bound[i].second, sql) }
@@ -1031,6 +1042,9 @@ class HogliteCatalogStore(
             if (System.nanoTime() - deadline > 0) throw unverified(null)
             return try {
                 read()
+            } catch (e: HoglakeException.BackendTokenNotYetValid) {
+                // The caller's token, not the scan: keep its Retry-After.
+                throw e
             } catch (e: HoglakeException.CommitOutcomeUnknown) {
                 // A request that partly applied, not a scan that ran out of time.
                 throw e
@@ -3468,7 +3482,7 @@ class HogliteCatalogStore(
         val detail = body?.get("error")?.asText() ?: r.body
         return when {
             // Only before a tx of the request applied: the client makes a later 401 CommitOutcomeUnknown.
-            r.status == 401 -> HoglakeException.Unauthenticated("invalid_token", "backend refused request authority")
+            r.status == 401 -> client.authorityRefusal(r.backendClockSeconds)
             r.status == 403 -> HoglakeException.Forbidden("backend refused request authority")
             r.status == 404 -> missingCatalog(catalog)
             code == "result_too_large" ->
