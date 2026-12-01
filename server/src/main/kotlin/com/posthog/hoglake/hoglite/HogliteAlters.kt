@@ -496,7 +496,7 @@ internal class HogliteAlters(
                 "column '${Identifiers.cap(op.def.name)}'$where already exists",
             )
         }
-        val site = store.collidingNames.at(catalog, t.tableId)
+        val site = store.collidingNames.at(catalog, t.tableId, CollidingNames.Parent.TABLE)
         siblings.firstOrNull { Identifiers.foldEquals(it.def.name, op.def.name) }?.let { other ->
             stageColumn(site, state) { CollidingNames.columnExists(other.def.name, where) }
         }
@@ -634,7 +634,7 @@ internal class HogliteAlters(
         state: TableState,
         op: AlterOp.RenameColumn,
     ) {
-        val site = store.collidingNames.at(catalog, t.tableId)
+        val site = store.collidingNames.at(catalog, t.tableId, CollidingNames.Parent.TABLE)
         Identifiers.validateColumn(op.to, colliding = site)
         val located = requireColumn(state, op.from)
         val col = located.column
