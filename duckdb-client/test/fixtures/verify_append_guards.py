@@ -92,6 +92,14 @@ class CommitProxy:
         self.hidden_namespaces = set()
         # stored name -> the "name" the proxy puts in GET .../namespaces/{ns}
         self.namespace_name_overrides = {}
+        # typed spelling -> stored namespace: the proxy forwards every
+        # .../namespaces/{typed}[/...] request as .../namespaces/{stored},
+        # so a server that compares names exactly answers as one that
+        # resolves case does (the answer's "name" stays the stored one).
+        # Request bodies are forwarded unchanged. Each rewritten request
+        # is recorded in `aliased` as (method, original path)
+        self.namespace_aliases = {}
+        self.aliased = []
         # forwarded /commit answers as (status, body); a lost ack records
         # the server's real answer here and tells the client 503
         self.commit_results = []
@@ -187,6 +195,17 @@ class CommitProxy:
                         target = self.path
                         if twin is not None:
                             target = twin + (f"?{path.query}" if path.query else "")
+                        segments = path.path.split("/")
+                        if (
+                            len(segments) > 5
+                            and segments[4] == "namespaces"
+                            and segments[5] in owner.namespace_aliases
+                        ):
+                            segments[5] = owner.namespace_aliases[segments[5]]
+                            owner.aliased.append((self.command, path.path))
+                            target = "/".join(segments) + (
+                                f"?{path.query}" if path.query else ""
+                            )
                         response = client.request(
                             self.command,
                             URL + target,
@@ -988,25 +1007,35 @@ class AppendGuards(unittest.TestCase):
     def test_unlisted_namespace_writes_under_its_stored_spelling(self):
         # DESIGN.md "Identifier case": a namespace the listing does not
         # show is probed by the typed name, and a server that resolves
-        # case answers the stored one. Object paths are bytes, so the
-        # write path and the commit's names must be the stored spelling
+        # case answers the stored one. Object paths are bytes, so every
+        # write path, commit name and request URL built from the entry
+        # must be the stored spelling. The proxy aliases the typed
+        # spelling to the stored namespace, so this runs as on a folding
+        # server whatever the server compares; a request the extension
+        # sends under the typed spelling is forwarded too, and is what
+        # the assertions on `aliased` and `ddl` catch
         stored = self._testMethodName
         typed = stored.upper()
         self.proxy.hidden_namespaces = {stored}
-        sql = (
-            f"INSERT INTO lake.{typed}.x VALUES (11, 22), (33, 44); "
-            f"DELETE FROM lake.{typed}.x WHERE a = 11; "
-            f"SELECT CASE WHEN count(*) = 1 THEN 1 ELSE error('wrong count') END "
-            f"FROM lake.{typed}.x;"
+        self.proxy.namespace_aliases = {typed: stored}
+        ns = f"lake.{typed}"
+        self.run_sql(
+            # finds the namespace through the probe, and creates no twin
+            f"CREATE SCHEMA IF NOT EXISTS {ns}; "
+            f"INSERT INTO {ns}.x VALUES (11, 22), (33, 44); "
+            f"DELETE FROM {ns}.x WHERE a = 11; "
+            f"UPDATE {ns}.x SET b = 0; "
+            f"CREATE TABLE {ns}.z (a BIGINT, b BIGINT); "
+            f"INSERT INTO {ns}.z VALUES (5, 6); "
+            f"CREATE TABLE {ns}.w AS SELECT 1 AS a; "
+            f"ALTER TABLE {ns}.x ADD COLUMN c BIGINT; "
+            f"ALTER TABLE {ns}.x RENAME COLUMN c TO d; "
+            f"ALTER TABLE {ns}.y RENAME TO y2; "
+            f"SELECT CASE WHEN list(a::VARCHAR || ':' || b::VARCHAR || ':' || coalesce(d::VARCHAR, '-')) "
+            f"= ['33:0:-'] THEN 1 ELSE error('wrong x') END FROM {ns}.x; "
+            f"SELECT CASE WHEN count(*) = 1 THEN 1 ELSE error('wrong z') END FROM {ns}.z; "
+            f"SELECT CASE WHEN count(*) = 1 THEN 1 ELSE error('wrong w') END FROM {ns}.w;"
         )
-        if "case-insensitive-names-v1" not in self.catalog.refresh().capabilities:
-            # a server that compares names exactly has no `typed`
-            result = self.run_sql(sql, succeeds=False)
-            self.assertIn(f'"{typed}" does not exist', result.stderr)
-            self.assertEqual(self.proxy.commits, [])
-            return
-        self.run_sql(sql)
-        self.assertEqual(len(self.proxy.commits), 2)
 
         def walk(value, key=None):
             if isinstance(value, dict):
@@ -1018,16 +1047,32 @@ class AppendGuards(unittest.TestCase):
             else:
                 yield key, value
 
-        prefix = f"/data/{stored}/x/"
+        prefix = f"/data/{stored}/"
         names = [v for commit in self.proxy.commits for k, v in walk(commit) if k == "namespace"]
         paths = [v for commit in self.proxy.commits for k, v in walk(commit) if k == "path"]
+        # INSERT, DELETE, UPDATE, INSERT INTO z and the CTAS each commit
+        self.assertGreaterEqual(len(self.proxy.commits), 5)
         self.assertEqual(set(names), {stored})
         self.assertTrue(any(p.endswith(".parquet") for p in paths), paths)
         self.assertTrue(any(p.endswith(".puffin") for p in paths), paths)
         self.assertEqual([p for p in paths if prefix not in p], [])
-        files = self.files("x")
-        self.assertEqual([f.path for f in files if prefix not in f.path], [])
-        self.assertEqual(sum(f.record_count for f in files), 2)
+        for table in ("z", "w"):
+            self.assertTrue(any(f"{prefix}{table}/" in p for p in paths), (table, paths))
+        # only the probe goes out under the typed spelling (once per
+        # transaction, and every statement here is its own)
+        probe = ("GET", f"/v1/catalogs/{self.catalog_name}/namespaces/{typed}")
+        self.assertIn(probe, self.proxy.aliased)
+        self.assertEqual([request for request in self.proxy.aliased if request != probe], [])
+        # no POST .../namespaces: every DDL request names the stored one
+        ddl = [path for _, path, _ in self.proxy.ddl]
+        self.assertTrue(any(path.endswith("/tables") for path in ddl), ddl)
+        self.assertTrue(any(path.endswith("/alter") for path in ddl), ddl)
+        self.assertEqual([path for path in ddl if f"/namespaces/{stored}/" not in path], [])
+        for table in ("x", "z", "w"):
+            files = self.files(table)
+            self.assertNotEqual(files, [], table)
+            self.assertEqual([f.path for f in files if prefix not in f.path], [])
+        self.assertEqual(self.ns.table("y2").name, "y2")
 
     def test_unlisted_namespace_refuses_an_answer_for_another_name(self):
         # the probe adopts the answer's spelling only when it folds to the

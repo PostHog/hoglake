@@ -322,10 +322,10 @@ is moving to the same rule ([identifier-case.md](../docs/identifier-case.md)):
 a server that advertises `case-insensitive-names-v1` compares names
 after folding ASCII `A`-`Z` and answers the STORED spelling; an older
 server matches names exactly. Object paths are bytes either way
-(`data/<namespace>/<table>/`), so every name the extension sends or
-builds a path from is a name the server returned, never the typed one.
-That holds against both servers, and the extension does not read the
-capability:
+(`data/<namespace>/<table>/`), so every EXISTING object the extension
+names, writes into or builds a path from is named as the server
+returned it; a create sends the typed spelling. That holds against both
+servers, and the extension does not read the capability:
 
 - **Tables and namespaces resolve through the listings.** Every lookup
   and every DDL/DML wire call CI-resolves the typed identifier to the
@@ -339,7 +339,10 @@ capability:
   ASCII case is refused (`answered namespace "..."`), never adopted.
   Against an exact-matching server the answer is the name asked for,
   and another spelling is a 404 (`does not exist`).
-  `verify_append_guards.py`'s `test_unlisted_namespace_*` cover both.
+  `verify_append_guards.py`'s `test_unlisted_namespace_*` cover both:
+  its proxy forwards the typed spelling to the stored namespace, so the
+  stored-spelling test runs as against a folding server on any server,
+  through INSERT, DELETE, UPDATE, CREATE TABLE, CTAS and ALTER.
 - **Columns** resolve the same way against the wire columns; table
   entries, write column names and partition directories come from the
   table response.
@@ -349,9 +352,12 @@ capability:
   case-change renames stay legal): a committed CI column collision is
   unrepresentable in DuckDB's ColumnList, and a server with
   `HOGLAKE_REFUSE_COLLIDING_NAMES` off still accepts a case twin.
-  CREATE SCHEMA is checked against the listing only (no probe), so a
-  twin of an unlisted namespace reaches the server, which refuses it
-  only with that flag on.
+  `CREATE SCHEMA IF NOT EXISTS` probes a namespace the listing does
+  not show and, when the server answers one, uses it instead of
+  creating `TEAM_5` beside `team_5`. A plain `CREATE SCHEMA` keeps its
+  request lines (no probe; `verify_remote_pin.py` pins them), so a twin
+  of an unlisted namespace reaches the server, which refuses it only
+  with that flag on.
 - **Case-colliding pairs** (legacy, or created by other clients while
   the server's flag is off) error as ambiguous on lookup and are
   skipped in listings — for tables, columns (a targeted per-table
