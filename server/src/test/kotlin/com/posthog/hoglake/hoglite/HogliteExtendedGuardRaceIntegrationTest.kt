@@ -17,6 +17,7 @@ import com.posthog.hoglake.model.TableAppend
 import com.posthog.hoglake.model.TableDeletes
 import com.posthog.hoglake.model.Transform
 import com.posthog.hoglake.observability.Metrics
+import com.posthog.hoglake.service.CollidingNames
 import com.posthog.hoglake.service.PatchField
 import com.posthog.hoglake.wireObjectMapper
 import com.sun.net.httpserver.HttpServer
@@ -2336,5 +2337,79 @@ class HogliteExtendedGuardRaceIntegrationTest {
             )
         assertThat(done.state to done.reason).isEqualTo("rejected" to "target_changed")
         assertThat(store.listTables(c, "ns", null, null).map { it.name }).containsExactly("Events")
+    }
+
+    /**
+     * With HOGLAKE_REFUSE_COLLIDING_NAMES on, the fold guard is IN the
+     * create's transaction: a twin created after every read the create made,
+     * before its write, still refuses it, naming the twin, and nothing of the
+     * create is applied.
+     */
+    private fun refusing() =
+        HogliteCatalogStore(
+            proxyClient,
+            HogliteConformanceEngine.TENANTS,
+            collidingNames = CollidingNames(refuse = true),
+        )
+
+    /** The write transaction that inserts [name] into [table]. */
+    private fun writeOf(
+        table: String,
+        name: String,
+    ): (String, String, String) -> Boolean =
+        { m, p, b -> isTx(m, p, b) && "INSERT INTO $table(" in b && "\"$name\"" in b }
+
+    @Test
+    fun `with the flag on a table twin created inside the create's window refuses it in the transaction`() {
+        val c = freshCatalog()
+        store.createNamespace(c, "ns")
+        val hook =
+            Hook(writeOf("tables", "events"), before = {
+                store.createTable(c, "ns", "EVENTS", listOf(ColumnDef("id", ColType.LONG)), "p", "p")
+            })
+        hooks += hook
+        assertThatThrownBy {
+            refusing().createTable(
+                c,
+                "ns",
+                "events",
+                listOf(ColumnDef("id", ColType.LONG)),
+                "p",
+                "p",
+            )
+        }
+            .isInstanceOf(HoglakeException.AlreadyExists::class.java)
+            .hasMessage("table 'EVENTS' already exists in namespace 'ns'")
+        assertThat(hook.remaining).isZero()
+        assertThat(store.listTables(c, "ns", null, null).map { it.name }).containsExactly("EVENTS")
+    }
+
+    @Test
+    fun `with the flag on a view twin created inside the create's window refuses it in the transaction`() {
+        val c = freshCatalog()
+        store.createNamespace(c, "ns")
+        val hook =
+            Hook(
+                writeOf("views", "daily"),
+                before = { store.views.create(c, "ns", "DAILY", "SELECT 1", "trino", "p", "p") },
+            )
+        hooks += hook
+        assertThatThrownBy { refusing().views.create(c, "ns", "daily", "SELECT 2", "trino", "p", "p") }
+            .isInstanceOf(HoglakeException.AlreadyExists::class.java)
+            .hasMessage("view 'DAILY' already exists in namespace 'ns'")
+        assertThat(hook.remaining).isZero()
+        assertThat(store.views.list(c, "ns").map { it.name }).containsExactly("DAILY")
+    }
+
+    @Test
+    fun `with the flag on a namespace twin created inside the create's window refuses it in the transaction`() {
+        val c = freshCatalog()
+        val hook = Hook(writeOf("namespaces", "sales"), before = { store.createNamespace(c, "SALES") })
+        hooks += hook
+        assertThatThrownBy { refusing().createNamespace(c, "sales", "p", "p") }
+            .isInstanceOf(HoglakeException.AlreadyExists::class.java)
+            .hasMessage("namespace 'SALES' already exists")
+        assertThat(hook.remaining).isZero()
+        assertThat(store.listNamespaces(c).map { it.name }).containsExactly("SALES")
     }
 }

@@ -1236,22 +1236,23 @@ class HogliteNameCaseParityIntegrationTest {
         return cat
     }
 
-    /** The refusal of [path] on `Analytics.Events`, every name in it stored. */
+    /** The refusal of [path] on `Analytics.<table>`, every name in it stored. */
     private fun objectPrefixRefusal(
         cat: String,
         path: String,
+        table: String = "Events",
     ): Pair<Int, ApiErrorDto> {
-        val root = "s3://hoglake-it/$cat/data/Analytics/Events/"
+        val root = "s3://hoglake-it/$cat/data/Analytics/$table/"
         return 422 to
             ApiErrorDto(
                 error = "object_prefix_violation",
                 detail =
-                    "1 file(s) registered to Analytics.Events break its object-prefix layout: $path " +
-                        "(expected under ${root}day=20401/). Every data file and deletion vector of Analytics.Events " +
+                    "1 file(s) registered to Analytics.$table break its object-prefix layout: $path " +
+                        "(expected under ${root}day=20401/). Every data file and deletion vector of Analytics.$table " +
                         "lives under ${root}day=<value>/, <value> being the data file's identity partition value " +
                         "for 'day' (a DV's: its target's), with column stats proving every row holds it; re-read the " +
                         "table and re-prepare, replaying this request cannot succeed",
-                tables = listOf("Analytics.Events"),
+                tables = listOf("Analytics.$table"),
                 retry = "re-prepare",
             )
     }
@@ -1283,6 +1284,36 @@ class HogliteNameCaseParityIntegrationTest {
         val good = "s3://hoglake-it/$cat/data/Analytics/Events/day=20401/b.parquet"
         store.commit(cat, append(cat, "ANALYTICS", "events", file(good, listOf("20401"))))
         assertThat(store.listFiles(cat, "Analytics", "Events").map { it.path }).containsExactly(good)
+    }
+
+    /**
+     * A commit to one member of a legacy pair validates against THAT
+     * table's layout and spec, not its twin's: the commit plan reads them
+     * through the exact-first resolution. `Events` is created first, so a
+     * read without the order would take it, and it has no layout.
+     */
+    @ParameterizedTest(name = "{displayName} [{0}]")
+    @EnumSource(Backend::class)
+    fun `a commit to a legacy pair member is checked against that member's object-prefix layout`(backend: Backend) {
+        select(backend)
+        val cat = catalog()
+        store.createNamespace(cat, "Analytics")
+        store.createTable(cat, "Analytics", "Events", listOf(col("day"), col("v")))
+        store.createTable(cat, "Analytics", "events", listOf(col("day"), col("v")))
+        accept.alters.alterTable(
+            cat,
+            "Analytics",
+            "events",
+            listOf(
+                AlterOp.SetPartitionSpec(listOf(PartitionFieldDef(1, Transform.IDENTITY))),
+                AlterOp.SetObjectPrefixField("day"),
+            ),
+        )
+        val before = registered(cat)
+        val stray = "s3://hoglake-it/$cat/data/Analytics/Events/day=20401/a.parquet"
+        assertThat(answer { store.commit(cat, append(cat, "Analytics", "events", file(stray, listOf("20401")))) })
+            .isEqualTo(objectPrefixRefusal(cat, stray, table = "events"))
+        assertThat(registered(cat)).isEqualTo(before)
     }
 
     /** Namespace `Acme`, contained for team_id = 7, holding table `ev`. */
