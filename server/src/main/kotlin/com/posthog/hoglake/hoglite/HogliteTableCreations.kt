@@ -390,12 +390,17 @@ internal class HogliteTableCreations(
                         // that appeared since is a changed target, as the
                         // preflight would have answered.
                         // By fold, as the preflight resolves the target.
+                        // Through `tables`' head name (a live table's head name
+                        // is its live version's), keyed on the stored namespace:
+                        // one search of tables_live_name_nocase, and one
+                        // namespace's live tables on a tenant without it.
                         tx.expectZero(
-                            "SELECT COUNT(*) FROM tables t JOIN table_versions v ON v.table_id = t.id " +
-                                "WHERE v.namespace_id = ? AND v.name = ? COLLATE NOCASE AND v.end_snapshot IS NULL " +
-                                "AND t.dropped_snapshot IS NULL",
-                            originalNamespace,
+                            "SELECT COUNT(*) FROM tables t " +
+                                "WHERE t.namespace = ? AND t.name = ? COLLATE NOCASE AND t.dropped_snapshot IS NULL " +
+                                "AND t.namespace_id = ?",
+                            storedNamespace,
                             definition.name,
+                            originalNamespace,
                         ) { targetChangedRace }
                     } else {
                         // The guarded target must still be the live incarnation,

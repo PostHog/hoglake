@@ -281,6 +281,13 @@ internal object HogliteSchema {
                 "ON tables(namespace, name COLLATE NOCASE) WHERE dropped_snapshot IS NULL",
             "CREATE INDEX IF NOT EXISTS views_live_name_nocase " +
                 "ON views(namespace, name COLLATE NOCASE) WHERE dropped_snapshot IS NULL",
+            // A table at a snapshot (HogliteCatalogStore.TABLE_AT_SQL), and the
+            // failure-path probes over ended versions: NOT partial, because time
+            // travel reads ended versions too. Without it the lookup reads the
+            // namespace's whole version history through table_versions_name's
+            // namespace_id prefix and sorts it.
+            "CREATE INDEX IF NOT EXISTS table_versions_name_nocase " +
+                "ON table_versions(namespace_id, name COLLATE NOCASE, end_snapshot)",
         )
 
     /** At most one live deletion vector per data file. */

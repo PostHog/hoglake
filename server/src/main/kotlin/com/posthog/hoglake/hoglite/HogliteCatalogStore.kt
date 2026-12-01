@@ -1862,7 +1862,15 @@ class HogliteCatalogStore(
             val at = resolveRead(catalog, m, snapshot, atTimestamp)
             return retainedRead(catalog, at) {
                 val ns = namespaceForRead(catalog, namespace, at, headRead = snapshot == null && atTimestamp == null)
-                val t = tableAt(catalog, ns.namespaceId, namespace, table, at, ns.name)
+                val t =
+                    tableForRead(
+                        catalog,
+                        ns,
+                        namespace,
+                        table,
+                        at,
+                        headRead = snapshot == null && atTimestamp == null,
+                    )
                 if (partitionFilter.isNotEmpty()) {
                     // A filter on a key the table does not partition by at `at`
                     // can only be a client bug (or a stale spec), so refuse it
@@ -1957,7 +1965,15 @@ class HogliteCatalogStore(
             val at = resolveRead(catalog, m, snapshot, atTimestamp)
             return retainedRead(catalog, at) {
                 val ns = namespaceForRead(catalog, namespace, at, headRead = snapshot == null && atTimestamp == null)
-                val t = tableAt(catalog, ns.namespaceId, namespace, table, at, ns.name)
+                val t =
+                    tableForRead(
+                        catalog,
+                        ns,
+                        namespace,
+                        table,
+                        at,
+                        headRead = snapshot == null && atTimestamp == null,
+                    )
                 val spec = specAt(catalog, t.tableId, at) ?: return PartitionValues(-1, emptyList())
                 val fields =
                     spec.fields.mapIndexed { keyIndex, field ->
@@ -2002,7 +2018,15 @@ class HogliteCatalogStore(
             val at = resolveRead(catalog, m, snapshot, atTimestamp)
             return retainedRead(catalog, at) {
                 val ns = namespaceForRead(catalog, namespace, at, headRead = snapshot == null && atTimestamp == null)
-                val t = tableAt(catalog, ns.namespaceId, namespace, table, at, ns.name)
+                val t =
+                    tableForRead(
+                        catalog,
+                        ns,
+                        namespace,
+                        table,
+                        at,
+                        headRead = snapshot == null && atTimestamp == null,
+                    )
                 val row =
                     queryCatalog(
                         catalog,
@@ -2063,7 +2087,7 @@ class HogliteCatalogStore(
             // An explicit to_snapshot pins the feed: its table and namespace
             // are the ones alive at `to`, as for every other pinned read.
             val ns = namespaceForRead(catalog, namespace, to, headRead = toSnapshot == null)
-            val t = tableAt(catalog, ns.namespaceId, namespace, table, to, ns.name)
+            val t = tableForRead(catalog, ns, namespace, table, to, headRead = toSnapshot == null)
             // TRUNCATE / replacement barrier: a window that crosses a
             // table_altered + table_deleted_from pair, or a table_replaced
             // row, cannot be represented by an append-oriented feed.
@@ -2270,7 +2294,15 @@ class HogliteCatalogStore(
             val at = resolveRead(catalog, m, snapshot, atTimestamp)
             return retainedRead(catalog, at) {
                 val ns = namespaceForRead(catalog, namespace, at, headRead = snapshot == null && atTimestamp == null)
-                val t = tableAt(catalog, ns.namespaceId, namespace, table, at, ns.name)
+                val t =
+                    tableForRead(
+                        catalog,
+                        ns,
+                        namespace,
+                        table,
+                        at,
+                        headRead = snapshot == null && atTimestamp == null,
+                    )
                 // The DV join picks the newest epoch VISIBLE AT the pin: history-
                 // preserving supersession means a pinned scan sees the vector
                 // that was live then.
@@ -2880,29 +2912,50 @@ class HogliteCatalogStore(
         at: Long,
         storedNamespace: String,
     ): TableRow {
-        val rows =
-            queryCatalog(
-                catalog,
-                "SELECT $TABLE_ROW_COLUMNS FROM table_versions v " +
-                    "JOIN tables t ON t.id = v.table_id " +
-                    "WHERE v.namespace_id = ? AND v.name = ? COLLATE NOCASE " +
-                    "AND v.begin_snapshot <= ? AND (v.end_snapshot IS NULL OR v.end_snapshot > ?) " +
-                    "AND t.created_snapshot <= ? AND (t.dropped_snapshot IS NULL OR t.dropped_snapshot > ?) " +
-                    "ORDER BY v.name = ? DESC, v.name LIMIT ${NameResolution.CANDIDATE_LIMIT}",
-                namespaceId,
-                table,
-                at,
-                at,
-                at,
-                at,
-                table,
-            ).rows
+        val rows = queryCatalog(catalog, TABLE_AT_SQL, namespaceId, table, at, at, at, at, table).rows
         val row =
             resolveTable(storedNamespace, table, rows)
                 ?: throw HoglakeException.NotFound(
                     "table '$namespace.$table' in catalog '$catalog' at snapshot $at",
                 )
         return tableRowOf(row)
+    }
+
+    /**
+     * [tableAt] for a read that may be at head ([headRead]: no snapshot or
+     * timestamp asked for, [ns] the LIVE namespace). At head the table is
+     * found through `tables`' head name ([TABLE_AT_HEAD_NAME_SQL]), so a
+     * released tenant without `table_versions_name_nocase` scans one
+     * namespace's live tables, not its version history; the version is
+     * still the one visible at [at]. Nothing found falls back to [tableAt],
+     * which is exact: a table renamed or dropped since [at] is no longer
+     * under its head name but still has its version at [at].
+     */
+    internal fun tableForRead(
+        catalog: String,
+        ns: NamespaceInfo,
+        namespace: String,
+        table: String,
+        at: Long,
+        headRead: Boolean,
+    ): TableRow {
+        if (headRead) {
+            val rows =
+                queryCatalog(
+                    catalog,
+                    TABLE_AT_HEAD_NAME_SQL,
+                    at,
+                    at,
+                    ns.name,
+                    table,
+                    ns.namespaceId,
+                    at,
+                    table,
+                    table,
+                ).rows
+            resolveTable(ns.name, table, rows)?.let { return tableRowOf(it) }
+        }
+        return tableAt(catalog, ns.namespaceId, namespace, table, at, ns.name)
     }
 
     /**
@@ -3615,6 +3668,37 @@ class HogliteCatalogStore(
         internal const val TABLE_ROW_COLUMNS =
             "t.id, t.table_uuid, v.namespace_id, v.namespace, v.name, v.comment, " +
                 "v.properties_json, t.next_row_id, t.schema_version"
+
+        /**
+         * [tableAt]'s read: the table versions of one namespace visible at a
+         * snapshot, fold-equal to a name. Args: namespace id, name, at four
+         * times, name.
+         */
+        internal const val TABLE_AT_SQL =
+            "SELECT $TABLE_ROW_COLUMNS FROM table_versions v " +
+                "JOIN tables t ON t.id = v.table_id " +
+                "WHERE v.namespace_id = ? AND v.name = ? COLLATE NOCASE " +
+                "AND v.begin_snapshot <= ? AND (v.end_snapshot IS NULL OR v.end_snapshot > ?) " +
+                "AND t.created_snapshot <= ? AND (t.dropped_snapshot IS NULL OR t.dropped_snapshot > ?) " +
+                "ORDER BY v.name = ? DESC, v.name LIMIT ${NameResolution.CANDIDATE_LIMIT}"
+
+        /**
+         * [tableForRead]'s head lookup: a live table of the namespace by its
+         * head name (`tables_live_name_nocase`, keyed on the namespace's
+         * STORED name), with its version visible at a snapshot, whose name
+         * then is fold-equal too. Args: at, at, stored namespace, name,
+         * namespace id, at, name, name.
+         */
+        internal const val TABLE_AT_HEAD_NAME_SQL =
+            // CROSS JOIN fixes `tables` as the outer loop (SQLite's documented
+            // join-order override): the planner otherwise drives from
+            // table_versions_name_nocase, which a released tenant lacks.
+            "SELECT $TABLE_ROW_COLUMNS FROM tables t " +
+                "CROSS JOIN table_versions v ON v.table_id = t.id " +
+                "AND v.begin_snapshot <= ? AND (v.end_snapshot IS NULL OR v.end_snapshot > ?) " +
+                "WHERE t.namespace = ? AND t.name = ? COLLATE NOCASE AND t.dropped_snapshot IS NULL " +
+                "AND v.namespace_id = ? AND t.created_snapshot <= ? AND v.name = ? COLLATE NOCASE " +
+                "ORDER BY v.name = ? DESC, v.name LIMIT ${NameResolution.CANDIDATE_LIMIT}"
 
         /**
          * CatalogService's containment field rule (its CONTAINMENT_FIELD is

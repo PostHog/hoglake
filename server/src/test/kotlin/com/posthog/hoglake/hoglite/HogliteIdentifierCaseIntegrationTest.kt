@@ -129,6 +129,54 @@ class HogliteIdentifierCaseIntegrationTest {
         assertThat(view.namespace to view.name).isEqualTo("Sales" to "Daily")
     }
 
+    /**
+     * The lookup by fold at a snapshot (time travel, and the scan paths'
+     * pinned reads) is one index search on a new tenant: NOCASE cannot use
+     * `table_versions_name` past its namespace_id, so without
+     * `table_versions_name_nocase` it reads the namespace's whole version
+     * history and sorts it.
+     */
+    @Test
+    fun `the table lookup at a snapshot searches the folded version index`() {
+        val c = catalog()
+        accepting.createNamespace(c, "ns", null, null)
+        table(accepting, c, "ns", "Events")
+        accepting.catalogOperation(c) {
+            val ns = accepting.liveNamespace(c, "ns")
+            val at = accepting.getCatalog(c).headSnapshotId
+            val plan =
+                accepting.queryCatalog(
+                    c,
+                    "EXPLAIN QUERY PLAN ${HogliteCatalogStore.TABLE_AT_SQL}",
+                    ns.namespaceId,
+                    "EVENTS",
+                    at,
+                    at,
+                    at,
+                    at,
+                    "EVENTS",
+                ).rows.joinToString("\n") { it.last().asString() }
+            assertThat(plan).contains("USING INDEX table_versions_name_nocase (namespace_id=? AND name=?)")
+            // At head the scan paths find the table by its head name.
+            val head =
+                accepting.queryCatalog(
+                    c,
+                    "EXPLAIN QUERY PLAN ${HogliteCatalogStore.TABLE_AT_HEAD_NAME_SQL}",
+                    at,
+                    at,
+                    "ns",
+                    "EVENTS",
+                    ns.namespaceId,
+                    at,
+                    "EVENTS",
+                    "EVENTS",
+                ).rows.joinToString("\n") { it.last().asString() }
+            assertThat(head).contains("USING INDEX tables_live_name_nocase (namespace=? AND name=?)")
+            // And answers the stored table, as tableAt does.
+            assertThat(accepting.tableForRead(c, ns, "NS", "events", at, headRead = true).name).isEqualTo("Events")
+        }
+    }
+
     @Test
     fun `a legacy pair resolves the exact spelling and refuses a fold-only one as ambiguous`() {
         val c = catalog()
