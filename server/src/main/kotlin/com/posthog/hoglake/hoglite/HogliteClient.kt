@@ -151,6 +151,20 @@ class HogliteRejected(
  * or timed-out connect; once one has, the call can only end committed or
  * unknown.
  *
+ * A caller can bound every call it makes on its thread by its own
+ * deadline as well ([withDeadline]): an attempt is capped at whichever
+ * of the retry budget (itself capped by the request's admission bound,
+ * "Bulkhead") and that deadline ends first. An attempt that
+ * deadline would leave under [MIN_RETRY_ATTEMPT_MS] is not sent, nor
+ * paused for, so the call ends at the deadline, not a backoff after it;
+ * an attempt it cut short is cut short as the admission cap's are
+ * ("Circuit breaking"). Under a deadline,
+ * whichever of it and the budget ends first bounds the whole exchange,
+ * body included: on JDK 25 the request timeout ends at the response
+ * headers, so a body that stalls after them would hold the call past
+ * both. A call the deadline refuses is refused before the
+ * breaker admits it, so it never takes the half-open trial.
+ *
  * ## Request authority
  *
  * A client bound to one request ([forRequest]) forwards the caller's
@@ -198,14 +212,17 @@ class HogliteRejected(
  * would keep a dead service's breaker from ever tripping, and the
  * unpinned tenants would pay a full timeout per attempt. Nor does a
  * service attempt CUT SHORT by its request's budget cap ("Bulkhead",
- * below: a late request's attempt can get the 1 s floor) count when it
- * times out: that timeout says the request ran out, not that the pool
- * did, and a burst of late requests would otherwise open the breaker
- * over a service that answers every fresh request in 2 s. Such an
- * attempt is not the half-open trial either — it is refused while the
- * breaker is open, so the trial goes to an attempt with the normal
- * timeout. Its other transport failures (a refused connect) count as
- * any service attempt's do. This is what
+ * below: a late request's attempt can get the 1 s floor) or by its
+ * caller's deadline ([withDeadline]) count when it times out: that
+ * timeout says the request ran out, not that the pool did, and a burst
+ * of late requests would otherwise open the breaker over a service that
+ * answers every fresh request in 2 s. A connect timeout counts unless
+ * the cut reached the connect timeout too, and a body the whole-exchange
+ * bound ended after its headers never counts: no transport timer covers
+ * the body. A cut-short attempt is not the half-open trial either — it
+ * is refused while the breaker is open, so the trial goes to an attempt
+ * with the normal timeout. Its other transport failures (a refused
+ * connect) count as any service attempt's do. This is what
  * converts a down pool into instant typed 503s instead of timeout
  * convoys — hoglake's Postgres path fails fast through Hikari's 5 s
  * connectionTimeout, and this is the hoglite equivalent of that
@@ -1175,11 +1192,14 @@ class HogliteClient(
             admission?.remainingBudgetMs()?.takeIf { txid == null && !lifecycle }?.let { minOf(retryBudgetMs, it) }
                 ?: retryBudgetMs
         val started = System.nanoTime()
-        val deadline = started + budgetMs * 1_000_000
+        val budgetEnd = started + budgetMs * 1_000_000
+        // A caller's deadline ([withDeadline]) that ends first binds instead.
+        val callerEnd = callerDeadline.get()
+        val deadline = if (callerEnd != null && callerEnd - budgetEnd < 0) callerEnd else budgetEnd
         val held = takeRequestPermit(admission, deadline, "$method $path")
         try {
             return attempts(
-                tenant, path, body, timeoutMs, method, txid, budgetMs, deadline,
+                tenant, path, body, timeoutMs, method, txid, budgetMs, deadline, callerEnd,
                 started + retryBudgetMs * 1_000_000, parse,
             )
         } finally {
@@ -1268,10 +1288,12 @@ class HogliteClient(
     }
 
     /**
-     * The retry loop of [call]; [budgetMs] is what [deadline] was set
-     * from, for the exhaustion message, and [uncappedDeadline] is where
-     * the full [retryBudgetMs] would have put it, which tells an attempt
-     * the request's cap cut short (class KDoc, "Circuit breaking").
+     * The retry loop of [call]; [deadline] is [callerEnd] when the
+     * caller's deadline binds and else where [budgetMs] put it, for the
+     * exhaustion message, and [uncappedDeadline] is where the full
+     * [retryBudgetMs] would have put it, which tells an attempt the
+     * request's cap or the caller's deadline cut short (class KDoc,
+     * "Circuit breaking"). Any [callerEnd] bounds each whole exchange.
      */
     private fun <T> attempts(
         tenant: String,
@@ -1282,9 +1304,11 @@ class HogliteClient(
         txid: String?,
         budgetMs: Long,
         deadline: Long,
+        callerEnd: Long?,
         uncappedDeadline: Long,
         parse: (Int, ByteArray) -> T,
     ): T {
+        val callerBinds = callerEnd == deadline
         var lastFailure: Throwable? = null
         // True once an attempt of a tx may have applied. From then on the
         // call ends committed or unknown, never "not committed".
@@ -1307,7 +1331,8 @@ class HogliteClient(
 
         fun backoff() {
             // A pause after which no retry could start holds the thread
-            // for nothing: end the call now.
+            // for nothing, and under a caller's deadline would end the call
+            // a pause past it: end the call now.
             if ((deadline - System.nanoTime()) / 1_000_000 - RETRY_BACKOFF_MS < MIN_RETRY_ATTEMPT_MS) {
                 retryFits = false
                 return
@@ -1368,30 +1393,37 @@ class HogliteClient(
             // A RETRY squeezed into the budget's last few milliseconds
             // can only time out, and a tx attempt that timed out after
             // being sent is outcome-unknown: it would turn a clean "not
-            // applied" exhaustion into a spurious unknown.
+            // applied" exhaustion into a spurious unknown. A caller's
+            // deadline can leave even a first attempt only those
+            // milliseconds, so it gets the same floor.
             // Checked BEFORE the breaker is asked: a half-open breaker's
             // admit spends its one trial, and an attempt that is then
             // not sent reports nothing, so the breaker would stay open
             // another full window without the service being tried.
             val now = System.nanoTime()
             val remainingMs = (deadline - now) / 1_000_000
-            if (remainingMs <= 0 || (lastFailure != null && (!retryFits || remainingMs < MIN_RETRY_ATTEMPT_MS))) {
-                val capped =
-                    if (budgetMs < retryBudgetMs) {
-                        " (the ${retryBudgetMs}ms budget, capped at what the request had left of its admission bound)"
-                    } else {
-                        ""
+            if (remainingMs <= 0 ||
+                ((lastFailure != null || callerBinds) && (!retryFits || remainingMs < MIN_RETRY_ATTEMPT_MS))
+            ) {
+                val bound =
+                    when {
+                        callerBinds -> "before the caller's deadline"
+                        budgetMs < retryBudgetMs ->
+                            "within the ${budgetMs}ms retry budget (the ${retryBudgetMs}ms budget, capped at " +
+                                "what the request had left of its admission bound)"
+                        else -> "within the ${budgetMs}ms retry budget"
                     }
                 throw unavailable(
-                    "hoglite ${pool.name.lowercase()} pool did not answer $method $path within the " +
-                        "${budgetMs}ms retry budget$capped ${outcomes.summary(ownerUrlPattern.isNotBlank())} " +
-                        "(last failure: ${lastFailure?.message})",
+                    "hoglite ${pool.name.lowercase()} pool did not answer $method $path $bound " +
+                        "${outcomes.summary(ownerUrlPattern.isNotBlank())} (last failure: ${lastFailure?.message})",
                 )
             }
             val attemptMs = minOf(timeoutMs, remainingMs)
-            // Shorter than the full retry budget would have made it: the
-            // request's cap, not the pool, sets when it times out.
-            val cutShort = minOf(timeoutMs, (uncappedDeadline - now) / 1_000_000) - attemptMs > CUT_SHORT_SLACK_MS
+            // What the full retry budget would have given it. Shorter by
+            // more than the slack: the request's cap or the caller's
+            // deadline, not the pool, sets when it times out.
+            val fullMs = minOf(timeoutMs, (uncappedDeadline - now) / 1_000_000)
+            val cutShort = fullMs - attemptMs > CUT_SHORT_SLACK_MS
             if (!breaker.admit(trial = pin !is Route.Owner, fullTimeout = !cutShort)) {
                 throw unavailable(
                     "hoglite ${pool.name.lowercase()} pool circuit is open " +
@@ -1405,9 +1437,13 @@ class HogliteClient(
                         ),
                 )
             }
+            // Under any caller deadline, the whole exchange ends by the deadline or the budget,
+            // whichever binds: a body that stalls after its headers must not hold the call past
+            // the deadline even when the budget, ending first, is the bound.
+            val exchangeMs = remainingMs.takeIf { callerEnd != null }
             val resp =
                 try {
-                    send(base, path, body, attemptMs, method)
+                    send(base, path, body, attemptMs, method, exchangeMs)
                 } catch (e: InterruptedException) {
                     // Shutdown, not a backend failure: restore the flag and
                     // stop retrying.
@@ -1426,11 +1462,12 @@ class HogliteClient(
                     // SERVICE's silence feeds the breaker, and only
                     // transport silence at that: a 503 is per-tenant owner
                     // loss, not a pool outage. A timeout of an attempt the
-                    // request's cap cut short is the request's, not the
-                    // pool's, and says nothing either (class KDoc).
+                    // request's cap or the caller's deadline cut short is
+                    // the request's, not the pool's, and says nothing
+                    // either (class KDoc).
                     if (pin is Route.Owner) {
                         clearStaleOwnerPin(tenant, pin)
-                    } else if (!(cutShort && timedOut(e))) {
+                    } else if (!cutShortTimeout(e, attemptMs, fullMs)) {
                         breaker.onFailure()
                     }
                     // Only a connect that never completed proves the
@@ -1612,14 +1649,43 @@ class HogliteClient(
         }
     }
 
+    /**
+     * One attempt. [timeoutMs] is the request timeout, which on JDK 25
+     * ends at the response headers; [exchangeMs], when set, bounds the
+     * whole exchange, body included, so a body that stalls after its
+     * headers ends as an [java.net.http.HttpTimeoutException] by then.
+     */
     private fun send(
         base: String,
         path: String,
         body: ByteArray?,
         timeoutMs: Long,
         method: String,
-    ): HttpResponse<ByteArray> =
-        http.send(request(base, path, body, timeoutMs, method), HttpResponse.BodyHandlers.ofByteArray())
+        exchangeMs: Long? = null,
+    ): HttpResponse<ByteArray> {
+        val request = request(base, path, body, timeoutMs, method)
+        if (exchangeMs == null) return http.send(request, HttpResponse.BodyHandlers.ofByteArray())
+        val headers = java.util.concurrent.atomic.AtomicBoolean()
+        val pending =
+            http.sendAsync(request) { info ->
+                headers.set(true)
+                HttpResponse.BodyHandlers.ofByteArray().apply(info)
+            }
+        try {
+            return pending.get(exchangeMs, TimeUnit.MILLISECONDS)
+        } catch (e: TimeoutException) {
+            pending.cancel(true)
+            throw ExchangeTimeout("response not complete within ${exchangeMs}ms", headers.get()).apply {
+                initCause(e)
+            }
+        } catch (e: InterruptedException) {
+            pending.cancel(true)
+            throw e
+        } catch (e: ExecutionException) {
+            // The transport failure itself, as the blocking send throws it.
+            throw e.cause ?: e
+        }
+    }
 
     private fun request(
         base: String,
@@ -1670,15 +1736,42 @@ class HogliteClient(
     private fun errorCode(bytes: ByteArray): String? =
         runCatching { json.readValue<Map<String, Any?>>(bytes)["code"] as? String }.getOrNull()
 
+    /**
+     * [send]'s whole-exchange bound firing, not a transport timer: [afterHeaders] when the response
+     * headers had arrived, so only the body was late.
+     */
+    private class ExchangeTimeout(message: String, val afterHeaders: Boolean) :
+        java.net.http.HttpTimeoutException(message)
+
+    /**
+     * True when [e] is a timeout that only fired because the attempt was
+     * given [attemptMs] rather than the [fullMs] the full retry budget
+     * would have given it (class KDoc, "Circuit breaking"): a connect
+     * timeout when the cut reached below the connect timeout, any other
+     * timeout when the cut is past [CUT_SHORT_SLACK_MS]. The
+     * whole-exchange bound ended any body that arrived headers first: no
+     * transport timer covers the body, so its lateness says nothing about the pool.
+     */
+    private fun cutShortTimeout(
+        e: Throwable,
+        attemptMs: Long,
+        fullMs: Long,
+    ): Boolean {
+        val chain = generateSequence(e) { it.cause }.take(8).toList()
+        return when {
+            chain.any { it is ExchangeTimeout && it.afterHeaders } -> true
+            chain.any { it is HttpConnectTimeoutException } ->
+                minOf(fullMs, connectTimeoutMs) - minOf(attemptMs, connectTimeoutMs) > CUT_SHORT_SLACK_MS
+            chain.any { it is java.net.http.HttpTimeoutException } -> fullMs - attemptMs > CUT_SHORT_SLACK_MS
+            else -> false
+        }
+    }
+
     /** True when [e] proves the request never left: the connection itself failed. */
     private fun neverSent(e: Throwable): Boolean =
         generateSequence(e) { it.cause }.take(8).any {
             it is ConnectException || it is HttpConnectTimeoutException
         }
-
-    /** True when [e] is the attempt's timeout running out (a connect's included). */
-    private fun timedOut(e: Throwable): Boolean =
-        generateSequence(e) { it.cause }.take(8).any { it is java.net.http.HttpTimeoutException }
 
     private fun HogliteStatement.toWire(): Map<String, Any?> =
         buildMap {
@@ -1782,9 +1875,10 @@ class HogliteClient(
          * let through half-open without spending it: a dead pin would
          * otherwise re-open the breaker for a full window without the
          * service ever being tried (#679). A trial without the
-         * [fullTimeout] (one its request's cap cut short) is refused
-         * half-open, as while open: it could time out against a healthy
-         * service, so the trial waits for an attempt that could not.
+         * [fullTimeout] (one its request's cap or its caller's deadline
+         * cut short) is refused half-open, as while open: it could time
+         * out against a healthy service, so the trial waits for an
+         * attempt that could not.
          */
         @Synchronized
         fun admit(
@@ -1816,6 +1910,30 @@ class HogliteClient(
     }
 
     companion object {
+        /** The [withDeadline] in force on this thread, as a `System.nanoTime()` instant. */
+        private val callerDeadline = ThreadLocal<Long?>()
+
+        /**
+         * Bound every call [block] makes on this thread, through any
+         * client, by [deadlineNanos] (a `System.nanoTime()` instant) as
+         * well as by the retry budget. A call past the deadline is refused
+         * before it sends, like one past its budget. Nested scopes keep the
+         * earlier deadline. A thread-local, so work [block] hands to
+         * another thread is not bounded by it.
+         */
+        internal fun <T> withDeadline(
+            deadlineNanos: Long,
+            block: () -> T,
+        ): T {
+            val outer = callerDeadline.get()
+            callerDeadline.set(if (outer != null && outer - deadlineNanos < 0) outer else deadlineNanos)
+            try {
+                return block()
+            } finally {
+                if (outer == null) callerDeadline.remove() else callerDeadline.set(outer)
+            }
+        }
+
         /**
          * How long past its `exp` hoglited still accepts a token: hoglite's
          * fixed leeway, not configurable here. See "Request authority".
@@ -1896,7 +2014,7 @@ class HogliteClient(
         /** Pause between retryable attempts, including 421 re-routing. */
         const val RETRY_BACKOFF_MS = 200L
 
-        /** The least budget a retry (not a first attempt) is started with. */
+        /** The least budget a retry, or a first attempt under a caller's deadline, is started with. */
         const val MIN_RETRY_ATTEMPT_MS = 50L
 
         /**
