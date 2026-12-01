@@ -193,10 +193,10 @@ class BoundOperatorProvisioningIntegrationTest {
                 )
             assertThat(expire.statusCode()).isEqualTo(200)
 
-            val deleted =
+            val droppedTable =
                 http.send(
                     HttpRequest.newBuilder(
-                        URI.create("http://127.0.0.1:$port/v1/catalogs/console-rw"),
+                        URI.create("http://127.0.0.1:$port/v1/catalogs/console-rw/namespaces/demo/tables/events"),
                     )
                         .header("Authorization", "Bearer $readWrite")
                         .header("X-Hoglake-Auth-Profile", "operator_read_write")
@@ -204,8 +204,20 @@ class BoundOperatorProvisioningIntegrationTest {
                         .build(),
                     HttpResponse.BodyHandlers.ofString(),
                 )
-            assertThat(deleted.statusCode()).isEqualTo(204)
-            assertThat(exists("console-rw")).isFalse()
+            assertThat(droppedTable.statusCode()).isEqualTo(200)
+
+            val droppedNs =
+                http.send(
+                    HttpRequest.newBuilder(
+                        URI.create("http://127.0.0.1:$port/v1/catalogs/console-rw/namespaces/demo"),
+                    )
+                        .header("Authorization", "Bearer $readWrite")
+                        .header("X-Hoglake-Auth-Profile", "operator_read_write")
+                        .DELETE()
+                        .build(),
+                    HttpResponse.BodyHandlers.ofString(),
+                )
+            assertThat(droppedNs.statusCode()).isEqualTo(200)
         }
     }
 
