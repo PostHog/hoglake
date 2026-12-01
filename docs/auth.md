@@ -136,7 +136,7 @@ The core, which every issuer must emit:
 | --- | --- | --- |
 | `iss`, `aud`, `sub`, `exp` | yes | as above; `sub` becomes the audit actor |
 | `jti` | yes, by decision | token id, for correlating a request with a token. Required because the access log names each request's token by it, and an audit line written while a request is handled reaches the token through its `request_id`; an identity provider that does not emit one is fronted by a small issuer that does (every provider named in this document emits it) |
-| `ten` | no; absent means `tenant` | the token kind: `tenant`, `scoped`, `operator`, or [`operator_read_only`](#read-only-operators). A token without `ten` that carries `prd` is refused rather than read as a tenant token |
+| `ten` | no; absent means `tenant` | the token kind: `tenant`, `scoped`, `operator`, [`operator_read_only`](#read-only-operators), or [`operator_read_write`](#read-write-console-operators). A token without `ten` that carries `prd` is refused rather than read as a tenant token |
 | `org` | tenant and scoped, today; optional on a catalog-bound operator; forbidden on an unbound one | the tenant the token belongs to, for the audit log. On a scoped token hoglake also compares it with a namespace's org mark and refuses a namespace marked for another org as if it did not exist ([auth-tenancy.md](auth-tenancy.md) §6.2b). Required by the verifier today on tenant and scoped tokens; making it optional is tracked. On an operator token it is the binding's: a catalog-bound operator may carry it or not, and an operator token carrying `org` with no `cat` is refused as malformed, never read as fleet-wide with its org dropped |
 | `cat`, or `scope` | tenant and scoped, one or both; `cat` alone on an operator, where it binds it | `cat` is `{"<catalog>": ["read", "write", …]}`: the catalogs the token may use and the scopes on each. On a tenant token an unknown scope word is dropped, not refused; a scoped token is stricter, below. `scope` is the standard form, next paragraph. On an `operator` token `cat` is the binding: the token is an operator on the catalogs it names and nothing elsewhere (below). Every bound catalog must carry `admin`, or the token is refused as malformed; a binding that names no catalog is refused. An operator token carries no `scope`; hoglake refuses one, as hoglite does |
 
@@ -227,6 +227,26 @@ Before any server rollback, disable issuance and the proxy route. Drain the cons
 
 For local tests, set `HOGLAKE_AUTH_READ_ONLY_OPERATOR_AUDIENCE` in both the server and mint command environments.
 Use `hoglake token mint --operator --scope read --ttl 60s`.
+Do not specify `--catalog` or `--org` for this token.
+
+### Read-write console operators
+
+Use `ten: "operator_read_write"` for an interactive console operator with approved read and write access to all local PostgreSQL catalogs.
+This is a separate token kind from `operator` and `operator_read_only`.
+Set `HOGLAKE_AUTH_READ_WRITE_OPERATOR_AUDIENCE` only on the intended API target.
+The default is unset, which disables this token kind even in `warn`.
+The configured audience must differ from `HOGLAKE_AUTH_AUDIENCE`, `HOGLAKE_STORAGE_BROKER_AUDIENCE`, `HOGLAKE_AUTH_READ_ONLY_OPERATOR_AUDIENCE`, and the reserved service audiences.
+A read-only token never verifies against the read-write audience, and a read-write token never verifies against the read-only audience.
+It applies the same strict claim allowlist (`iss`, `aud`, `sub`, `jti`, `ten`, `cli`, `iat`, `exp`, `nbf`), single textual `aud`, and 8,192-byte token length cap as `operator_read_only`.
+
+The token permits local PostgreSQL catalog reads, writes, maintenance, and admin routes, as well as operator endpoints (`/metrics`, `/v1/database/health`, `/v1/maintenance/status`, `/v1/maintenance/runs`).
+Like `operator_read_only`, it never supplies downstream authority, omits Hoglite catalogs from listings, and refuses catalog access with 403 `insufficient_scope` on an instance without PostgreSQL.
+Set `X-Hoglake-Auth-Profile: operator_read_write` in the console proxy on requests carrying this token kind.
+The header enforces strict verification in every server auth mode, including `warn`, and refuses missing, invalid, or mismatched-kind tokens with 401.
+The public listener and `off` mode refuse this profile.
+
+For local tests, set `HOGLAKE_AUTH_READ_WRITE_OPERATOR_AUDIENCE` in both the server and mint command environments.
+Use `hoglake token mint --operator --scope write --ttl 60s`.
 Do not specify `--catalog` or `--org` for this token.
 
 ### Backends that verify the token themselves

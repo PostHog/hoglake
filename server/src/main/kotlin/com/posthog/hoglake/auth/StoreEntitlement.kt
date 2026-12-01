@@ -123,7 +123,7 @@ private fun storeRefusal(
         return ReadOnlyOperator.refusal("a read-only operator token cannot use this catalog operation")
     }
     val required = match?.requirement?.scopeOrNull() ?: return null
-    if (caller.kind.isOperator() || caller.catalogClaimAllows(catalog, required)) return null
+    if (caller.kind.hasOperatorWriteAccess() || caller.catalogClaimAllows(catalog, required)) return null
     return insufficientScope(catalog, required, match)
 }
 

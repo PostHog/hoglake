@@ -320,7 +320,7 @@ fun Application.installApiRoutes(
                         // Before the store: the only path that creates a namespace, on every backend.
                         reservedNamespaces.refuse(req.name)
                         val auth = call.hoglakeAuth
-                        val verifiedOperator = auth.callerOrNull?.kind?.isOperator() == true
+                        val verifiedOperator = auth.callerOrNull?.kind?.hasOperatorWriteAccess() == true
                         operatorTeamNamespaces.refuse(
                             call.catalog(),
                             req.name,
@@ -377,7 +377,8 @@ fun Application.installApiRoutes(
                                 call.request.queryParameters["message"],
                                 // Auth off, or an operator: a contained
                                 // namespace may be dropped. A tenant may not.
-                                mayDropContained = call.hoglakeAuth.callerOrNull?.kind?.isOperator() ?: true,
+                                mayDropContained =
+                                    call.hoglakeAuth.callerOrNull?.kind?.hasOperatorWriteAccess() ?: true,
                             ).toDto(),
                         )
                     }

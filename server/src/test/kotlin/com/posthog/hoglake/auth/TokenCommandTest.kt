@@ -150,6 +150,44 @@ class TokenCommandTest {
     }
 
     @Test
+    fun `operator scope write mints only the distinct read-write profile`() {
+        val signing = keygen()
+        val missing = run("mint", "--operator", "--scope", "write", env = signing)
+        assertThat(missing.exit).isEqualTo(2)
+        assertThat(missing.out).isEmpty()
+        assertThat(missing.err).contains(ReadWriteOperator.AUDIENCE_ENV)
+
+        val colliding =
+            signing +
+                (ReadOnlyOperator.AUDIENCE_ENV to TestTokens.CONSOLE_AUDIENCE) +
+                (ReadWriteOperator.AUDIENCE_ENV to TestTokens.CONSOLE_AUDIENCE)
+        assertThat(run("mint", "--operator", "--scope", "write", env = colliding).exit).isEqualTo(2)
+
+        val env =
+            signing +
+                (ReadOnlyOperator.AUDIENCE_ENV to TestTokens.CONSOLE_AUDIENCE) +
+                (ReadWriteOperator.AUDIENCE_ENV to TestTokens.CONSOLE_RW_AUDIENCE)
+        val minted = run("mint", "--operator", "--scope", "write", env = env)
+        assertThat(minted.exit).describedAs(minted.err).isZero()
+        val server =
+            AuthService.fromConfig(
+                Config(
+                    authMode = "local",
+                    authSigningKey = SecretString(env.getValue("HOGLAKE_AUTH_SIGNING_KEY")),
+                    authReadOnlyOperatorAudience = TestTokens.CONSOLE_AUDIENCE,
+                    authReadWriteOperatorAudience = TestTokens.CONSOLE_RW_AUDIENCE,
+                ),
+            )
+        val caller = server.verifier!!.verify(minted.out.trim())
+        assertThat(caller.kind).isEqualTo(Caller.Kind.OPERATOR_READ_WRITE)
+        assertThat(claims(minted.out.trim())["aud"].asText()).isEqualTo(TestTokens.CONSOLE_RW_AUDIENCE)
+        assertThat(caller.visibleCatalogs()).isNull()
+        assertThat(Scope.entries.filter { caller.holds("any", it) }).containsExactlyElementsOf(Scope.entries)
+        assertThat(run("mint", "--operator", "--scope", "write", "--catalog", "one", env = env).exit).isEqualTo(2)
+        assertThat(run("mint", "--operator", "--scope", "write", "--org", "one", env = env).exit).isEqualTo(2)
+    }
+
+    @Test
     fun `an operator token, fleet-wide or bound to one catalog`() {
         val env = keygen()
         val server =

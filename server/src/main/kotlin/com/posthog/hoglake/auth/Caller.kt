@@ -93,11 +93,18 @@ data class Caller(
 
         /** Reads across catalogs. Does not confer full operator authority. */
         OPERATOR_READ_ONLY,
+
+        /** Reads and writes local catalogs. Does not confer remote or Hoglite operator authority. */
+        OPERATOR_READ_WRITE,
         ;
 
         fun isOperator(): Boolean = this == OPERATOR
 
-        fun requiresEnforcement(): Boolean = this == SCOPED || this == OPERATOR_READ_ONLY
+        fun isConsoleOperator(): Boolean = this == OPERATOR_READ_ONLY || this == OPERATOR_READ_WRITE
+
+        fun hasOperatorWriteAccess(): Boolean = this == OPERATOR || this == OPERATOR_READ_WRITE
+
+        fun requiresEnforcement(): Boolean = this == SCOPED || isConsoleOperator()
     }
 
     /**
@@ -106,7 +113,7 @@ data class Caller(
      * `resolveActor`.
      */
     val actor: String
-        get() = if (kind.isOperator() || kind == Kind.OPERATOR_READ_ONLY) "operator:$subject" else subject
+        get() = if (kind.isOperator() || kind.isConsoleOperator()) "operator:$subject" else subject
 
     /**
      * An operator whose token names no catalog: it acts across the fleet, so
@@ -120,7 +127,7 @@ data class Caller(
      * binding with nothing in it".
      */
     val fleetWide: Boolean
-        get() = kind == Kind.OPERATOR_READ_ONLY || (kind.isOperator() && catalogScopes.isEmpty())
+        get() = kind.isConsoleOperator() || (kind.isOperator() && catalogScopes.isEmpty())
 
     /**
      * Is this caller entitled to see [catalog] at all?
@@ -139,6 +146,7 @@ data class Caller(
         scope: Scope,
     ): Boolean {
         if (kind == Kind.OPERATOR_READ_ONLY) return scope == Scope.READ
+        if (kind == Kind.OPERATOR_READ_WRITE) return true
         // An operator holds every scope on a catalog it knows: all of them for
         // a fleet-wide one, its bound catalogs' for a catalog-bound one.
         if (kind.isOperator()) return knowsCatalog(catalog)

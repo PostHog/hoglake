@@ -481,7 +481,7 @@ object AuthPolicy {
             Requirement.AUTHENTICATED -> AuthDecision.Allow
             Requirement.OPERATOR ->
                 when {
-                    !caller.kind.isOperator() -> AuthDecision.InsufficientScope(match.pattern, Scope.ADMIN)
+                    !caller.kind.hasOperatorWriteAccess() -> AuthDecision.InsufficientScope(match.pattern, Scope.ADMIN)
                     caller.fleetWide -> AuthDecision.Allow
                     // A catalog-bound operator: on a route that names a catalog
                     // (containment), the 404 of a tenant's unknown catalog, for

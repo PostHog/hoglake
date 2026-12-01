@@ -3,10 +3,10 @@ import { Link } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { createCatalog, listCatalogs } from "../api/client";
 import type { Catalog } from "../api/types";
+import { useProxySession } from "../components/Auth";
 import { ErrorBox } from "../components/ErrorBox";
 import { SkeletonRows } from "../components/Skeleton";
 import { SnapshotId } from "../components/SnapshotId";
-import { proxyAuthEnabled } from "../lib/auth";
 import { formatAge, formatBytes, formatCount } from "../lib/format";
 import { ageColumn, applySort, int64Column, nextSort, textColumn } from "../lib/sort";
 import type { ColumnSort, SortState } from "../lib/sort";
@@ -89,6 +89,7 @@ function CreateCatalogForm() {
 }
 
 export function CatalogsPage() {
+  const { canWrite } = useProxySession();
   const { data, isPending, isError, error } = useQuery({
     queryKey: ["catalogs"],
     queryFn: listCatalogs,
@@ -214,7 +215,7 @@ export function CatalogsPage() {
           )}
         </table>
       )}
-      {!proxyAuthEnabled() && <CreateCatalogForm />}
+      {canWrite && <CreateCatalogForm />}
     </section>
   );
 }

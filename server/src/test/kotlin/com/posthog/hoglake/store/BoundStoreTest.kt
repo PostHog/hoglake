@@ -94,6 +94,7 @@ class BoundStoreTest {
                     StaticSigningKeys(TestTokens.KID, pair.public as ECPublicKey),
                     predicateFields = setOf("team_id"),
                     readOnlyOperatorAudience = TestTokens.CONSOLE_AUDIENCE,
+                    readWriteOperatorAudience = TestTokens.CONSOLE_RW_AUDIENCE,
                 ) { 1_700_000_100L },
             )
         }
@@ -253,6 +254,19 @@ class BoundStoreTest {
         assertThat(status).isEqualTo(HttpStatusCode.Forbidden)
         assertThat(body).contains("insufficient_scope")
         assertThat(stores.calls).isEmpty()
+    }
+
+    @Test
+    fun `a read-write console operator can mutate its bound catalog but not another catalog in warn`() {
+        val readWrite = TestTokens.mint(pair, TestTokens.readWriteOperatorClaims())
+        val stores = RecordingStores(contained)
+        request(AuthMode.WARN, readWrite, stores) { views ->
+            views.view<CatalogStore>().createNamespace("alpha", "ns", null, null, null)
+            assertThatThrownBy { views.view<CatalogStore>().createNamespace("beta", "ns", null, null, null) }
+                .isInstanceOf(HoglakeException.NotFound::class.java)
+        }
+        assertThat(stores.calls.map { it.name to it.arguments.firstOrNull() })
+            .containsExactly("CatalogStore.createNamespace" to "alpha")
     }
 
     @Test

@@ -335,6 +335,7 @@ class JwtVerifier(
      */
     private val ignoreUnknownScopedRouting: Boolean = false,
     internal val readOnlyOperatorAudience: String? = null,
+    internal val readWriteOperatorAudience: String? = null,
     private val clock: () -> Long = { System.currentTimeMillis() / 1000 },
 ) {
     init {
@@ -344,7 +345,22 @@ class JwtVerifier(
         require(issuer.isNotBlank()) { "auth issuer must be configured when auth is not off" }
         require(audience.isNotBlank()) { "auth audience must be configured when auth is not off" }
         if (readOnlyOperatorAudience != null) {
-            require(ReadOnlyOperator.configuredAudience(readOnlyOperatorAudience, audience) == readOnlyOperatorAudience)
+            require(
+                ReadOnlyOperator.configuredAudience(
+                    readOnlyOperatorAudience,
+                    audience,
+                    otherConsoleAudience = readWriteOperatorAudience,
+                ) == readOnlyOperatorAudience,
+            )
+        }
+        if (readWriteOperatorAudience != null) {
+            require(
+                ReadWriteOperator.configuredAudience(
+                    readWriteOperatorAudience,
+                    audience,
+                    readOnlyAudience = readOnlyOperatorAudience,
+                ) == readWriteOperatorAudience,
+            )
         }
         require(skewSeconds in 0..600) { "auth clock skew must be 0..600s, got $skewSeconds" }
         require(scopedMaxLifetimeSeconds > 0) {
@@ -396,8 +412,8 @@ class JwtVerifier(
         validateIssuerAndAudience(claims)
 
         val caller = toCaller(claims)
-        if (caller.kind == Caller.Kind.OPERATOR_READ_ONLY && token.length > ReadOnlyOperator.MAX_TOKEN_LENGTH) {
-            throw JwtViolation(JwtViolation.MALFORMED, "read-only operator token is too long")
+        if (caller.kind.isConsoleOperator() && token.length > ReadOnlyOperator.MAX_TOKEN_LENGTH) {
+            throw JwtViolation(JwtViolation.MALFORMED, "console operator token is too long")
         }
         return caller
     }
@@ -495,12 +511,25 @@ class JwtVerifier(
         // spelling has to be accepted or a standards-conforming issuer we point
         // at would be refused.
         val aud = claims.get("aud") ?: throw JwtViolation(JwtViolation.MISSING_CLAIM, "claim 'aud' is missing")
-        if (claims.get("ten")?.textValue() == ReadOnlyOperator.KIND) {
+        val ten = claims.get("ten")?.textValue()
+        if (ten == ReadOnlyOperator.KIND) {
             val dedicated =
                 readOnlyOperatorAudience
                     ?: throw JwtViolation(JwtViolation.PROFILE_NOT_ENABLED, "read-only operator tokens are not enabled")
             if (!aud.isTextual || aud.textValue() != dedicated) {
                 throw JwtViolation(JwtViolation.WRONG_AUDIENCE, "invalid read-only operator audience")
+            }
+            return
+        }
+        if (ten == ReadWriteOperator.KIND) {
+            val dedicated =
+                readWriteOperatorAudience
+                    ?: throw JwtViolation(
+                        JwtViolation.PROFILE_NOT_ENABLED,
+                        "read-write operator tokens are not enabled",
+                    )
+            if (!aud.isTextual || aud.textValue() != dedicated) {
+                throw JwtViolation(JwtViolation.WRONG_AUDIENCE, "invalid read-write operator audience")
             }
             return
         }
@@ -525,6 +554,9 @@ class JwtVerifier(
         if (readOnlyOperatorAudience != null && readOnlyOperatorAudience in audiences) {
             throw JwtViolation(JwtViolation.WRONG_AUDIENCE, "this audience requires a read-only operator token")
         }
+        if (readWriteOperatorAudience != null && readWriteOperatorAudience in audiences) {
+            throw JwtViolation(JwtViolation.WRONG_AUDIENCE, "this audience requires a read-write operator token")
+        }
         if (audience !in audiences) {
             throw JwtViolation(JwtViolation.WRONG_AUDIENCE, "aud $audiences does not contain '$audience'")
         }
@@ -545,6 +577,10 @@ class JwtVerifier(
         if (kindText == ReadOnlyOperator.KIND) {
             ReadOnlyOperator.validate(claims)
             return Caller(subject, null, Caller.Kind.OPERATOR_READ_ONLY, emptyMap(), tokenId, clientName)
+        }
+        if (kindText == ReadWriteOperator.KIND) {
+            ReadWriteOperator.validate(claims)
+            return Caller(subject, null, Caller.Kind.OPERATOR_READ_WRITE, emptyMap(), tokenId, clientName)
         }
         val routing = routing(claims)
         // routing() is null with an `rtg` present only when it was ignored as unknown.

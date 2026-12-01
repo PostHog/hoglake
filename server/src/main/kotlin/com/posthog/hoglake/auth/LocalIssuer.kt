@@ -114,6 +114,38 @@ class LocalIssuer(
         }
     }
 
+    /** A fleet-wide console operator token with local read-write access. */
+    fun readWriteOperator(
+        subject: String,
+        clientName: String,
+        ttlSeconds: Long,
+        dedicatedAudience: String,
+    ): String = sign(readWriteOperatorClaims(subject, clientName, ttlSeconds, dedicatedAudience, clock(), tokenId()))
+
+    internal fun readWriteOperatorClaims(
+        subject: String,
+        clientName: String,
+        ttlSeconds: Long,
+        audience: String,
+        issuedAt: Long,
+        jti: String,
+    ): ObjectNode {
+        val dedicated =
+            requireNotNull(ReadWriteOperator.configuredAudience(audience, this.audience)) {
+                "${ReadWriteOperator.AUDIENCE_ENV} is required for read-write operator tokens"
+            }
+        require(ttlSeconds > 0) { "ttl must be positive" }
+        return mapper.createObjectNode().apply {
+            put("iss", issuer)
+            put("aud", dedicated)
+            put("sub", subject)
+            put("jti", jti)
+            put("ten", ReadWriteOperator.KIND)
+            put("cli", clientName)
+            times(this, issuedAt, ttlSeconds)
+        }
+    }
+
     /** The claims a tenant or scoped token carries, in the order the token carries them. */
     fun tenantClaims(
         subject: String,

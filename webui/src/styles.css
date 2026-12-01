@@ -482,8 +482,10 @@ tr.has-deletes {
   white-space: nowrap;
 }
 
-/* Neutral header control — must not pick up the accent `button` look. */
-button.theme-toggle {
+/* Neutral header control — must not pick up the accent `button` or `a` look. */
+button.theme-toggle,
+a.theme-toggle {
+  display: inline-block;
   background: transparent;
   border: 1px solid var(--border);
   color: var(--text-dim);
@@ -491,10 +493,13 @@ button.theme-toggle {
   border-radius: 4px;
   padding: 1px 8px;
   line-height: 1.4;
+  text-decoration: none;
 }
-button.theme-toggle:hover {
+button.theme-toggle:hover,
+a.theme-toggle:hover {
   color: var(--text);
   border-color: var(--text-dim);
+  text-decoration: none;
 }
 /* Sits beside theme-toggle and takes its quiet look rather than the
    140px form-control default: it is a preference, not a page filter. */
@@ -1180,7 +1185,8 @@ button.hbars-more:hover {
 .auth-expiring {
   color: var(--warn);
 }
-button.auth-button {
+button.auth-button,
+a.auth-button {
   font-size: 12px;
 }
 .sign-in-panel {
