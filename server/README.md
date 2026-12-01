@@ -2564,10 +2564,27 @@ upload claim, and for a served-namespace or stream reader; the refusal is counte
 `not_entitled` in the auth refusal series. A caller that is not scoped,
 the read-only operator included, gets the 422.
 
+For a scoped caller every operation acts on the namespace its
+authorization resolved: hoglake hands the store that namespace's stored
+name, and a read at a snapshot or timestamp answers as a missing
+namespace unless the name resolves at that pin to the same namespace,
+by id. A served namespace reads its source namespace the same way, and
+is read-only: every write answers 403 `read_only_catalog`. This costs
+one more namespace lookup per pinned scoped read and per served import
+read. Two residuals: the commit request is not rewritten (its body is
+the receipt's fingerprint), so while the flag is off a scoped commit
+spelling its namespace otherwise than stored could land in a twin
+created with exactly that spelling between the authorization and the
+commit, if the twin holds a table of the same name; and a future
+`at_timestamp` is resolved twice, by the check and by the read, so the
+two can differ by one snapshot.
+
 A refusal for a name that resolved to nothing echoes the request, since
 there is no stored spelling to quote: `table '<namespace as asked>.<table
 as asked>' in catalog '<catalog>' at snapshot N`, and a commit's
-`unknown table` names the table as asked. An idempotent commit replayed
+`unknown table` names the table as asked; for a scoped caller, a
+missing table's 404 names its namespace by the stored spelling. An
+idempotent commit replayed
 in another spelling is a different payload: 422 `idempotency_key reused
 with a different request`.
 
@@ -2673,20 +2690,37 @@ resolve by fold whatever the flag says.
 
 The lookups are served by three partial indexes on the folded name of
 live namespaces, table versions and views (V38), not unique, because a
-database may already hold fold-equal pairs. V38 builds them with a plain
+database may already hold fold-equal pairs. V38 builds them with
 `CREATE INDEX IF NOT EXISTS` inside the migration's 5 s `lock_timeout`
-window; the plan tests are `V38FoldedNameIndexMigrationIntegrationTest`
+window, after a `DO` block drops an index of the same name that is
+INVALID (a failed concurrent hand build) or built over another
+expression, which `IF NOT EXISTS` alone would keep; the plan tests are
+`V38FoldedNameIndexMigrationIntegrationTest`
 and `CommitNameResolutionPlanIntegrationTest`.
 
 **Hoglite tenants created before this release have no `NOCASE`
-indexes.** A new tenant gets three at bootstrap
-(`HogliteSchema.NAME_NOCASE_INDEXES`); there is no tenant upgrade, so an
-existing tenant scans its namespace's live names on every lookup that
-is not an exact probe. Measured on a live hoglited, one table lookup,
-p50 including the round trip: 0.7 to 1.6 ms with the index at any size,
-1.6 ms without it among 5,000 live tables, 10.9 ms (p95 18.5 ms) among
-50,000. The design's
-[Hoglite section](../docs/identifier-case.md#hoglite) has the table.
+indexes.** A new tenant gets four at bootstrap
+(`HogliteSchema.NAME_NOCASE_INDEXES`: live namespaces, tables and views,
+and `table_versions_name_nocase`, which is not partial because time
+travel reads ended versions). There is no tenant upgrade, so an existing
+tenant scans its namespace's live tables on a lookup at head and its
+namespace's version history on a lookup at a snapshot. The upgrade is
+the four `CREATE INDEX IF NOT EXISTS` statements. Measured on hoglited
+build-588542c8 with one namespace of 40,001 tables, one version each,
+mean per call including a ~1.0-1.6 ms round trip: a table lookup at a
+snapshot 1.8 ms with the indexes and 9.1 ms without, at head 1.7 ms and
+8.6 ms, planScan at head 7.5 ms and 14.1 ms. A tenant with deep version
+history was not measured. The design's
+[Hoglite section](../docs/identifier-case.md#hoglite) has the tables.
+
+**Hoglite resolves a commit's names when it plans.** The write
+transaction guards the resolved table by id, not by name, so while
+`HOGLAKE_REFUSE_COLLIDING_NAMES` is off a commit to `events` that planned
+while only `Events` was live registers its files to `Events` even if
+`events` is created before the commit is written. PostgreSQL resolves
+under the commit lock and would register them to `events`. With the
+flag on the second table cannot be created. Hoglite's refusals name the
+namespace and table as stored, in PostgreSQL's words.
 A Hoglite read session's scoped reads are resolved by hoglited, which
 matches names exactly until its own scoped queries fold.
 

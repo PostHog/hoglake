@@ -353,12 +353,16 @@ that has become ambiguous since prepare is a durable `rejected`, with
   and that WARN now name the table as stored, on both stores. So do
   the commit path's refusals and their typed fields
   (`ddl_since_read_snapshot`'s `tables`, `table_recreated`'s `table`,
-  the dropped-table refusal).
+  the dropped-table refusal), on both stores ([Hoglite](#hoglite)).
 - **A refusal for a name that resolved to nothing echoes the request.**
   There is no stored spelling to quote: a missing table is
   `table '<namespace as asked>.<table as asked>' in catalog '<catalog>'
   at snapshot N`, and a commit's `unknown table` names the table as
-  asked.
+  asked. One exception: for a scoped caller, a missing table's 404
+  names its namespace by the stored spelling, because the operation
+  acts on the namespace its authorization resolved
+  ([Authorization](#authorization)). A caller that is not scoped sees
+  the spelling it asked for.
 - **Listings list stored names**, both members of a legacy pair
   included.
 - **A replay keys on the request as sent.** An idempotent commit
@@ -491,7 +495,11 @@ counted.
 
 Three partial expression indexes serve both the lookup and the
 collision check. V38 builds them (`CREATE INDEX IF NOT EXISTS`, inside
-the migration's 5 s `lock_timeout` window):
+the migration's 5 s `lock_timeout` window). A `DO` block first drops an
+index of the same name that is INVALID, as a failed concurrent hand
+build leaves one, or that is built over another expression, because
+`IF NOT EXISTS` matches on the name alone and would otherwise leave
+every folded lookup filtered:
 
 ```sql
 CREATE INDEX hog_namespace_live_name_folded
@@ -596,19 +604,25 @@ statements outside the Hoglite store.
   than the object itself. For a table or a view the guard reads both
   `tables` and `views`. hoglite serializes a tenant's transactions,
   which is what the commit lock gives PostgreSQL.
-- **A `NOCASE` index for new tenants, from the start.** `NOCASE` cannot
-  use the `BINARY` live-name indexes (`tables_live`, `views_live`,
-  `namespaces_live`) for the name, so without one a lookup scans live
-  names. `HogliteSchema.DDL` gains `tables(namespace, name COLLATE
-  NOCASE)`, `views(namespace, name COLLATE NOCASE)` and
-  `namespaces(name COLLATE NOCASE)`, each `WHERE dropped_snapshot IS
-  NULL` and not unique, for the reason the PostgreSQL ones start out
-  not unique. They are `HogliteSchema.NAME_NOCASE_INDEXES`, laid down by
-  the bootstrap only. Tenants have no migrations (`HogliteSchema`
-  KDoc), and this change carries no tenant upgrade, so a tenant that
-  already exists gives the same answers and scans one namespace's live
-  names per lookup until one adds the indexes. That upgrade is the three
-  `CREATE INDEX IF NOT EXISTS` statements alone; no table is rebuilt.
+- **Four `NOCASE` indexes for new tenants, from the start.** `NOCASE`
+  cannot use the `BINARY` name indexes (`tables_live`, `views_live`,
+  `namespaces_live`, `table_versions_name`) for the name, so without
+  one a lookup scans. `HogliteSchema.NAME_NOCASE_INDEXES` holds
+  `namespaces(name COLLATE NOCASE)`, `tables(namespace, name COLLATE
+  NOCASE)` and `views(namespace, name COLLATE NOCASE)`, each `WHERE
+  dropped_snapshot IS NULL`, and `table_versions_name_nocase ON
+  table_versions(namespace_id, name COLLATE NOCASE, end_snapshot)`,
+  which is not partial because time travel reads ended versions. None
+  is unique, for the reason the PostgreSQL ones start out not unique.
+  A head read finds the table through `tables`' head name
+  (`tables_live_name_nocase`); a read at a snapshot searches
+  `table_versions_name_nocase`. The bootstrap alone lays them down.
+  Tenants have no migrations (`HogliteSchema` KDoc), and this change
+  carries no tenant upgrade, so a tenant that already exists gives the
+  same answers and, until one adds the indexes, scans its namespace's
+  live tables at head and its namespace's version history at a
+  snapshot. That upgrade is the four `CREATE INDEX IF NOT EXISTS`
+  statements alone; no table is rebuilt.
 - **The scan is bounded by one namespace's live tables**, as long as
   the store resolves the namespace to its stored name first and then
   compares `namespace` exactly. Measured on in-process SQLite 3.46.1
@@ -641,6 +655,22 @@ statements outside the Hoglite store.
   | 5,000 | 705 / 880 | 837 / 1,095 | 1,625 / 2,085 |
   | 50,000 | 621 / 823 | 679 / 864 | 10,861 / 18,541 |
 
+  Measured once more after head reads moved to `tables`' head name and
+  the version index was added: hoglited build-588542c8, one namespace of
+  40,001 tables with one version each, 40 calls after 5 warm-ups, mean
+  µs per call including the round trip:
+
+  | Call | New tenant | Tenant without the indexes |
+  |---|---|---|
+  | Round trip (`SELECT 1`) | 1,632 | 1,023 |
+  | Table lookup at a snapshot | 1,801 | 9,054 |
+  | Table lookup by head name | 1,740 | 8,598 |
+  | planScan at head | 7,512 | 14,131 |
+  | planScan at a snapshot | 6,141 | 12,231 |
+
+  Not measured: a tenant with deep version history, where the lookup at
+  a snapshot without the index reads every version of the namespace.
+
   The largest tenant's live-table count is still not known
   ([open question 5](#open-questions)).
 - **About forty statements compare a name** across
@@ -650,14 +680,43 @@ statements outside the Hoglite store.
   an audit. Resolving the namespace and table to ids once and passing
   ids down is the smaller change.
 - **Same status, code and body on both backends**, in one test class
-  parameterized over them (AGENT.md, Hoglite considerations).
+  parameterized over them (AGENT.md, Hoglite considerations). Hoglite's
+  refusals name the namespace and table as stored, in PostgreSQL's
+  words: a namespace drop's refusals, clearing a non-empty namespace's
+  containment, drop and truncate's `table_recreated`, the alter's
+  refusals, the partition `key_index` 422 and the changefeed's
+  `reconciliation_required`.
+- **A commit's names resolve at plan, not under a lock.** Hoglite
+  resolves a commit's table names when it plans, and the write
+  transaction guards the resolved table by id, not by name. So while
+  `HOGLAKE_REFUSE_COLLIDING_NAMES` is off, a commit to `events` that
+  planned while only `Events` was live registers its files to `Events`
+  even if `events` is created before the commit is written. PostgreSQL
+  resolves under the commit lock and would register them to `events`.
+  With the flag on the second table cannot be created, so the
+  difference does not arise. This is documented, not guarded.
 
 ### Authorization
 
 - **Authorize the resolved object, never the spelling.** The namespace
-  gate reads a namespace's containment by name (`NamespaceGate`). It
-  uses the same resolver as the handler, so `TEAM_5` is authorized as
-  `team_5` is, on the mark that namespace carries.
+  gate reads a namespace's containment by name (`NamespaceGate`), so
+  `TEAM_5` is authorized as `team_5` is, on the mark that namespace
+  carries. For a scoped caller every operation then acts on the
+  namespace its authorization resolved: hoglake hands the store that
+  namespace's stored name, and a read at a snapshot or timestamp
+  answers as a missing namespace unless the name resolves at that pin
+  to the same namespace, by id (`CatalogStore.namespaceIdAt`). A served
+  namespace reads its source namespace the same way. The cost is one
+  more namespace lookup for a scoped caller's pinned read and for a
+  served import read.
+
+  Two residuals remain. The commit request is not rewritten, because
+  its body is the receipt's fingerprint: while the flag is off, a
+  scoped commit that spells its namespace otherwise than stored could
+  land in a twin created with exactly that spelling between the
+  authorization and the commit, if the twin holds a table of the same
+  name. And a future `at_timestamp` is resolved twice, by the check and
+  by the read, so the two can differ by one snapshot.
 - **The reused-name refusal must fold.** `requireNeverHeld` refuses to
   mark a namespace contained when another namespace has ever had its
   name, because a read at a past snapshot resolves the namespace by
@@ -697,12 +756,18 @@ statements outside the Hoglite store.
   The served path is matched exactly: only the canonical lowercase
   `team_<id>` is served (`CatalogStoreSelector.servedBinding` through
   `TeamNamespaces.id`, whose pattern is case-sensitive), so `TEAM_5`
-  is not a served path. Behind it, `ServedNamespaces` resolves the
-  pinned namespace among the source catalog's with
-  `NameResolution.among`, a published stream table name matches the
-  request by fold, and `MountReadService` finds the stream table through
-  `TableRepo.findAt`. Their readers are scoped, so ambiguity is a
-  missing table or namespace to them. This half is PostgreSQL only.
+  is not a served path. Behind it, `ServedNamespaces` reads the source
+  namespace the caller rule proved the team on (`ProvenTeam.source`),
+  by its stored name, and checks its id at a pin
+  (`CatalogStore.namespaceIdAt`); a published stream table name matches
+  the request by fold, and `MountReadService` finds the stream table
+  through `TableRepo.findAt`. Their readers are scoped, so ambiguity is
+  a missing table or namespace to them. A served namespace's answers
+  carry the served (canonical) name in `name` and `namespace`, as the
+  stream half does, never the source's stored spelling. A served
+  namespace is read-only: every write answers 403 `read_only_catalog`,
+  so a client never builds object paths for one. This half is
+  PostgreSQL only.
 - **A remote schema's alias rewrite compares by fold.** The mount host
   resolves the schema's name by fold and answers its stored spelling,
   and `NamespaceFieldRewrite` accepts any fold-equal answer and replaces
@@ -893,7 +958,13 @@ What the tree holds, by concern. Classes named `Hoglite*` under
   `test_identifier_case_vectors.py`, both pinning 87 vectors), plus a
   property that `Identifiers.fold` equals Java's `toLowerCase(ENGLISH)`
   on valid identifiers and differs from Kotlin's `lowercase()` on the
-  Kelvin sign. NOT BUILT: the property against PostgreSQL's
+  Kelvin sign. `IdentifiersFuzzTest` checks on every fuzz input that the
+  fold is an ASCII-only lowercase, that `foldEquals` is symmetric and
+  equals equality of the folds, that `validateColumn` refuses exactly
+  the pattern's refusals and names whose fold starts `_hog`, and that
+  `NameResolution.among` resolves exact, then single, then ambiguous,
+  each against a reference written apart from the code. NOT BUILT: the
+  property against PostgreSQL's
   `lower(x COLLATE "C")` and SQLite's `NOCASE`. Both stores are
   exercised through the lookups below, not by a property over the
   identifier pattern.
@@ -901,7 +972,12 @@ What the tree holds, by concern. Classes named `Hoglite*` under
   backends: lookup at head and at a snapshot, case-only renames, drops
   through another spelling, the flag on and off for every kind, a table
   against a view in both orders in the same spelling and another case,
-  exact duplicates, and atomic table creation's outcomes. The
+  exact duplicates, atomic table creation's outcomes, a commit to one
+  member of a legacy pair checked against that member's object-prefix
+  layout, and Hoglite's refusals naming the stored names in
+  PostgreSQL's words. `HogliteExtendedGuardRaceIntegrationTest` pins
+  that, with the flag on, a twin table, view or namespace created inside
+  a create's window still refuses it inside the transaction. The
   PostgreSQL-only `NameCaseIntegrationTest` and the Hoglite-only
   `HogliteIdentifierCaseIntegrationTest` cover the service layer of each
   store. There is no namespace or view rename in the API, so "rename"
@@ -937,18 +1013,31 @@ What the tree holds, by concern. Classes named `Hoglite*` under
   scoped caller reaches its namespace through another spelling and never
   another team's, a legacy pair is a missing namespace to a scoped caller
   and `ambiguous_name` to anyone else, and an upload claim must spell the
-  stored name. The reused-name refusal on a fold-equal dropped namespace
-  is in `NameCaseIntegrationTest` and the parity class.
-- **The plan.** `V38FoldedNameIndexMigrationIntegrationTest` and
+  stored name; and an operation, a pinned read included, acts on the
+  namespace the grant authorized, never on a fold-equal twin.
+  `ServedNamespacesIntegrationTest`: a source namespace stored in another
+  case is served under the served name, at head and pinned, and a
+  pinned served read never reads a twin. `CollidingNamesWarnKeyTest`: a
+  table and a namespace with the same id are two WARN parents. The
+  reused-name refusal on a fold-equal dropped namespace is in
+  `NameCaseIntegrationTest` and the parity class.
+- **The plan.** `V38FoldedNameIndexMigrationIntegrationTest` (which
+  also replaces an INVALID or differently built index of V38's name) and
   `CommitNameResolutionPlanIntegrationTest` (132,002 version rows; 3 and
-  4 buffers per probe).
+  4 buffers per probe). On Hoglite, `HogliteIdentifierCaseIntegrationTest`
+  runs `EXPLAIN QUERY PLAN` through hoglited for the table lookup at a
+  snapshot, and `HogliteSchemaTest` pins that `table_versions` has the
+  non-partial folded index.
 - **Mutation.** Done on the branch, per AGENT.md; the tree records the
   tests, not the flips.
 - **Fuzzing.** The wire corpus gained case variants
   (`case_creation_colliding_columns`, `case_alter_rename`,
-  `case_commit_append`) and the identifier target gained four
+  `case_commit_append`) and the identifier target gained eight
   (`case_mixed`, `case_reserved_prefix`, `case_kelvin`,
-  `case_dotted_capital_i`).
+  `case_dotted_capital_i`, and `case_resolve_exact`,
+  `case_resolve_single`, `case_resolve_ambiguous`,
+  `case_resolve_kelvin`, which split on `/` into a requested name and
+  its siblings).
 
 ## Alternatives rejected
 
@@ -996,11 +1085,13 @@ What the tree holds, by concern. Classes named `Hoglite*` under
 4. **A lowercase-only catalog option** for catalogs that will be
    registered in Glue. Not now.
 5. **How many live tables does the largest Hoglite tenant hold?** A
-   tenant created before the `NOCASE` index scans its namespace's live
-   names on every lookup that is not an exact probe
-   ([Hoglite](#hoglite)). The cost per lookup is measured (the timing
-   table there); the tenant count is still unknown. A tenant upgrade
-   that adds the index comes first if it is in the tens of thousands.
+   tenant created before the `NOCASE` indexes scans its namespace's live
+   tables on a lookup at head and its namespace's version history on a
+   lookup at a snapshot ([Hoglite](#hoglite)). The cost per lookup is
+   measured (the timing tables there; about 9 ms against 1.8 ms among
+   40,001 tables); the tenant count is still unknown. A tenant upgrade
+   that adds the four indexes comes first if it is in the tens of
+   thousands.
 
 ## Appendix: audit queries
 
