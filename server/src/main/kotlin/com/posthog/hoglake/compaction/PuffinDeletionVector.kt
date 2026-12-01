@@ -59,6 +59,9 @@ object PuffinDeletionVector {
     private val PUFFIN_MAGIC = byteArrayOf(0x50, 0x46, 0x41, 0x31) // "PFA1"
     private val DV_MAGIC = byteArrayOf(0xD1.toByte(), 0xD3.toByte(), 0x39, 0x64)
     private val json = ObjectMapper()
+    private const val ROARING_COOKIE = 12347
+    private const val ROARING_COOKIE_NO_RUN = 12346
+    private const val MAX_ROARING_CONTAINERS = 1 shl 16
 
     fun read(bytes: ByteArray): DeletionVector {
         require(bytes.size >= PUFFIN_MAGIC.size * 3 + 8) { "puffin file too small (${bytes.size} bytes)" }
@@ -130,18 +133,22 @@ object PuffinDeletionVector {
         val buckets = LinkedHashMap<Int, RoaringBitmap>()
         repeat(Math.toIntExact(bucketCount)) { bucket ->
             val key = Integer.reverseBytes(stream.readInt())
+            requireRoaringHeader(stream, bucket, key)
             val bitmap = RoaringBitmap()
-            // The Java stream format IS the spec's portable 32-bit format,
-            // so the container count and every container's size are read
-            // by the roaring library from bytes we do not get to validate
-            // first: reimplementing that parse here to bounds-check it
-            // would duplicate the library's format knowledge and rot the
-            // day the format gains a variant. Contain it instead. A
-            // hostile size surfaces as NegativeArraySizeException (#83);
-            // the catch is by CATEGORY, not by class, so the next shape
-            // this parser fails on is covered the day it appears.
-            // IOException is deliberately not caught — a truncated stream
-            // is already an honest refusal.
+            // The Java stream format IS the spec's portable 32-bit format.
+            // Its header (cookie + container count) is checked above,
+            // because the library's own refusal of it is not stable:
+            // 1.6.29 threw NegativeArraySizeException on a negative count
+            // (#83), 1.6.30 throws InvalidRoaringFormat and rethrows it as
+            // a cause-less IOException. Past the header, every container's
+            // size is still read by the library from bytes we do not
+            // validate first: reimplementing that parse would duplicate
+            // the library's format knowledge and rot the day the format
+            // gains a variant. Contain it instead — the catch is by
+            // CATEGORY, not by class, so the next shape this parser fails
+            // on is covered the day it appears. IOException is
+            // deliberately not caught — a truncated stream is already an
+            // honest refusal.
             try {
                 bitmap.deserialize(stream)
             } catch (e: RuntimeException) {
@@ -155,6 +162,36 @@ object PuffinDeletionVector {
         }
         require(stream.read() == -1) { "trailing bytes after the DV bitmap" }
         return DeletionVector(buckets)
+    }
+
+    /**
+     * Portable 32-bit roaring header (RoaringFormatSpec): LE cookie, then
+     * the container count — packed in the cookie's high 16 bits (minus
+     * one) when the bitmap has run containers, else a separate LE int.
+     * More than 2^16 containers cannot exist. Peeks: the stream is reset
+     * so the library reads the header itself.
+     */
+    private fun requireRoaringHeader(
+        stream: DataInputStream,
+        bucket: Int,
+        key: Int,
+    ) {
+        stream.mark(8)
+        val cookie = Integer.reverseBytes(stream.readInt())
+        val containers =
+            when {
+                cookie and 0xFFFF == ROARING_COOKIE -> (cookie ushr 16) + 1
+                cookie == ROARING_COOKIE_NO_RUN -> Integer.reverseBytes(stream.readInt())
+                else -> throw IllegalArgumentException(
+                    "corrupt $BLOB_TYPE roaring bitmap in bucket $bucket (key $key): " +
+                        "bad cookie 0x${Integer.toHexString(cookie)}",
+                )
+            }
+        require(containers in 0..MAX_ROARING_CONTAINERS) {
+            "corrupt $BLOB_TYPE roaring bitmap in bucket $bucket (key $key): " +
+                "container count $containers is outside [0, $MAX_ROARING_CONTAINERS]"
+        }
+        stream.reset()
     }
 
     private fun requireMagic(

@@ -99,7 +99,7 @@ dependencies {
     // Compaction applies DVs at rewrite time (PuffinDeletionVector.kt), and
     // the Java RoaringBitmap serialize/deserialize format IS the portable
     // interoperable format the spec requires.
-    implementation("org.roaringbitmap:RoaringBitmap:1.6.29")
+    implementation("org.roaringbitmap:RoaringBitmap:1.6.30")
 
     // Logging + observability
     implementation("ch.qos.logback:logback-classic:1.6.6")
