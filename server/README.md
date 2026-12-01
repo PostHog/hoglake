@@ -358,14 +358,18 @@ name, since the case-insensitive step below binds them: over an id-less
 copy the old values into the new column. A name is matched
 exactly first, and then by the one id-less field that differs from it
 only in ASCII case (`UserId` in a footer for column `userid`), which is
-how truffle matches it. truffle also matches a few non-ASCII
+how truffle matches it. The two steps are two phases under each parent:
+every column first binds by id or exact name and takes its field, and
+only the untaken id-less fields and the columns still unbound enter the
+case-insensitive step, so a case twin bound exactly is neither a
+candidate nor a rival there. truffle also matches a few non-ASCII
 spellings (it lowercases with `Locale.ENGLISH` and compares ignoring
 case, so a footer's `\u212Aey`, `\u017Fid` and `\u0131d` (Kelvin
 sign, long s, dotless i) read as `key`, `sid` and `id`); the server's
 fold stays ASCII, and such a column binds nothing here either, with the
 same consequences as below, rather than null-filling what Trino reads.
 When two candidates remain on either side (two
-such fields, or two live columns for one field) nothing binds: the
+such fields, or two columns still unbound for one field) nothing binds: the
 hydrator records no stats for that column, and compaction skips the
 group as `unconvertible_schema` instead of null-filling the column
 ([identifier-case.md](../docs/identifier-case.md), "Ingestion and file
@@ -2569,24 +2573,31 @@ missing one gets. That is the guarantee: by comparing answers across
 spellings (`Team_5` answers 404 once another team's `TEAM_5` exists)
 a scoped caller can still infer a fold-equal twin and its spelling. The
 same 404 holds in a write that names its namespaces in the body, on an
-upload claim, and for a served-namespace or stream reader; the refusal is counted once as
-`not_entitled` in the auth refusal series. A caller that is not scoped,
-the read-only operator included, gets the 422.
+upload claim, and for a served-namespace or stream reader; the refusal
+is counted once as `not_entitled` in the auth refusal series. A caller
+that is not scoped, the read-only operator included, gets the 422.
 
 For a scoped caller every operation acts on the namespace its
 authorization resolved: hoglake hands the store that namespace's stored
 name, and a read at a snapshot or timestamp answers as a missing
 namespace unless the name resolves at that pin to the same namespace,
-by id. A served namespace reads its source namespace the same way, and
+by id; a partition-lookup continuation without `snapshot` is checked
+at its cursor's own pin, since the unsigned cursor lets the caller choose
+it. A served namespace reads its source namespace the same way, and
 is read-only: every write answers 403 `read_only_catalog`. This costs
 one more namespace lookup per pinned scoped read and per served import
-read. Two residuals: the commit request is not rewritten (its body is
-the receipt's fingerprint), so while the flag is off a scoped commit
-spelling its namespace otherwise than stored could land in a twin
-created with exactly that spelling between the authorization and the
-commit, if the twin holds a table of the same name; and a future
-`at_timestamp` is resolved twice, by the check and by the read, so the
-two can differ by one snapshot.
+read. Two residuals. The commit request is not rewritten (its body is
+the receipt's fingerprint), so a scoped commit spelling its namespace
+otherwise than stored resolves that spelling again at commit: while the
+flag is off, a twin namespace spelled exactly as the request, with a
+table of the same name, created between the authorization and the
+commit, would take its files. Containment still holds them: on both
+stores the commit reads the containment of every path's first segment
+as well as of its target namespaces, and refuses a path under a
+contained namespace other than the commit's own ("belongs to contained
+namespace"), so only a file outside every contained prefix could be
+registered in the twin. And a future `at_timestamp` is resolved twice,
+by the check and by the read, so the two can differ by one snapshot.
 
 A refusal for a name that resolved to nothing echoes the request, since
 there is no stored spelling to quote: `table '<namespace as asked>.<table
@@ -2620,7 +2631,9 @@ than once`). Metric labels and typed refusal fields that carry a table
 name now carry the stored one, on both stores:
 `hoglake_blind_partitioned_appends_total{catalog,namespace,table}` and
 its WARN, `ddl_since_read_snapshot`'s `tables`, `table_recreated`'s
-`table`, and the dropped-table refusal. An `ambiguous_name` refusal of a
+`table`, and the dropped-table refusal. Hoglite's refusals name the
+namespace and table as stored, in PostgreSQL's words. An
+`ambiguous_name` refusal of a
 commit is counted as `validation` in `hoglake_commits_total` (a
 PostgreSQL-only series, #677) and audited as `ambiguous_name`.
 
@@ -2721,6 +2734,8 @@ snapshot 1.8 ms with the indexes and 9.1 ms without, at head 1.7 ms and
 8.6 ms, planScan at head 7.5 ms and 14.1 ms. A tenant with deep version
 history was not measured. The design's
 [Hoglite section](../docs/identifier-case.md#hoglite) has the tables.
+A Hoglite read session's scoped reads are resolved by hoglited, which
+matches names exactly until its own scoped queries fold.
 
 **Hoglite resolves a commit's names when it plans.** The write
 transaction guards the resolved table by id, not by name, so while
@@ -2728,10 +2743,7 @@ transaction guards the resolved table by id, not by name, so while
 while only `Events` was live registers its files to `Events` even if
 `events` is created before the commit is written. PostgreSQL resolves
 under the commit lock and would register them to `events`. With the
-flag on the second table cannot be created. Hoglite's refusals name the
-namespace and table as stored, in PostgreSQL's words.
-A Hoglite read session's scoped reads are resolved by hoglited, which
-matches names exactly until its own scoped queries fold.
+flag on the second table cannot be created.
 
 **Mount hosts during a rolling deploy.** A remote schema's alias rewrite
 accepts any fold-equal answer from the host. An OLD replica that reads

@@ -217,6 +217,14 @@ nothing else. Two names are **fold-equal** when their folds are equal.
   fold `É` and `é` would be two legal columns that truffle reads as
   one. No Unicode fold is the same in every runtime below, either. The
   rule is sound only while names are ASCII.
+- **truffle's reader maps three non-ASCII names the fold does not.**
+  It matches an id-less footer name after lowercasing it with
+  `Locale.ENGLISH` and comparing ignoring case, which also equates the
+  Kelvin sign (U+212A) with `k`, the long s (U+017F) with `s` and the
+  dotless ı (U+0131) with `i`. The server does not widen its fold to
+  match. A column that only that mapping would bind to an id-less field
+  binds nothing, and is treated as an ambiguous match
+  ([Ingestion](#ingestion-and-file-registration)).
 - **`VariantShredding` keeps its own fold, on purpose.** It compares
   the names of shredded fields, which are JSON keys and may hold any
   Unicode, and it folds them as truffle's Parquet reader does, with the
@@ -393,17 +401,27 @@ that has become ambiguous since prepare is a durable `rejected`, with
   extension. This covers truffle `INSERT`, pyhoglake, millrace,
   hedgerow and compaction outputs.
 - **Files without field ids bind by fold-equal name, on the server and
-  in truffle.** truffle already binds by id, then by exact name, then
-  ignoring case (`HoglakeParquetFields.bind`). The server binds an
-  id-less field by exact name only (`FooterStats.bindIndex`, which the
-  hydrator and `ParquetRewriter` share), so the two disagree about the
-  same file today. `bindIndex` gains truffle's last step: the one
-  id-less sibling fold-equal to the column.
+  in truffle.** truffle binds by id, then by exact name, then ignoring
+  case (`HoglakeParquetFields.bind`). Before this change the server
+  bound an id-less field by exact name only, so the two disagreed about
+  the same file. The server's binder (`FooterStats.Binder`, which the
+  hydrator and `ParquetRewriter` share) now runs in two phases under
+  each parent. First every column binds by field id, then by exact
+  name, and the fields bound this way are taken. Then each column still
+  unbound binds the one untaken id-less field whose name is fold-equal
+  to its own. Ambiguity is counted only among the untaken fields and
+  the columns still unbound, so a case twin bound by id or by its exact
+  field neither competes for the other twin's single candidate nor
+  makes it ambiguous.
 - **An ambiguous fold match binds nothing.** Two id-less file siblings
-  fold-equal to one column, or two live columns fold-equal to one file
-  field, with no exact match: the hydrator records no stats for the
-  column, and compaction refuses the input. It never null-fills a
-  column it could not bind for this reason. The refused group is
+  fold-equal to one column, or two columns still unbound fold-equal to
+  one file field: the hydrator records no stats for the column, and
+  compaction refuses the input. It never null-fills a column it could
+  not bind for this reason. A column still unbound whose name matches
+  an untaken id-less field only under truffle's Unicode case mapping
+  ([The fold](#the-fold)) is ambiguous too: the hydrator records no
+  stats for it, and compaction refuses the input rather than null-fill
+  values Trino reads. The refused group is
   counted as `unconvertible_schema`: like that counter's other cases it
   clears when the schema or the file set changes.
 - **An exact spelling is never a fold candidate.** A file field spelled
@@ -422,15 +440,22 @@ that has become ambiguous since prepare is a durable `rejected`, with
   too, and the server agrees: the hydrator records no stats for a file
   whose schema names two siblings the same (`FooterStats`,
   `duplicateSiblingNames`), and compaction refuses it
-  (`ParquetRewriter.refuseDuplicateNames`). Before #766 the extension read every
-  column of such a file as NULL, with no error, because its table
-  columns carry field-id identifiers and DuckDB's by-name mapping
+  (`ParquetRewriter.refuseDuplicateNames`). Before #766 the extension
+  read every column of such a file as NULL, with no error, because its
+  table columns carry field-id identifiers and DuckDB's by-name mapping
   matched none of them.
+- **Fold binding widens the dropped-name hazard to every spelling of
+  the name.** Over an id-less field `UserId`, dropping column `UserId`
+  and adding `userid` makes compaction copy the old values into
+  `userid`, as an exact re-add always did. The `idless_files_present`
+  guard covers this only once the hydrator has flagged the file.
 - **Writers match their input to columns by exact name**, as now:
   pyhoglake's Arrow columns (`_align_table`), millrace's payload keys
   (`doc.get(column.name)`), hedgerow's projection. A payload key is
   data: `UserId` sent to column `userid` is an unknown key, not a
-  match. pyhoglake's side is an [open question](#open-questions).
+  match. pyhoglake's side was decided in
+  [open question 3](#open-questions): exact, with a refusal that names
+  the fold-equal column.
 
 The disagreement over id-less files is reachable today, without any of
 this design. PostHog's Trino import path
@@ -705,18 +730,34 @@ statements outside the Hoglite store.
   namespace its authorization resolved: hoglake hands the store that
   namespace's stored name, and a read at a snapshot or timestamp
   answers as a missing namespace unless the name resolves at that pin
-  to the same namespace, by id (`CatalogStore.namespaceIdAt`). A served
-  namespace reads its source namespace the same way. The cost is one
+  to the same namespace, by id (`CatalogStore.namespaceIdAt`). A
+  partition-lookup continuation is checked at its cursor's pin when the
+  request carries no `snapshot`: the cursor is unsigned and carries its
+  own snapshot, so the caller chooses that pin, and a check without it
+  answered 400 `cursor does not match lookup` where a first request
+  answered the missing-table 404, which told the caller whether a case
+  twin of its namespace held the table. A served namespace reads its
+  source namespace the same way. The cost is one
   more namespace lookup for a scoped caller's pinned read and for a
   served import read.
 
   Two residuals remain. The commit request is not rewritten, because
-  its body is the receipt's fingerprint: while the flag is off, a
-  scoped commit that spells its namespace otherwise than stored could
-  land in a twin created with exactly that spelling between the
-  authorization and the commit, if the twin holds a table of the same
-  name. And a future `at_timestamp` is resolved twice, by the check and
-  by the read, so the two can differ by one snapshot.
+  its body is the receipt's fingerprint, so a scoped commit that spells
+  its namespace otherwise than stored resolves that spelling again at
+  commit. While the flag is off, someone could create, between the
+  authorization and the commit, a twin namespace spelled exactly as
+  the request and a table of the same name in it, and the commit would
+  resolve to that table. Its files are still held to containment: on
+  both stores the commit reads the containment of every path's first
+  segment as well as of its target namespaces
+  (`CommitService.containmentNames`, and `HogliteCommit`'s), and
+  `Containment.violation` refuses a path whose segment is a contained
+  namespace other than the commit's own ("belongs to contained
+  namespace"). So a file under the caller's own contained prefix is
+  refused for a table in the twin, and only a file outside every
+  contained prefix could be registered there. And a future
+  `at_timestamp` is resolved twice, by the check and by the read, so
+  the two can differ by one snapshot.
 - **The reused-name refusal must fold.** `requireNeverHeld` refuses to
   mark a namespace contained when another namespace has ever had its
   name, because a read at a past snapshot resolves the namespace by
@@ -849,7 +890,7 @@ Two more rules fall out of keying on the resolved id:
 | Consumer | Before | Change |
 |---|---|---|
 | truffle (`trino-hoglake`) | Sends Trino's lowercased names; builds write paths from them; exposes no hoglake views (`HoglakeMetadata` has no view methods) | Build write paths, and the names in commits, from the `namespace` and `name` of the table response: PostHog/truffle#245, which ships before the server resolves case ([Rollout](#rollout)). `checkNoCaseCollision` stays for legacy files. One read follow-up: the shared connector hides namespaces that are not lowercase from `SHOW SCHEMAS` (`HoglakeSharedConnector.listSchemaNames`), so after step 3 such a namespace is queryable but not listed; listing it is gated on `case-insensitive-names-v1` |
-| Server: hydrator and compaction | Bind a file field without an id by exact name only (`FooterStats.bindIndex`) | Exact name, then the one fold-equal id-less sibling; an ambiguous match binds nothing ([Ingestion](#ingestion-and-file-registration)) |
+| Server: hydrator and compaction | Bind a file field without an id by exact name only (`FooterStats.bindIndex`) | Id and exact name first, then the one untaken fold-equal id-less sibling (`FooterStats.Binder`); an ambiguous match, or one only truffle's Unicode case mapping makes, binds nothing ([Ingestion](#ingestion-and-file-registration)) |
 | Trino harness (`server/trino/`) | No mixed-case case | A namespace, table and column created in mixed case through the REST API, read through Trino in lowercase. A file without field ids whose column is spelled in another case, read before and after compaction. Both are in `HoglakeTrinoIntegrationTest` (`mixedCaseNamesAreReadThroughTrinoInLowercase`, `idlessColumnSpelledInAnotherCaseReadsTheSameAfterCompaction`) |
 | pyhoglake | Exact names. `Catalog.namespace()` keeps the caller's spelling on its fallback path; table paths come from `TableInfo` | Takes namespace, table and view names from responses, and builds URLs, commit names and object paths from them; 422 `ambiguous_name` is `AmbiguousNameError`. Ships with the server at step 3: its fallback would otherwise build paths from the caller's spelling. Arrow columns keep matching exactly, and the refusal names a column that differs only by case ([open question 3](#open-questions)) |
 | duckdb-client | Resolves through listings; conflict-checks DDL itself | Has truffle's hazard: for a namespace its listing does not show, it builds the write path from the name the user typed (`HoglakeTransaction::GetSchema`'s probe). The fix is PostHog/hoglake#762, which, like truffle's, ships before step 3 reaches a server the extension writes to. It binds a file without field ids by the server's rule from PostHog/hoglake#766 on, which fixes #761 ([Ingestion](#ingestion-and-file-registration)). One gap remains: `CREATE SCHEMA` checks only the listing, not the server, for a fold-equal namespace. With the capability it may later drop the listing round trip, and it still takes the namespace's and table's spelling from the server's answer (#762 makes that a rule in `duckdb-client/DESIGN.md`) |
@@ -994,12 +1035,18 @@ What the tree holds, by concern. Classes named `Hoglite*` under
 - **Id-less binding.** `ParquetRewriterTest` and `FooterStatsTest`
   (another case binds, exact outranks fold, an ambiguous fold match
   refuses the input and records no stats, the fold is ASCII only, an
-  id-bearing field never binds by name) and
-  `HogliteIdlessBindingIntegrationTest` (hydrated and compacted end to
-  end). The Trino harness reads the same values before and after
+  id-bearing field never binds by name, a twin bound by id or by its
+  exact field leaves the one fold candidate to the other twin, and a
+  Kelvin sign, long s or dotless i that only Trino maps binds nothing and
+  refuses the input), and `HogliteIdlessBindingIntegrationTest` and the
+  PostgreSQL `IdlessBindingIntegrationTest` (hydrated and compacted end
+  to end). The Trino harness reads the same values before and after
   compaction
   (`idlessColumnSpelledInAnotherCaseReadsTheSameAfterCompaction`). The
-  `NestedAgreement` fuzz target gained id-less fields in varied case.
+  `NestedAgreement` fuzz target gained id-less fields in varied case,
+  the Trino import shape, decoys in the Kelvin sign, long s and dotless
+  i, and fields inside a list's element and a map's value; its pinned
+  seeds are deterministic tests in `NestedCampaignRegressionTest`.
 - **Paths.** On both backends, a commit that names an object-prefix
   table, or a table in a contained namespace, in another spelling: with
   paths under the stored spelling it is accepted, with paths under the
