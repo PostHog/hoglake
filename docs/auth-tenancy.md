@@ -587,6 +587,7 @@ samplers start only after PostgreSQL initializes; a hoglite-only process never s
 | No `rtg`, or a different catalog | PostgreSQL default, or 404 when the default is `none` |
 | Hoglite catalog listing | Only the token's routed catalog |
 | Publications or the maintenance export on hoglite | 501 `not_supported_on_backend` |
+| `DELETE /v1/catalogs/{catalog}` on hoglite | Needs an `operator` token: hoglite deletes a tenant only for an operator, so a `tenant` token with `admin` gets 403 before anything is fenced (#683) |
 | A configured served namespace named in the path, in a catalog this server does not hold (§6.5d) | Resolved before all of the above, whatever the token's `rtg`: read from its source catalog in PostgreSQL, or refused |
 | A remote schema named in the path, in a catalog this server holds (§6.5c) | Resolved next, before any store: relayed to its host, or refused |
 
@@ -817,9 +818,11 @@ to claim.
 - **Callers.** A non-operator gets 403 `forbidden`: a tenant, and a scoped
   token, which cannot create namespaces at all. Operators are unaffected, and
   so is auth `off`, which has no callers to tell apart.
-- **Auth modes.** Under `warn`, a request with no valid token is treated as
-  the operator, as everywhere else, so this rule is enforced only in `enforce`
-  mode or on the public listener.
+- **Auth modes.** In `warn` mode, a request needs a verified operator token to
+  create a matching namespace. The namespace check returns 403 if the request
+  reaches it without that token. Backend routing runs first. For example, a
+  Hoglite-only server returns 404 when a request has no verified backend
+  placement. Other namespace creates keep their existing behavior.
 - **Boot.** Each entry must match the catalog-name pattern, else the server
   does not start.
 - **Existing namespaces are left alone.** One created before its catalog was
@@ -832,7 +835,7 @@ to claim.
 | `read` | catalog get, namespaces, tables, views, files, scan, changes, partitions, stats, storage-usage, snapshots, options read, consumers read |
 | `write` | commit (all three forms), uploads, table-creations, alter, truncate, drop namespace/table, options write, consumers write |
 | `maintenance` | `POST …/maintenance/{expire,compact,rehydrate,cleanup}`, publications create/delete |
-| `admin` | `DELETE /v1/catalogs/{catalog}` (tenant-scoped self-service drop), client management for this tenant |
+| `admin` | `DELETE /v1/catalogs/{catalog}` (tenant-scoped self-service drop; PostgreSQL only, a hoglite catalog needs an `operator` token, see the routing amendment to §6.2; tenant-admin drop on hoglite is PostHog/hoglite#31), client management for this tenant |
 
 The scopes are ordered `read < write < maintenance < admin`, and a held scope
 satisfies every requirement at or below it (`Scope.satisfies`, by ordinal), so a

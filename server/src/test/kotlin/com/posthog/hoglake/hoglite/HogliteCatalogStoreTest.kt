@@ -24,6 +24,7 @@ import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -124,9 +125,13 @@ class HogliteCatalogStoreTest {
             "t-$catalog-1"
         })
 
+    /** The executors of [concurrentServer]s: shut down after each test, with their servers stopped. */
+    private val executors = mutableListOf<ExecutorService>()
+
     @AfterEach
     fun stop() {
         server.stop(0)
+        executors.forEach { it.shutdownNow() }
     }
 
     private fun handle(ex: HttpExchange) {
@@ -848,6 +853,47 @@ class HogliteCatalogStoreTest {
         }
     }
 
+    @Test
+    fun `a late drop's release and delete run on the full retry budget, not the request's capped remainder`() {
+        // A drop for a request that queued 29.5 s of its 30 s bound has
+        // the 1 s floor left for its reads, and the engine takes 1.5 s
+        // over the release and again over the delete. Neither carries a
+        // txid, but neither is a read: after the fence has committed,
+        // one cut to 1 s would fail the drop with the catalog fenced
+        // against writes and its tenant still there. Both run on the
+        // client's retry budget, as the fence does, and the drop
+        // completes.
+        //
+        // MUTATION: drop `lifecycle = true` from `release` (or from
+        // `deleteTenant`) and this reds: BackendUnavailable naming the
+        // capped 1000ms budget, with the tenant still there.
+        seed("t-wh-1", "wh")
+        park = { call ->
+            if (call == "POST /v1/t/t-wh-1/release" || call == "DELETE /v1/tenants/t-wh-1") {
+                CountDownLatch(1).also { slow ->
+                    Thread {
+                        Thread.sleep(1_500)
+                        slow.countDown()
+                    }.apply { isDaemon = true }.start()
+                }
+            } else {
+                null
+            }
+        }
+        val engine = concurrentServer()
+        try {
+            val (gated, gatedStore) = gatedStore(engine)
+            val dropped = underRequest(admission(queuedMs = 29_500)) { gatedStore.dropCatalog("wh", null, null) }
+            assertThat(dropped.name).isEqualTo("wh")
+            assertThat(tenants.keys).isEmpty()
+            assertThat(requests.takeLast(2))
+                .containsExactly("POST /v1/t/t-wh-1/release", "DELETE /v1/tenants/t-wh-1")
+            assertThat(gated.callsInFlight).isEqualTo(0)
+        } finally {
+            engine.stop(0)
+        }
+    }
+
     /**
      * Run [operation] under a request on a one-permit store while a RIVAL
      * request queues for that permit from the moment [parkedCall] (one of
@@ -914,7 +960,7 @@ class HogliteCatalogStoreTest {
      */
     private fun concurrentServer(): HttpServer =
         HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0).apply {
-            executor = Executors.newCachedThreadPool()
+            executor = Executors.newCachedThreadPool().also { executors += it }
             createContext("/") { ex -> handle(ex) }
             start()
         }
@@ -986,6 +1032,31 @@ class HogliteCatalogStoreTest {
         assertThat(failure).hasMessageContaining("2 consumer offset(s) remain")
         assertThat(tenants["t-wh-1"]!!.dropping).isFalse()
         assertThat(requests.filter { it.startsWith("DELETE") || it.endsWith("/release") }).isEmpty()
+    }
+
+    /** A drop that failed after its fence (release or delete) is resumed by a retry, not refused as "being dropped". */
+    @Test
+    fun `a retried drop of a fenced catalog releases and deletes its tenant`() {
+        seed("t-wh-1", "wh")
+        tenants["t-wh-1"]!!.dropping = true
+
+        assertThat(store.dropCatalog("wh", null, null).name).isEqualTo("wh")
+
+        assertThat(tenants).isEmpty()
+        val writes = requests.filterNot { it.contains("/query") }
+        assertThat(writes).containsExactly(
+            writes[0],
+            "POST /v1/t/t-wh-1/release",
+            "DELETE /v1/tenants/t-wh-1",
+        )
+        assertThat(writes[0]).startsWith("POST /v1/t/t-wh-1/tx :: ${HogliteCatalogStore.NAME_GUARD_SQL}")
+        // The fake passes a guard whose SQL it does not recognise, so
+        // pin the fence: its only statement naming `dropping` is the
+        // UPDATE. Any guard on `dropping` would refuse every retry.
+        val fence = txStatements.single()
+        assertThat(fence.filter { "dropping" in it })
+            .containsExactly("UPDATE meta SET dropping = 1 WHERE id = 1")
+        assertThat(fence.last()).isEqualTo("UPDATE meta SET dropping = 1 WHERE id = 1")
     }
 
     // ---- namespace containment -------------------------------------------

@@ -673,6 +673,67 @@ class HogliteCompactionIntegrationTest {
     }
 
     @Test
+    fun `an interrupted manual sweep does not unwind while a carried group worker still runs`() {
+        // The carried admission is only good while the request holds its
+        // permit, which it gives back once the sweep thread unwinds. Both
+        // group workers park in their publish ignoring interrupts (as
+        // object-store I/O can); the sweep thread is interrupted, then
+        // interrupted again while it waits. It stays until the workers
+        // are released, rather than leaving them to call hoglite under an
+        // admission whose permit is gone.
+        //
+        // MUTATION: drop `awaitCarried` in `CompactionExecutor.executeWave`
+        // and a repeated interrupt ends the pool's bounded shutdown wait:
+        // the sweep thread is gone while the workers are parked.
+        val cat = fixture()
+        appendReal(cat, "a.parquet", 4)
+        appendReal(cat, "b.parquet", 4)
+        appendReal(cat, "c.parquet", 6)
+        appendReal(cat, "d.parquet", 6)
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val sweep =
+            HogliteCompaction(store, objects, defaults().copy(parallelGroups = 2), beforeCommit = { _, _ ->
+                entered.countDown()
+                while (true) {
+                    try {
+                        release.await()
+                        break
+                    } catch (_: InterruptedException) {
+                        // Ignored, as the I/O this stands for can.
+                    }
+                }
+            })
+        val admission =
+            com.posthog.hoglake.RequestAdmission(System.nanoTime(), 30_000).also { it.admit(System.nanoTime()) }
+        val failure = java.util.concurrent.atomic.AtomicReference<Throwable?>()
+        val sweeper =
+            Thread {
+                failure.set(
+                    org.assertj.core.api.Assertions.catchThrowable {
+                        com.posthog.hoglake.RequestAdmission.carrying(admission) {
+                            sweep.runOnce(cat, null, MaintenanceTrigger.MANUAL)
+                        }
+                    },
+                )
+            }
+        sweeper.start()
+        try {
+            assertThat(entered.await(30, TimeUnit.SECONDS)).isTrue()
+            repeat(10) {
+                sweeper.interrupt()
+                Thread.sleep(100)
+            }
+            assertThat(sweeper.isAlive).describedAs("the sweep waits for its parked workers").isTrue()
+        } finally {
+            release.countDown()
+            sweeper.join(30_000)
+        }
+        assertThat(sweeper.isAlive).isFalse()
+        assertThat(failure.get()).isInstanceOf(PartialResult::class.java)
+    }
+
+    @Test
     fun `interruption after an earlier publication preserves partial counters`() {
         val cat = fixture()
         appendReal(cat, "a.parquet", 4)

@@ -180,7 +180,16 @@ class HogliteRejected(
  * must not spend the trial the service's own attempt needs. Were an
  * owner's answer to reset the count, live owners of pinned tenants
  * would keep a dead service's breaker from ever tripping, and the
- * unpinned tenants would pay a full timeout per attempt. This is what
+ * unpinned tenants would pay a full timeout per attempt. Nor does a
+ * service attempt CUT SHORT by its request's budget cap ("Bulkhead",
+ * below: a late request's attempt can get the 1 s floor) count when it
+ * times out: that timeout says the request ran out, not that the pool
+ * did, and a burst of late requests would otherwise open the breaker
+ * over a service that answers every fresh request in 2 s. Such an
+ * attempt is not the half-open trial either — it is refused while the
+ * breaker is open, so the trial goes to an attempt with the normal
+ * timeout. Its other transport failures (a refused connect) count as
+ * any service attempt's do. This is what
  * converts a down pool into instant typed 503s instead of timeout
  * convoys — hoglake's Postgres path fails fast through Hikari's 5 s
  * connectionTimeout, and this is the hoglite equivalent of that
@@ -245,10 +254,11 @@ class HogliteRejected(
  *    is held.
  *
  * Every path to the engine on a request's behalf goes through the gate:
- * [call] (and so `tx`, `query`, `queryBatch` and the tenant lifecycle)
- * and the typed scoped reads ([readScopedNamespace], [readScopedTable],
- * [readScopedScan], through [scopedRead]). [reachable] does not; it is
- * the readiness probe's, which bypasses the dispatcher.
+ * [call] (and so `tx`, `query`, `queryBatch` and the tenant lifecycle),
+ * the typed scoped reads ([readScopedNamespace], [readScopedTable],
+ * [readScopedScan]) and the local-only metadata forwards
+ * ([forwardScopedMetadata]), through [scopedRead]. [reachable] does
+ * not; it is the readiness probe's, which bypasses the dispatcher.
  *
  * The budget a request's call runs under is also capped at what the
  * request has left of its admission bound
@@ -270,7 +280,16 @@ class HogliteRejected(
  * defaults), where PostgreSQL still tries the same late commit with a
  * shortened lock wait and never cuts the commit itself. The permit
  * still bounds the threads write calls hold, and [retryBudgetMs] how
- * long each holds one.
+ * long each holds one. The tenant lifecycle mutations a drop makes
+ * after its fence has committed ([release], [deleteTenant]) are not
+ * capped either: they carry no txid, but they are not reads, and one
+ * cut to the 1 s floor would leave the catalog fenced against writes
+ * until a retry of the drop got through, where the full budget would
+ * have finished the cleanup. [createTenant] stays capped: it runs
+ * before anything of the create has committed, and is idempotent. A
+ * forwarded local-only metadata mutation ([forwardScopedMetadata]: a
+ * namespace or table create, a table commit, a delete) is not capped
+ * for the write `tx`'s reason; its list (GET) is.
  */
 class HogliteClient(
     private val standardUrl: String,
@@ -372,6 +391,9 @@ class HogliteClient(
     /** Requests waiting for a permit right now. For tests. */
     internal val permitWaiters: Int get() = waiting.get()
 
+    /** Threads queued inside the [bulkhead] itself, past [permitWaiters]' count. For tests. */
+    internal val permitQueueLength: Int get() = bulkhead?.queueLength ?: 0
+
     /** Bind immutable request authority. Share transport, routing pins, breakers and the bulkhead. */
     internal fun forRequest(token: String?): HogliteClient =
         HogliteClient(
@@ -404,20 +426,28 @@ class HogliteClient(
      * Run one typed scoped read, [read] given its timeout: under a
      * dispatched request it takes a bulkhead permit and its timeout is
      * [readTimeoutMs] capped at the request's remaining budget, like
-     * every [call] (class KDoc, "Bulkhead"). The scoped table and scan
+     * every [call] (class KDoc, "Bulkhead"), less the permit wait, as a
+     * call's attempts are. The scoped table and scan
      * handlers call these on the request dispatcher with no
      * `NamespaceGate` lookup before them, so this is the only bound on
      * the threads they hold. The refusal names [what], never the target.
+     * A local-only metadata mutation forwarded through here is not
+     * [capped]: it takes the permit, but keeps the full [readTimeoutMs]
+     * less the permit wait, since one cut short after it was sent is
+     * outcome-unknown, as a write `tx`'s attempt is (class KDoc).
      */
     private inline fun <T> scopedRead(
         what: String,
+        capped: Boolean = true,
         read: (Long) -> T,
     ): T {
         val admission = RequestAdmission.current()
-        val budgetMs = admission?.remainingBudgetMs()?.let { minOf(readTimeoutMs, it) } ?: readTimeoutMs
-        val held = takeRequestPermit(admission, System.nanoTime() + budgetMs * 1_000_000, what)
+        val budgetMs =
+            admission?.remainingBudgetMs()?.takeIf { capped }?.let { minOf(readTimeoutMs, it) } ?: readTimeoutMs
+        val deadline = System.nanoTime() + budgetMs * 1_000_000
+        val held = takeRequestPermit(admission, deadline, what)
         try {
-            return read(budgetMs)
+            return read(maxOf(1L, (deadline - System.nanoTime()) / 1_000_000))
         } finally {
             if (held) releaseRequestPermit(admission)
         }
@@ -505,6 +535,37 @@ class HogliteClient(
                 table,
                 snapshot,
                 tableUuid,
+                budgetMs,
+            )
+        }
+    }
+
+    /**
+     * Forward one typed local-only metadata list or mutation to the Hoglite owner with the caller's token.
+     * It holds the request thread, so it runs under [scopedRead]: a list (GET) capped like the reads,
+     * a create, commit or delete under the permit but not the cap.
+     */
+    internal fun forwardScopedMetadata(
+        method: String,
+        tenant: String,
+        catalog: String,
+        subpath: String,
+        query: String?,
+        requestBody: ByteArray?,
+    ): ScopedForwardResult {
+        val token = bearerToken
+        if (shared == null || token == null) throw HogliteScopedNamespaceRead.metadataUnavailable()
+        return scopedRead("$method scoped metadata forward", capped = method == "GET") { budgetMs ->
+            HogliteScopedNamespaceRead.forwardMetadata(
+                http,
+                standardUrl,
+                token,
+                method,
+                tenant,
+                catalog,
+                subpath,
+                query,
+                requestBody,
                 budgetMs,
             )
         }
@@ -776,7 +837,14 @@ class HogliteClient(
      * retry it as transitional during rolling upgrades.)
      */
     fun deleteTenant(tenant: String) {
-        call(tenant, "/v1/tenants/${tenantSegment(tenant)}", null, readTimeoutMs, method = "DELETE") { status, bytes ->
+        call(
+            tenant,
+            "/v1/tenants/${tenantSegment(tenant)}",
+            null,
+            readTimeoutMs,
+            method = "DELETE",
+            lifecycle = true,
+        ) { status, bytes ->
             when (status) {
                 200, 404 -> Unit
                 else -> throw HogliteRejected(status, String(bytes))
@@ -790,7 +858,8 @@ class HogliteClient(
         newClass: String? = null,
     ) {
         val query = if (newClass != null) "?class=$newClass" else ""
-        call(tenant, "/v1/t/${tenantSegment(tenant)}/release$query", null, readTimeoutMs) { status, bytes ->
+        val path = "/v1/t/${tenantSegment(tenant)}/release$query"
+        call(tenant, path, null, readTimeoutMs, lifecycle = true) { status, bytes ->
             when (status) {
                 200, 409 -> Unit
                 else -> throw HogliteRejected(status, String(bytes))
@@ -827,7 +896,8 @@ class HogliteClient(
      * it runs under the request's bulkhead permit — the one its
      * operation already holds, or one taken here for its own duration —
      * or is refused before any attempt when none frees in time. A write
-     * `tx` takes the permit but not the cap (class KDoc).
+     * `tx` and a [lifecycle] mutation take the permit but not the cap
+     * (class KDoc).
      */
     private fun <T> call(
         tenant: String,
@@ -837,18 +907,24 @@ class HogliteClient(
         method: String = "POST",
         /** Set for a `tx`: its attempts can apply, so the call tracks whether one may have. */
         txid: String? = null,
+        /** A drop's post-fence [release] or [deleteTenant]: not a read, so not capped (class KDoc). */
+        lifecycle: Boolean = false,
         parse: (Int, ByteArray) -> T,
     ): T {
         val admission = RequestAdmission.current()
         // A write tx is not capped: its attempt cut short after it was
-        // sent is outcome-unknown (class KDoc).
+        // sent is outcome-unknown (class KDoc). Nor is a lifecycle mutation.
         val budgetMs =
-            admission?.remainingBudgetMs()?.takeIf { txid == null }?.let { minOf(retryBudgetMs, it) }
+            admission?.remainingBudgetMs()?.takeIf { txid == null && !lifecycle }?.let { minOf(retryBudgetMs, it) }
                 ?: retryBudgetMs
-        val deadline = System.nanoTime() + budgetMs * 1_000_000
+        val started = System.nanoTime()
+        val deadline = started + budgetMs * 1_000_000
         val held = takeRequestPermit(admission, deadline, "$method $path")
         try {
-            return attempts(tenant, path, body, timeoutMs, method, txid, budgetMs, deadline, parse)
+            return attempts(
+                tenant, path, body, timeoutMs, method, txid, budgetMs, deadline,
+                started + retryBudgetMs * 1_000_000, parse,
+            )
         } finally {
             if (held) releaseRequestPermit(admission)
         }
@@ -934,7 +1010,12 @@ class HogliteClient(
         bulkhead?.release()
     }
 
-    /** The retry loop of [call]; [budgetMs] is what [deadline] was set from, for the exhaustion message. */
+    /**
+     * The retry loop of [call]; [budgetMs] is what [deadline] was set
+     * from, for the exhaustion message, and [uncappedDeadline] is where
+     * the full [retryBudgetMs] would have put it, which tells an attempt
+     * the request's cap cut short (class KDoc, "Circuit breaking").
+     */
     private fun <T> attempts(
         tenant: String,
         path: String,
@@ -944,12 +1025,16 @@ class HogliteClient(
         txid: String?,
         budgetMs: Long,
         deadline: Long,
+        uncappedDeadline: Long,
         parse: (Int, ByteArray) -> T,
     ): T {
         var lastFailure: Throwable? = null
         // True once an attempt of a tx may have applied. From then on the
         // call ends committed or unknown, never "not committed".
         var mayHaveApplied = false
+        // False once a failed attempt left too little budget for a retry
+        // after the backoff: the call ends without sleeping it.
+        var retryFits = true
 
         // What the attempts met, so an exhausted budget says WHICH failure
         // spent it: timeouts (a slow or stalled engine) read differently
@@ -964,6 +1049,12 @@ class HogliteClient(
             }
 
         fun backoff() {
+            // A pause after which no retry could start holds the thread
+            // for nothing: end the call now.
+            if ((deadline - System.nanoTime()) / 1_000_000 - RETRY_BACKOFF_MS < MIN_RETRY_ATTEMPT_MS) {
+                retryFits = false
+                return
+            }
             try {
                 sleeper(RETRY_BACKOFF_MS)
             } catch (e: InterruptedException) {
@@ -1025,8 +1116,9 @@ class HogliteClient(
             // admit spends its one trial, and an attempt that is then
             // not sent reports nothing, so the breaker would stay open
             // another full window without the service being tried.
-            val remainingMs = (deadline - System.nanoTime()) / 1_000_000
-            if (remainingMs <= 0 || (lastFailure != null && remainingMs < MIN_RETRY_ATTEMPT_MS)) {
+            val now = System.nanoTime()
+            val remainingMs = (deadline - now) / 1_000_000
+            if (remainingMs <= 0 || (lastFailure != null && (!retryFits || remainingMs < MIN_RETRY_ATTEMPT_MS))) {
                 val capped =
                     if (budgetMs < retryBudgetMs) {
                         " (the ${retryBudgetMs}ms budget, capped at what the request had left of its admission bound)"
@@ -1039,7 +1131,11 @@ class HogliteClient(
                         "(last failure: ${lastFailure?.message})",
                 )
             }
-            if (!breaker.admit(trial = pin !is Route.Owner)) {
+            val attemptMs = minOf(timeoutMs, remainingMs)
+            // Shorter than the full retry budget would have made it: the
+            // request's cap, not the pool, sets when it times out.
+            val cutShort = minOf(timeoutMs, (uncappedDeadline - now) / 1_000_000) - attemptMs > CUT_SHORT_SLACK_MS
+            if (!breaker.admit(trial = pin !is Route.Owner, fullTimeout = !cutShort)) {
                 throw unavailable(
                     "hoglite ${pool.name.lowercase()} pool circuit is open " +
                         "(${breaker.consecutiveFailures} consecutive failures); refusing fast for " +
@@ -1054,7 +1150,7 @@ class HogliteClient(
             }
             val resp =
                 try {
-                    send(base, path, body, minOf(timeoutMs, remainingMs), method)
+                    send(base, path, body, attemptMs, method)
                 } catch (e: InterruptedException) {
                     // Shutdown, not a backend failure: restore the flag and
                     // stop retrying.
@@ -1072,17 +1168,19 @@ class HogliteClient(
                     // this tenant's news, not the pool's (#679). Only the
                     // SERVICE's silence feeds the breaker, and only
                     // transport silence at that: a 503 is per-tenant owner
-                    // loss, not a pool outage.
+                    // loss, not a pool outage. A timeout of an attempt the
+                    // request's cap cut short is the request's, not the
+                    // pool's, and says nothing either (class KDoc).
                     if (pin is Route.Owner) {
                         tenantRoutes.remove(tenant, pin)
-                    } else {
+                    } else if (!(cutShort && timedOut(e))) {
                         breaker.onFailure()
                     }
                     // Only a connect that never completed proves the
                     // request was not sent; a timeout or reset after that
                     // can follow a commit.
                     if (txid != null && !neverSent(e)) mayHaveApplied = true
-                    outcomes.transport(e, minOf(timeoutMs, remainingMs))
+                    outcomes.transport(e, attemptMs)
                     lastFailure = e
                     backoff()
                     continue
@@ -1303,6 +1401,10 @@ class HogliteClient(
             it is ConnectException || it is HttpConnectTimeoutException
         }
 
+    /** True when [e] is the attempt's timeout running out (a connect's included). */
+    private fun timedOut(e: Throwable): Boolean =
+        generateSequence(e) { it.cause }.take(8).any { it is java.net.http.HttpTimeoutException }
+
     private fun HogliteStatement.toWire(): Map<String, Any?> =
         buildMap {
             put("sql", sql)
@@ -1404,16 +1506,24 @@ class HogliteClient(
          * owner pin, whose failure and answer both report nothing) is
          * let through half-open without spending it: a dead pin would
          * otherwise re-open the breaker for a full window without the
-         * service ever being tried (#679).
+         * service ever being tried (#679). A trial without the
+         * [fullTimeout] (one its request's cap cut short) is refused
+         * half-open, as while open: it could time out against a healthy
+         * service, so the trial waits for an attempt that could not.
          */
         @Synchronized
-        fun admit(trial: Boolean = true): Boolean {
+        fun admit(
+            trial: Boolean = true,
+            fullTimeout: Boolean = true,
+        ): Boolean {
             if (threshold <= 0 || failures < threshold) return true
             if (openSinceNanos == 0L) openSinceNanos = System.nanoTime()
             if ((System.nanoTime() - openSinceNanos) / 1_000_000 < openMs) return false
+            if (!trial) return true
+            if (!fullTimeout) return false
             // Half-open: let ONE trial through. A failure re-opens with a
             // fresh clock; a success closes in onSuccess.
-            if (trial) openSinceNanos = System.nanoTime()
+            openSinceNanos = System.nanoTime()
             return true
         }
 
@@ -1492,6 +1602,15 @@ class HogliteClient(
 
         /** The least budget a retry (not a first attempt) is started with. */
         const val MIN_RETRY_ATTEMPT_MS = 50L
+
+        /**
+         * How much shorter than the full retry budget would make it an
+         * attempt must be to count as cut short by its request's cap
+         * (class KDoc, "Circuit breaking"). Not zero: a request whose
+         * capped budget equals the attempt timeout loses the few
+         * milliseconds since its call started, which no timeout turns on.
+         */
+        const val CUT_SHORT_SLACK_MS = 50L
 
         /** The engine's bound on one `/v1/query-batch` request. */
         const val MAX_BATCH_READS = 1000

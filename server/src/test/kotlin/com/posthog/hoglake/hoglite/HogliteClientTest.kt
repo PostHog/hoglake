@@ -20,6 +20,7 @@ import java.net.InetSocketAddress
 import java.util.UUID
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -41,10 +42,19 @@ class HogliteClientTest {
     /** The production dispatcher, so [underRequest] carries the admission the way the seam does. */
     private val requests = RequestDispatcher(threads = 4, threadNamePrefix = "test-request")
 
+    /** The executors of the concurrent fixtures ([concurrently]): shut down with the servers. */
+    private val executors = mutableListOf<ExecutorService>()
+
     @AfterEach
     fun stop() {
         servers.forEach { it.stop(0) }
+        executors.forEach { it.shutdownNow() }
         requests.close()
+    }
+
+    /** Serve [server]'s exchanges concurrently, on an executor [stop] shuts down. */
+    private fun concurrently(server: HttpServer) {
+        server.executor = Executors.newCachedThreadPool().also { executors += it }
     }
 
     /**
@@ -203,8 +213,9 @@ class HogliteClientTest {
         // pin's retry and refuse it without the service ever being
         // tried.
         //
-        // MUTATION: `admit()` in place of `admit(trial = pin !is
-        // Route.Owner)` and the last call reds with "circuit is open".
+        // MUTATION: `admit(fullTimeout = !cutShort)` in place of
+        // `admit(trial = pin !is Route.Owner, ...)` and the last call
+        // reds with "circuit is open".
         val (owner, ownerCalls) = serve(Step(200, writeAnswer))
         val (entry, entryCalls) =
             serve(
@@ -351,6 +362,26 @@ class HogliteClientTest {
             assertThat(scoped).describedAs(name).isInstanceOf(HoglakeException.BackendUnavailable::class.java)
             assertThat((System.nanoTime() - scopedStarted) / 1_000_000).describedAs(name).isLessThan(2_500)
         }
+        // A forwarded local-only list is capped as those reads are; a
+        // forwarded create or delete is not, for the write tx's reason
+        // (cut short after it was sent, its outcome is unknown), so it
+        // waits out the engine's 3 s and is answered.
+        //
+        // MUTATION: pass `capped = true` for every method in
+        // `forwardScopedMetadata` and POST and DELETE red on a throw
+        // after ~1 s; `capped = false` and GET reds at ~3 s.
+        for ((method, forward) in scopedForwards(c.forRequest("a.b.c"))) {
+            val forwardStarted = System.nanoTime()
+            val forwarded = underRequest(budgetMs = 5_000, queuedMs = 4_000) { catchThrowable { forward() } }
+            val forwardMs = (System.nanoTime() - forwardStarted) / 1_000_000
+            if (method == "GET") {
+                assertThat(forwarded).describedAs(method).isInstanceOf(HoglakeException.BackendUnavailable::class.java)
+                assertThat(forwardMs).describedAs(method).isLessThan(2_500)
+            } else {
+                assertThat(forwarded).describedAs(method).isNull()
+                assertThat(forwardMs).describedAs(method).isGreaterThanOrEqualTo(3_000)
+            }
+        }
         // Outside a request the configured budget is the budget, so the
         // same slow engine is waited for and answers.
         assertThat(c.query("t", "SELECT 1").rows.single().single()).isEqualTo(1)
@@ -373,6 +404,80 @@ class HogliteClientTest {
         assertThat(underRequest(budgetMs = 5_000, queuedMs = 4_000) { txOne(c) }.single().affected).isEqualTo(1)
     }
 
+    @Test
+    fun `late requests whose capped attempts time out do not open the breaker over a healthy service`() {
+        // A service that answers every call in 2 s, and two LATE reads
+        // (4 s of a 5 s admission bound queued): each one's single
+        // attempt gets the 1 s the cap leaves and times out. Threshold 2:
+        // had those timeouts counted as the pool's transport failures,
+        // the breaker would be open and a FRESH request, which has the
+        // full 5 s read timeout and would be answered, refused fast. The
+        // timeout is the late request's, not the pool's.
+        //
+        // MUTATION: call `breaker.onFailure()` for a cut-short timeout
+        // too (drop the `!(cutShort && timedOut(e))` test) and the fresh
+        // request reds with "circuit is open". Drop the `retryFits` check
+        // in `backoff` and `sleeps` reds with two 200 ms backoffs that no
+        // retry could follow.
+        val server = slowServer(2_000)
+        val c = client(url(server), threshold = 2, budgetMs = 10_000)
+        repeat(2) {
+            assertThat(underRequest(budgetMs = 5_000, queuedMs = 4_000) { catchThrowable { c.query("t", "SELECT 1") } })
+                .isInstanceOf(HoglakeException.BackendUnavailable::class.java)
+                .hasMessageContaining("1000ms retry budget")
+                .hasMessageContaining("timed out")
+        }
+        assertThat(sleeps).describedAs("no backoff after the last attempt that could fit").isEmpty()
+        assertThat(underRequest(budgetMs = 5_000, queuedMs = 0) { c.query("t", "SELECT 1") }.rows.single().single())
+            .isEqualTo(1)
+    }
+
+    @Test
+    fun `a late request does not take the half-open trial, so a fresh one reaches the recovered service`() {
+        // One dropped connection opens the standard breaker (threshold
+        // 1); the service then recovers, answering in 2 s. Past the open
+        // window a LATE read arrives first: its attempt would get the
+        // 1 s floor and time out against a healthy service, so it is
+        // refused as while open, having sent nothing, and the half-open
+        // trial goes to the fresh read after it, which is answered.
+        //
+        // MUTATION: let `admit` spend the trial whatever `fullTimeout`
+        // says and the late read is sent, times out after ~1 s, and reds
+        // on "circuit is open".
+        val dropping = AtomicBoolean(true)
+        val arrived = AtomicInteger()
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/") { ex ->
+            ex.requestBody.readBytes()
+            arrived.incrementAndGet()
+            // HttpServer closes the connection on a handler's exception.
+            if (dropping.get()) throw IllegalStateException("scripted connection drop")
+            Thread.sleep(2_000)
+            ex.sendResponseHeaders(200, queryAnswer.length.toLong())
+            ex.responseBody.use { it.write(queryAnswer.toByteArray()) }
+        }
+        concurrently(server)
+        server.start()
+        servers += server
+        val c = client(url(server), threshold = 1, budgetMs = 10_000)
+        assertThat(underRequest(budgetMs = 5_000, queuedMs = 0) { catchThrowable { c.query("u", "SELECT 1") } })
+            .isInstanceOf(HoglakeException.BackendUnavailable::class.java)
+            .hasMessageContaining("circuit is open")
+        assertThat(arrived.get()).isEqualTo(1)
+        dropping.set(false)
+        Thread.sleep(300) // past circuitOpenMs (250)
+
+        val started = System.nanoTime()
+        assertThat(underRequest(budgetMs = 5_000, queuedMs = 4_000) { catchThrowable { c.query("t", "SELECT 1") } })
+            .isInstanceOf(HoglakeException.BackendUnavailable::class.java)
+            .hasMessageContaining("circuit is open")
+        assertThat((System.nanoTime() - started) / 1_000_000).isLessThan(500)
+        assertThat(arrived.get()).describedAs("the late read sent nothing").isEqualTo(1)
+        assertThat(underRequest(budgetMs = 5_000, queuedMs = 0) { c.query("t", "SELECT 1") }.rows.single().single())
+            .isEqualTo(1)
+        assertThat(arrived.get()).isEqualTo(2)
+    }
+
     /** Each typed scoped read on [c], by the name its bulkhead refusal gives it. */
     private fun scopedReads(c: HogliteClient): List<Pair<String, () -> Any?>> =
         listOf(
@@ -380,6 +485,58 @@ class HogliteClientTest {
             "table" to { c.readScopedTable("t", "lake", "reports", "metrics") },
             "scan" to { c.readScopedScan("t", "lake", "reports", "metrics", 5L, UUID.randomUUID()) },
         )
+
+    /** Each local-only metadata forward on [c], by its method. */
+    private fun scopedForwards(c: HogliteClient): List<Pair<String, () -> Any?>> =
+        listOf(
+            "GET" to { c.forwardScopedMetadata("GET", "t", "lake", "/namespaces", null, null) },
+            "POST" to {
+                c.forwardScopedMetadata(
+                    "POST",
+                    "t",
+                    "lake",
+                    "/namespaces",
+                    null,
+                    "{\"namespace\":[\"reports\"]}".toByteArray(),
+                )
+            },
+            "DELETE" to { c.forwardScopedMetadata("DELETE", "t", "lake", "/namespaces/reports", null, null) },
+        )
+
+    @Test
+    fun `a scoped read's permit wait is charged against its capped timeout`() {
+        // One permit, held by another request. A late read (1 s of its
+        // capped budget left) waits ~150 ms for it, then reads from an
+        // engine that answers in 3 s: the read is handed what is left of
+        // the 1 s, ~850 ms, so it gives up ~1 s after it started, not
+        // 1 s after the permit came.
+        //
+        // MUTATION: hand the read the pre-wait `budgetMs` in `scopedRead`
+        // and this reds at ~1150 ms.
+        val server = slowServer(3_000)
+        val root =
+            HogliteClient(standardUrl = url(server), retryBudgetMs = 10_000, maxConcurrentCalls = 1, sleeper = {})
+        val holder = RequestAdmission(System.nanoTime(), 30_000)
+        assertThat(root.takeRequestPermit(holder, System.nanoTime() + TimeUnit.SECONDS.toNanos(30), "holder"))
+            .isTrue()
+        val releaser =
+            Thread {
+                await(5_000) { root.permitQueueLength == 1 }
+                Thread.sleep(150)
+                root.releaseRequestPermit(holder)
+            }
+        releaser.start()
+        val started = System.nanoTime()
+        val thrown =
+            underRequest(budgetMs = 5_000, queuedMs = 4_000) {
+                catchThrowable { root.forRequest("a.b.c").readScopedNamespace("t", "lake", "reports") }
+            }
+        val elapsedMs = (System.nanoTime() - started) / 1_000_000
+        releaser.join(5_000)
+        assertThat(thrown).isInstanceOf(HoglakeException.BackendUnavailable::class.java)
+        assertThat(elapsedMs).describedAs("the wait and the read share the 1 s").isBetween(950L, 1_100L)
+        assertThat(root.callsInFlight).isEqualTo(0)
+    }
 
     /** An engine that answers every call 200 after [delayMs]: a query's answer on `/query`, a write's on `/tx`. */
     private fun slowServer(delayMs: Long): HttpServer {
@@ -392,7 +549,7 @@ class HogliteClientTest {
             ex.responseBody.use { it.write(answer.toByteArray()) }
         }
         // Concurrently: an abandoned slow exchange must not queue the next.
-        server.executor = Executors.newCachedThreadPool()
+        concurrently(server)
         server.start()
         servers += server
         return server
@@ -453,7 +610,7 @@ class HogliteClientTest {
         }
         // The default executor serves one exchange at a time, which would
         // make the engine the bulkhead.
-        server.executor = Executors.newCachedThreadPool()
+        concurrently(server)
         server.start()
         servers += server
         val root =
@@ -491,6 +648,19 @@ class HogliteClientTest {
                 .hasMessageContaining("GET scoped $name read")
             assertThat(arrived.get()).describedAs(name).isEqualTo(1)
         }
+        // So does every local-only metadata forward, a mutation included.
+        //
+        // MUTATION: call `HogliteScopedNamespaceRead.forwardMetadata`
+        // bare in `forwardScopedMetadata` and each forward reaches the
+        // parked engine.
+        for ((method, forward) in scopedForwards(root.forRequest("a.b.c"))) {
+            assertThat(underRequest(budgetMs = 30_000, queuedMs = 0) { catchThrowable { forward() } })
+                .describedAs(method)
+                .isInstanceOf(HoglakeException.BackendUnavailable::class.java)
+                .hasMessageContaining("max_concurrent_calls")
+                .hasMessageContaining("$method scoped metadata forward")
+            assertThat(arrived.get()).describedAs(method).isEqualTo(1)
+        }
 
         val background = Thread { txOne(root) }
         background.start()
@@ -526,7 +696,7 @@ class HogliteClientTest {
             ex.sendResponseHeaders(200, writeAnswer.length.toLong())
             ex.responseBody.use { it.write(writeAnswer.toByteArray()) }
         }
-        server.executor = Executors.newCachedThreadPool()
+        concurrently(server)
         server.start()
         servers += server
         val root =
@@ -593,10 +763,10 @@ class HogliteClientTest {
             Thread { waited.set(runCatching { root.takeRequestPermit(waiter, far, "waiter") }.fold({ it }, { it })) }
         waiting.start()
         try {
-            await(5_000) { root.permitWaiters == 1 }
-            // Past `permitWaiters` the waiter is in, or about to enter,
-            // the semaphore's queue; let it park.
-            Thread.sleep(50)
+            // In the semaphore's own queue, not just counted by
+            // `permitWaiters` on its way there: from here the free
+            // permit is the waiter's.
+            await(5_000) { root.permitQueueLength == 1 }
 
             // Nothing between the release and the late take that could
             // load a class (a `catchThrowable` lambda's, the first time)

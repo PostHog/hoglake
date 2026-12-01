@@ -1477,17 +1477,21 @@ permit until those reads have finished rather than leaving them running
 under a released one. A manual maintenance sweep (`POST
 .../maintenance/compact`, `expire`, `cleanup`) is one operation from
 its first call to its ledger write, rewrites and object-store work
-included (its parallel group workers carry the request's admission),
-so N concurrent sweeps hold N request threads inside the
-bulkhead, not beside it. The typed scoped reads of a scoped read
-session take the same permit and the same cap (on `read_timeout_ms`):
-the namespace gate's namespace read, and the table and pinned-scan
-reads (`GET .../namespaces/{namespace}/tables/{table}` and `.../scan`), which
-run on the dispatcher with no gate lookup before them. Every path to
-the engine on a request's behalf is gated: every catalog operation,
-list and maintenance sweep, every bare call outside one, and those
-three reads; only the readiness probe, which bypasses the dispatcher,
-is not. A request that finds the backend full waits at most
+included (its parallel group workers carry the request's admission,
+and an interrupted sweep's thread keeps the permit until the workers in
+flight have finished), so N concurrent sweeps hold N request threads
+inside the bulkhead, not beside it. The typed scoped reads of a scoped
+read session take the same permit and the same cap (on
+`read_timeout_ms`, less the permit wait): the namespace gate's
+namespace read, and the table and pinned-scan reads (`GET
+.../namespaces/{namespace}/tables/{table}` and `.../scan`), which run on
+the dispatcher with no gate lookup before them. The `/v1/local-only/...`
+metadata forwards take the same permit; their lists take the cap too,
+their creates, commits and deletes do not, for the write transaction's
+reason (below). Every path to the engine on a request's behalf is
+gated: every catalog operation, list and maintenance sweep, every bare
+call outside one, those three reads and the local-only forwards; only
+the readiness probe, which bypasses the dispatcher, is not. A request that finds the backend full waits at most
 200 ms (a burst one over the cap is served; a stall is not waited on)
 and is then refused with the typed 503 `backend_unavailable` +
 Retry-After, having sent nothing — so a refused commit is never
@@ -1525,7 +1529,18 @@ refusing it before sending instead would refuse every write the cap
 engages for (an uncapped attempt already gets no more than the 8 s
 budget, below the 10 s `commit_timeout_ms`), where PostgreSQL still
 tries the same late commit with a shortened lock wait and never cuts
-the commit itself. A write still takes the bulkhead's permit. And a
+the commit itself. Nor does it apply to a drop's release and tenant
+delete after its fence has committed: they carry no txid but are not
+reads, and one cut to the 1 s floor would leave the catalog fenced
+against writes until the drop was retried. A write still takes the
+bulkhead's permit. A service attempt the cap cuts short that times out
+does not count toward the pool's circuit breaker — the timeout is the
+late request's, not the pool's, and a burst of late requests would
+otherwise open the breaker over a service that answers fresh ones — and
+while the breaker is open such an attempt is refused rather than
+spending the half-open trial, which goes to an attempt with the normal
+timeout. A call also skips its 200 ms retry backoff when no retry could
+start after it. And a
 transport failure against an
 owner-pinned pod clears the pin and retries through the service without
 feeding the pool's circuit breaker: one dead pod under enough stale pins
