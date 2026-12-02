@@ -121,7 +121,7 @@ class HogliteCatalogStore(
      * folding. The same class the PostgreSQL services take.
      */
     internal val collidingNames: com.posthog.hoglake.service.CollidingNames =
-        com.posthog.hoglake.service.CollidingNames.ACCEPT,
+        com.posthog.hoglake.service.CollidingNames(),
     internal val ledgerRetentionSeconds: Long = com.posthog.hoglake.service.CleanupService.LEDGER_RETENTION_SECONDS,
     internal val smallFileThresholdBytes: Long = 512L * 1024 * 1024,
     internal val minInputFiles: Int = com.posthog.hoglake.compaction.CompactionGrouping.DEFAULT_MIN_INPUT_FILES,

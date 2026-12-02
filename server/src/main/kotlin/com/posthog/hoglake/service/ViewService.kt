@@ -35,7 +35,7 @@ class ViewService(
      * refusal of a name that collides with a live sibling after ASCII
      * case folding. See [CollidingNames].
      */
-    internal val collidingNames: CollidingNames = CollidingNames.ACCEPT,
+    internal val collidingNames: CollidingNames = CollidingNames(),
 ) : ViewBackend {
     override fun create(
         catalog: String,

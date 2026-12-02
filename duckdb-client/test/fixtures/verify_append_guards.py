@@ -27,7 +27,7 @@ SCHEMA = pa.schema([("a", pa.int64()), ("b", pa.int64())])
 # catalog. The fixture creates only the first name of each; with
 # poison_metadata the proxy lists the second beside it and serves it from
 # the first, so the suite needs no fold-equal pair on the server (which
-# refuses one once HOGLAKE_REFUSE_COLLIDING_NAMES is on). The extension
+# refuses one by default; HOGLAKE_REFUSE_COLLIDING_NAMES=false accepts it). The extension
 # decides ambiguity from the listings alone.
 TWIN_CATALOG = "/v1/catalogs/duckext-read"
 TWIN_NAMESPACES = {"AmbigNs": "ambigns"}

@@ -399,9 +399,11 @@ object Metrics {
      * folding, counted per occurrence whether the request was then
      * accepted or refused (docs/identifier-case.md, "Rollout").
      *
-     * The flip signal for HOGLAKE_REFUSE_COLLIDING_NAMES, and a counter
-     * for the reason the blind-append one below is: the WARN beside it
-     * fires once per parent per pod, so only a rate can say that the
+     * What says whether anyone still sends such names, refused by
+     * default and accepted only where HOGLAKE_REFUSE_COLLIDING_NAMES is
+     * set false, and a counter for the reason the blind-append one below
+     * is: the WARN beside it fires once per parent per pod (and only
+     * where the request is accepted), so only a rate can say that the
      * fleet has stopped. `kind` is `CollidingNames.Kind.wire`: what
      * collided, which is also who has to act (`namespace`, `table`,
      * `view`, `table_view` for a table and a view sharing a name,

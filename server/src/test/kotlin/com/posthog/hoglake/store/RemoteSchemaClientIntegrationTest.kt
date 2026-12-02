@@ -10,6 +10,7 @@ import com.posthog.hoglake.model.ColType
 import com.posthog.hoglake.model.ColumnDef
 import com.posthog.hoglake.model.NamespaceContainment
 import com.posthog.hoglake.service.CatalogService
+import com.posthog.hoglake.service.CollidingNames
 import com.posthog.hoglake.testing.PgTestSupport
 import com.posthog.hoglake.wireObjectMapper
 import com.sun.net.httpserver.HttpServer
@@ -45,7 +46,9 @@ import java.util.concurrent.CopyOnWriteArrayList
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 class RemoteSchemaClientIntegrationTest {
     private val db = PgTestSupport.freshDatabase()
-    private val catalogs = CatalogService(db.jdbi)
+
+    // HOGLAKE_REFUSE_COLLIDING_NAMES off: the fixture holds the legacy pair `posthog` / `PostHog`.
+    private val catalogs = CatalogService(db.jdbi, CollidingNames.ACCEPT)
     private val pair = TestTokens.keyPair()
     private val keyFile =
         Files.createTempFile("hoglake-remote-schema-", ".json").also { Files.writeString(it, TestTokens.jwks(pair)) }

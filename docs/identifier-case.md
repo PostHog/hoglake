@@ -2,10 +2,11 @@
 
 Status: **implemented** on both catalog stores (proposed 2026-11-25,
 built 2026-11-30). The server resolves namespace, table, view and column
-names after folding ASCII case and answers with the stored spelling. The
-refusal of new colliding names is staged behind
-`HOGLAKE_REFUSE_COLLIDING_NAMES` (default off), and the unique indexes of
-the last [rollout](#rollout) step are not built. This document is the
+names after folding ASCII case and answers with the stored spelling. New
+colliding names are refused by default (`HOGLAKE_REFUSE_COLLIDING_NAMES`,
+default on since 2026-12-02; `false` is a temporary escape hatch, and the
+flag is to be removed), and the unique indexes of the last
+[rollout](#rollout) step are not built. This document is the
 change, the reasons for it, and the order to ship it in. Operators read
 [server/README.md](../server/README.md) §Identifier case.
 
@@ -270,9 +271,10 @@ Among live siblings, no two names are fold-equal.
 - A rename that changes only the case of the object itself is legal.
   The check excludes the object by id, not by name. The API renames
   tables and columns only; it has no namespace or view rename.
-- Pairs that exist before the rule ships are left as they are, and new
-  ones are still accepted while the refusal is staged
-  (`HOGLAKE_REFUSE_COLLIDING_NAMES` off, [Rollout](#rollout) step 3).
+- Pairs that exist before the rule ships are left as they are. New ones
+  are refused by default; they are accepted only where an operator has
+  set `HOGLAKE_REFUSE_COLLIDING_NAMES=false`, or by a replica of an
+  older build during a deploy ([Rollout](#rollout) step 4).
   Case-only pairs of one kind are the one case the resolution rule below
   has to handle. A table and a view that share a name each stay
   addressable through their own routes. Both kinds of pair have to be
@@ -295,8 +297,13 @@ Every lookup by name, at head or at a snapshot, runs one rule:
 5. Two rows, neither exact: refuse as ambiguous.
 
 Step 4 keeps a legacy pair addressable by clients that spell names
-exactly (pyhoglake, the console, DuckDB). Step 5 is all Trino can get
-for such a pair, and it is what truffle's DuckLake connector answers.
+exactly (pyhoglake, the console). The DuckDB extension gets it only for
+a namespace its listing does not show, which it probes on the server by
+the typed name (`HoglakeTransaction::GetSchema`); a pair it lists, and
+any pair of tables, it reports as ambiguous whatever the typed case,
+because it resolves through its own case-insensitive listing index
+(`ResolveTableNameInternal`). Step 5 is all Trino can get for such a
+pair, and it is what truffle's DuckLake connector answers.
 
 A destructive request through another spelling reaches the same object:
 `DELETE .../tables/events` drops `Events`. That is what every SQL engine
@@ -380,8 +387,8 @@ that has become ambiguous since prepare is a durable `rejected`, with
 ### Names hoglake reserves
 
 - The `_hog` column prefix is matched after folding, so `_HOG_ROW_ID`
-  is refused once the flag is on, and counted under kind
-  `reserved_column` until then; `_hog_row_id` as written is refused
+  is refused unless the flag is set off, and counted under kind
+  `reserved_column` either way; `_hog_row_id` as written is refused
   whatever the flag says. Before this change `Identifiers.validateColumn`
   used a case-sensitive `startsWith`, and a file holding both
   `_HOG_ROW_ID` and compaction's `_hog_row_id` would meet the
@@ -510,9 +517,9 @@ writer, or one written under a table that already held such a pair.
 
 `ambiguous_name` is a new typed `HoglakeException`. The rows about
 fold-equal names and `_hog` are new refusals on paths deployed writers
-use, so they are staged ([Rollout](#rollout)): until
-`HOGLAKE_REFUSE_COLLIDING_NAMES` is on, those requests are accepted and
-counted.
+use, so they were staged ([Rollout](#rollout)). They are refused by
+default; with `HOGLAKE_REFUSE_COLLIDING_NAMES=false` those requests are
+accepted and counted.
 
 ## Implementation
 
@@ -713,7 +720,7 @@ statements outside the Hoglite store.
   `reconciliation_required`.
 - **A commit's names resolve at plan, not under a lock.** Hoglite
   resolves a commit's table names when it plans, and the write
-  transaction guards the resolved table by id, not by name. So while
+  transaction guards the resolved table by id, not by name. So where
   `HOGLAKE_REFUSE_COLLIDING_NAMES` is off, a commit to `events` that
   planned while only `Events` was live registers its files to `Events`
   even if `events` is created before the commit is written. PostgreSQL
@@ -744,7 +751,7 @@ statements outside the Hoglite store.
   Two residuals remain. The commit request is not rewritten, because
   its body is the receipt's fingerprint, so a scoped commit that spells
   its namespace otherwise than stored resolves that spelling again at
-  commit. While the flag is off, someone could create, between the
+  commit. Where the flag is set off, someone could create, between the
   authorization and the commit, a twin namespace spelled exactly as
   the request and a table of the same name in it, and the commit would
   resolve to that table. Its files are still held to containment: on
@@ -785,7 +792,8 @@ statements outside the Hoglite store.
   twin existed, and `TEAM_5` answers 404 while `team_5` answers 200, so
   comparing answers across spellings reveals the twin and its spelling.
   This follows from the resolution rule; the remedy is the uniqueness
-  rule, which stops such twins being made once the flag is on.
+  rule, which stops such twins being made while the flag is on, its
+  default.
 - **Path prefixes stay literal.** Containment compares prefixes as
   bytes, and `data/Team_5/` and `data/team_5/` are different prefixes
   on S3, whose keys are case-sensitive. A scoped upload claim under
@@ -904,7 +912,18 @@ Two more rules fall out of keying on the resolved id:
 
 The repository's rule for a new refusal on a deployed writer's path is
 a flag that defaults off, a counter, and a flip when the counter is
-quiet (AGENT.md, Scale doctrine).
+quiet (AGENT.md, Scale doctrine). This rollout shortened it: on
+2026-12-02, before any release carried the fold, the repository owner
+made the refusal the default ("we should just default
+HOGLAKE_REFUSE_COLLIDING_NAMES to on, with the goal of removing it in
+the near future"), so steps 3 and 4 ship in one release and the flag is
+an escape hatch, not a switch to flip. The reason is what the flag off
+lets happen. Read from the resolver, not run through Trino: with
+`Events` live, a create of `events` is accepted, and from then on a
+client that sends lowercased names, as Trino does, resolves `events` to
+the new table by the exact match of [Resolution](#resolution) step 4,
+where it resolved to `Events` before, with no error. With the flag on
+that create is refused.
 
 1. **Audit.** Run the [queries](#appendix-audit-queries) in each
    environment. Four numbers matter: case-only pairs, tables and views
@@ -939,10 +958,10 @@ quiet (AGENT.md, Scale doctrine).
    kind and parent per pod (the parent named by its kind, `catalog`,
    `namespace` or `table`, and its id, because table and namespace ids
    overlap), and counted in
-   `hoglake_colliding_names_total{catalog,kind}`.
-   `HOGLAKE_REFUSE_COLLIDING_NAMES` defaults to `false`. pyhoglake's
-   change ships in the same release: its fallback would otherwise build
-   paths from the caller's spelling.
+   `hoglake_colliding_names_total{catalog,kind}`. That was the state on
+   `main` from #765 until the default changed (step 4); no release
+   carried it. pyhoglake's change ships in the same release: its
+   fallback would otherwise build paths from the caller's spelling.
 
    The counter counts ATTEMPTS, not names. A request that rolls back and
    is retried counts again; an atomic creation counts its column
@@ -963,13 +982,26 @@ quiet (AGENT.md, Scale doctrine).
    older replica refuses any other spelling at prepare, so a creation it
    prepared names its target exactly and a newer replica publishes it
    unchanged.
-4. **Refuse.** Set the flag per environment once the counter has stayed
-   at zero and every replica that takes writes runs a build with the
-   check. An older build does not read the flag and still accepts a
-   colliding name: on the compose stack it answered 201 to a table that
-   a replica with the flag on had just refused with 409. Then make
-   `true` the default in a later release. From here
-   the uniqueness rule holds for everything new.
+4. **Refuse.** The default, in the same release as step 3: no manual
+   flip. A request that would create a colliding name gets the answer an
+   exact duplicate gets, where a deployed writer used to get 201: 409
+   `already_exists` for a namespace, table or view (a table creation's
+   receipt is `rejected`/`target_exists`), 422 `validation` for a column
+   or a `_hog` prefix in another case. It is still counted, so
+   `hoglake_colliding_names_total` now counts refusals; find the writer
+   behind a series in its own logs, since the WARN is only logged where
+   the request is accepted. The escape hatch is
+   `HOGLAKE_REFUSE_COLLIDING_NAMES=false`, per environment, which
+   restores step 3's accept, count and WARN; use it only to keep one
+   environment counting while its writers are fixed, because it lets
+   the Trino case above happen. During the rolling deploy a replica of
+   the previous build still accepts a colliding name: a build from
+   before #765 has no check and does not read the flag (on the compose
+   stack it answered 201 to a table that a replica refusing it had just
+   answered 409), and a `main` build from #765 up to this change reads
+   the flag with its old default, off. The same holds for a rollback to
+   either. From here the uniqueness rule holds for everything new. The
+   flag is then removed in a later release.
 5. **Other clients.** The DuckDB extension may drop its listing round
    trip; it still builds paths from the spelling the server answers
    (#762). (pyhoglake was planned here and moved to step 3.)
@@ -1009,6 +1041,12 @@ What the tree holds, by concern. Classes named `Hoglite*` under
   `lower(x COLLATE "C")` and SQLite's `NOCASE`. Both stores are
   exercised through the lookups below, not by a property over the
   identifier pattern.
+- **The default.** `CollidingNamesTest` pins it twice: a `CollidingNames`
+  and the three PostgreSQL services built without a policy refuse, and
+  `Config` boots with `refuseCollidingNames` true when the variable is
+  unset and false when it is `false`, read in a child JVM. pyhoglake's
+  `test_a_fold_equal_name_is_refused_by_default` is the end-to-end
+  check: `just live-python` starts the server without the variable.
 - **Parity.** `HogliteNameCaseParityIntegrationTest`, over both
   backends: lookup at head and at a snapshot, case-only renames, drops
   through another spelling, the flag on and off for every kind, a table
@@ -1023,8 +1061,9 @@ What the tree holds, by concern. Classes named `Hoglite*` under
   `HogliteIdentifierCaseIntegrationTest` cover the service layer of each
   store. There is no namespace or view rename in the API, so "rename"
   means tables and columns.
-- **Legacy pairs.** Made both ways. Through the API with the flag off,
-  which is how a deployment gets them (`NameCaseIntegrationTest`,
+- **Legacy pairs.** Made both ways. Through the API with the flag off
+  (`CollidingNames.ACCEPT`), which is how a deployment got them before
+  the default changed (`NameCaseIntegrationTest`,
   `HogliteIdentifierCaseIntegrationTest`,
   `HogliteScopedNameCaseParityIntegrationTest`), and by SQL, a row
   renamed in place, where a test must not depend on the flag-off create

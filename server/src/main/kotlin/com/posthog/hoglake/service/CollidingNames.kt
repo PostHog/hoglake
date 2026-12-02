@@ -27,7 +27,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  * It does not decide resolution either. A lookup resolves by fold
  * whatever [refuse] is ([NameResolution]).
  */
-class CollidingNames(val refuse: Boolean = false) {
+class CollidingNames(val refuse: Boolean = true) {
     /** What collided: the `kind` label, and so who has to act on it. */
     enum class Kind(val wire: String) {
         /** A namespace fold-equal to another live namespace of the catalog. */
@@ -106,7 +106,12 @@ class CollidingNames(val refuse: Boolean = false) {
     }
 
     companion object {
-        /** The flag off: count and warn, never refuse. The default of every constructor that takes one. */
+        /**
+         * The flag off: count and warn, never refuse. What
+         * `HOGLAKE_REFUSE_COLLIDING_NAMES=false` builds, and what a test
+         * that needs an accepted collision passes explicitly; every
+         * constructor that takes a policy defaults to refusing.
+         */
         val ACCEPT = CollidingNames(refuse = false)
 
         /**

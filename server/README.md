@@ -2833,18 +2833,33 @@ path, which is the canonical lowercase `team_<id>` only (the lookup in
 the source catalog behind it folds), and a remote schema whose host
 runs an older build.
 
-**Uniqueness, staged.** Among live siblings no two names may be
+**Uniqueness, refused by default.** Among live siblings no two names may be
 fold-equal: the namespaces of a catalog, the tables AND views of a
 namespace (one scope, so a table and a view cannot share a name, even
 spelled the same), the columns under one parent at every depth. The
 `_hog` column prefix is reserved in any case. A rename that changes only
 the case of the object itself is allowed, and a dropped name may be
 reused in another case. Exact duplicates are refused as they always
-were. What the fold adds is staged behind
-**`HOGLAKE_REFUSE_COLLIDING_NAMES`** (default **false**), as every new
-refusal on a deployed writer's path is:
+were. What the fold adds is governed by
+**`HOGLAKE_REFUSE_COLLIDING_NAMES`** (default **true** since 2026-12-02;
+it was staged off, as every new refusal on a deployed writer's path is,
+and the release that introduced the fold made the refusal its default).
+`false` is an escape hatch while the flag exists, and the flag is to be
+removed. The reason not to leave it off: with `Events` live, a create of
+`events` is accepted, and from then on a client that sends lowercased
+names (Trino) resolves `events` to the new table, because the exact
+spelling wins, with no error (read from the resolver, not run through
+Trino).
 
-- off: the request is accepted, counted, and logged at WARN once per
+- on (the default): the refusal, in the words an exact duplicate has
+  always had, naming the stored spelling that holds the name (against a
+  legacy pair, the exact spelling first, then the first by bytes):
+  `namespace '<s>' already exists` and `table '<s>' already exists in
+  namespace '<ns>'` / `view '<s>' already exists in namespace '<ns>'`
+  are 409 `already_exists`; `column '<s>'[ of struct '<parent>'] already
+  exists` is 422 `validation`. A deployed writer that got 201 for such a
+  request before gets this instead;
+- `false`: the request is accepted, counted, and logged at WARN once per
   catalog, kind and parent per pod, the parent named by its kind and
   id (`catalog` for a namespace, `namespace` for a table or view, and
   for a column `table`, or `namespace` while the table is being
@@ -2852,14 +2867,7 @@ refusal on a deployed writer's path is:
   keys, then one WARN saying so, and the counter keeps counting),
   quoting the refusal it will get: `colliding <kind> name accepted in
   catalog '<catalog>': <refusal>. This request is refused once HOGLAKE_REFUSE_COLLIDING_NAMES
-  is on`;
-- on: the refusal, in the words an exact duplicate has always had, naming
-  the stored spelling that holds the name (against a legacy pair, the
-  exact spelling first, then the first by bytes):
-  `namespace '<s>' already exists` and `table '<s>' already exists in
-  namespace '<ns>'` / `view '<s>' already exists in namespace '<ns>'`
-  are 409 `already_exists`; `column '<s>'[ of struct '<parent>'] already
-  exists` is 422 `validation`.
+  is on`.
 
 An exact duplicate of the same kind is refused whatever the flag says
 and is not counted. A table and a view with the SAME spelling are a new
@@ -2869,14 +2877,14 @@ collision, not an exact duplicate, so they are staged like the rest
 **Atomic table creation** (`/table-creations`) treats its target two
 ways. A plain creation is taking the name, so only the exact spelling is
 an existing target (`rejected`/`target_exists`); a fold-equal table or
-view is its own collision, staged as above (with the flag on, the
+view is its own collision, handled as above (with the flag on, the
 receipt is `rejected`/`target_exists` and names no relation), and it
 never answers `ambiguous_name`. A replacement names what the caller
 read, so its target resolves by fold at prepare and again at publish,
 and it stores the spelling it was asked for: replacing `Events` as
 `events` retires `Events` and creates `events`. A table or view other
 than its target that holds a fold-equal name is a staged collision for
-a replacement too: counted with the flag off, and with it on the
+a replacement too: counted always, and with the flag on the
 receipt is `rejected`/`target_exists` and the target is left as it was.
 A namespace or target
 that turned ambiguous after prepare is a durable `rejected` with
@@ -2925,8 +2933,8 @@ A Hoglite read session's scoped reads are resolved by hoglited, which
 matches names exactly until its own scoped queries fold.
 
 **Hoglite resolves a commit's names when it plans.** The write
-transaction guards the resolved table by id, not by name, so while
-`HOGLAKE_REFUSE_COLLIDING_NAMES` is off a commit to `events` that planned
+transaction guards the resolved table by id, not by name, so where
+`HOGLAKE_REFUSE_COLLIDING_NAMES` is set off a commit to `events` that planned
 while only `Events` was live registers its files to `Events` even if
 `events` is created before the commit is written. PostgreSQL resolves
 under the commit lock and would register them to `events`. With the
@@ -2967,9 +2975,20 @@ spelling at prepare), so an upgraded replica publishes it unchanged.
    listing does not show from the server's answer (#762) in every build
    that writes. The id-less binding by fold-equal name (#763) needs no
    flag and can ship first.
-3. **Deploy and watch the counter.** A request that would create a
-   colliding name is still accepted. Find the writer behind each series
-   of `hoglake_colliding_names_total` from the WARN, and have it stop.
+3. **Deploy; the refusal is on.** A request that would create a
+   colliding name is refused (above) and counted. There is no manual
+   flip: the refusal is the default of the release that ships the fold.
+   A writer that got 201 for such a request now gets 409 or 422; find
+   it from its own logs, since the WARN is only logged where the request
+   is accepted. During the rolling deploy a replica of the previous
+   build still accepts: a build from before the fold has no check and
+   does not read the flag (on the compose stack it answered 201 to a
+   table that a refusing replica had just refused with 409, which made a
+   new pair), and a `main` build from #765 up to the default's change
+   reads the flag with its old default, off. The same holds for a
+   rollback to either. Pairs from before stay addressable by their exact
+   spelling; their owners rename one of each (an `ambiguous_name` in
+   client logs is the reminder).
    pyhoglake takes stored names from responses from this release on.
    The counter counts ATTEMPTS, not names: a request that rolls back and
    is retried counts again, an atomic creation counts its column
@@ -2978,15 +2997,11 @@ spelling at prepare), so an upgraded replica publishes it unchanged.
    a `table_view`), and a guarded replacement of one member of a legacy
    pair counts on every replacement, so a pair still being replaced
    keeps the counter above zero until one of it is renamed or dropped.
-4. **Refuse.** Set `HOGLAKE_REFUSE_COLLIDING_NAMES=true` once the counter
-   has stayed at zero and no replica that takes writes runs a build
-   from before this release. Such a build has no check and does not
-   read the flag: on the compose stack it answered 201 to a table that
-   a replica with the flag on had just refused with 409, which made a
-   new pair. The same holds for a rollback to such a build while the
-   flag is on. Pairs from before stay addressable by their exact
-   spelling; their owners rename one of each (an `ambiguous_name` in
-   client logs is the reminder).
+4. **Escape hatch.** `HOGLAKE_REFUSE_COLLIDING_NAMES=false` on one
+   environment accepts such requests again, counted and logged at WARN
+   as above, while its writers are fixed. It allows the Trino case
+   above, so set it back once the counter is quiet. The flag is to be
+   removed in a later release.
 5. **Database enforcement** is a later migration that makes the folded
    indexes unique. It needs the flag on and three audits empty in every
    environment: case-only pairs, tables and views sharing a name, and

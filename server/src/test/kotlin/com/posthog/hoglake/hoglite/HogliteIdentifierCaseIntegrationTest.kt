@@ -42,8 +42,8 @@ import java.util.UUID
 class HogliteIdentifierCaseIntegrationTest {
     private lateinit var engine: HogliteConformanceEngine
 
-    /** The flag off: the default, and how legacy pairs are seeded. */
-    private val accepting get() = engine.store
+    /** The flag off ([CollidingNames.ACCEPT]): how legacy pairs are seeded. */
+    private lateinit var accepting: HogliteCatalogStore
 
     /** The flag on, over the same engine and tenants. */
     private lateinit var refusing: HogliteCatalogStore
@@ -53,6 +53,8 @@ class HogliteIdentifierCaseIntegrationTest {
     @BeforeAll
     fun start() {
         engine = HogliteConformanceEngine()
+        accepting =
+            HogliteCatalogStore(engine.client, HogliteConformanceEngine.TENANTS, collidingNames = CollidingNames.ACCEPT)
         refusing =
             HogliteCatalogStore(engine.client, HogliteConformanceEngine.TENANTS, collidingNames = CollidingNames(true))
     }

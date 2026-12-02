@@ -74,7 +74,10 @@ class HogliteExtendedGuardRaceIntegrationTest {
         engine = HogliteConformanceEngine()
         hogPort = URI.create(engine.url()).port
         client = engine.client
-        store = engine.store
+        // HOGLAKE_REFUSE_COLLIDING_NAMES off ([CollidingNames.ACCEPT]): the
+        // fixture store seeds fold-equal twins, inside hooks and as legacy pairs.
+        store =
+            HogliteCatalogStore(engine.client, HogliteConformanceEngine.TENANTS, collidingNames = CollidingNames.ACCEPT)
         forward = HttpClient.newHttpClient()
         proxy = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
         proxy.executor = Executors.newCachedThreadPool()
