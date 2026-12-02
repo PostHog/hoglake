@@ -1733,10 +1733,14 @@ class HogliteClientTest {
         assertThat(calls.get()).isEqualTo(1)
     }
 
-    /** Capture the worker flag before clearing it; never interrupt the JUnit thread. */
+    /**
+     * Capture the worker flag before clearing it; never interrupt the JUnit thread.
+     * [deleteMayHaveApplied] expects a [HogliteDeleteOutcomeUnknown] instead.
+     */
     private fun interruptedCall(
         unknown: Boolean = false,
         txid: String? = null,
+        deleteMayHaveApplied: Boolean = false,
         action: () -> Unit,
     ): Throwable {
         val failure = AtomicReference<Throwable>()
@@ -1760,6 +1764,8 @@ class HogliteClientTest {
                     assertThat(failure.get()).isExactlyInstanceOf(
                         if (unknown) {
                             HoglakeException.CommitOutcomeUnknown::class.java
+                        } else if (deleteMayHaveApplied) {
+                            HogliteDeleteOutcomeUnknown::class.java
                         } else {
                             HoglakeException.BackendUnavailable::class.java
                         },
@@ -1889,14 +1895,25 @@ class HogliteClientTest {
         assertThat(entryCalls.get()).isEqualTo(3)
     }
 
+    /**
+     * A tenant DELETE is the exception: an unlabelled 503 or a 504 may have
+     * deleted the tenant, so the same ending is a [HogliteDeleteOutcomeUnknown]
+     * around it, never a commit outcome; a 421 applied nothing.
+     */
     @ParameterizedTest
     @ValueSource(strings = ["query", "readTx", "batch", "create", "delete", "release"])
     fun `interrupted backoffs never invent a read or lifecycle commit`(operation: String) {
         for (step in listOf(Step(503, "unlabelled"), Step(504, "{\"code\":\"outcome_unknown\"}"), Step(421, "{}"))) {
             val (server, calls) = serve(step, Step(200, writeAnswer))
             val c = HogliteClient(standardUrl = url(server), sleeper = { throw InterruptedException("read backoff") })
-            assertThat(interruptedCall { invoke(c, operation, "t") })
-                .isExactlyInstanceOf(HoglakeException.BackendUnavailable::class.java)
+            val mayHaveDeleted = operation == "delete" && step.status != 421
+            val failure = interruptedCall(deleteMayHaveApplied = mayHaveDeleted) { invoke(c, operation, "t") }
+            if (mayHaveDeleted) {
+                assertThat((failure as HogliteDeleteOutcomeUnknown).failure)
+                    .isExactlyInstanceOf(HoglakeException.BackendUnavailable::class.java)
+            } else {
+                assertThat(failure).isExactlyInstanceOf(HoglakeException.BackendUnavailable::class.java)
+            }
             assertThat(calls.get()).isEqualTo(1)
         }
     }

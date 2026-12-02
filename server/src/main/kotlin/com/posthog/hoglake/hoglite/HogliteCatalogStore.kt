@@ -40,6 +40,7 @@ import com.posthog.hoglake.model.StatsState
 import com.posthog.hoglake.model.StorageUsage
 import com.posthog.hoglake.model.TableInfo
 import com.posthog.hoglake.model.TableSummaryInfo
+import com.posthog.hoglake.model.WriteReplay
 import com.posthog.hoglake.model.assignFieldIds
 import com.posthog.hoglake.persistence.FileRepo
 import com.posthog.hoglake.service.CatalogService
@@ -353,14 +354,22 @@ class HogliteCatalogStore(
                 author,
                 message,
             )
-            try {
-                client.tx(tenantId, freshTxid("create-catalog"), null, boot.statements())
-            } catch (g: HogliteGuardFailure) {
-                throw boot.classify(g)
-            } catch (r: HogliteRejected) {
-                throw mapRejected(name, r)
-            }
-            return getCatalog(name)
+            // The answer is read IN the transaction: a read after it could
+            // fail although the create applied, and invite its replay (#682).
+            val created = boot.add(metaSql)
+            val results =
+                try {
+                    client.tx(tenantId, freshTxid("create-catalog"), null, boot.statements())
+                } catch (g: HogliteGuardFailure) {
+                    throw boot.classify(g)
+                } catch (r: HogliteRejected) {
+                    throw mapRejected(name, r)
+                } catch (u: HoglakeException.CommitOutcomeUnknown) {
+                    // A DDL like the ones runTx classifies: a replay meets the
+                    // meta guard above and reads as its own 409 (#682).
+                    throw u.withReplay(WriteReplay.DDL)
+                }
+            return metaRow(name, results[created].firstRow()!!).toCatalogInfo()
         }
     }
 
@@ -590,7 +599,17 @@ class HogliteCatalogStore(
      * Drop an EMPTY catalog: prove it empty and fence its writes in one
      * transaction, then release and delete its tenant. A retry after a
      * partial failure proceeds: the fence transaction itself is not
-     * fenced.
+     * fenced. A failure that may follow the fence is an unknown outcome
+     * that invites no retry (#682): the retry resolves the name again.
+     * Its detail says how to tell: a fenced catalog refuses a namespace
+     * create (a write that reaches its fence) as being dropped, and
+     * DELETE again finishes that drop. An authority
+     * refusal after the fence keeps its 401/403 and names the fence too,
+     * unless a tenant DELETE whose answer was lost came before it
+     * ([HogliteDeleteOutcomeUnknown]): then the catalog may be gone, and
+     * the unknown outcome says to probe a catalog under the name with a
+     * namespace create before any DELETE again. A DELETE answered 500 or
+     * 502 (which may follow the delete) ends in that same outcome.
      */
     override fun dropCatalog(
         catalog: String,
@@ -692,12 +711,30 @@ class HogliteCatalogStore(
                 "or wait out their expiry window)"
         }
         fence.add("UPDATE meta SET dropping = 1 WHERE id = 1")
+        // Not replay-safe, like the other DDLs (#682): the fence protects
+        // THIS catalog, and the request names the catalog, not the
+        // incarnation. A replay after another operator finished the drop
+        // and recreated the name passes the same guards against the
+        // empty replacement and deletes it.
+        val fenceTxid = freshTxid("drop-fence")
         try {
-            client.tx(tenantId, freshTxid("drop-fence"), null, fence.statements())
+            client.tx(tenantId, fenceTxid, null, fence.statements())
         } catch (g: HogliteGuardFailure) {
             throw fence.classify(g)
         } catch (r: HogliteRejected) {
             throw mapRejected(catalog, r)
+        } catch (u: HoglakeException.CommitOutcomeUnknown) {
+            // A read of the catalog does not show the fence, so the detail
+            // names what does: a write refused as "being dropped".
+            throw HoglakeException.CommitOutcomeUnknown(
+                u.txid,
+                "the drop's write fence may have applied; if a namespace create (a write that reaches the " +
+                    "catalog's fence) now answers 404 'being dropped', sending DELETE again finishes the drop: " +
+                    u.detail,
+                WriteReplay.DDL,
+                applied = u.applied,
+                tokenLapsed = u.tokenLapsed,
+            ).apply { initCause(u) }
         }
 
         // Order matters: the fence stops new writes, then the owner is
@@ -708,24 +745,87 @@ class HogliteCatalogStore(
         // no live owner remains. The 409 catch is transitional: an old
         // engine (pre delete-routing) refuses a delete under a live
         // remote owner — release again and retry with a pause.
-        var fencingFailure: HogliteRejected? = null
-        var deleted = false
-        for (attempt in 0 until 3) {
-            if (attempt > 0) Thread.sleep(200)
-            backendCall(catalog) { client.release(tenantId) }
-            try {
-                client.deleteTenant(tenantId)
-                deleted = true
-                break
-            } catch (e: HogliteRejected) {
-                if (e.status == 409) fencingFailure = e else throw mapRejected(catalog, e)
+        //
+        // The fence has applied, so a failure from here on is the fence's
+        // unknown outcome, not a 503 that invites a replay (the replay
+        // would meet the same hazard as the fence's own, above) nor a 4xx
+        // or 500 that reads as the drop's own refusal. Only an authority
+        // answer keeps its status. release answers 409 (not owned here)
+        // as success, so a caught 409 is always the delete's.
+        try {
+            var fencingFailure: HogliteRejected? = null
+            var deleted = false
+            for (attempt in 0 until 3) {
+                if (attempt > 0) Thread.sleep(200)
+                try {
+                    client.release(tenantId)
+                    client.deleteTenant(tenantId)
+                    deleted = true
+                    break
+                } catch (e: HogliteRejected) {
+                    if (e.status == 409) fencingFailure = e else throw mapRejected(catalog, e)
+                }
             }
-        }
-        if (!deleted) {
-            throw HoglakeException.BackendUnavailable(
-                "hoglite refused to delete tenant '$catalog' three times in a row (a live owner " +
-                    "kept re-claiming it): ${fencingFailure?.body}",
-            )
+            if (!deleted) {
+                throw HoglakeException.BackendUnavailable(
+                    "hoglite refused to delete tenant '$catalog' three times in a row (a live owner " +
+                        "kept re-claiming it): ${fencingFailure?.body}",
+                )
+            }
+        } catch (e: HogliteDeleteOutcomeUnknown) {
+            // A DELETE whose answer was lost, or that answered 500 or 502,
+            // may have removed the tenant, so whatever ended the call (a 401
+            // or 403 on a retry included) says nothing about the fence: the
+            // catalog may be gone, and a catalog under
+            // the name now may be a replacement that a DELETE with fresh
+            // authority would drop. No read tells the two apart (the
+            // tenant, and a templated data_path, are functions of the
+            // name), and only the original is fenced. Both are empty, so
+            // a table- or namespace-scoped write answers 404 on either
+            // for its own reason; the detail names the one write that
+            // reaches the fence first, a namespace create. The probe and
+            // the DELETE are not atomic, and the drop re-checks only the
+            // name and emptiness, not the incarnation: an empty
+            // replacement created in between is dropped.
+            val failure = e.failure
+            throw HoglakeException.CommitOutcomeUnknown(
+                fenceTxid,
+                "the catalog was fenced and the delete of its tenant may have applied: an attempt's answer was " +
+                    "lost or did not say, and the call ended with: ${failure.message}. If GET of the catalog " +
+                    "answers 404 the drop finished. Otherwise POST a namespace create to it (a write that reaches " +
+                    "the catalog's fence): only a 404 whose detail says 'being dropped' means it is this catalog, " +
+                    "still fenced, and sending DELETE again finishes the drop. Any other answer (a 201, or a 409 " +
+                    "because the namespace already exists) means it is a replacement created since: do not send " +
+                    "DELETE for the catalog, and drop the probe namespace only if the probe answered 201. The " +
+                    "probe and the DELETE are not atomic: a replacement created between them is refused by the " +
+                    "DELETE only if it is not empty (409 catalog_not_empty)",
+                WriteReplay.DDL,
+                applied = true,
+                tokenLapsed =
+                    (failure as? HoglakeException.CommitOutcomeUnknown)?.tokenLapsed == true ||
+                        (failure as? HogliteRejected)?.status == 401,
+            ).apply { initCause(e) }
+        } catch (e: RuntimeException) {
+            // An authority refusal keeps its status (and its type), but its
+            // detail names the fence it leaves behind: a token that expires
+            // inside this loop (#680) must not read as "nothing happened".
+            val fenced =
+                "the catalog is fenced (a namespace create, a write that reaches the fence, answers 404 " +
+                    "'being dropped'), but releasing or deleting its tenant failed"
+            val reauthorize = "$fenced; sending DELETE again with valid authority finishes the drop: ${e.message}"
+            throw when (e) {
+                is HoglakeException.Unauthenticated -> HoglakeException.Unauthenticated(e.reason, reauthorize)
+                is HoglakeException.BackendRefusedAuthority -> HoglakeException.BackendRefusedAuthority(reauthorize)
+                is HoglakeException.Forbidden -> HoglakeException.Forbidden(reauthorize)
+                else ->
+                    HoglakeException.CommitOutcomeUnknown(
+                        fenceTxid,
+                        "$fenced; while it stays fenced, sending DELETE again finishes the drop: ${e.message}",
+                        WriteReplay.DDL,
+                        applied = true,
+                        tokenLapsed = (e as? HoglakeException.CommitOutcomeUnknown)?.tokenLapsed == true,
+                    )
+            }.apply { initCause(e) }
         }
         return DroppedCatalog(catalog, info.dataPath)
     }
@@ -924,7 +1024,7 @@ class HogliteCatalogStore(
                     "(SELECT next_namespace_id - 1 FROM meta WHERE id = 1))",
             )
             val readback = tx.add(HogliteSql.READBACK_DDL)
-            val results = runTx(catalog, freshTxid("create-ns"), null, tx)
+            val results = runTx(catalog, freshTxid("create-ns"), null, tx, replay = WriteReplay.DDL)
             folded(results)
             val row = results[readback].firstRow()!!
             return NamespaceInfo(namespaceId = row[3].asLong(), name = name)
@@ -1092,7 +1192,7 @@ class HogliteCatalogStore(
                 ns.namespaceId,
             )
             val readback = tx.add(HogliteSql.READBACK_DDL)
-            val results = runTx(catalog, freshTxid("drop-ns"), null, tx)
+            val results = runTx(catalog, freshTxid("drop-ns"), null, tx, replay = WriteReplay.DDL)
             val row = results[readback].firstRow()!!
             return CommitResult(snapshotId = row[0].asLong(), schemaVersion = row[1].asLong())
         }
@@ -1298,7 +1398,11 @@ class HogliteCatalogStore(
                 containment?.value,
                 ns.namespaceId,
             ) { HoglakeException.NotFound("namespace '$namespace' in catalog '$catalog'") }
-            runTx(catalog, freshTxid("ns-containment"), null, tx)
+            // Not replay-safe (#682): the guards check liveness and
+            // emptiness, not the containment this write replaces, so a
+            // replay after another operator re-marked (or cleared) the
+            // namespace undoes that change.
+            runTx(catalog, freshTxid("ns-containment"), null, tx, replay = WriteReplay.UNCONDITIONAL)
             return ns.copy(containment = containment)
         }
 
@@ -1602,7 +1706,7 @@ class HogliteCatalogStore(
                     "(SELECT next_table_id - 1 FROM meta WHERE id = 1))",
             )
             val readback = tx.add(HogliteSql.READBACK_DDL)
-            val results = runTx(catalog, freshTxid("create-table"), null, tx)
+            val results = runTx(catalog, freshTxid("create-table"), null, tx, replay = WriteReplay.DDL)
             staged(results)
             val row = results[readback].firstRow()!!
             val snapshotId = row[0].asLong()
@@ -2354,7 +2458,7 @@ class HogliteCatalogStore(
                 t.tableId,
             )
             val readback = tx.add(HogliteSql.READBACK_DDL)
-            val results = runTx(catalog, freshTxid("drop-table"), null, tx)
+            val results = runTx(catalog, freshTxid("drop-table"), null, tx, replay = WriteReplay.DDL)
             val row = results[readback].firstRow()!!
             return CommitResult(snapshotId = row[0].asLong(), schemaVersion = row[1].asLong())
         }
@@ -2428,7 +2532,7 @@ class HogliteCatalogStore(
                 t.tableId,
             )
             val readback = tx.add(HogliteSql.READBACK_DDL)
-            val results = runTx(catalog, freshTxid("truncate"), null, tx)
+            val results = runTx(catalog, freshTxid("truncate"), null, tx, replay = WriteReplay.DDL)
             val row = results[readback].firstRow()!!
             return CommitResult(snapshotId = row[0].asLong(), schemaVersion = row[1].asLong())
         }
@@ -3547,9 +3651,13 @@ class HogliteCatalogStore(
             val now = HogliteSchema.now()
             val tx = HogliteTx()
             // Monotonic: never move BACKWARDS. An EQUAL re-commit is the
-            // Postgres upsert's `<= EXCLUDED` arm — accepted, a no-op — which
-            // is what makes a client retry of a timed-out-but-applied call
-            // safe (each call carries a fresh txid).
+            // Postgres upsert's `<= EXCLUDED` arm — accepted, a no-op. Yet
+            // a client retry of a timed-out-but-applied call does not
+            // converge (#682): each call carries a fresh txid, so behind an
+            // offset another worker committed in between it answers 409
+            // offset_regression for a write that applied, and an equal one
+            // moves updated_at. So an unknown outcome invites no retry
+            // (WriteReplay.UNCONDITIONAL at the runTx below).
             // The expiry floor, re-asserted IN the transaction: the preflight
             // read is a separate request, and a sweep that advanced the floor
             // in between must not let this offset land below it.
@@ -3601,7 +3709,7 @@ class HogliteCatalogStore(
                 consumerId,
                 tableUuid.toString(),
             )
-            runTx(catalog, freshTxid("offset"), null, tx)
+            runTx(catalog, freshTxid("offset"), null, tx, replay = WriteReplay.UNCONDITIONAL)
             return ConsumerOffset(consumerId, tableUuid, snapshotId, HogliteSchema.parse(now))
         }
 
@@ -4512,6 +4620,20 @@ class HogliteCatalogStore(
      * is what stops any later write (namespace create, commit) from
      * landing between those checks and the tenant's deletion. Bootstrap
      * opts out (it is what CREATES the meta row).
+     *
+     * [txid] is fresh per call, so a transaction whose answer was lost
+     * surfaces as [HoglakeException.CommitOutcomeUnknown] and the API
+     * caller's retry is a NEW transaction. [replay] says what that retry
+     * does (#682), and so whether the 503 invites one with `Retry-After`:
+     * the default, [WriteReplay.CONVERGES], when a blind replay reaches
+     * the same state and answers 200; [WriteReplay.KEYLESS_COMMIT],
+     * [WriteReplay.UNCONDITIONAL] or [WriteReplay.DDL] when it would apply
+     * a second time, undo a write that landed in between, or be refused.
+     * The client raises every unknown outcome as a converging one; the
+     * other classes re-raise it with the write's own (same txid and
+     * detail, the client's as cause), so the 503 carries no `Retry-After`
+     * and its detail says to read before deciding, as a lost COMMIT
+     * acknowledgement on PostgreSQL (a 500) invites nothing.
      */
     internal fun runTx(
         catalog: String,
@@ -4519,6 +4641,7 @@ class HogliteCatalogStore(
         fp: String?,
         tx: HogliteTx,
         fenced: Boolean = true,
+        replay: WriteReplay = WriteReplay.CONVERGES,
     ): List<HogliteQueryResult> =
         try {
             val statements =
@@ -4549,6 +4672,9 @@ class HogliteCatalogStore(
             throw tx.classify(g)
         } catch (r: HogliteRejected) {
             throw mapRejected(catalog, r)
+        } catch (u: HoglakeException.CommitOutcomeUnknown) {
+            if (replay == WriteReplay.CONVERGES) throw u
+            throw u.withReplay(replay)
         }
 
     internal fun queryCatalog(

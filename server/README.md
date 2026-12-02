@@ -157,6 +157,79 @@ store bug, never a client error. Tenants have no migrations, so a schema
 change (this one included) means dropping and recreating every
 development tenant.
 
+Every hoglite write is one engine transaction under a fresh txid, and
+one whose answer is lost after it may have applied surfaces as 503
+`commit_outcome_unknown` (`HogliteClient` KDoc, "Retry taxonomy"). The
+server itself retries that txid exactly-once within its budget; an API
+caller's retry is a new transaction, so whether the 503 invites one with
+`Retry-After` is decided per write at its `runTx` call (`WriteReplay`,
+#682). The rule: a write is replay-safe by default, and names itself
+replay-unsafe when a blind replay would not converge. The replay runs
+after the original applied AND after whatever another writer did in
+between, so it converges only when it is a no-op against both.
+Replay-unsafe, so no `Retry-After` and a detail that says to read before
+deciding: a commit WITHOUT an `idempotency_key` (duplicate paths are
+legal, so a replay registers the same files a second time; the detail
+says to send a key next time); a write that sets a value without a guard
+on the one it replaces, whose replay undoes a later write or is refused
+by it: an options patch (a patch that disabled `consumer_floor`
+disables the floor another operator re-enabled in between), a
+containment mark or clear (a clear clears a mark set in between), an
+offset commit (behind an offset another worker committed in between it
+answers 409 `offset_regression` for a write that applied); and every
+DDL, whose replay applies a second time (a truncate ends the files
+committed in between, a sort-order change re-applies, a catalog drop
+deletes the catalog another operator recreated under the name after the
+drop finished: the request names the catalog, not the incarnation) or is
+refused as already applied (a create 409, a drop 404, an add-column 422
+"already exists"): a catalog create and drop, namespace, table and view
+create and drop, truncate, alter. A catalog drop's failure after its
+fence applied (the release or the tenant delete, whatever it answered
+short of an authority refusal) is the fence's unknown outcome too. An
+authority refusal there (a token that expired inside the drop, #680)
+keeps its 401 or 403, and its detail says the catalog is fenced, unless
+a tenant DELETE whose answer was lost (a timeout or 504 the client
+retried) came before it: that DELETE may have removed the tenant, so the
+refusal is the unknown outcome too (as is a DELETE answered 500 or 502,
+an engine or proxy failure that may follow the delete), and its detail
+says a GET that answers 404 means the drop finished, and that otherwise
+a namespace
+create (POST, a write that reaches the catalog's fence) tells the two
+apart: only a 404 whose detail says "being dropped" means this catalog,
+still fenced, and DELETE again finishes the drop. Any other answer (a
+201, or a 409 because the namespace already exists) means a replacement:
+do not DELETE the catalog, and drop the probe namespace only if the
+probe answered 201. No other write tells: both catalogs are empty, so a
+table- or namespace-scoped write answers 404 on either, and a placement
+template gives a replacement the same `data_path`. The probe and the
+DELETE are not atomic: if another request finishes the drop and creates
+a replacement in between, the DELETE refuses it only if it is not empty
+(409 `catalog_not_empty`); the drop checks the name and emptiness, not
+which catalog it is. A read of the catalog does not show the fence, so
+every such detail names what does: a namespace create (a write that
+reaches the catalog's fence) answers 404 "being dropped", and DELETE
+again finishes that drop. Everything else keeps the header: a commit under its
+`idempotency_key` (the receipt is replayed), an upload claim (keyed by
+its upload id), renewal, abandonment or sweep, a table creation's
+prepare, publish or abort (keyed by its operation id), and the
+maintenance tasks, whose replay runs the NEXT batch (an expiry with
+`batch=1` plans from the floor the lost run advanced; a
+`schedule-expired` with `limit=1` fences the next eligible claim): work
+the next run would do anyway. A renewal's replay is likewise a fresh
+renewal, not a repeat: it extends the owner's claims that are active
+when it runs by 24 hours from then, including claims made since the
+lost one, which is what the owner's next renewal would do. Every DDL reads its answer IN its transaction (an
+alter's totals and a catalog create's meta row included), as
+PostgreSQL's `AlterService` does: a read after the commit could spend
+its retry budget and answer `backend_unavailable` with `Retry-After` for
+a DDL that applied. PostgreSQL's lost acknowledgement is a 500 and
+invites nothing either. Neither backend accepts an idempotency key on a
+DDL route, so this is part of #682, not all of it: withholding the
+header protects only a client that honours it, and a truncate whose
+outcome is unknown still cannot be retried exactly-once. The optional
+key on the DDL and offset routes that the issue also asks for stays
+open under #682 itself.
+
 ## Feature walkthroughs
 
 ### Commits and concurrency control

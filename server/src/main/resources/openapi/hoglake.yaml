@@ -331,8 +331,9 @@ paths:
         precondition (the one `reason` names), and it emits no
         `catalog_drop` audit event. It needs an `operator` token (403
         otherwise, before anything is fenced). If it fails after the fence and the original
-        catalog is still fenced (still readable, writes get 404 "being
-        dropped"), retrying the DELETE completes the drop; a retry from a
+        catalog is still fenced (still readable; a namespace create, a
+        write that reaches the fence, gets 404 "being dropped"), retrying
+        the DELETE completes the drop; a retry from a
         replica whose clock is behind may answer 409 catalog_not_empty
         (`active_compaction_claims` or `abandoned_uploads_unsettled`)
         until its clock passes the expiry the first attempt saw. The
@@ -615,7 +616,13 @@ paths:
         "409": { $ref: "#/components/responses/Conflict" }
         "422": { $ref: "#/components/responses/Validation" }
         "503":
-          description: The prefix could not be verified within its time bound; nothing was marked.
+          description: >
+            `containment_unverified`: the prefix could not be verified
+            within its time bound; nothing was marked. Or a backend
+            failure (see BackendUnavailable), including
+            `commit_outcome_unknown` with no Retry-After: the mark may or
+            may not have landed, and a replay would undo a clear or mark
+            that landed after it, so read the namespace before deciding.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/ApiError" }
@@ -1815,6 +1822,7 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/ApiError" }
         "501": { $ref: "#/components/responses/NotSupportedOnBackend" }
+        "503": { $ref: "#/components/responses/BackendUnavailable" }
 
   /catalogs/{catalog}/maintenance/expire:
     post:
@@ -2948,7 +2956,11 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/ApiError" }
         "503":
-          description: Commit admission timed out; retry the identical request
+          description: >
+            Commit admission timed out; retry the identical request. Or
+            `commit_outcome_unknown`: the backend may or may not have
+            applied the commit, and the identical request (its
+            idempotency_key) replays the receipt or applies it once.
 
   /catalogs/{catalog}/uploads/{upload}:
     put:
@@ -3002,7 +3014,10 @@ paths:
       description: >
         Never revives an abandoned or registered claim: the state predicate is
         re-evaluated after any row-lock wait, so it serializes with expiry and
-        publication without taking the per-catalog commit lock.
+        publication without taking the per-catalog commit lock. Each call is a
+        fresh renewal of the owner's claims active when it runs, 24 hours from
+        then, so a retry after a lost answer extends them again and covers
+        claims made since.
       parameters: [{ $ref: "#/components/parameters/catalog" }]
       requestBody:
         required: true
@@ -3178,7 +3193,11 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/ApiError" }
         "503":
-          description: Commit admission timed out; retry the identical request
+          description: >
+            Commit admission timed out; retry the identical request. Or
+            `commit_outcome_unknown`: the backend may or may not have
+            applied the commit, and the identical request (its
+            idempotency_key) replays the receipt or applies it once.
 
   /catalogs/{catalog}/commit/transaction:
     post:
@@ -3300,7 +3319,11 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/ApiError" }
         "503":
-          description: Commit admission timed out; retry the identical request
+          description: >
+            Commit admission timed out; retry the identical request. Or
+            `commit_outcome_unknown`: the backend may or may not have
+            applied the commit, and the identical request (its
+            idempotency_key) replays the receipt or applies it once.
 
   /catalogs/{catalog}/commit/deletes/prepared:
     post:
@@ -3399,7 +3422,11 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/ApiError" }
         "503":
-          description: Commit admission timed out; retry the identical request
+          description: >
+            Commit admission timed out; retry the identical request. Or
+            `commit_outcome_unknown`: the backend may or may not have
+            applied the commit, and the identical request (its
+            idempotency_key) replays the receipt or applies it once.
 
   /catalogs/{catalog}/commit/mutations/prepared:
     post:
@@ -3514,7 +3541,11 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/ApiError" }
         "503":
-          description: Commit admission timed out; retry the identical request
+          description: >
+            Commit admission timed out; retry the identical request. Or
+            `commit_outcome_unknown`: the backend may or may not have
+            applied the commit, and the identical request (its
+            idempotency_key) replays the receipt or applies it once.
 
   /catalogs/{catalog}/commit/replacements/prepared:
     post:
@@ -3662,7 +3693,11 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/ApiError" }
         "503":
-          description: Commit admission timed out; retry the identical request
+          description: >
+            Commit admission timed out; retry the identical request. Or
+            `commit_outcome_unknown`: the backend may or may not have
+            applied the commit, and the identical request (its
+            idempotency_key) replays the receipt or applies it once.
 
   /catalogs/{catalog}/commit:
     post:
@@ -3768,9 +3803,17 @@ paths:
             lock. Error code `commit_queue_timeout`. Explicit, retryable
             backpressure — never a generic 500; back off per the
             Retry-After header and retry the identical commit.
+            `commit_outcome_unknown` (a network-reached backend): the
+            commit may or may not have been applied. With an
+            `idempotency_key` it carries Retry-After and the identical
+            commit replays the receipt or applies it once; WITHOUT one it
+            carries no Retry-After, because a replay registers the same
+            files a second time: read the table before deciding.
           headers:
             Retry-After:
-              description: Seconds to back off before retrying.
+              description: >
+                Seconds to back off before retrying. Absent on a keyless
+                commit's `commit_outcome_unknown`.
               schema: { type: integer }
           content:
             application/json:
@@ -4347,28 +4390,70 @@ components:
       description: >
         The catalog backend did not answer. Only a catalog backend that is
         reached over the network returns these codes; the PostgreSQL
-        backend does not. Both are retryable: back off per the
-        Retry-After header and retry. `backend_unavailable`: the backend
-        did not answer, and nothing was applied that the server knows of.
-        `commit_outcome_unknown`: a commit that the backend may or may not
-        have applied. A retry with the same `idempotency_key` is
-        exactly-once. PostgreSQL admission failures may return commit_queue_timeout;
-        containment verification may return containment_unverified. Both are retryable.
-        A retry without a key can apply the commit a second
-        time, as after a lost COMMIT acknowledgement on PostgreSQL.
+        backend does not. `backend_unavailable`: the backend did not
+        answer, and nothing was applied that the server knows of;
+        retryable, back off per the Retry-After header and retry.
         A Hoglite backend that refused a verified token whose `iat` or `nbf`
         is more than 60 s ahead of the backend's clock also answers
         `backend_unavailable`: it admits the same token once its clock
         catches up, so retry that token after Retry-After and do not
         re-mint (docs/auth.md).
+        `commit_outcome_unknown`: a write that the backend may or may not
+        have applied. It carries Retry-After when a replay of the request
+        converges, which is the default: a commit with an
+        `idempotency_key` (the retry is exactly-once), the upload claim
+        verbs, table-creation prepare, publish and abort, and the
+        maintenance tasks. Following it on a maintenance task runs the
+        next batch: an expiry with `batch=1` plans from the floor the
+        lost run advanced, and `uploads/schedule-expired` with `limit=1`
+        fences the next eligible claim. Following it on `uploads/renew`
+        is a fresh renewal: it extends the owner's claims active when it
+        runs, from then. It carries no Retry-After when a
+        replay would not converge: a commit WITHOUT an `idempotency_key`
+        (a replay registers the same files a second time, as after a lost
+        COMMIT acknowledgement on PostgreSQL; send a key next time); an
+        options patch, a containment mark or clear, and an offset commit,
+        whose replay undoes a write that landed in between (a
+        `consumer_floor` another operator re-enabled) or is refused by it
+        (409 `offset_regression` behind an offset another worker
+        committed): read the current value before deciding; and every DDL
+        (create or drop a catalog, namespace, table or view; truncate;
+        alter), whose replay applies the DDL a second time (a truncate
+        ends files committed in between, a sort-order change re-applies,
+        a catalog drop deletes a catalog recreated under the same name)
+        or is refused as already applied (409, 404, or 422 for an added
+        column): read the object to learn whether it landed before
+        deciding, as after a lost COMMIT acknowledgement (a 500) on
+        PostgreSQL. A catalog read does not show a drop's write fence, so
+        a catalog drop's detail names what does: on a fenced catalog a
+        namespace create (a write that reaches the catalog's fence)
+        answers 404 "being dropped", and DELETE again finishes that drop.
+        When the drop's delete of the catalog's storage may itself have
+        applied before a later attempt failed (with 401 or 403 too), or
+        it answered 500 or 502 (which may follow the delete), the
+        detail says the catalog may already be gone: a GET that answers
+        404 means the drop finished; otherwise POST a namespace create to
+        it: only a 404 whose detail says "being dropped" means the
+        original, still fenced, and DELETE again finishes the drop. Any
+        other answer (a 201, or a 409 because the namespace already
+        exists) means a replacement: do not DELETE the catalog, and drop
+        the probe namespace only if the probe answered 201. A table- or
+        namespace-scoped write cannot tell: both catalogs are empty, so it
+        answers 404 on either. The probe and the DELETE are not atomic: a
+        replacement created in between is refused by the DELETE only if
+        it is not empty (409 `catalog_not_empty`); the drop checks the
+        name and emptiness, not which catalog it is.
         On Hoglite, which verifies the request's token on every backend
         call, a token that expires after one of the request's writes
         applied answers `commit_outcome_unknown` naming that write, not
         401 `token_expired`: the request partly applied. A maintenance run
-        answers it too, never 200 with a failure count. Only an operation
-        that takes an `idempotency_key` is exactly-once on a retry with the
-        same key; otherwise, the maintenance runs, the catalog drop and the
-        upload sweep included, re-read the catalog's state before a retry.
+        answers it too, never 200 with a failure count. It carries
+        Retry-After by the same rule: a replay of a request whose replay
+        converges (a maintenance run's included) is safe with a fresh
+        token; any other, re-read the catalog's state before deciding.
+        PostgreSQL admission failures may return commit_queue_timeout;
+        containment verification may return containment_unverified. Both
+        are retryable.
       headers:
         Retry-After:
           description: Seconds to back off before retrying.

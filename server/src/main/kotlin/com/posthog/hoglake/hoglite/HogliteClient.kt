@@ -31,6 +31,7 @@ import java.util.concurrent.ExecutionException
 import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
@@ -98,6 +99,25 @@ class HogliteRejected(
      */
     val backendClockSeconds: Long? = null,
 ) : RuntimeException("hoglite $status: $body")
+
+/**
+ * A [HogliteClient.deleteTenant] that ended in [failure] after an attempt
+ * that may have deleted the tenant: a timeout or transport failure after
+ * the request was sent, a 504, a 503 not labelled `not_applied`, or a
+ * 500 or 502 (an engine or proxy failure that may follow the delete, as
+ * on `/tx`). The client retries the DELETE after any of these but a 500
+ * or 502, which end the call at once, and a retry after one that applied
+ * answers 404 (success); any other ending, a 401 or 403 included, cannot tell
+ * whether the tenant is gone, so the caller must not read it as "nothing
+ * was deleted". [failure] is what the call would have thrown.
+ */
+class HogliteDeleteOutcomeUnknown(
+    val tenant: String,
+    val failure: RuntimeException,
+) : RuntimeException(
+        "delete of hoglite tenant '$tenant' may have applied before the call failed: ${failure.message}",
+        failure,
+    )
 
 /*
  * A `/tx` whose outcome the client could not learn surfaces as
@@ -1077,20 +1097,40 @@ class HogliteClient(
      * A 404 is success: the tenant is gone either way. (An old engine
      * still answers 409 for a live remote owner; callers tolerate and
      * retry it as transitional during rolling upgrades.)
+     *
+     * A 500 or 502 is final (not retried) but may have followed the
+     * delete, as on `/tx`. Any failure after an attempt that may have
+     * applied is [HogliteDeleteOutcomeUnknown], whatever ended the call: a 401 or 403
+     * on the retry of a DELETE whose first answer was lost cannot say the
+     * tenant still exists.
      */
     fun deleteTenant(tenant: String) {
-        call(
-            tenant,
-            "/v1/tenants/${tenantSegment(tenant)}",
-            null,
-            readTimeoutMs,
-            method = "DELETE",
-            lifecycle = true,
-        ) { status, bytes ->
-            when (status) {
-                200, 404 -> Unit
-                else -> throw HogliteRejected(status, String(bytes))
+        val mayHaveDeleted = AtomicBoolean(false)
+        try {
+            call(
+                tenant,
+                "/v1/tenants/${tenantSegment(tenant)}",
+                null,
+                readTimeoutMs,
+                method = "DELETE",
+                lifecycle = true,
+                mayHaveLanded = mayHaveDeleted,
+            ) { status, bytes ->
+                when (status) {
+                    200, 404 -> Unit
+                    // A 500 or 502 from the engine or a proxy in front of it
+                    // may have followed the delete, as on `/tx`: final, not
+                    // retried, but not "nothing was deleted" either.
+                    500, 502 -> {
+                        mayHaveDeleted.set(true)
+                        throw HogliteRejected(status, String(bytes))
+                    }
+                    else -> throw HogliteRejected(status, String(bytes))
+                }
             }
+        } catch (e: RuntimeException) {
+            if (mayHaveDeleted.get()) throw HogliteDeleteOutcomeUnknown(tenant, e)
+            throw e
         }
     }
 
@@ -1183,6 +1223,8 @@ class HogliteClient(
         txid: String? = null,
         /** A drop's post-fence [release] or [deleteTenant]: not a read, so not capped (class KDoc). */
         lifecycle: Boolean = false,
+        /** Set once an attempt may have applied, by the same rules as a `tx`'s; for a write with no txid. */
+        mayHaveLanded: AtomicBoolean? = null,
         parse: (Int, ByteArray) -> T,
     ): T {
         val admission = RequestAdmission.current()
@@ -1200,7 +1242,7 @@ class HogliteClient(
         try {
             return attempts(
                 tenant, path, body, timeoutMs, method, txid, budgetMs, deadline, callerEnd,
-                started + retryBudgetMs * 1_000_000, parse,
+                started + retryBudgetMs * 1_000_000, mayHaveLanded, parse,
             )
         } finally {
             if (held) releaseRequestPermit(admission)
@@ -1306,6 +1348,7 @@ class HogliteClient(
         deadline: Long,
         callerEnd: Long?,
         uncappedDeadline: Long,
+        mayHaveLanded: AtomicBoolean?,
         parse: (Int, ByteArray) -> T,
     ): T {
         val callerBinds = callerEnd == deadline
@@ -1313,6 +1356,13 @@ class HogliteClient(
         // True once an attempt of a tx may have applied. From then on the
         // call ends committed or unknown, never "not committed".
         var mayHaveApplied = false
+
+        // An attempt was sent and may have applied: a tx's, or a write's
+        // that reports it through [mayHaveLanded] (a tenant DELETE).
+        fun attemptMayHaveApplied() {
+            if (txid != null) mayHaveApplied = true
+            mayHaveLanded?.set(true)
+        }
         // False once a failed attempt left too little budget for a retry
         // after the backoff: the call ends without sleeping it.
         var retryFits = true
@@ -1449,7 +1499,7 @@ class HogliteClient(
                     // stop retrying.
                     Thread.currentThread().interrupt()
                     // the interrupted attempt may have been sent
-                    if (txid != null) mayHaveApplied = true
+                    attemptMayHaveApplied()
                     throw unavailable(
                         "interrupted while calling hoglite (${pool.name.lowercase()} pool)",
                     )
@@ -1473,7 +1523,7 @@ class HogliteClient(
                     // Only a connect that never completed proves the
                     // request was not sent; a timeout or reset after that
                     // can follow a commit.
-                    if (txid != null && !neverSent(e)) mayHaveApplied = true
+                    if (!neverSent(e)) attemptMayHaveApplied()
                     outcomes.transport(e, attemptMs)
                     lastFailure = e
                     backoff()
@@ -1493,7 +1543,7 @@ class HogliteClient(
                     // Owner lost mid-flight / transient infra: retryable.
                     // hoglite labels a 503 it KNOWS did not apply; any
                     // other 503 (an older engine, a proxy) might have.
-                    if (txid != null && errorCode(resp.body()) != CODE_NOT_APPLIED) mayHaveApplied = true
+                    if (errorCode(resp.body()) != CODE_NOT_APPLIED) attemptMayHaveApplied()
                     outcomes.status(503, errorCode(resp.body()))
                     lastFailure = HogliteRejected(503, String(resp.body()))
                     backoff()
@@ -1508,7 +1558,7 @@ class HogliteClient(
                     // before durability was confirmed (or a gateway timeout
                     // in front of the engine). The same txid makes the
                     // retry exactly-once: it finds the commit or applies it.
-                    if (txid != null) mayHaveApplied = true
+                    attemptMayHaveApplied()
                     outcomes.status(504, errorCode(resp.body()))
                     lastFailure = HogliteRejected(504, String(resp.body()))
                     backoff()
