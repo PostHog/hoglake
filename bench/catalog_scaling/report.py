@@ -117,6 +117,50 @@ def dropped_chart(out: Path):
     plt.close(fig)
 
 
+def maintenance_chart(out: Path):
+    rows = {e: read(out / f"{e}.maintenance.jsonl") for e in ENGINES}
+    rows = {e: r[-1] for e, r in rows.items() if r}
+    if not rows:
+        return
+    fig, ax = plt.subplots(figsize=(8, 5))
+    labels, idle, busy, colors = [], [], [], []
+    for engine, r in rows.items():
+        labels.append(ENGINES[engine]["label"].replace(", ", ",\n"))
+        idle.append(r["idle"]["p99_ms"])
+        busy.append(r["during_maintenance"]["p99_ms"])
+        colors.append(ENGINES[engine]["color"])
+    xs = range(len(labels))
+    ax.bar([x - 0.2 for x in xs], idle, width=0.38, color=colors, alpha=0.45, label="idle")
+    ax.bar([x + 0.2 for x in xs], busy, width=0.38, color=colors, label="during compaction + expiry + cleanup")
+    ax.set_xticks(list(xs), labels, fontsize=8)
+    style(ax, "Writer commit p99 while maintenance runs", "Commit p99 (ms)", "")
+    ax.legend(frameon=False, fontsize=9)
+    fig.tight_layout()
+    fig.savefig(out / "charts" / "5-writes-during-maintenance.png", dpi=150)
+    plt.close(fig)
+
+
+def memory_chart(out: Path):
+    fig, ax = plt.subplots(figsize=(8, 5))
+    drew = False
+    for engine, meta in ENGINES.items():
+        rows = read(out / f"{engine}.memory.jsonl")
+        if not rows:
+            continue
+        series = rows[-1]["rss_series"]
+        ax.plot([p["t"] / 60 for p in series], [p["rss_mb"] for p in series], color=meta["color"],
+                label=meta["label"], linewidth=2)
+        drew = True
+    if not drew:
+        plt.close(fig)
+        return
+    style(ax, "Long-lived writer memory while another session churns schemas", "Writer RSS (MB)", "Minutes")
+    ax.legend(frameon=False, fontsize=9)
+    fig.tight_layout()
+    fig.savefig(out / "charts" / "6-writer-memory.png", dpi=150)
+    plt.close(fig)
+
+
 def summary(out: Path, rungs: dict[str, list[dict]]) -> dict:
     result = {}
     for engine, rows in rungs.items():
@@ -157,6 +201,8 @@ def main() -> None:
                 "1b-catalog-rows-per-commit.png")
     models_chart(out, rungs)
     dropped_chart(out)
+    maintenance_chart(out)
+    memory_chart(out)
     (out / "summary.json").write_text(json.dumps(summary(out, rungs), indent=2))
     print(f"wrote {out / 'charts'} and summary.json")
 
