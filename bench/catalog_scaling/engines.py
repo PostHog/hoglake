@@ -23,7 +23,11 @@ EXTENSIONS = {
 PG_PORTS = {"ducklake-release": 5541, "ducklake-main": 5544, "hoglake": 5542}
 PG_DB = {"ducklake-release": "ducklake", "ducklake-main": "ducklake", "hoglake": "hoglake"}
 HOGLAKE_API = os.environ.get("SCALING_HOGLAKE_API", "http://127.0.0.1:8180")
-S3 = {"endpoint": "127.0.0.1:9100", "key": "bench", "secret": "bench-secret", "bucket": "scaling"}
+# One bucket per run (protocol v2). A catalog database restored from a
+# pg_dump still names its run's bucket, and a server started on it will
+# expire and clean up files there, so runs never share a bucket.
+S3 = {"endpoint": "127.0.0.1:9100", "key": "bench", "secret": "bench-secret",
+      "bucket": os.environ.get("SCALING_S3_BUCKET", "")}
 TUNED_RETRY = {"ducklake_max_retry_count": 100, "ducklake_retry_wait_ms": 20, "ducklake_retry_backoff": 1.05}
 
 
@@ -55,6 +59,8 @@ class Lake:
         return f"{self.schema}.{table}"
 
     def data_path(self) -> str:
+        if not S3["bucket"]:
+            raise RuntimeError("set SCALING_S3_BUCKET to this run's bucket (make it with `ladder.py new-bucket`)")
         return f"s3://{S3['bucket']}/{self.engine}/{self.catalog}/"
 
     def connect(self, *, create: bool = False) -> "Lake":

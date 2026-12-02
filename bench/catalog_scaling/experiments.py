@@ -24,7 +24,7 @@ import psutil
 
 import probes
 from engines import HOGLAKE_API, Lake
-from ladder import append_jsonl, catalog_rows, now, pg_activity, pg_activity_reset
+from ladder import analyze, append_jsonl, catalog_rows, now, pg_activity, pg_activity_reset
 
 HERE = Path(__file__).resolve().parent
 LIVE_TABLES = 1000
@@ -119,11 +119,12 @@ def dropped(engine: str, out: Path, steps: list[int], resume_catalog: str | None
     for step in steps:
         build_s = add_dropped(lake, made, step - made) if step > made else 0.0
         made = step
+        stats = analyze(engine)
         pg_activity_reset(engine)
         c = probes.commit_latency(lake, "hot")
         c["pg"] = pg_activity(engine)
         append_jsonl(path, {"utc": now(), "engine": engine, "catalog": catalog, "phase": "accumulate",
-                            "dropped_tables": step, "build_s": round(build_s, 1),
+                            "dropped_tables": step, "build_s": round(build_s, 1), **stats,
                             "catalog_rows": catalog_rows(engine, catalog), "commit_latency": c})
         print(f"{engine} dropped={step}: commit p50 {c['p50_ms']}ms", flush=True)
     return _expire_phase(engine, path, lake, catalog, made)
@@ -140,6 +141,7 @@ def _expire_phase(engine: str, path: Path, lake: Lake, catalog: str, made: int) 
     info = expire_and_clean(lake)
     info["single_call_expire_error"] = single_call_error
     lake.close()
+    info.update(analyze(engine))
     lake = Lake(engine, catalog).connect()
     pg_activity_reset(engine)
     c = probes.commit_latency(lake, "hot")
@@ -159,6 +161,7 @@ def maintenance(engine: str, out: Path, catalog: str, *, minutes: float = 3.0, s
     for n in range(small_files):
         lake.execute(f"INSERT INTO {lake.rel('frag')} SELECT {probes.row_select(str(n * 50))} FROM range(50) r(i)")
     lake.close()
+    setup_stats = analyze(engine)
 
     def writer_run(seconds: float, stop: threading.Event) -> list:
         w = Lake(engine, catalog).connect()
@@ -225,7 +228,7 @@ def maintenance(engine: str, out: Path, catalog: str, *, minutes: float = 3.0, s
                 "errors": sum(1 for s in samples if s[2]), "error_samples": [s[2] for s in samples if s[2]][:3]}
 
     row = {"utc": now(), "engine": engine, "catalog": catalog, "minutes": minutes, "small_files": small_files,
-           "idle": stats(idle), "during_maintenance": stats(busy), "maintenance_ops": maint_log,
+           **setup_stats, "idle": stats(idle), "during_maintenance": stats(busy), "maintenance_ops": maint_log,
            "writer_series": [{"t": round(s[0], 2), "s": round(s[1], 3), "error": s[2]} for s in busy]}
     append_jsonl(path, row)
     print(f"{engine} maintenance: idle p50/p99 {row['idle']['p50_ms']}/{row['idle']['p99_ms']}ms, "
@@ -262,6 +265,7 @@ def memory(engine: str, out: Path, *, minutes: float = 30.0, ddl_per_min: int = 
     setup.execute(f"CREATE TABLE {setup.rel('hot')} ({probes.column_ddl()})")
     setup.execute(f"INSERT INTO {setup.rel('hot')} SELECT {probes.row_select()} FROM range(1000) r(i)")
     setup.close()
+    setup_stats = analyze(engine)
     code = _WRITER.format(here=str(HERE), engine=engine, catalog=catalog, seconds=minutes * 60)
     proc = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     writer_lines: list[str] = []
@@ -290,7 +294,7 @@ def memory(engine: str, out: Path, *, minutes: float = 30.0, ddl_per_min: int = 
     churn.close()
     writes = [json.loads(line) for line in writer_lines if line.strip().startswith("{")]
     ok = [w["s"] for w in writes if not w["error"]]
-    row = {"utc": now(), "engine": engine, "catalog": catalog, "minutes": minutes, "ddl_cycles": k,
+    row = {"utc": now(), "engine": engine, "catalog": catalog, "minutes": minutes, "ddl_cycles": k, **setup_stats,
            "rss_start_mb": samples[0]["rss_mb"] if samples else None,
            "rss_end_mb": samples[-1]["rss_mb"] if samples else None,
            "rss_max_mb": max(s["rss_mb"] for s in samples) if samples else None,

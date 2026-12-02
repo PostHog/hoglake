@@ -1,7 +1,29 @@
 {
-  "protocol": "catalog-scaling-v1",
-  "frozen_before_first_measurement": true,
-  "purpose": "User-facing cost of catalog size: the same DuckDB engine against a DuckLake catalog or a Hoglake catalog, with nothing else varied.",
+  "protocol": "catalog-scaling-v2",
+  "supersedes": "catalog-scaling-v1 (archived with local-01 in benchmark-artifacts/catalog-scaling-20261124/driver/protocol.json)",
+  "frozen_before_first_measurement": false,
+  "open_before_freeze": [
+    "ducklake-main: full line, a 4K/8K spot check, or dropped (owner decision pending)",
+    "hoglake server and extension commits: merged PostHog/hoglake main once the extension PRs (per-transaction listing removed, DuckDB v2.0.1 port) land"
+  ],
+  "changes_from_v1": [
+    {
+      "change": "ANALYZE the engine's whole catalog database after every build step and before the probes that follow it: each ladder rung, each experiment-3 step and its expiry phase, and the setup of experiments 5 and 6. Same for every engine; its duration is recorded as analyze_s.",
+      "why": "In local-01 Hoglake's namespace table listing ran on a plan Postgres picked with stale statistics: 1.9 s at 4K tables before ANALYZE, 15 ms after. The probes measured the planner's timing, not the catalog design."
+    },
+    {
+      "change": "The hoglake-cached line is not measured.",
+      "why": "It was a local benchmark-only extension build (listing cache, c058c835). The upstream extension is removing its per-transaction listing instead."
+    },
+    {
+      "change": "One fresh MinIO bucket per run (made with `ladder.py new-bucket`, which fails if the bucket exists), passed as SCALING_S3_BUCKET; each catalog keeps its own engine/catalog prefix. Never start a Hoglake server on a restored catalog database whose data paths point at a bucket in use; copy the objects to a fresh bucket or prefix first.",
+      "why": "On 2026-12-02 15:41:53 UTC a scratch server on a restored local-01 catalog database ran its cleanup loop against bucket `scaling` and deleted 84 data files of maint_24b213."
+    },
+    {
+      "change": "ducklake-main: OPEN, see open_before_freeze.",
+      "why": "In local-01 release and main were within noise on everything except the first query after attach (8K tables: 2.82 s release, 1.28 s main)."
+    }
+  ],
   "engines": {
     "ducklake-release": {
       "duckdb": "v2.0.1",
@@ -11,24 +33,30 @@
     "ducklake-main": {
       "duckdb": "v2.0.1",
       "extension": "ducklake c482d5166e (upstream main, built locally against DuckDB v2.0.1)",
-      "catalog_format": "2.0-dev1 (main's default for a new catalog)"
+      "catalog_format": "2.0-dev1 (main's default for a new catalog)",
+      "status": "OPEN: full line | 4K/8K spot check | dropped"
     },
     "hoglake": {
       "duckdb": "v2.0.1",
-      "extension": "hoglake duckdb-client at worktree commit 1761c3b4 (origin/main ea138068 + DuckDB 2.0.1 port)",
-      "server": "hoglake-server built from ea138068, PostgreSQL backend"
+      "extension": "hoglake duckdb-client from merged PostHog/hoglake main (commit recorded at freeze), built against DuckDB v2.0.1 with OVERRIDE_GIT_DESCRIBE=v2.0.1",
+      "server": "hoglake-server from the same merged main, built on the host (gradle :installDist, then server.Dockerfile), PostgreSQL backend"
     }
   },
   "settings_held_equal": {
     "postgres": "18.1, one dedicated container per engine, identical flags (docker-compose.yml)",
-    "object_store": "one MinIO, separate prefixes",
+    "object_store": "one MinIO; one fresh bucket per run, a separate prefix per engine and catalog",
     "duckdb_threads": 4,
     "duckdb_memory_limit": "4GB",
-    "data_inlining": "DuckLake default (on). Reported, not disabled: it is what a user gets."
+    "data_inlining": "DuckLake default (on). Reported, not disabled: it is what a user gets.",
+    "catalog_statistics": "ANALYZE of the whole catalog database after every build step (see changes_from_v1); autovacuum at Postgres defaults"
   },
   "ducklake_retry_settings": {
     "default": "extension defaults",
-    "tuned": {"ducklake_max_retry_count": 100, "ducklake_retry_wait_ms": 20, "ducklake_retry_backoff": 1.05},
+    "tuned": {
+      "ducklake_max_retry_count": 100,
+      "ducklake_retry_wait_ms": 20,
+      "ducklake_retry_backoff": 1.05
+    },
     "rule": "Success/fail checks are reported for both; the headline uses default."
   },
   "table_shape": {
@@ -39,10 +67,18 @@
   "catalog_growth": {
     "method": "Each step creates, appends to and drops tables through the engine's own DuckDB extension, in the ratio live:dropped = 1:1, then appends to the live ones once more.",
     "ratio_rationale": "The production report-table pattern (create/drop replace). Experiment 3 varies the dropped count separately.",
-    "snapshot": "pg_dump of the engine's catalog database at every rung, plus the MinIO prefix listing."
+    "snapshot": "pg_dump of the engine's catalog database at every rung, plus the MinIO prefix listing.",
+    "statistics": "ANALYZE of the catalog database after the rung is built, before any probe; then the probes; then the pg_dump."
   },
   "ladder": {
-    "rungs_total_tables": [1000, 2000, 4000, 8000, 16000, 32000],
+    "rungs_total_tables": [
+      1000,
+      2000,
+      4000,
+      8000,
+      16000,
+      32000
+    ],
     "probes_at_each_rung": [
       "commit_latency: 40 warm-up then 60 measured sequential single-row appends to one fixed live table",
       "connect_first_query: 10 fresh processes, each ATTACH then SELECT count(*) from one fixed table",
@@ -68,7 +104,17 @@
   },
   "repetitions": "Local phase: one ladder pass per engine; each probe is many samples. AWS phase: three passes in randomized engine order.",
   "reported_quantities": {
-    "headline": ["commit latency (p50, p95)", "first-query latency", "models published while writes continue (count of scheduled)", "write errors (count)", "writer RSS"],
-    "explanatory": ["catalog rows read per commit (pg_stat_statements)", "Postgres busy time", "rollbacks/conflicts from the Postgres error log"]
+    "headline": [
+      "commit latency (p50, p95)",
+      "first-query latency",
+      "models published while writes continue (count of scheduled)",
+      "write errors (count)",
+      "writer RSS"
+    ],
+    "explanatory": [
+      "catalog rows read per commit (pg_stat_statements)",
+      "Postgres busy time",
+      "rollbacks/conflicts from the Postgres error log"
+    ]
   }
 }

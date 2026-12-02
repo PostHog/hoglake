@@ -1,7 +1,8 @@
 """Grow one catalog per engine rung by rung, probe at each rung, and stop by rule.
 
-    python ladder.py run --engine ducklake-release --out results/local-01
-    python ladder.py run --engine hoglake --out results/local-01 --max-rung 16000
+    python ladder.py new-bucket catalog-scaling-local-02
+    SCALING_S3_BUCKET=catalog-scaling-local-02 python ladder.py run --engine ducklake-release --out results/local-02
+    SCALING_S3_BUCKET=catalog-scaling-local-02 python ladder.py run --engine hoglake --out results/local-02
 
 The stop rules are in protocol.json and implemented in `decide()`. Every
 decision is appended to decisions.jsonl with the numbers it used, before the
@@ -21,7 +22,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import probes
-from engines import PG_DB, PG_PORTS, Lake
+from engines import PG_DB, PG_PORTS, S3, Lake
 
 RUNGS = [1000, 2000, 4000, 8000, 16000, 32000]
 BATCH_TABLES = 64
@@ -108,6 +109,22 @@ def catalog_rows(engine: str, catalog: str) -> dict:
     if not cid:
         return {name: None for name in names}
     return {name: pg(engine, f"SELECT count(*) FROM {name} WHERE catalog_id = {cid[0][0]}")[0][0] for name in names}
+
+
+def analyze(engine: str) -> dict:
+    """ANALYZE the engine's whole catalog database so no probe plans on stale statistics (protocol v2)."""
+    t = time.perf_counter()
+    pg(engine, "ANALYZE")
+    return {"analyze_s": round(time.perf_counter() - t, 1)}
+
+
+def new_bucket(name: str) -> None:
+    """Create this run's bucket. `mc mb` fails if it exists, so a run never reuses one."""
+    subprocess.run(
+        ["docker", "exec", "-e", f"MC_HOST_bench=http://{S3['key']}:{S3['secret']}@127.0.0.1:9000",
+         "catalog-scaling-minio-1", "mc", "mb", f"bench/{name}"],
+        check=True,
+    )
 
 
 def pg_activity_reset(engine: str) -> None:
@@ -268,8 +285,10 @@ def run(engine: str, out: Path, max_rung: int, retry_check: bool) -> None:
         state_path.write_text(json.dumps(state))
         lake.close()
 
+        stats = analyze(engine)
         rows = catalog_rows(engine, catalog)
-        record = {"utc": now(), "engine": engine, "catalog": catalog, "rung": rung, "grow": grow_info, "catalog_rows": rows}
+        record = {"utc": now(), "engine": engine, "catalog": catalog, "rung": rung, "grow": grow_info, **stats,
+                  "data_path": Lake(engine, catalog).data_path(), "catalog_rows": rows}
 
         # commit latency, with Postgres activity scoped to the probe
         lake = Lake(engine, catalog).connect()
@@ -315,7 +334,12 @@ def main() -> None:
     r.add_argument("--out", required=True, type=Path)
     r.add_argument("--max-rung", type=int, default=RUNGS[-1])
     r.add_argument("--retry-check", action="store_true", help="also run the model probe with tuned DuckLake retries")
+    b = sub.add_parser("new-bucket", help="create a fresh MinIO bucket for one run")
+    b.add_argument("name")
     args = parser.parse_args()
+    if args.cmd == "new-bucket":
+        new_bucket(args.name)
+        return
     os.chdir(HERE)
     run(args.engine, args.out.resolve(), args.max_rung, args.retry_check)
 
