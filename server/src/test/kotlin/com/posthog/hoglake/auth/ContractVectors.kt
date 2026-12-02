@@ -44,6 +44,7 @@ object ContractVectors {
     const val ISSUER = "https://hoglake.contract.test"
     const val AUDIENCE = "hoglake"
     const val READ_ONLY_OPERATOR_AUDIENCE = TestTokens.CONSOLE_AUDIENCE
+    const val READ_WRITE_OPERATOR_AUDIENCE = TestTokens.CONSOLE_RW_AUDIENCE
     const val ISSUED_AT = 1_767_225_600L
     const val VERIFY_AT = ISSUED_AT + 60
     const val PREDICATE_FIELD = "team_id"
@@ -275,7 +276,10 @@ object ContractVectors {
                 if (audience == AUDIENCE &&
                     (
                         input["placement"]?.get("backend_type")?.asText() == "hoglite" ||
-                            (inputKey == "operator" && input["placement"] == null && input["read_only"] == null)
+                            (
+                                inputKey == "operator" && input["placement"] == null &&
+                                    input["read_only"] == null && input["read_write"] == null
+                            )
                     )
                 ) {
                     mapper.valueToTree(listOf(AUDIENCE, "hoglite") + extraAudiences)
@@ -333,6 +337,15 @@ object ContractVectors {
                 "ten" to text("operator_read_only"),
                 "cli" to text("console"),
             )
+        val readWriteInput = {
+            mapper.createObjectNode().put("subject", "user:123").put("client", "console").put("read_write", true)
+        }
+        val readWriteClaims =
+            listOf(
+                "sub" to text("user:123"),
+                "ten" to text("operator_read_write"),
+                "cli" to text("console"),
+            )
         return listOf(
             Spec(
                 "operator_read_only",
@@ -368,6 +381,44 @@ object ContractVectors {
                 ttl = 60,
                 mutation = "add cat",
                 body = readOnlyClaims + ("cat" to mapper.createObjectNode().apply { putArray("example").add("admin") }),
+            ),
+            Spec(
+                "operator_read_write",
+                "A read-write console operator token for local catalog API access.",
+                "operator",
+                readWriteInput(),
+                30,
+                accept("operator_read_write"),
+                audience = READ_WRITE_OPERATOR_AUDIENCE,
+                ttl = 60,
+                body = readWriteClaims,
+            ),
+            Spec(
+                "operator_read_write_with_scope",
+                "A read-write operator token cannot carry scope.",
+                "operator",
+                readWriteInput(),
+                31,
+                refuse(JwtViolation.MALFORMED),
+                audience = READ_WRITE_OPERATOR_AUDIENCE,
+                ttl = 60,
+                mutation = "add scope",
+                body = readWriteClaims + ("scope" to text("hoglake:example:admin")),
+            ),
+            Spec(
+                "operator_read_write_with_cat",
+                "A read-write operator token cannot carry a catalog grant.",
+                "operator",
+                readWriteInput(),
+                32,
+                refuse(JwtViolation.MALFORMED),
+                audience = READ_WRITE_OPERATOR_AUDIENCE,
+                ttl = 60,
+                mutation = "add cat",
+                body =
+                    readWriteClaims + (
+                        "cat" to mapper.createObjectNode().apply { putArray("example").add("admin") }
+                    ),
             ),
             Spec(
                 "tenant_read",

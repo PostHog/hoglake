@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Link, Outlet, useParams } from "react-router-dom";
 import { checkHealth, getInstanceInfo } from "../api/client";
-import { AuthStatus, SignInPanel } from "./Auth";
+import { AuthStatus, ProxyAuthStatus, SignInPanel } from "./Auth";
 import { proxyAuthEnabled } from "../lib/auth";
 import { formatBytes, formatCompactCount, formatCount } from "../lib/format";
 import {
@@ -301,7 +301,7 @@ export function Layout() {
           <a href="/openapi.yaml" target="_blank" rel="noreferrer">
             openapi.yaml
           </a>
-          {!managed && <AuthStatus />}
+          {managed ? <ProxyAuthStatus /> : <AuthStatus />}
           <ThemeToggle />
           <ColorThemePicker />
           <HealthIndicator />

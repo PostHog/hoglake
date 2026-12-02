@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, useSyncExternalStore, type FormEvent } from "react";
-import { useQueryClient } from "@tanstack/react-query";
-import { ApiError } from "../api/client";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { ApiError, getUiSession, type UiSession } from "../api/client";
 import {
   EXPIRY_WARNING_SECONDS,
   currentToken,
@@ -18,6 +18,54 @@ import { formatTime } from "../lib/format";
 
 export function useAuth(): AuthState {
   return useSyncExternalStore(subscribeAuth, getAuthState);
+}
+
+export function useProxySession(): {
+  session: UiSession | null;
+  canWrite: boolean;
+} {
+  const managed = proxyAuthEnabled();
+  const { data } = useQuery({
+    queryKey: ["ui-session"],
+    queryFn: getUiSession,
+    enabled: managed,
+    staleTime: Infinity,
+    retry: false,
+  });
+  const session = managed ? (data ?? null) : null;
+  return {
+    session,
+    canWrite: !managed || session?.access === "read_write",
+  };
+}
+
+export function ProxyAuthStatus() {
+  const { session } = useProxySession();
+  const user = session?.user ?? null;
+  const logoutUrl =
+    session?.logout_url &&
+    session.logout_url.startsWith("/") &&
+    !session.logout_url.startsWith("//")
+      ? session.logout_url
+      : null;
+  if (!user && !logoutUrl) return null;
+  const accessLabel = session?.access === "read_write" ? "read-write" : "read-only";
+  const title = user ? `Signed in as ${user} (${accessLabel})` : undefined;
+  return (
+    <span className="auth-status">
+      {user && (
+        <span className="auth-who" title={title}>
+          {user}
+          {session?.access === "read_only" ? " · read-only" : ""}
+        </span>
+      )}
+      {logoutUrl && (
+        <a href={logoutUrl} className="theme-toggle auth-button">
+          sign out
+        </a>
+      )}
+    </span>
+  );
 }
 
 /** Re-render on an interval while [active], for countdowns. */

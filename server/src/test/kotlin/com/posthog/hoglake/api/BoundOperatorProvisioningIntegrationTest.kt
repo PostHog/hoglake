@@ -63,6 +63,7 @@ class BoundOperatorProvisioningIntegrationTest {
                 authIssuer = TestTokens.ISSUER,
                 authJwksFile = keyFile.toString(),
                 authReadOnlyOperatorAudience = TestTokens.CONSOLE_AUDIENCE,
+                authReadWriteOperatorAudience = TestTokens.CONSOLE_RW_AUDIENCE,
             )
         val app = App.build(cfg, db.jdbi)
         val server = embeddedServer(Netty, configure = { configureApiListener(cfg) }) { app.module(this) }
@@ -125,6 +126,100 @@ class BoundOperatorProvisioningIntegrationTest {
             assertThat(refused.statusCode()).isEqualTo(403)
             assertThat(refused.body()).contains("insufficient_scope")
             assertThat(exists("read-only-create")).isFalse()
+        }
+    }
+
+    @Test
+    fun `read-write operator creates local PostgreSQL catalogs, namespaces, and tables in warn`() {
+        val readWrite = TestTokens.mint(pair, TestTokens.readWriteOperatorClaims())
+        withServer(AuthMode.WARN) { port ->
+            val createdCatalog =
+                http.send(
+                    HttpRequest.newBuilder(URI.create("http://127.0.0.1:$port/v1/catalogs"))
+                        .header("Authorization", "Bearer $readWrite")
+                        .header("X-Hoglake-Auth-Profile", "operator_read_write")
+                        .header("Content-Type", "application/json")
+                        .POST(
+                            HttpRequest.BodyPublishers.ofString(
+                                """{"name":"console-rw","data_path":"s3://console-rw-bucket/console-rw"}""",
+                            ),
+                        )
+                        .build(),
+                    HttpResponse.BodyHandlers.ofString(),
+                )
+            assertThat(createdCatalog.statusCode()).isEqualTo(201)
+            assertThat(exists("console-rw")).isTrue()
+
+            val createdNs =
+                http.send(
+                    HttpRequest.newBuilder(URI.create("http://127.0.0.1:$port/v1/catalogs/console-rw/namespaces"))
+                        .header("Authorization", "Bearer $readWrite")
+                        .header("X-Hoglake-Auth-Profile", "operator_read_write")
+                        .header("Content-Type", "application/json")
+                        .POST(HttpRequest.BodyPublishers.ofString("""{"name":"demo"}"""))
+                        .build(),
+                    HttpResponse.BodyHandlers.ofString(),
+                )
+            assertThat(createdNs.statusCode()).isEqualTo(201)
+
+            val createdTable =
+                http.send(
+                    HttpRequest.newBuilder(
+                        URI.create("http://127.0.0.1:$port/v1/catalogs/console-rw/namespaces/demo/tables"),
+                    )
+                        .header("Authorization", "Bearer $readWrite")
+                        .header("X-Hoglake-Auth-Profile", "operator_read_write")
+                        .header("Content-Type", "application/json")
+                        .POST(
+                            HttpRequest.BodyPublishers.ofString(
+                                """{"name":"events","columns":[{"name":"id","type":"long","nullable":false}]}""",
+                            ),
+                        )
+                        .build(),
+                    HttpResponse.BodyHandlers.ofString(),
+                )
+            assertThat(createdTable.statusCode()).isEqualTo(201)
+
+            val expire =
+                http.send(
+                    HttpRequest.newBuilder(
+                        URI.create("http://127.0.0.1:$port/v1/catalogs/console-rw/maintenance/expire"),
+                    )
+                        .header("Authorization", "Bearer $readWrite")
+                        .header("X-Hoglake-Auth-Profile", "operator_read_write")
+                        .POST(HttpRequest.BodyPublishers.noBody())
+                        .build(),
+                    HttpResponse.BodyHandlers.ofString(),
+                )
+            assertThat(expire.statusCode()).isEqualTo(200)
+
+            val droppedTable =
+                http.send(
+                    HttpRequest.newBuilder(
+                        URI.create(
+                            "http://127.0.0.1:$port/v1/catalogs/console-rw/namespaces/demo/tables/events?message=drop",
+                        ),
+                    )
+                        .header("Authorization", "Bearer $readWrite")
+                        .header("X-Hoglake-Auth-Profile", "operator_read_write")
+                        .DELETE()
+                        .build(),
+                    HttpResponse.BodyHandlers.ofString(),
+                )
+            assertThat(droppedTable.statusCode()).isEqualTo(200)
+
+            val droppedNs =
+                http.send(
+                    HttpRequest.newBuilder(
+                        URI.create("http://127.0.0.1:$port/v1/catalogs/console-rw/namespaces/demo?message=drop"),
+                    )
+                        .header("Authorization", "Bearer $readWrite")
+                        .header("X-Hoglake-Auth-Profile", "operator_read_write")
+                        .DELETE()
+                        .build(),
+                    HttpResponse.BodyHandlers.ofString(),
+                )
+            assertThat(droppedNs.statusCode()).isEqualTo(200)
         }
     }
 

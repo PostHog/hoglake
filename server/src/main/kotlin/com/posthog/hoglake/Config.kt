@@ -8,6 +8,7 @@ import com.posthog.hoglake.auth.JwtVerifier
 import com.posthog.hoglake.auth.RESERVED_CLIENT_CLASSES
 import com.posthog.hoglake.auth.ReadOnlyOperator
 import com.posthog.hoglake.auth.ReadSessionProfile
+import com.posthog.hoglake.auth.ReadWriteOperator
 import com.posthog.hoglake.hoglite.HogliteBackend
 import com.posthog.hoglake.hoglite.HogliteClient
 import com.posthog.hoglake.hoglite.HogliteHydrator
@@ -432,6 +433,8 @@ data class Config(
     val authAudience: String = env("HOGLAKE_AUTH_AUDIENCE", "hoglake"),
     /** Opt in to a dedicated audience for read-only operator tokens on this instance. */
     val authReadOnlyOperatorAudience: String = env(ReadOnlyOperator.AUDIENCE_ENV, ""),
+    /** Opt in to a dedicated audience for read-write console operator tokens on this instance. */
+    val authReadWriteOperatorAudience: String = env(ReadWriteOperator.AUDIENCE_ENV, ""),
     /**
      * A JWKS document on local disk — the in-cluster source.
      *
@@ -1717,7 +1720,14 @@ data class Config(
         }
 
     init {
-        ReadOnlyOperator.configuredAudience(authReadOnlyOperatorAudience, authAudience, storageBrokerAudience)
+        val readOnlyAudience =
+            ReadOnlyOperator.configuredAudience(authReadOnlyOperatorAudience, authAudience, storageBrokerAudience)
+        ReadWriteOperator.configuredAudience(
+            authReadWriteOperatorAudience,
+            authAudience,
+            storageBrokerAudience,
+            readOnlyAudience,
+        )
         require(hogliteDataPathTemplate.isEmpty() || HogliteHydrator.isDataPathTemplate(hogliteDataPathTemplate)) {
             "HOGLAKE_HOGLITE_DATA_PATH_TEMPLATE must be an s3:// URI containing ${HogliteHydrator.CATALOG}"
         }

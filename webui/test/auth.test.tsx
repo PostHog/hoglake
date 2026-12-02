@@ -1,7 +1,7 @@
 import { act, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { fetchMetricsText, listCatalogs } from "../src/api/client";
+import { fetchMetricsText, getUiSession, listCatalogs } from "../src/api/client";
 import {
   challengeError,
   currentToken,
@@ -11,7 +11,13 @@ import {
   signIn,
   unauthorized,
 } from "../src/lib/auth";
-import { catalogsFixture } from "./fixtures";
+import {
+  catalogOptionsFixture,
+  catalogsFixture,
+  namespacesFixture,
+  snapshotsPage1,
+  tablesFixture,
+} from "./fixtures";
 import { jsonResponse, mockFetch, renderApp } from "./helpers";
 
 function b64url(value: unknown): string {
@@ -171,9 +177,106 @@ describe("sign-in UI", () => {
       renderApp("/");
       expect(await screen.findByText("analytics")).toBeInTheDocument();
       expect(screen.queryByRole("heading", { name: "Create catalog" })).toBeNull();
+      expect(screen.queryByRole("link", { name: "sign out" })).toBeNull();
     } finally {
       marker.remove();
     }
+  });
+
+  it("shows user, read-only indicator, and sign out link for a read-only proxy session", async () => {
+    const marker = document.createElement("meta");
+    marker.name = "hoglake-ui-auth";
+    marker.content = "proxy";
+    document.head.append(marker);
+    try {
+      mockFetch((url) => {
+        if (url === "/__hoglake_ui_session") {
+          return jsonResponse({
+            user: "alice@example.com",
+            access: "read_only",
+            logout_url: "/__hoglake_ui_logout",
+          });
+        }
+        if (url === "/v1/catalogs") return jsonResponse(catalogsFixture);
+        return undefined;
+      });
+      renderApp("/");
+      expect(await screen.findByText("analytics")).toBeInTheDocument();
+      expect(await screen.findByText("alice@example.com · read-only")).toBeInTheDocument();
+      const link = screen.getByRole("link", { name: "sign out" });
+      expect(link).toHaveAttribute("href", "/__hoglake_ui_logout");
+      expect(screen.queryByRole("heading", { name: "Create catalog" })).toBeNull();
+    } finally {
+      marker.remove();
+    }
+  });
+
+  it("shows user, sign out link, and create forms for a read-write proxy session", async () => {
+    const marker = document.createElement("meta");
+    marker.name = "hoglake-ui-auth";
+    marker.content = "proxy";
+    document.head.append(marker);
+    try {
+      const handler = (url: string) => {
+        if (url === "/__hoglake_ui_session") {
+          return jsonResponse({
+            user: "bob@example.com",
+            access: "read_write",
+            logout_url: "/__hoglake_ui_logout",
+          });
+        }
+        if (url === "/v1/catalogs") return jsonResponse(catalogsFixture);
+        if (url === "/v1/catalogs/analytics") return jsonResponse(catalogsFixture[0]);
+        if (url === "/v1/catalogs/analytics/options") return jsonResponse(catalogOptionsFixture);
+        if (url === "/v1/catalogs/analytics/namespaces") return jsonResponse(namespacesFixture);
+        if (url.startsWith("/v1/catalogs/analytics/snapshots")) return jsonResponse(snapshotsPage1);
+        if (url === "/v1/catalogs/analytics/namespaces/public/tables") return jsonResponse(tablesFixture);
+        return undefined;
+      };
+
+      mockFetch(handler);
+      const catalogsView = renderApp("/");
+      expect(await screen.findByText("bob@example.com")).toBeInTheDocument();
+      expect(screen.queryByText(/read-only/)).toBeNull();
+      expect(screen.getByRole("link", { name: "sign out" })).toHaveAttribute("href", "/__hoglake_ui_logout");
+      expect(await screen.findByRole("heading", { name: "Create catalog" })).toBeInTheDocument();
+      catalogsView.unmount();
+
+      mockFetch(handler);
+      const catalogView = renderApp("/catalogs/analytics");
+      expect(await screen.findByRole("heading", { name: "Create namespace" })).toBeInTheDocument();
+      catalogView.unmount();
+
+      mockFetch(handler);
+      const nsView = renderApp("/catalogs/analytics/namespaces/public");
+      expect(await screen.findByRole("heading", { name: "Create table" })).toBeInTheDocument();
+      nsView.unmount();
+    } finally {
+      marker.remove();
+    }
+  });
+
+  it("ignores non-JSON responses and rejects external logout URLs in getUiSession", async () => {
+    mockFetch((url) =>
+      url === "/__hoglake_ui_session"
+        ? new Response("<!doctype html><html></html>", { status: 200, headers: { "Content-Type": "text/html" } })
+        : undefined,
+    );
+    expect(await getUiSession()).toBeNull();
+
+    mockFetch((url) =>
+      url === "/__hoglake_ui_session"
+        ? jsonResponse({ user: "alice@example.com", access: "read_only", logout_url: "https://evil.example/out" })
+        : undefined,
+    );
+    expect(await getUiSession()).toEqual({ user: "alice@example.com", access: "read_only", logout_url: null });
+
+    mockFetch((url) =>
+      url === "/__hoglake_ui_session"
+        ? jsonResponse({ user: "alice@example.com", access: "read_write", logout_url: "//evil.example/out" })
+        : undefined,
+    );
+    expect(await getUiSession()).toEqual({ user: "alice@example.com", access: "read_write", logout_url: null });
   });
 
   it("shows only a sign-in control when the server never asks (auth off)", async () => {

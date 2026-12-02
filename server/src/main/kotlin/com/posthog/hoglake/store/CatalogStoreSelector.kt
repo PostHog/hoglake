@@ -17,6 +17,7 @@ import com.posthog.hoglake.auth.JwtViolation
 import com.posthog.hoglake.auth.ReadOnlyOperator
 import com.posthog.hoglake.auth.ReadSessionProfile
 import com.posthog.hoglake.auth.ReadSessionTarget
+import com.posthog.hoglake.auth.ReadWriteOperator
 import com.posthog.hoglake.auth.Routing
 import com.posthog.hoglake.auth.Scope
 import com.posthog.hoglake.auth.StoreGrant
@@ -492,6 +493,10 @@ class CatalogStoreSelector(
                             defaultPostgres() ?: throw ReadOnlyOperator.refusal(
                                 "read-only operator catalog access requires PostgreSQL",
                             )
+                        call.hoglakeAuth.callerOrNull?.kind == Caller.Kind.OPERATOR_READ_WRITE ->
+                            defaultPostgres() ?: throw ReadWriteOperator.refusal(
+                                "read-write operator catalog access requires PostgreSQL",
+                            )
                         routed -> routed(call, checkNotNull(routing))
                         else -> fallback(catalog)
                     }
@@ -756,7 +761,7 @@ class CatalogStoreSelector(
     /** A hoglite listing must carry the token's single catalog as an explicit filter. */
     fun forListing(call: ApplicationCall): Listing {
         val caller = call.hoglakeAuth.callerOrNull
-        if (caller?.kind == Caller.Kind.OPERATOR_READ_ONLY) {
+        if (caller?.kind?.isConsoleOperator() == true) {
             val store = defaultPostgres()
             return Listing(listed(call, store), catalogs = null, usePostgresTotals = store != null)
         }

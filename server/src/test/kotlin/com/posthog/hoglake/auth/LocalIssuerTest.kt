@@ -54,6 +54,7 @@ class LocalIssuerTest {
         predicateFields,
         backends = backends,
         readOnlyOperatorAudience = ContractVectors.READ_ONLY_OPERATOR_AUDIENCE,
+        readWriteOperatorAudience = ContractVectors.READ_WRITE_OPERATOR_AUDIENCE,
     ) { now }
 
     private val now = 2_000_000_000L
@@ -169,6 +170,16 @@ class LocalIssuerTest {
                     jti = jti,
                 )
             }
+            if (op["read_write"]?.asBoolean() == true) {
+                return issuer.readWriteOperatorClaims(
+                    subject = op["subject"].asText(),
+                    clientName = op["client"].asText(),
+                    ttlSeconds = 60,
+                    audience = audience,
+                    issuedAt = issuedAt,
+                    jti = jti,
+                )
+            }
             return issuer.operatorClaims(
                 subject = op["subject"].asText(),
                 clientName = op["client"].asText(),
@@ -245,6 +256,8 @@ class LocalIssuerTest {
         assertThat(mutated).containsExactlyInAnyOrder(
             "operator_read_only_with_scope",
             "operator_read_only_with_cat",
+            "operator_read_write_with_scope",
+            "operator_read_write_with_cat",
             "tenant_without_ten",
             "scoped_without_ten",
             "operator_without_ten",
