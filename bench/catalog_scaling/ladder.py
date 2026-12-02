@@ -140,8 +140,7 @@ def pg_snapshot(engine: str, catalog: str, out: Path, rung: int) -> dict:
     """Save the catalog database so this rung can be restored without rebuilding."""
     dest = out / "snapshots" / engine / f"rung-{rung}.dump"
     dest.parent.mkdir(parents=True, exist_ok=True)
-    container = {"ducklake-release": "pg-ducklake", "ducklake-main": "pg-ducklake-main", "hoglake": "pg-hoglake",
-                 "hoglake-cached": "pg-hoglake"}[engine]
+    container = {"ducklake-release": "pg-ducklake", "ducklake-main": "pg-ducklake-main", "hoglake": "pg-hoglake"}[engine]
     t = time.perf_counter()
     with dest.open("wb") as f:
         proc = subprocess.run(
@@ -297,7 +296,7 @@ def run(engine: str, out: Path, max_rung: int, retry_check: bool) -> None:
             flush=True,
         )
 
-        hog_rungs = read_jsonl(out / "hoglake-cached.rungs.jsonl") or read_jsonl(out / "hoglake.rungs.jsonl")
+        hog_rungs = read_jsonl(out / "hoglake.rungs.jsonl")
         later = [r for r in RUNGS if r > rung and r <= max_rung]
         decision = decide(engine, read_jsonl(results), hog_rungs, time.time() - state["started"], later[0] if later else None)
         append_jsonl(decisions, {"utc": now(), "engine": engine, "after_rung": rung, **decision})
@@ -312,7 +311,7 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("run")
-    r.add_argument("--engine", required=True, choices=["ducklake-release", "ducklake-main", "hoglake", "hoglake-cached"])
+    r.add_argument("--engine", required=True, choices=["ducklake-release", "ducklake-main", "hoglake"])
     r.add_argument("--out", required=True, type=Path)
     r.add_argument("--max-rung", type=int, default=RUNGS[-1])
     r.add_argument("--retry-check", action="store_true", help="also run the model probe with tuned DuckLake retries")

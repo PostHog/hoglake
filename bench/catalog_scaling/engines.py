@@ -19,12 +19,9 @@ EXTENSIONS = {
     "ducklake-release": f"{EXT_DIR}/ducklake-08089b16dc/ducklake.duckdb_extension",
     "ducklake-main": f"{EXT_DIR}/ducklake-c482d5166e/ducklake.duckdb_extension",
     "hoglake": f"{EXT_DIR}/hoglake-1761c3b4/hoglake.duckdb_extension",
-    # The same extension plus the table-name listing cache (commit c058c835),
-    # measured as its own line against the same server.
-    "hoglake-cached": f"{EXT_DIR}/hoglake-c058c835/hoglake.duckdb_extension",
 }
-PG_PORTS = {"ducklake-release": 5541, "ducklake-main": 5544, "hoglake": 5542, "hoglake-cached": 5542}
-PG_DB = {"ducklake-release": "ducklake", "ducklake-main": "ducklake", "hoglake": "hoglake", "hoglake-cached": "hoglake"}
+PG_PORTS = {"ducklake-release": 5541, "ducklake-main": 5544, "hoglake": 5542}
+PG_DB = {"ducklake-release": "ducklake", "ducklake-main": "ducklake", "hoglake": "hoglake"}
 HOGLAKE_API = os.environ.get("SCALING_HOGLAKE_API", "http://127.0.0.1:8180")
 S3 = {"endpoint": "127.0.0.1:9100", "key": "bench", "secret": "bench-secret", "bucket": "scaling"}
 TUNED_RETRY = {"ducklake_max_retry_count": 100, "ducklake_retry_wait_ms": 20, "ducklake_retry_backoff": 1.05}
