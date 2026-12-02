@@ -103,13 +103,57 @@ This is the single most important existing building block:
   prefix-overlaps **any** existing catalog's, in both directions, because
   cleanup's drain-time liveness check is per-catalog — two catalogs sharing a
   prefix would let A's drain physically delete an object B still references.
+  The check is a plain read of `hog_catalog` inside the insert's transaction:
+  it takes no lock, and the unique constraint is on the catalog's name, not
+  its prefix, so under the default isolation two concurrent PostgreSQL creates
+  with different names can both see no overlap and both commit. It catches
+  overlap with catalogs already visible when the create reads; operators
+  serialize concurrent PostgreSQL creates whose prefixes could overlap.
+  A create routed to Hoglite (`HogliteCatalogStore.createCatalog`) runs the
+  same check against the PostgreSQL catalogs of the same server (#666), before
+  the tenant is made; the list is the configured PostgreSQL backend's, the
+  default one or the lazily opened one of `HOGLAKE_DEFAULT_BACKEND=none` with
+  `HOGLAKE_POSTGRES_BACKEND_ID`, which the create opens when no request has;
+  an open that fails, a read that loses PostgreSQL after it opened, or a read
+  PostgreSQL stops answering for 5 s (a client-side socket read timeout on
+  that connection, since neither the pool's acquisition timeout nor
+  `statement_timeout` bounds a borrowed connection's read) is the create's
+  503 `backend_unavailable`, not an unchecked create. The check is a read
+  before the tenant PUT, not serialized against a concurrent PostgreSQL
+  create, so the two can race onto overlapping prefixes. The reverse is NOT
+  checked: a PostgreSQL create is compared with PostgreSQL catalogs only,
+  because hoglake keeps no list of Hoglite tenants and hoglite offers nothing
+  that enumerates them, so a PostgreSQL catalog created on a Hoglite
+  catalog's prefix (the #666 scenario with the roles swapped) is refused by
+  nothing on the server; it is tracked in #741, which #668 does not close,
+  since a PostgreSQL create never consults hoglite. Between Hoglite
+  catalogs, `HOGLAKE_HOGLITE_DATA_PATH_TEMPLATE`, when set, places every
+  Hoglite create at the template with its name (any other `data_path` is a
+  422), and a catalog name holds no `/`, so two names get disjoint
+  placements; one name on two Hoglite backends gets the same placement
+  (#689), and a catalog created before the template is not checked.
+  Without the template, disjointness between Hoglite catalogs on one
+  backend, #666's other open direction, lands with #668, when
+  `HogliteCatalogStore.createCatalog` sends the `data_path` on
+  `PUT /v1/tenants/{tenant}` and hoglite checks it against the other
+  tenants' manifests; today the PUT carries no body and a 409/422 reads as
+  "tenant exists". Until then, and for a PostgreSQL create against Hoglite
+  catalogs, for concurrent creates, and for another server's PostgreSQL
+  catalogs, disjointness is the operator's responsibility.
 - `validateDataPath` bounds length (512), refuses whitespace/control chars and
   dot segments, and requires an `s3://` URI.
 
-So *"a catalog cannot write outside its own prefix, and prefixes are disjoint"*
-is already a repository invariant. What is missing is that **`data_path` itself
-is caller-supplied**, so the invariant is only as strong as the honesty of the
-caller who creates the catalog.
+So *"a catalog cannot write outside its own prefix"* is already a repository
+invariant, and *"prefixes are disjoint"* is one among one server's PostgreSQL
+catalogs against those already visible to a create, for a Hoglite create
+against them, and between Hoglite catalogs of different names placed by
+`HOGLAKE_HOGLITE_DATA_PATH_TEMPLATE`. It is not enforced between concurrent
+creates (two PostgreSQL ones, or a Hoglite one and a PostgreSQL one), for a
+PostgreSQL create against Hoglite catalogs, between Hoglite catalogs without
+the template, or across servers; there the operator keeps prefixes
+disjoint. What is missing is that **`data_path` itself is caller-supplied**,
+so the invariant is only as strong as the honesty of the caller who creates
+the catalog.
 
 ### 1.4 Every S3 driver on the server uses one global credential
 

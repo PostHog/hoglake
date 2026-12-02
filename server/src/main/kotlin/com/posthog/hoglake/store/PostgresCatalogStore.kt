@@ -64,6 +64,9 @@ class PostgresCatalogStore(
 
     override fun listCatalogs(visible: Set<String>?): List<CatalogInfo> = catalogs.listCatalogs(visible)
 
+    /** [CatalogService.listCatalogsWithin]: every catalog, its socket reads bounded. */
+    fun listCatalogsWithin(networkTimeoutMs: Int): List<CatalogInfo> = catalogs.listCatalogsWithin(networkTimeoutMs)
+
     override fun dropCatalog(
         catalog: String,
         author: String?,

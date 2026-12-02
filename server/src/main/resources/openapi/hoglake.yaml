@@ -38,7 +38,7 @@ info:
 
     Hoglite supports catalog options, manual expiry, manual cleanup, and manual requeue,
     which also hydrates pending files.
-    Retirement runs before expiry; there is no public retirement trigger.
+    Retirement runs after each successful manual expiry; there is no separate retirement trigger.
     Other maintenance operations and publications return 501 `not_supported_on_backend`.
     Engine result limits return 422 `backend_result_too_large`; query deadlines
     return 422 `backend_query_timeout`. Narrow the query before retrying.
@@ -1530,6 +1530,9 @@ paths:
             on the request: `filter` is applied after the read, so
             narrowing does not make such a table listable — use
             GET /catalogs/{catalog}/stats/partitions for it.
+            On a Hoglite catalog, also a table whose partition groups
+            and small files need more than the report's heap budget
+            (about 64 MiB) to compute exactly.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/ApiError" }
@@ -1820,7 +1823,23 @@ paths:
       summary: >
         Run one incremental expiry sweep now. PostgreSQL background
         sweeps use the same operation. Hoglite supports manual sweeps
-        through token placement, without a background loop.
+        through token placement, without a background loop; each
+        successful Hoglite sweep then runs retirement, which records its
+        own run and whose failure does not fail the sweep, except a
+        request token that lapses during it (503
+        `commit_outcome_unknown`). A Hoglite sweep's purge starts no
+        page after 10 s whatever its budget (the page in flight still
+        finishes). The response waits for retirement: it
+        starts no batch later than twice the purge budget after the
+        request arrived, and never later than 20 s, except one batch it
+        owes (a batch that commits no rows does not pay that debt, and
+        after the first owed batch none starts more than 1 s past the
+        window or its own start), and its backend calls and ledger
+        write end within 3 s of that, or of its own start if the sweep
+        ran longer. A sweep that ends more than 22 s after arrival skips
+        retirement, so retirement never ends past 25 s after arrival.
+        The next sweep continues a backlog, from the table the last
+        one stopped at on that pod.
         Each sweep is bounded, preserves head, and respects the enabled
         consumer floor. Ended file rows enter the removal ledger;
         expiry does not delete their objects.
@@ -1908,8 +1927,10 @@ paths:
         why. The reads are held to each file's registered sizes, the
         footer tail to HOGLAKE_HOGLITE_MAX_FOOTER_BYTES. The sweep is
         recorded as its own hydrator run in the maintenance ledger; its
-        failure does not fail this response. Call again to drain a
-        larger backlog.
+        failure does not fail this response, except a token that lapses
+        in the sweep or at its ledger row, which answers 503
+        commit_outcome_unknown (the requeue has committed). Call again
+        to drain a larger backlog.
       parameters:
         - { $ref: "#/components/parameters/catalog" }
         - name: namespace
@@ -2203,7 +2224,11 @@ paths:
               schema: { $ref: "#/components/schemas/PartitionStatsReport" }
         "404": { $ref: "#/components/responses/NotFound" }
         "422":
-          description: table supplied without namespace, or limit < 1
+          description: >
+            table supplied without namespace, or limit < 1. On a Hoglite
+            catalog, also a report whose partition groups and small files
+            need more than its heap budget (about 64 MiB) to compute
+            exactly; `namespace` or `table` narrows it.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/ApiError" }
@@ -2224,7 +2249,14 @@ paths:
                 type: array
                 items: { $ref: "#/components/schemas/View" }
         "503": { $ref: "#/components/responses/BackendUnavailable" }
-        "422": { $ref: "#/components/responses/BackendQueryRefused" }
+        "422":
+          description: >
+            The engine refused the query (see BackendQueryRefused). On a
+            Hoglite catalog, also `validation` for a namespace whose views
+            hold more than 64 Mi characters of SQL between them.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ApiError" }
 
     post:
       operationId: createView
@@ -6385,11 +6417,19 @@ components:
           format: int64
           description: >
             Claimed files marked failed (structural: object missing,
-            unparseable footer, registration mismatch, over-cap).
+            unparseable footer, registration mismatch, or the file's own
+            bytes over a size cap; a catalog read over a Hoglite engine's
+            result cap is `transient`, not this).
         transient:
           type: integer
           format: int64
-          description: Claimed files left pending after a retryable object-store failure.
+          description: >
+            Claimed files left pending for the next sweep: after a
+            retryable object-store failure; on PostgreSQL, a file with
+            bounds a promote could widen while a promote holds the
+            catalog's promote stats fence, or past the sweep's budget of
+            such files' stats entries; on Hoglite, a catalog read the
+            engine's result cap refused.
         stats_skipped_below_floor:
           type: integer
           format: int64
@@ -7045,9 +7085,15 @@ components:
           format: int64
           description: >
             Paths queued into the cleanup queue with reason
-            `table_drop_gc` — rows_retired + dvs_retired, every deleted
-            row queueing its path exactly once. A gap between the sum
-            and this number is an object that lost its only reference.
+            `table_drop_gc`. On PostgreSQL this is rows_retired +
+            dvs_retired, every deleted row queueing its path exactly
+            once, so a path that several rows share is queued once per
+            row. On Hoglite each distinct path is queued once, by the
+            batch that removes its last reference (no other data file,
+            deletion vector or active upload holds it), so it may be
+            below rows_retired + dvs_retired: a puffin file holding
+            several data files' deletion vectors, or a path two tables
+            registered, is one queued path. That gap is not a leak.
         batches:
           type: integer
           format: int64

@@ -257,6 +257,18 @@ internal object HogliteSchema {
             // First-release ordering indexes avoid a later tenant migration.
             "CREATE INDEX IF NOT EXISTS files_listing ON files(table_id, begin_snapshot, row_id_start, id)",
             "CREATE INDEX IF NOT EXISTS dvs_changes ON dvs(table_id, begin_snapshot, delete_file_id)",
+            // Paged reads (#686). Namespace rows are never purged, so the
+            // namespaces dropped after a pinned head are a seek, not a scan
+            // of every namespace ever created. storageUsage pages DVs by
+            // delete_file_id, and a containment mark's race arm seeks it:
+            // the allocator never reuses one, and SQLite reuses the rowid
+            // of a deleted last row. A later head-listing page rolls back
+            // only its own tables' ended files.
+            "CREATE INDEX IF NOT EXISTS namespaces_dropped ON namespaces(dropped_snapshot, name) " +
+                "WHERE dropped_snapshot IS NOT NULL",
+            "CREATE INDEX IF NOT EXISTS dvs_delete_file ON dvs(delete_file_id)",
+            "CREATE INDEX IF NOT EXISTS files_table_ended ON files(table_id, end_snapshot) " +
+                "WHERE end_snapshot IS NOT NULL",
         )
 
     /**
@@ -594,9 +606,12 @@ internal object HogliteSchema {
              * queue an object path here; the cleanup drain claims with a
              * lease, deletes the object, and settles with an outcome.
              * claimed_* is the cleanup worker's lease on the row.
+             * AUTOINCREMENT: the drained-ledger purge deletes rows, the
+             * newest included, and a containment mark's race arm reads
+             * only ids above its watermark, so an id is never reused.
              */
             """CREATE TABLE IF NOT EXISTS removals(
-                id INTEGER PRIMARY KEY,
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
                 path TEXT NOT NULL,
                 file_kind TEXT NOT NULL CHECK (file_kind IN ('data', 'delete')),
                 reason TEXT NOT NULL CHECK (reason IN ($REMOVAL_REASONS)),
