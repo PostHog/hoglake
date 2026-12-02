@@ -1204,7 +1204,16 @@ data class DeleteFile(
     val deleteCount: Long,
     val fileSizeBytes: Long,
     val beginSnapshot: Long,
-)
+) {
+    companion object {
+        /**
+         * The one deletion-vector format: `hog_delete_file.file_format`'s
+         * CHECK and the spec's `DeleteFile.file_format` enum. Hoglite's
+         * `dvs` stores no format, so every Hoglite read stamps this one.
+         */
+        const val FORMAT = "puffin-dv"
+    }
+}
 
 /** A data file paired with its live deletion vector, for read planning. */
 data class ScanFile(

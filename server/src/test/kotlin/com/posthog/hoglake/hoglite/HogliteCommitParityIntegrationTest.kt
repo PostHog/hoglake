@@ -6,6 +6,7 @@ import com.posthog.hoglake.model.ColType
 import com.posthog.hoglake.model.ColumnDef
 import com.posthog.hoglake.model.ColumnStats
 import com.posthog.hoglake.model.CommitRequest
+import com.posthog.hoglake.model.DeleteFile
 import com.posthog.hoglake.model.DeleteFileRegistration
 import com.posthog.hoglake.model.FileRegistration
 import com.posthog.hoglake.model.HoglakeException
@@ -558,6 +559,37 @@ class HogliteCommitParityIntegrationTest {
         assertThat(state(unique)).isEqualTo(beforeUnique)
         publish(unique, valid)
         assertThat(store.planScan(unique, "ns", "t").single().deleteFile!!.deleteCount).isEqualTo(1)
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @EnumSource(Backend::class)
+    fun `a deletion vector scans and changes as puffin-dv`(backend: Backend) {
+        select(backend)
+        val cat = fixture()
+        publish(cat, request(cat))
+        val target = store.planScan(cat, "ns", "t").single().dataFile.dataFileId
+        val path = file(cat, "dv").path
+        val deleted =
+            publish(
+                cat,
+                request(cat).copy(
+                    appends = emptyList(),
+                    deletes = listOf(TableDeletes("ns", "t", listOf(DeleteFileRegistration(target, path, 2, 64)))),
+                ),
+            ).snapshotId
+        val scanned = store.planScan(cat, "ns", "t").single().deleteFile!!
+        assertThat(scanned).isEqualTo(
+            DeleteFile(
+                deleteFileId = scanned.deleteFileId,
+                dataFileId = target,
+                path = path,
+                fileFormat = "puffin-dv",
+                deleteCount = 2,
+                fileSizeBytes = 64,
+                beginSnapshot = deleted,
+            ),
+        )
+        assertThat(store.changes(cat, "ns", "t", fromSnapshot = 0).deleteFiles).containsExactly(scanned)
     }
 
     private fun rows(
