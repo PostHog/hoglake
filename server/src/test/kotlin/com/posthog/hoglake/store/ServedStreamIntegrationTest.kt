@@ -16,6 +16,7 @@ import com.posthog.hoglake.model.TableInfo
 import com.posthog.hoglake.persistence.FileRepo
 import com.posthog.hoglake.persistence.TableRepo
 import com.posthog.hoglake.service.CatalogService
+import com.posthog.hoglake.service.CollidingNames
 import com.posthog.hoglake.testing.PgTestSupport
 import com.posthog.hoglake.wireObjectMapper
 import io.ktor.server.engine.embeddedServer
@@ -54,7 +55,9 @@ import java.util.concurrent.atomic.AtomicBoolean
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 class ServedStreamIntegrationTest {
     private val db = PgTestSupport.freshDatabase()
-    private val catalogs = CatalogService(db.jdbi)
+
+    // HOGLAKE_REFUSE_COLLIDING_NAMES off: the fixture holds the legacy pair `events` / `EVENTS`.
+    private val catalogs = CatalogService(db.jdbi, CollidingNames.ACCEPT)
     private val commits = CommitService(db.jdbi)
     private val pair = TestTokens.keyPair()
     private val keyFile =

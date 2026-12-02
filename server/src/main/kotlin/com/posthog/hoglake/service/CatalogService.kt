@@ -70,7 +70,7 @@ class CatalogService(
      * refusal of a name that collides with a live sibling after ASCII
      * case folding. See [CollidingNames].
      */
-    internal val collidingNames: CollidingNames = CollidingNames.ACCEPT,
+    internal val collidingNames: CollidingNames = CollidingNames(),
 ) {
     companion object {
         /** The prefix scan's bound when marking a namespace contained; see setNamespaceContainment. */

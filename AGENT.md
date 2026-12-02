@@ -2087,10 +2087,10 @@ by table, with each index's rationale beside it) ·
 [docs/iceberg-federation.md](docs/iceberg-federation.md) /
 [docs/trino-integration.md](docs/trino-integration.md) (engine
 surfaces) · [docs/identifier-case.md](docs/identifier-case.md)
-(case-preserving, case-insensitive names: built on both stores, the
-refusal of new fold-equal names staged behind
-`HOGLAKE_REFUSE_COLLIDING_NAMES`; operators read server/README.md
-§Identifier case).
+(case-preserving, case-insensitive names: built on both stores, new
+fold-equal names refused by default, `HOGLAKE_REFUSE_COLLIDING_NAMES=false`
+the escape hatch until the flag is removed; operators read
+server/README.md §Identifier case).
 
 Rehearsing a Postgres major-version move: the integration harness pins
 the version production runs, overridable for a dry run of the whole

@@ -300,13 +300,19 @@ class CommitIdentifierCaseIntegrationTest {
 
         // The namespace probe reads two of three the same way: `NS3`, `Ns3`
         // and `ns3`, the exact one last by bytes.
-        for (ns in listOf("NS3", "Ns3", "ns3_twin")) catalogs.createNamespace(cat, ns)
+        // Made by SQL, as the tables above are: the API refuses a fold-equal
+        // namespace.
+        for (ns in listOf("NS3", "ns3_second", "ns3_twin")) catalogs.createNamespace(cat, ns)
         db.jdbi.useHandleUnchecked { h ->
-            h.execute(
-                "UPDATE hog_namespace n SET name = 'ns3' FROM hog_catalog c " +
-                    "WHERE c.name = ? AND n.catalog_id = c.catalog_id AND n.name = 'ns3_twin'",
-                cat,
-            )
+            for ((from, to) in listOf("ns3_second" to "Ns3", "ns3_twin" to "ns3")) {
+                h.execute(
+                    "UPDATE hog_namespace n SET name = ? FROM hog_catalog c " +
+                        "WHERE c.name = ? AND n.catalog_id = c.catalog_id AND n.name = ?",
+                    to,
+                    cat,
+                    from,
+                )
+            }
         }
         catalogs.createTable(cat, "ns3", "t", columns)
         append(cat, "ns3", "t", plainFile(data(cat, "ns3.parquet")))

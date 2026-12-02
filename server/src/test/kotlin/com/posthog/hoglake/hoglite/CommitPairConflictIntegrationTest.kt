@@ -15,6 +15,7 @@ import com.posthog.hoglake.model.TableDeletes
 import com.posthog.hoglake.service.AlterBackend
 import com.posthog.hoglake.service.AlterService
 import com.posthog.hoglake.service.CatalogService
+import com.posthog.hoglake.service.CollidingNames
 import com.posthog.hoglake.service.ScanService
 import com.posthog.hoglake.store.CatalogStore
 import com.posthog.hoglake.store.PostgresCatalogStore
@@ -34,7 +35,7 @@ import java.util.UUID
  * append never conflicts with a concurrent append.
  *
  * `N.Events` and `N.events` are both live (created with
- * HOGLAKE_REFUSE_COLLIDING_NAMES off, the default). One guarded commit
+ * HOGLAKE_REFUSE_COLLIDING_NAMES off, [CollidingNames.ACCEPT]). One guarded commit
  * appends to `Events` and deletes from `events`. The commit read takes
  * every fold-equal CANDIDATE of each key, so the delete key `events` also
  * reads `Events`' change rows; a concurrent append to `Events` must not be
@@ -63,13 +64,24 @@ class CommitPairConflictIntegrationTest {
         when (backend) {
             Backend.POSTGRES -> {
                 val db = pg ?: PgTestSupport.freshDatabase().also { pg = it }
-                store = PostgresCatalogStore(CatalogService(db.jdbi), CommitService(db.jdbi), ScanService(db.jdbi))
+                store =
+                    PostgresCatalogStore(
+                        CatalogService(db.jdbi, CollidingNames.ACCEPT),
+                        CommitService(db.jdbi),
+                        ScanService(db.jdbi),
+                    )
                 alters = AlterService(db.jdbi)
             }
             Backend.HOGLITE -> {
                 val engine = live ?: HogliteConformanceEngine().also { live = it }
-                store = engine.store
-                alters = HogliteAlters(engine.store)
+                val accepting =
+                    HogliteCatalogStore(
+                        engine.client,
+                        HogliteConformanceEngine.TENANTS,
+                        collidingNames = CollidingNames.ACCEPT,
+                    )
+                store = accepting
+                alters = HogliteAlters(accepting)
             }
         }
     }

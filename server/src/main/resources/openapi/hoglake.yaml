@@ -127,9 +127,10 @@ info:
       `validation` (column), naming the stored spelling; a rename that
       changes only the case of the object itself is allowed. (There is
       no namespace or view rename.) The `_hog` column prefix is
-      reserved in any case. These refusals are staged: until the server sets
-      `HOGLAKE_REFUSE_COLLIDING_NAMES` such a request is accepted and
-      counted. A name that is an exact duplicate is refused regardless.
+      reserved in any case. These refusals are the server's default; a
+      server that sets `HOGLAKE_REFUSE_COLLIDING_NAMES=false` (a
+      temporary escape hatch) accepts such a request and counts it. A
+      name that is an exact duplicate is refused regardless.
     - A catalog may hold siblings that were fold-equal before the rule
       (`Events` beside `EVENTS`). The exact spelling of either always
       resolves to it. Any other spelling is 422 `ambiguous_name`, whose
@@ -4711,8 +4712,8 @@ components:
           description: >
             Why a `rejected` receipt cannot be published.
             `target_exists`: the name is taken. For a plain creation, by
-            a live table in the exact spelling. For any creation, once
-            `HOGLAKE_REFUSE_COLLIDING_NAMES` is on, by a fold-equal live
+            a live table in the exact spelling. For any creation, unless
+            the server sets `HOGLAKE_REFUSE_COLLIDING_NAMES=false`, by a fold-equal live
             table or view (see Identifier case), which for a replacement
             means a relation other than its target. The receipt does not
             name the relation. `target_changed` /

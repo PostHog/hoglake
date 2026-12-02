@@ -351,15 +351,16 @@ servers, and the extension does not read the capability:
   commit (CREATE TABLE, ADD/RENAME COLUMN, RENAME TABLE; self
   case-change renames stay legal): a committed CI column collision is
   unrepresentable in DuckDB's ColumnList, and a server with
-  `HOGLAKE_REFUSE_COLLIDING_NAMES` off still accepts a case twin.
+  `HOGLAKE_REFUSE_COLLIDING_NAMES=false` (on by default) still accepts
+  a case twin.
   `CREATE SCHEMA IF NOT EXISTS` probes a namespace the listing does
   not show and, when the server answers one, uses it instead of
   creating `TEAM_5` beside `team_5`. A plain `CREATE SCHEMA` keeps its
   request lines (no probe; `verify_remote_pin.py` pins them), so a twin
-  of an unlisted namespace reaches the server, which refuses it only
-  with that flag on.
-- **Case-colliding pairs** (legacy, or created by other clients while
-  the server's flag is off) error as ambiguous on lookup and are
+  of an unlisted namespace reaches the server, which refuses it unless
+  that flag is set off.
+- **Case-colliding pairs** (legacy, or created by other clients where
+  the server's flag is set off) error as ambiguous on lookup and are
   skipped in listings — for tables, columns (a targeted per-table
   error; the rest of the catalog stays browsable), and namespaces
   alike. The extension never relies on the server's exact-match-first

@@ -8,8 +8,9 @@
 // identifier to the server's exact name and uses THAT on the wire.
 // Creates send the typed case (case-preserving); CI conflicts are
 // duplicates, DuckDB-style. Two server tables whose names differ only
-// by case are reported ambiguous unless the typed case matches one
-// exactly.
+// by case are reported ambiguous whatever case is typed, the exact
+// spelling of one included (ResolveTableNameInternal): the listing
+// index cannot tell them apart.
 //
 // Locking: `entry_lock` (recursive) guards every cache below. Lock
 // order: entry_lock may be taken before the transaction lock (methods

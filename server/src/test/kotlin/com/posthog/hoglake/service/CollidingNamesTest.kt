@@ -1,5 +1,6 @@
 package com.posthog.hoglake.service
 
+import com.posthog.hoglake.ConfigBootProbe
 import com.posthog.hoglake.api.errorBody
 import com.posthog.hoglake.model.ColType
 import com.posthog.hoglake.model.ColumnDef
@@ -10,14 +11,16 @@ import io.ktor.http.HttpStatusCode
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry
 import org.assertj.core.api.Assertions.assertThat
 import org.assertj.core.api.Assertions.assertThatThrownBy
+import org.jdbi.v3.core.Jdbi
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
+import java.util.concurrent.TimeUnit
 
 /**
  * The contract both backends build on for identifier case
- * (docs/identifier-case.md): the staged collision refusal
- * ([CollidingNames]), the two checks every backend already shares
+ * (docs/identifier-case.md): the collision refusal ([CollidingNames]),
+ * on by default, the two checks every backend already shares
  * ([ColumnTrees.validate], [Identifiers.validateColumn]), the resolution
  * rule ([NameResolution]) and the typed `ambiguous_name`.
  */
@@ -69,9 +72,49 @@ class CollidingNamesTest {
     }
 
     @Test
-    fun `the default of every constructor accepts`() {
+    fun `the default of every constructor refuses`() {
+        // MUTATION: put `refuse: Boolean = false` back and this reds.
+        assertThat(CollidingNames().refuse).isTrue()
+        assertThat(CatalogService(Jdbi.create("jdbc:postgresql://unused")).collidingNames.refuse).isTrue()
+        assertThat(AlterService(Jdbi.create("jdbc:postgresql://unused")).collidingNames.refuse).isTrue()
+        assertThat(ViewService(Jdbi.create("jdbc:postgresql://unused")).collidingNames.refuse).isTrue()
         assertThat(CollidingNames.ACCEPT.refuse).isFalse()
-        assertThat(CollidingNames().refuse).isFalse()
+    }
+
+    /**
+     * `Config` reads the real environment, so the env default and the
+     * escape hatch are read in a child JVM that really has the variable
+     * unset or set ([ConfigBootProbe], as `S3PathStyleEnvTest` does).
+     */
+    private fun bootRefuse(value: String?): String {
+        val java = System.getProperty("java.home") + "/bin/java"
+        val builder =
+            ProcessBuilder(java, "-cp", System.getProperty("java.class.path"), ConfigBootProbe::class.java.name)
+                .redirectErrorStream(true)
+        val env = builder.environment()
+        if (value == null) {
+            env.remove(
+                "HOGLAKE_REFUSE_COLLIDING_NAMES",
+            )
+        } else {
+            env["HOGLAKE_REFUSE_COLLIDING_NAMES"] = value
+        }
+        val process = builder.start()
+        val output = process.inputStream.bufferedReader().readText()
+        assertThat(process.waitFor(120, TimeUnit.SECONDS))
+            .describedAs("the probe JVM did not exit; output so far:%n%s", output)
+            .isTrue()
+        assertThat(process.exitValue()).describedAs("probe output:%n%s", output).isZero()
+        return output.lines().single { it.startsWith("refuseCollidingNames=") }
+    }
+
+    @Test
+    fun `HOGLAKE_REFUSE_COLLIDING_NAMES defaults to on, and false still turns it off`() {
+        // MUTATION: put `boolEnv("HOGLAKE_REFUSE_COLLIDING_NAMES", false)`
+        // back in Config and the first assertion reds.
+        assertThat(bootRefuse(null)).isEqualTo("refuseCollidingNames=true")
+        assertThat(bootRefuse("false")).isEqualTo("refuseCollidingNames=false")
+        assertThat(bootRefuse("true")).isEqualTo("refuseCollidingNames=true")
     }
 
     @Test
