@@ -104,6 +104,16 @@ own community-extension repo.
 ./test/run-live-tests.sh        # fixtures -> sqllogictests -> cross-client wire check
 ```
 
+The sqllogictests run one file at a time. DuckDB 2.0's parallel runner
+(`duckdb/scripts/ci/run_tests.py`) races test files that share a
+catalog, so `run-live-tests.sh` sets `TEST_RUNNER_SCRIPT=/nonexistent`
+unless you set it, and the extension Makefile then runs the `unittest`
+binary directly. Pass the same variable to a direct `make test`:
+
+```bash
+TEST_RUNNER_SCRIPT=/nonexistent make test
+```
+
 It fails — loudly, non-zero — if a fixture gate the suite needs was not
 exported, if the runner skipped any file, if fewer test files ran than
 exist, or if the assertion count fell below its floor. `require-env` is

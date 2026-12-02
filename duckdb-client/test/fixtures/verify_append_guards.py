@@ -379,6 +379,9 @@ class AppendGuards(unittest.TestCase):
         result = subprocess.run(
             [
                 str(BUILD / "duckdb"),
+                # DuckDB 2.0's shell reports errors as JSON when AI_AGENT
+                # is set; the assertions read its plain-text errors
+                "-no-agent",
                 "-unsigned",
                 "-batch",
                 "-bail",
