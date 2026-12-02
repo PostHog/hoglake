@@ -16,6 +16,7 @@ import org.junit.jupiter.api.Assertions.assertAll
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.params.ParameterizedTest
 import org.junit.jupiter.params.provider.ValueSource
+import java.io.IOException
 import java.net.InetSocketAddress
 import java.util.UUID
 import java.util.concurrent.ConcurrentLinkedQueue
@@ -1478,6 +1479,64 @@ class HogliteClientTest {
         servers += server
         val c = client("http://127.0.0.1:${server.address.port}", budgetMs = 200)
         assertThatThrownBy { txFixed(c, "tx-timeout") }.isInstanceOf(HoglakeException.CommitOutcomeUnknown::class.java)
+    }
+
+    /**
+     * The health probe bounds the body, not only the headers (#767): a
+     * pool that sends headers and then stalls reads unreachable at
+     * `connectTimeoutMs` twice over, and its exchange is cancelled, not
+     * left holding the caller. JDK 25's request timeout stops at the
+     * headers, so a blocking `send` would wait for the body until the
+     * peer closed the connection. Once the probe has returned, the pool
+     * resumes its body: a cancelled exchange has closed the connection,
+     * so its writes fail.
+     *
+     * MUTATION: revert `reachable()` to the blocking `send` and the call
+     * does not return — the bounded `get` throws a TimeoutException.
+     *
+     * MUTATION: drop `pending?.cancel(true)` in `reachable()`'s `finally`
+     * and the client keeps reading the resumed body — no write fails and
+     * the `aborted` await reds.
+     */
+    @Test
+    fun `the health probe reads unreachable when the pool stalls its body after the headers`() {
+        val returned = CountDownLatch(1)
+        val aborted = CountDownLatch(1)
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        concurrently(server)
+        server.createContext("/v1/healthz") { ex ->
+            // Chunked: headers out, then a body that never ends.
+            ex.sendResponseHeaders(200, 0)
+            ex.responseBody.flush()
+            returned.await()
+            val until = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+            try {
+                while (System.nanoTime() < until) {
+                    ex.responseBody.write('x'.code)
+                    ex.responseBody.flush()
+                    Thread.sleep(20)
+                }
+            } catch (_: IOException) {
+                aborted.countDown()
+            } finally {
+                ex.close()
+            }
+        }
+        server.start()
+        servers += server
+        val probing = Executors.newSingleThreadExecutor().also { executors += it }
+        try {
+            val c = HogliteClient(standardUrl = "http://127.0.0.1:${server.address.port}", connectTimeoutMs = 200)
+            val started = System.nanoTime()
+            val reachable = probing.submit<Boolean> { c.reachable() }.get(5, TimeUnit.SECONDS)
+            val elapsedMs = (System.nanoTime() - started) / 1_000_000
+            assertThat(reachable).isFalse()
+            assertThat(elapsedMs).isGreaterThanOrEqualTo(400).isLessThan(2_000)
+            returned.countDown()
+            assertThat(aborted.await(4, TimeUnit.SECONDS)).describedAs("the stalled exchange was aborted").isTrue()
+        } finally {
+            returned.countDown()
+        }
     }
 
     @Test
