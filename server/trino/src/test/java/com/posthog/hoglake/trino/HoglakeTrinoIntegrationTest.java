@@ -34,11 +34,12 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
+
 import java.util.stream.LongStream;
 import java.util.stream.Stream;
 
+import static com.posthog.hoglake.trino.DeletionVectorFailureAssertions.assertCardinalityMismatch;
+import static com.posthog.hoglake.trino.DeletionVectorFailureAssertions.assertWrongDataFile;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -91,16 +92,8 @@ class HoglakeTrinoIntegrationTest
     /** Tables the schema-evolution tests create as they run. */
     private static final List<String> EVOLVED_TABLES = List.of("renamed_events", "int_events");
 
-    /**
-     * The data file {@code misreferenced_dv_events}' vector wrongly claims
-     * to belong to. Nothing registers it and no object exists at it, so the
-     * only place this string can come from is the vector's own bytes.
-     */
-    private static final String MISREFERENCED_TARGET =
-            "s3://" + BUCKET + "/nonexistent/never-registered.parquet";
-
-    /** The JDBC driver's own prefix on every failure message. */
-    private static final Pattern JDBC_PREAMBLE = Pattern.compile("^Query failed \\(#[^)]*\\): ");
+    /** Only the deletion vector contains this key. No object exists at the key. */
+    private static final String MISREFERENCED_TARGET_KEY = "nonexistent/never-registered.parquet";
 
     private static final ObjectMapper JSON = new ObjectMapper();
     private static final HttpClient HTTP = HttpClient.newHttpClient();
@@ -253,7 +246,7 @@ class HoglakeTrinoIntegrationTest
         String dataFilePath = s3(table + "/part-0.parquet");
         long snapshot = commitAppend(table, dataFilePath, fileSize);
         registerDeletionVector(table, snapshot, dataFilePath, table + "/part-0.dv",
-                TestPuffin.deletionVector(MISREFERENCED_TARGET, List.of(1L, 2L, 3L)), 3);
+                TestPuffin.deletionVector(s3(MISREFERENCED_TARGET_KEY), List.of(1L, 2L, 3L)), 3);
     }
 
     /**
@@ -825,26 +818,12 @@ class HoglakeTrinoIntegrationTest
     void deletionVectorNamingAnotherDataFileFailsTheQuery()
     {
         assertThatThrownBy(() -> query("SELECT id FROM hoglake.analytics.misreferenced_dv_events"))
-                .isInstanceOf(SQLException.class)
-                .satisfies(failure -> {
-                    // Requiring the PAIRED file as well narrows this to
-                    // messages naming both sides. The referenced path alone
-                    // would also be satisfied by a failure to OPEN it, which
-                    // pointing the blob at an unreachable path made
-                    // structurally possible. It does not prove the failure
-                    // was the pairing check: a message naming both paths
-                    // while failing for some other reason still passes.
-                    String body = deletionVectorFailureBody(
-                            failure,
-                            "misreferenced_dv_events/part-0.dv",
-                            s3("misreferenced_dv_events/part-0.parquet"));
-                    // The discriminator, asserted here rather than by the
-                    // helper: this path exists only inside the blob's bytes,
-                    // so nothing that has not decoded the vector can print
-                    // it. Everything above is printed by the pre-DV
-                    // connector too.
-                    assertThat(body).contains(MISREFERENCED_TARGET);
-                });
+                .isInstanceOfSatisfying(SQLException.class, failure -> assertWrongDataFile(
+                        failure,
+                        BUCKET,
+                        "misreferenced_dv_events/part-0.dv",
+                        "misreferenced_dv_events/part-0.parquet",
+                        MISREFERENCED_TARGET_KEY));
     }
 
     /**
@@ -865,133 +844,259 @@ class HoglakeTrinoIntegrationTest
                 "SELECT count(*) AS n FROM hoglake.analytics.mismatched_dv_events",
                 "SELECT id FROM hoglake.analytics.mismatched_dv_events")) {
             assertThatThrownBy(() -> query(sql))
-                    .isInstanceOf(SQLException.class)
-                    .satisfies(failure -> assertReportsDecodedCardinality(
-                            deletionVectorFailureBody(failure, "mismatched_dv_events/part-0.dv"),
+                    .as("Invalid deletion vector for query: %s", sql)
+                    .isInstanceOfSatisfying(SQLException.class, failure -> assertCardinalityMismatch(
+                            failure,
+                            BUCKET,
+                            "mismatched_dv_events/part-0.dv",
                             4,
                             3));
         }
     }
 
     /**
-     * The connector's own words for a rejected deletion vector, with the
-     * JDBC preamble removed.
+     * Names are case-preserving and case-insensitive
+     * (docs/identifier-case.md): a namespace, table and columns created in
+     * mixed case through the REST API are read through Trino, which
+     * lowercases every name it sends. Before the server resolved names
+     * after folding ASCII case the table was listed and could not be
+     * queried.
      *
-     * <p>This checks only paths hoglake itself registered: the vector's
-     * object key, and any other path the caller requires. No fork prose is
-     * matched, in either direction — not a required phrase, not an excluded
-     * one. Two earlier versions did both and both were wrong: an exclusion
-     * of the pre-DV refusal string, which would have evaporated silently on
-     * any reword of it, and a required {@code "deletion vector"}, which
-     * reds a correct image the day upstream writes {@code deletion-vector}
-     * — the spelling hoglake's own puffin blob type uses.
+     * <p>The sample file carries no field ids (Hardwood writes none), so the
+     * connector binds its lowercase footer names to these columns by name,
+     * through its case-insensitive fallback; the row values prove the
+     * binding. The server's own id-less binding (hydrator, compaction) is
+     * not exercised here: the commit ships inline stats.
      *
-     * <p>NOTHING here discriminates. The pre-DV connector refused every
-     * DV-bearing scan while reading nothing, and its refusal still named
-     * the deletion vector, the vector's path, the paired data file, and the
-     * catalog's declared {@code delete_count}. This method cannot tell that
-     * connector from one that validates.
-     *
-     * <p><b>So if you are adding a refusal test: this call is not enough.</b>
-     * The connector refuses more than the two cases asserted here (missing,
-     * truncated, bad checksum, wrong format, position past the row count),
-     * and a test written as a bare {@code deletionVectorFailureBody(failure,
-     * key)} with no further assertion passes on a pre-DV image — green,
-     * silent, and worthless. Assert, at your call site, some fact that only
-     * a connector which opened and decoded the file could state, and write
-     * down why it qualifies. A path carried inside the blob is the
-     * strongest kind available; a number is weaker (see
-     * {@link #assertStandaloneNumber}). An earlier structural guard here
-     * required callers to pass "evidence" but could only check the list was
-     * non-empty, which was theatre; this paragraph replaces it, and relies
-     * on you.
+     * <p>The listing and DESCRIBE assertions would pass against a server that
+     * compares names exactly, because the connector lowercases both; the
+     * query and the INSERT are what discriminate. The INSERT's registered
+     * paths are the one assertion on the write path.
      */
-    private static String deletionVectorFailureBody(
-            Throwable failure, String vectorKey, String... alsoNames)
+    @Test
+    void mixedCaseNamesAreReadThroughTrinoInLowercase()
+            throws Exception
     {
-        String raw = String.valueOf(failure.getMessage());
-        // "Query failed (#20260917_045958_00029_y2vns): ". The trailing
-        // coordinator id is five characters of Trino base32 (a-z and 2-7)
-        // regenerated on every container start, so a digit matched inside
-        // it is luck, not an assertion — about one start in forty would
-        // satisfy a value check by itself. Asserted rather than
-        // best-effort: a silent no-op here restores that hazard, and the
-        // format belongs to trino-jdbc, which is pinned in build.gradle.kts
-        // and does get bumped.
-        Matcher preamble = JDBC_PREAMBLE.matcher(raw);
-        assertThat(preamble.find()).as("JDBC preamble in: %s", raw).isTrue();
-        String body = raw.substring(preamble.end());
+        post("/v1/catalogs/lake/namespaces", "{\"name\": \"MixedCase\"}", 201);
+        JsonNode created = JSON.readTree(post("/v1/catalogs/lake/namespaces/MixedCase/tables",
+                """
+                {
+                  "name": "Events",
+                  "columns": [
+                    {"name": "Id", "type": "long", "nullable": false},
+                    {"name": "Score", "type": "double"},
+                    {"name": "Name", "type": "string"},
+                    {"name": "Ts", "type": "timestamptz"}
+                  ]
+                }
+                """,
+                201));
+        assertThat(created.get("name").asText()).isEqualTo("Events");
+        assertThat(created.get("namespace").asText()).isEqualTo("MixedCase");
+        commitMixedCaseAppend();
 
-        assertThat(body).contains(vectorKey);
-        if (alsoNames.length > 0) {
-            assertThat(body).contains(alsoNames);
+        assertThat(query("SHOW SCHEMAS FROM hoglake"))
+                .extracting(row -> row.get("Schema"))
+                .contains("mixedcase");
+        assertThat(query("DESCRIBE hoglake.mixedcase.events"))
+                .extracting(row -> row.get("Column"))
+                .containsExactly("id", "score", "name", "ts");
+        List<Map<String, Object>> rows = query("""
+                SELECT id, name, score
+                FROM hoglake.mixedcase.events
+                ORDER BY id
+                """);
+        assertThat(rows).hasSize(ROWS);
+        for (int i = 0; i < ROWS; i++) {
+            Map<String, Object> row = rows.get(i);
+            assertThat(row.get("id")).isEqualTo((long) i);
+            assertThat(row.get("name")).isEqualTo(i == 13 ? null : String.format("row-%02d", i));
+            assertThat(row.get("score")).isEqualTo(i % 5 == 0 ? null : i * 1.5);
         }
-        return body;
+
+        // The write path. Trino sends `mixedcase.events`; a connector that
+        // built its directory from those names would write under
+        // data/mixedcase/events/, beside the table's own files and invisible
+        // to anything reading by prefix. The connector takes the stored
+        // names from the table answer (PostHog/truffle#245), so every file
+        // hoglake registered for the table is under the stored spelling.
+        try (Connection connection = connect();
+                Statement statement = connection.createStatement()) {
+            statement.executeUpdate("INSERT INTO hoglake.mixedcase.events (id, name, score) VALUES (100, 'via-trino', 2.5)");
+        }
+        List<String> paths = new ArrayList<>();
+        for (JsonNode file : JSON.readTree(get("/v1/catalogs/lake/namespaces/MixedCase/tables/Events/files"))) {
+            paths.add(file.get("path").asText());
+        }
+        assertThat(paths).as("files registered for MixedCase.Events").hasSize(2)
+                .allSatisfy(path -> assertThat(path).startsWith(s3("data/MixedCase/Events/")));
+        assertThat(query("SELECT name, score FROM hoglake.mixedcase.events WHERE id = 100"))
+                .containsExactly(Map.of("name", "via-trino", "score", 2.5));
+    }
+
+    /** The sample parquet under the stored names' prefix, committed to MixedCase.Events. */
+    private static void commitMixedCaseAppend()
+            throws Exception
+    {
+        byte[] parquet = TestParquet.writeSampleParquet();
+        String key = "data/MixedCase/Events/part-0.parquet";
+        uploadObject(key, parquet);
+        post("/v1/catalogs/lake/commit",
+                """
+                {
+                  "appends": [{
+                    "namespace": "MixedCase", "table": "Events",
+                    "files": [{
+                      "path": "%s",
+                      "record_count": %d,
+                      "file_size_bytes": %d,
+                      "column_stats": [
+                        {"field_id": 1, "value_count": 25, "null_count": 0},
+                        {"field_id": 2, "value_count": 25, "null_count": 5},
+                        {"field_id": 3, "value_count": 25, "null_count": 1},
+                        {"field_id": 4, "value_count": 25, "null_count": 0}
+                      ]
+                    }]
+                  }],
+                  "author": "trino-integration-test"
+                }
+                """.formatted(s3(key), ROWS, parquet.length),
+                200);
     }
 
     /**
-     * Asserts the message quotes BOTH the count the catalog declared and
-     * the different count the connector found in the bitmap.
+     * A file without field ids whose footer spells a column in another case
+     * than the catalog — the Trino import path's shape: the table is
+     * created with Trino's lowercased {@code userid} over source files that
+     * say {@code UserId} (docs/identifier-case.md §Ingestion and file
+     * registration). The connector reads it by fold-equal name; compaction
+     * must bind it the same way, or it writes the column as nulls and
+     * retires the inputs that held the values. Read before and after
+     * compaction, the rows are the same.
      *
-     * <p>What carries the discrimination is the pair, not either number:
-     * the pre-DV refusal prints exactly one number, the declared count it
-     * echoed without opening anything, so requiring two distinct numbers is
-     * what it cannot satisfy. That makes {@code declared != actual} the
-     * load-bearing precondition rather than a tidiness check — drop it and
-     * the two assertions collapse onto the one number the pre-DV connector
-     * already prints, and this test goes green against it.
-     *
-     * <p>This is role-BLIND: the parameters are named for the reader, but
-     * {@code (body, 4, 3)} and {@code (body, 3, 4)} are the same predicate,
-     * so a connector that reported the two counts the wrong way round would
-     * pass. Checking roles would mean matching the words around the numbers
-     * — upstream prose, which this harness does not pin.
+     * <p>Five files, so this table alone reaches compaction's default
+     * minimum of five inputs: every other table here holds at most two,
+     * and the deletion-vector tests depend on theirs staying as written.
      */
-    private static void assertReportsDecodedCardinality(String body, long declared, long actual)
+    @Test
+    void idlessColumnSpelledInAnotherCaseReadsTheSameAfterCompaction()
+            throws Exception
     {
-        assertThat(actual)
-                .as("two equal counts collapse to the one number a pre-DV refusal prints")
-                .isNotEqualTo(declared);
-        assertStandaloneNumber(body, declared);
-        assertStandaloneNumber(body, actual);
+        String table = "folded_case_events";
+        post("/v1/catalogs/lake/namespaces/analytics/tables",
+                """
+                {
+                  "name": "%s",
+                  "columns": [
+                    {"name": "id", "type": "long", "nullable": false},
+                    {"name": "userid", "type": "long"}
+                  ]
+                }
+                """.formatted(table),
+                201);
+        int files = 5;
+        int rowsPerFile = 4;
+        for (int file = 0; file < files; file++) {
+            String key = table + "/part-" + file + ".parquet";
+            byte[] parquet = writeFoldedCaseParquet(file * rowsPerFile, rowsPerFile);
+            uploadObject(key, parquet);
+            post("/v1/catalogs/lake/commit",
+                    """
+                    {
+                      "appends": [{
+                        "namespace": "analytics", "table": "%s",
+                        "files": [{
+                          "path": "%s",
+                          "record_count": %d,
+                          "file_size_bytes": %d,
+                          "column_stats": [
+                            {"field_id": 1, "value_count": %d, "null_count": 0},
+                            {"field_id": 2, "value_count": %d, "null_count": 0}
+                          ]
+                        }]
+                      }],
+                      "author": "trino-integration-test"
+                    }
+                    """.formatted(table, s3(key), rowsPerFile, parquet.length, rowsPerFile, rowsPerFile),
+                    200);
+        }
+
+        String sql = "SELECT id, userid FROM hoglake.analytics." + table + " ORDER BY id";
+        List<Map<String, Object>> before = query(sql);
+        assertThat(before).hasSize(files * rowsPerFile);
+        for (int i = 0; i < before.size(); i++) {
+            assertThat(before.get(i).get("id")).isEqualTo((long) i);
+            assertThat(before.get(i).get("userid")).as("row %d before compaction", i).isEqualTo(1000L + i);
+        }
+
+        com.posthog.hoglake.model.CompactionResult result = compactLake();
+        assertThat(result.getGroupsCompacted()).as("compaction result %s", result).isEqualTo(1);
+        assertThat(JSON.readTree(get("/v1/catalogs/lake/namespaces/analytics/tables/" + table + "/files")))
+                .as("one compacted output replaces the five inputs")
+                .hasSize(1);
+
+        assertThat(query(sql)).isEqualTo(before);
     }
 
     /**
-     * Asserts a number appears on its own, rather than as digits inside
-     * some longer token.
-     *
-     * <p>The two sides are deliberately NOT symmetric, because they guard
-     * against opposite failures.
-     *
-     * <p>The lookbehind is wide — the whole class of token characters —
-     * because that is where every false ACCEPT has lived: the {@code 3} of
-     * {@code s3://} under one version, then 0 and 1 inside this suite's own
-     * {@code part-0.dv} and {@code part-1.parquet} under its replacement,
-     * which demanded only a non-alphanumeric predecessor.
-     *
-     * <p>The lookahead is narrow, because a wide one causes false REJECTS
-     * instead. Excluding {@code .} and {@code -} after the digit makes the
-     * assertion depend on the number being the last byte of an upstream
-     * sentence: a trailing full stop, or {@code 3/25}, would red a correct
-     * image — the brittleness this harness exists to avoid. It excludes
-     * letters and digits, so {@code 30} and {@code 3rd} still fail, plus a
-     * following {@code .} only when a digit follows it, so the {@code 3} of
-     * {@code 3.5} does not match while {@code deletes 3.} does.
-     *
-     * <p>Residual, accepted: this cannot tell the number it wants from a
-     * coincidental one elsewhere in the sentence ({@code offset=0},
-     * {@code split 3 of 4}, {@code format version 3}). It is unreachable
-     * against the frozen pre-DV messages, but it does make a number a
-     * weaker discriminator than a path — see
-     * {@link #assertReportsDecodedCardinality}.
+     * {@code id} and {@code UserId} (= 1000 + id) for ids {@code first} to
+     * {@code first + rows - 1}. Hardwood writes no field ids.
      */
-    private static void assertStandaloneNumber(String body, long value)
+    private static byte[] writeFoldedCaseParquet(int first, int rows)
+            throws Exception
     {
-        String tokenChar = "[0-9A-Za-z._/-]";
-        assertThat(body)
-                .as("%d standing alone in: %s", value, body)
-                .containsPattern(
-                        "(?<!" + tokenChar + ")" + value + "(?![0-9A-Za-z])(?!\\.[0-9])");
+        dev.hardwood.schema.FileSchema schema = dev.hardwood.schema.FileSchema.builder("folded")
+                .addColumn("id", dev.hardwood.metadata.PhysicalType.INT64, dev.hardwood.metadata.RepetitionType.REQUIRED)
+                .addColumn("UserId", dev.hardwood.metadata.PhysicalType.INT64, dev.hardwood.metadata.RepetitionType.OPTIONAL)
+                .build();
+        java.nio.file.Path tmp = java.nio.file.Files.createTempFile("hoglake-trino-folded", ".parquet");
+        try {
+            try (dev.hardwood.writer.ParquetFileWriter writer =
+                    dev.hardwood.writer.ParquetFileWriter.create(dev.hardwood.OutputFile.of(tmp), schema)) {
+                dev.hardwood.writer.RowWriter rowWriter = writer.rowWriter();
+                for (int i = first; i < first + rows; i++) {
+                    long id = i;
+                    rowWriter.writeRow(row -> {
+                        row.setLong("id", id);
+                        row.setLong("UserId", 1000L + id);
+                    });
+                }
+            }
+            return java.nio.file.Files.readAllBytes(tmp);
+        }
+        finally {
+            java.nio.file.Files.deleteIfExists(tmp);
+        }
+    }
+
+    /**
+     * One manual compaction sweep of catalog {@code lake}, run by the
+     * server's own {@code CompactionService} against this stack's Postgres
+     * and MinIO. The in-process {@link TestHoglakeServer} has no object-store
+     * credentials, so its {@code /maintenance/compact} route cannot read the
+     * inputs. The two configs are Kotlin data classes with defaults, built
+     * through Jackson's Kotlin module (on the root project's runtime
+     * classpath) so that only the knobs named here differ from the defaults.
+     */
+    private static com.posthog.hoglake.model.CompactionResult compactLake()
+            throws Exception
+    {
+        com.fasterxml.jackson.databind.ObjectMapper kotlin = new ObjectMapper().findAndRegisterModules();
+        com.posthog.hoglake.compaction.CompactionConfig config = kotlin.convertValue(
+                Map.of("targetBytes", 1L << 30, "maxGroupsPerRun", 10),
+                com.posthog.hoglake.compaction.CompactionConfig.class);
+        com.zaxxer.hikari.HikariConfig pool = new com.zaxxer.hikari.HikariConfig();
+        pool.setJdbcUrl(postgres.getJdbcUrl());
+        pool.setUsername(postgres.getUsername());
+        pool.setPassword(postgres.getPassword());
+        pool.setMaximumPoolSize(4);
+        try (com.zaxxer.hikari.HikariDataSource dataSource = new com.zaxxer.hikari.HikariDataSource(pool);
+                com.posthog.hoglake.hydrator.ObjectStore objects = new com.posthog.hoglake.hydrator.ObjectStore(
+                        minio.getS3URL(), "us-east-1", minio.getUserName(), minio.getPassword(), true)) {
+            return new com.posthog.hoglake.compaction.CompactionService(
+                    com.posthog.hoglake.Database.INSTANCE.jdbi(dataSource), objects, config, null)
+                    .runOnce("lake", config, com.posthog.hoglake.model.MaintenanceTrigger.MANUAL);
+        }
     }
 
     private static List<Map<String, Object>> query(String sql)

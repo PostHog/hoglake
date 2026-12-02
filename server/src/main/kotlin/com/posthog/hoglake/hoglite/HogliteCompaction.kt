@@ -26,6 +26,7 @@ import com.posthog.hoglake.model.ObjectPrefix
 import com.posthog.hoglake.model.ObjectPrefixLayout
 import com.posthog.hoglake.model.PartitionFieldDef
 import com.posthog.hoglake.service.CompactionBackend
+import com.posthog.hoglake.service.Identifiers
 import io.github.oshai.kotlinlogging.KotlinLogging
 import java.util.Collections
 import java.util.IdentityHashMap
@@ -51,7 +52,14 @@ internal class HogliteCompaction(
     private val defaults: CompactionConfig,
     private val beforeCommit: (catalog: String, group: CompactionGroup) -> Unit = { _, _ -> },
     private val cursors: HogliteCompactionCursors = HogliteCompactionCursors(),
+    private val dataPathTemplate: String? = store.dataPathTemplate,
 ) : CompactionBackend {
+    init {
+        require(dataPathTemplate == null || HogliteHydrator.isDataPathTemplate(dataPathTemplate)) {
+            "data path template '$dataPathTemplate' must be an s3:// URI containing ${HogliteHydrator.CATALOG}"
+        }
+    }
+
     private val log = KotlinLogging.logger {}
     private val storage = HogliteStorage()
     private val executor = CompactionExecutor(storage, objectStore, cursors.variantLayouts, cursors.memoryRefusals)
@@ -63,6 +71,22 @@ internal class HogliteCompaction(
     ): CompactionResult =
         runOnce(catalog, defaults.copy(maxGroupsPerRun = batchOverride ?: defaults.maxGroupsPerRun), trigger)
 
+    /**
+     * One sweep. The executor runs it inside [HogliteCatalogStore.recorded],
+     * one catalog operation: a MANUAL sweep on a request thread holds its
+     * request's bulkhead permit for the whole sweep — planning, rewrites,
+     * object-store I/O and the ledger write — rather than one per store
+     * call, so N concurrent manual sweeps hold N request threads INSIDE
+     * the bulkhead (#679). Store calls made on the request thread nest in
+     * that operation and take no permit of their own. At
+     * `parallelGroups > 1` the per-group [operation] scopes below run on
+     * the executor's rewrite workers while the request thread waits for
+     * them, so the workers carry its admission
+     * ([CompactionStorage.carriesRequestAdmission]) and run under the
+     * same permit and budget cap, as the list's fan-out does. A
+     * background sweep has no admission to carry, and its workers stay
+     * ungated.
+     */
     fun runOnce(
         catalog: String,
         cfg: CompactionConfig,
@@ -75,6 +99,24 @@ internal class HogliteCompaction(
 
     /** Local table churn is a recoverable plan failure, not a missing bound catalog. */
     private class TableNoLongerLive(tableId: Long) : RuntimeException("table $tableId is no longer live")
+
+    /** Catalog data_path does not match the configured template placement. */
+    private class InvalidDataPathPlacement(message: String) : IllegalStateException(message)
+
+    private fun validateDataPath(
+        catalog: String,
+        dataPath: String,
+    ): String {
+        val template = dataPathTemplate ?: return dataPath
+        val placed = HogliteHydrator.placement(template, catalog)
+        if (dataPath.trimEnd('/') != placed) {
+            throw InvalidDataPathPlacement(
+                "compaction skipped: data_path '${Identifiers.cap(dataPath)}' is not the catalog's " +
+                    "placement '$placed' under HOGLAKE_HOGLITE_DATA_PATH_TEMPLATE",
+            )
+        }
+        return placed
+    }
 
     private val states = Collections.synchronizedMap(IdentityHashMap<TableContext, PlanningState>())
     private val catalogNames = ConcurrentHashMap<Long, String>()
@@ -112,7 +154,8 @@ internal class HogliteCompaction(
                     "WHERE t.id = ? AND t.dropped_snapshot IS NULL AND m.id = 1",
                 tableId,
             ).firstRow() ?: throw TableNoLongerLive(tableId)
-        val state = PlanningState(row[0].asLong(), row[1].asLong(), row[2].asString())
+        val validatedDataPath = validateDataPath(catalog, row[2].asString())
+        val state = PlanningState(row[0].asLong(), row[1].asLong(), validatedDataPath)
         val columns = store.columnsAt(catalog, tableId, state.head)
         val sort = store.sortSpecAt(catalog, tableId, state.head)
         val prefixField = store.layoutAt(catalog, tableId, state.head)
@@ -406,7 +449,7 @@ internal class HogliteCompaction(
 
         override fun liveTables(catalog: String): List<Pair<String, String>> {
             interrupted()
-            store.meta(catalog)
+            validateDataPath(catalog, store.meta(catalog).dataPath)
             indexes[catalog] =
                 store.queryCatalog(
                     catalog,
@@ -566,9 +609,12 @@ internal class HogliteCompaction(
 
         override fun isStatementLockTimeout(error: Throwable): Boolean = false
 
+        override val carriesRequestAdmission: Boolean get() = true
+
         override fun isTerminalFailure(error: Throwable): Boolean =
             error is HoglakeException.NotFound || error is HoglakeException.BackendUnavailable ||
                 error is HoglakeException.CommitOutcomeUnknown ||
+                error is InvalidDataPathPlacement ||
                 error is InterruptedException || Thread.currentThread().isInterrupted
 
         override fun isRecoverablePlanningFailure(error: Throwable): Boolean =

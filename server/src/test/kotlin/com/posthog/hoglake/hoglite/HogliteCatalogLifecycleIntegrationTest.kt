@@ -1,5 +1,6 @@
 package com.posthog.hoglake.hoglite
 
+import com.posthog.hoglake.model.CatalogInfo
 import com.posthog.hoglake.model.ColType
 import com.posthog.hoglake.model.ColumnDef
 import com.posthog.hoglake.model.HoglakeException
@@ -52,6 +53,29 @@ class HogliteCatalogLifecycleIntegrationTest {
     }
 
     @Test
+    fun `a create whose data_path overlaps another backend's catalog is refused and makes no tenant`() {
+        val c = HogliteConformanceEngine.uniqueName("ovl")
+        val peer = HogliteConformanceEngine.uniqueName("pg")
+        // The selector's view of the other backend, as it hands it to the store.
+        val peers = listOf(CatalogInfo(1, peer, "s3://hoglake-it/$peer", 0, 0))
+        val checked = HogliteCatalogStore(engine.client, HogliteConformanceEngine.TENANTS, peerCatalogs = { peers })
+
+        // Equal, trailing-slash, nested-under and parent-of (bucket root).
+        val theirs = "s3://hoglake-it/$peer"
+        for (bad in listOf(theirs, "$theirs/", "$theirs/x", "s3://hoglake-it")) {
+            assertThatThrownBy { checked.createCatalog(c, bad, null, null) }
+                .`as`(bad)
+                .isInstanceOf(HoglakeException.Validation::class.java)
+                .hasMessageContaining("overlaps catalog '$peer'")
+        }
+        // Refused before the tenant PUT: the name resolves to nothing on the engine.
+        assertThatThrownBy { checked.getCatalog(c) }.isInstanceOf(HoglakeException.NotFound::class.java)
+
+        // A disjoint data_path creates as before.
+        assertThat(checked.createCatalog(c, "s3://hoglake-it/$c", null, null).dataPath).isEqualTo("s3://hoglake-it/$c")
+    }
+
+    @Test
     fun `a catalog with a live namespace refuses the drop and stays writable`() {
         val c = HogliteConformanceEngine.uniqueName("busy")
         store.createCatalog(c, "s3://hoglake-it/$c", null, null)
@@ -61,6 +85,34 @@ class HogliteCatalogLifecycleIntegrationTest {
         // The refused drop left no fence behind.
         store.createNamespace(c, "ns2", null, null)
         assertThat(store.listNamespaces(c, null, null).map { it.name }).contains("ns", "ns2")
+    }
+
+    /**
+     * A drop that fails after its fence leaves the catalog readable and
+     * every write refused as "being dropped". Retrying the drop resumes
+     * from the fence: it releases and deletes the tenant instead of
+     * refusing itself as "being dropped".
+     */
+    @Test
+    fun `a drop that fails after its fence is completed by a retry`() {
+        val c = HogliteConformanceEngine.uniqueName("halfdrop")
+        store.createCatalog(c, "s3://hoglake-it/$c", null, null)
+        HogliteInterposer(engine.url()).use { proxy ->
+            val lost =
+                proxy.hook({ m, p, _ -> m == "DELETE" && p.startsWith("/v1/tenants/") }) {
+                    error("tenant delete lost")
+                }
+            assertThatThrownBy { proxy.store.dropCatalog(c, null, null) }
+                .isNotInstanceOf(HoglakeException.NotFound::class.java)
+            assertThat(lost.fired).describedAs("the drop failed at the tenant DELETE, after its fence").isTrue()
+            assertThat(store.getCatalog(c).name).isEqualTo(c)
+            assertThatThrownBy { store.createNamespace(c, "late", null, null) }
+                .isInstanceOf(HoglakeException.NotFound::class.java)
+                .hasMessageContaining("being dropped")
+
+            assertThat(proxy.store.dropCatalog(c, "test", "retry").name).isEqualTo(c)
+        }
+        assertThatThrownBy { store.getCatalog(c) }.isInstanceOf(HoglakeException.NotFound::class.java)
     }
 
     /**

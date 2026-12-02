@@ -2,9 +2,12 @@ package com.posthog.hoglake.hoglite
 
 import com.posthog.hoglake.model.CommitResult
 import com.posthog.hoglake.model.HoglakeException
+import com.posthog.hoglake.model.NamespaceInfo
 import com.posthog.hoglake.model.ViewInfo
 import com.posthog.hoglake.observability.Audit
+import com.posthog.hoglake.service.CollidingNames
 import com.posthog.hoglake.service.Identifiers
+import com.posthog.hoglake.service.NameResolution
 import com.posthog.hoglake.service.ViewBackend
 import com.posthog.hoglake.service.requireOperationMetadata
 import java.util.UUID
@@ -19,6 +22,9 @@ import java.util.UUID
 internal class HogliteViews(
     private val store: HogliteCatalogStore,
 ) : ViewBackend {
+    /** Characters of SQL [list] holds across its pages; a test hook, so a test can pass it. */
+    internal var listSqlChars: Long = VIEW_LIST_SQL_CHARS
+
     override fun create(
         catalog: String,
         namespace: String,
@@ -53,11 +59,35 @@ internal class HogliteViews(
                     "SELECT COUNT(*) FROM namespaces WHERE id = ? AND dropped_snapshot IS NULL",
                     ns.namespaceId,
                 ) { HoglakeException.NotFound("namespace '$namespace' in catalog '$catalog'") }
+                // The exact duplicate is refused whatever the flag says.
+                // Another spelling of a live view, and a live table in ANY
+                // spelling (tables and views are one scope), are staged.
                 tx.expectZero(
                     "SELECT COUNT(*) FROM views WHERE namespace_id = ? AND name = ? AND dropped_snapshot IS NULL",
                     ns.namespaceId,
                     name,
-                ) { HoglakeException.AlreadyExists("view '$name' already exists in namespace '$namespace'") }
+                ) { CollidingNames.viewExists(name, ns.name) }
+                val site = store.collidingNames.at(catalog, ns.namespaceId)
+                val views =
+                    store.stageCollision(
+                        catalog,
+                        tx,
+                        site,
+                        CollidingNames.Kind.VIEW,
+                        HogliteNames.VIEW_FOLD_COLLISION,
+                        listOf(ns.name, name),
+                        name,
+                    ) { CollidingNames.viewExists(it, ns.name) }
+                val tables =
+                    store.stageCollision(
+                        catalog,
+                        tx,
+                        site,
+                        CollidingNames.Kind.TABLE_VIEW,
+                        HogliteNames.TABLE_FOLD_COLLISION,
+                        listOf(ns.name, name, -1L),
+                        name,
+                    ) { CollidingNames.tableExists(it, ns.name) }
                 tx.allocateDdlSnapshot()
                 tx.insertSnapshotRow(author, message)
                 tx.affectOne(
@@ -77,7 +107,7 @@ internal class HogliteViews(
                         "VALUES ((SELECT next_view_id - 1 FROM meta WHERE id = 1), ?, ?, ?, ?, ?, ?, " +
                         "${HogliteSchema.HEAD_SQL})",
                     ns.namespaceId,
-                    namespace,
+                    ns.name,
                     name,
                     viewUuid.toString(),
                     dialect,
@@ -89,11 +119,13 @@ internal class HogliteViews(
                             "(SELECT next_view_id - 1 FROM meta WHERE id = 1)",
                     )
                 val results = store.runTx(catalog, HogliteCatalogStore.freshTxid("view-create"), null, tx)
+                views(results)
+                tables(results)
                 val viewId = results[readback].firstRow()!![1].asLong()
                 return@catalogOperation ViewInfo(
                     viewId = viewId,
                     viewUuid = viewUuid,
-                    namespace = namespace,
+                    namespace = ns.name,
                     name = name,
                     dialect = dialect,
                     sql = sql,
@@ -109,7 +141,7 @@ internal class HogliteViews(
         store.catalogOperation(catalog) {
             // liveNamespace reads the meta row too: the catalog 404 first, as on the Postgres path.
             val ns = store.liveNamespace(catalog, namespace)
-            return viewRow(catalog, ns.namespaceId, namespace, name)
+            return viewRow(catalog, ns, name)
                 ?: throw HoglakeException.NotFound("view '$namespace.$name' in catalog '$catalog'")
         }
 
@@ -119,16 +151,45 @@ internal class HogliteViews(
     ): List<ViewInfo> =
         store.catalogOperation(catalog) {
             val ns = store.liveNamespace(catalog, namespace)
-            return store.queryCatalog(
-                catalog,
-                "SELECT id, view_uuid, name, dialect, sql_text FROM views " +
-                    "WHERE namespace_id = ? AND dropped_snapshot IS NULL ORDER BY name",
-                ns.namespaceId,
-            ).rows.map { row ->
+            // Keyset pages under hoglited's row and byte caps (#686), on
+            // the name, which views_live keeps unique among live views:
+            // each page seeks views_live, never scans every view. A page
+            // whose SQL passes the byte cap is read again at half the
+            // views. The listing reads the live views, not a snapshot, so
+            // a view created or dropped between two pages shows in the
+            // pages read after it.
+            //
+            // The SQL is charged as each page arrives, against
+            // [listSqlChars]: past it the listing refuses before it reads
+            // the next page, rather than hold a namespace's SQL at once.
+            var held = 0L
+            return store.narrowingPages(VIEW_PAGE_SIZE) { last, size ->
+                val rows =
+                    store.queryCatalog(
+                        catalog,
+                        "SELECT id, view_uuid, name, dialect, sql_text FROM views INDEXED BY views_live " +
+                            "WHERE namespace = ? AND namespace_id = ? AND dropped_snapshot IS NULL" +
+                            (if (last == null) "" else " AND name > ?") +
+                            " ORDER BY name LIMIT $size",
+                        // views_live leads with the STORED namespace name.
+                        ns.name,
+                        ns.namespaceId,
+                        *(last?.let { arrayOf(it[2]) } ?: emptyArray()),
+                    ).rows
+                held += rows.sumOf { it[4].asString().length.toLong() }
+                if (held > listSqlChars) {
+                    throw HoglakeException.Validation(
+                        "the views of namespace '${ns.name}' have more than $listSqlChars characters of SQL " +
+                            "between them: hoglite returns every view of a namespace in one response and " +
+                            "refuses above that.",
+                    )
+                }
+                rows
+            }.map { row ->
                 ViewInfo(
                     viewId = row[0].asLong(),
                     viewUuid = UUID.fromString(row[1].asString()),
-                    namespace = namespace,
+                    namespace = ns.name,
                     name = row[2].asString(),
                     dialect = row[3].asString(),
                     sql = row[4].asString(),
@@ -155,7 +216,7 @@ internal class HogliteViews(
                 requireOperationMetadata(author, message)
                 val ns = store.liveNamespace(catalog, namespace)
                 val view =
-                    viewRow(catalog, ns.namespaceId, namespace, name)
+                    viewRow(catalog, ns, name)
                         ?: throw HoglakeException.NotFound("view '$namespace.$name' in catalog '$catalog'")
 
                 val tx = HogliteTx()
@@ -178,26 +239,53 @@ internal class HogliteViews(
             }
         }
 
+    /** The live view [name] of [ns], resolved by fold ([NameResolution]); the answer carries stored names. */
     private fun viewRow(
         catalog: String,
-        namespaceId: Long,
-        namespace: String,
+        ns: NamespaceInfo,
         name: String,
-    ): ViewInfo? =
-        store.queryCatalog(
-            catalog,
-            "SELECT id, view_uuid, dialect, sql_text FROM views " +
-                "WHERE namespace_id = ? AND name = ? AND dropped_snapshot IS NULL",
-            namespaceId,
-            name,
-        ).firstRow()?.let { row ->
-            ViewInfo(
-                viewId = row[0].asLong(),
-                viewUuid = UUID.fromString(row[1].asString()),
-                namespace = namespace,
-                name = name,
-                dialect = row[2].asString(),
-                sql = row[3].asString(),
-            )
-        }
+    ): ViewInfo? {
+        val rows =
+            store.queryCatalog(
+                catalog,
+                "SELECT id, view_uuid, dialect, sql_text, name FROM views " +
+                    "WHERE namespace = ? AND name = ? COLLATE NOCASE AND dropped_snapshot IS NULL " +
+                    "ORDER BY name = ? DESC, name LIMIT ${NameResolution.CANDIDATE_LIMIT}",
+                // By the namespace's STORED name, the leading column of
+                // views_live_name_nocase (a live view's namespace text is its
+                // namespace's stored name: views never move).
+                ns.name,
+                name,
+                name,
+            ).rows
+        val row =
+            NameResolution.resolve("view", name, rows, NameResolution.inNamespace(ns.name)) { it[4].asString() }
+                ?: return null
+        return ViewInfo(
+            viewId = row[0].asLong(),
+            viewUuid = UUID.fromString(row[1].asString()),
+            namespace = ns.name,
+            name = row[4].asString(),
+            dialect = row[2].asString(),
+            sql = row[3].asString(),
+        )
+    }
+
+    internal companion object {
+        /**
+         * Views per page of [list]. A view's SQL has no length limit of
+         * its own, so a page is small: the 64 MiB cap holds while a
+         * page's SQL averages under 640 KiB a view, and a page past it
+         * is read again at half the views.
+         */
+        const val VIEW_PAGE_SIZE = 100
+
+        /**
+         * Characters of SQL one [list] holds across its pages: the 64 MiB
+         * the single statement it replaced returned at most, so a listing
+         * that statement served is served. Past it the listing refuses
+         * rather than hold a namespace's worth of SQL in the server's heap.
+         */
+        const val VIEW_LIST_SQL_CHARS = 64L * 1024 * 1024
+    }
 }

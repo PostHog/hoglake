@@ -251,6 +251,13 @@ class ReadSessionProfileTest {
             "s3://example-customer/tables/team_id=42/../team_id=43/part(1).parquet",
             "s3://example-customer/tables/team_id=42/./part(1).parquet",
             "s3://example-customer/tables/team_id=42//part(1).parquet",
+            "s3://example-customer/tables/team_id=42/%2e%2e/team_id=43/part.parquet",
+            "s3://example-customer/tables/team_id=42/%2E%2E/team_id=43/part.parquet",
+            "s3://example-customer/tables/team_id=42/a%2fb.parquet",
+            "s3://example-customer/tables/team_id=42/a%2Fb.parquet",
+            "s3://example-customer/tables/team_id=42/a\\b.parquet",
+            "s3://example-customer/tables/team_id=42/part 1.parquet",
+            "s3://example-customer/tables/team_id=42/part\t1.parquet",
             "s3://example-customer/tables/team_id=42/part\u0000.parquet",
             "s3://example-customer/tables/team_id=42/part\n.parquet",
             "s3://example-customer/tables/team_id=42/part\uD800.parquet",
@@ -267,5 +274,52 @@ class ReadSessionProfileTest {
                 .describedAs(rejected)
                 .isFalse()
         }
+    }
+
+    @Test
+    fun `primary catalog write checks require a writable session and matching prefix`() {
+        val verifier = verifier()
+        val (_, readOnly) =
+            verifier.verifyReadSessionWithGrants(
+                token {
+                    (it["grants"][0] as ObjectNode).apply {
+                        remove("object_key")
+                        put("prefix", "data/team_42/")
+                    }
+                },
+                profile,
+            )
+        assertThat(readOnly.writable).isFalse()
+        assertThat(
+            readOnly.allowsPrimaryCatalogObject("example-catalog", "s3://example-customer/data/team_42/a.parquet"),
+        ).isTrue()
+        assertThat(
+            readOnly.allowsPrimaryCatalogWrite("example-catalog", "s3://example-customer/data/team_42/a.parquet"),
+        ).isFalse()
+
+        val (_, writable) =
+            verifier.verifyReadSessionWithGrants(
+                token {
+                    (it["cat"] as ObjectNode).putArray("example-catalog").add("read").add("write")
+                    (it["prd"]["team_id"] as ObjectNode).put("42", "write")
+                    (it["grants"][0] as ObjectNode).apply {
+                        remove("object_key")
+                        put("prefix", "data/team_42/")
+                        val actions = putArray("actions")
+                        ReadSessionProfile.WRITE_ACTIONS.forEach { action -> actions.add(action) }
+                    }
+                },
+                profile,
+            )
+        assertThat(writable.writable).isTrue()
+        assertThat(
+            writable.allowsPrimaryCatalogWrite("example-catalog", "s3://example-customer/data/team_42/a.parquet"),
+        ).isTrue()
+        assertThat(
+            writable.allowsPrimaryCatalogWrite("example-catalog", "s3://example-customer/data/team_43/a.parquet"),
+        ).isFalse()
+        assertThat(
+            writable.allowsPrimaryCatalogWrite("other-catalog", "s3://example-customer/data/team_42/a.parquet"),
+        ).isFalse()
     }
 }

@@ -123,11 +123,46 @@ interface CatalogStore {
      * The live containment of [namespace], or null. Also null when the
      * catalog or the namespace does not exist: the namespace gate
      * (auth/NamespaceGate.kt) then answers 404 with its own error shape.
+     * [namespace] resolves by fold, as a handler resolves it
+     * (docs/identifier-case.md, "Authorization"), so a legacy pair asked
+     * for in neither spelling throws [com.posthog.hoglake.model.HoglakeException.AmbiguousName];
+     * what a scoped caller sees for that is the gate's to decide.
      */
     fun liveContainment(
         catalog: String,
         namespace: String,
     ): NamespaceContainment?
+
+    /**
+     * The live namespace [namespace] resolves to, with its STORED name (which
+     * may differ from [namespace] in ASCII case) and its id, when it is
+     * contained; null as [liveContainment] answers null. A scoped upload
+     * claim reads the name: an object prefix is bytes, so a claim under
+     * `data/team_5/` is not under the prefix of a namespace stored as
+     * `Team_5` (auth/ScopedWrites.kt, `scopedClaimNamespace`). The grant
+     * keeps the id, which a pinned read must resolve to ([namespaceIdAt]).
+     */
+    fun liveContainedNamespace(
+        catalog: String,
+        namespace: String,
+    ): NamespaceInfo?
+
+    /**
+     * The id of the namespace a read pinned at [snapshot] or [atTimestamp]
+     * (at most one; neither is head) resolves [namespace] to, as that read
+     * resolves it (exact spelling first, then by fold), or null when it
+     * resolves to none. Throws as the pinned read would for the pin itself
+     * (expired, out of range) and for a legacy pair (AmbiguousName). One
+     * namespace lookup: the scoped grant asks it before a pinned read, so the
+     * read acts on the namespace it authorized at head and on no other
+     * incarnation or fold-equal twin.
+     */
+    fun namespaceIdAt(
+        catalog: String,
+        namespace: String,
+        snapshot: Long?,
+        atTimestamp: Instant?,
+    ): Long?
 
     /**
      * The live namespace contained for `field = value`, with its

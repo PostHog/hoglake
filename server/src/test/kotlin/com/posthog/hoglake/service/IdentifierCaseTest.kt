@@ -3,41 +3,25 @@ package com.posthog.hoglake.service
 import com.fasterxml.jackson.databind.exc.UnrecognizedPropertyException
 import com.fasterxml.jackson.module.kotlin.readValue
 import com.posthog.hoglake.model.ColType
-import com.posthog.hoglake.model.ColumnDef
-import com.posthog.hoglake.model.HoglakeException
 import com.posthog.hoglake.model.NullOrder
 import com.posthog.hoglake.model.SortDirection
 import com.posthog.hoglake.model.Transform
 import com.posthog.hoglake.wireObjectMapper
 import org.assertj.core.api.Assertions.assertThat
-import org.assertj.core.api.Assertions.assertThatCode
 import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.junit.jupiter.api.Test
 import java.util.UUID
 
 /**
- * Letter case where a pure function decides: the identifier patterns, the
- * sibling-name check, vocabulary words and JSON field names. Store-level
- * behaviour (uniqueness, lookup, rename) is in
- * HogliteIdentifierCaseParityIntegrationTest; the reserved-namespace and
- * team-namespace folds in ReservedNamespacesTest and TeamNamespacesTest;
- * shredded-field case collisions in VariantShreddingTest.
+ * Letter case outside the name model, where a pure function decides: the
+ * catalog-name pattern, vocabulary words, JSON field names and UUID keys.
+ * Namespace, table, view and column names are folded and resolved as
+ * docs/identifier-case.md describes, and pinned by that change's tests
+ * (IdentifierCaseVectorsTest, CollidingNamesTest and the name-case
+ * integration tests). Store-level catalog and consumer-id case is
+ * HogliteUnfoldedNameParityIntegrationTest's.
  */
 class IdentifierCaseTest {
-    @Test
-    fun `namespace, table, view and column names allow mixed case`() {
-        for (kind in listOf("namespace", "table", "view", "column")) {
-            for (name in listOf("Events", "EVENTS", "eVeNtS_2", "_Private", "A-b")) {
-                assertThatCode {
-                    Identifiers.validate(
-                        kind,
-                        name,
-                    )
-                }.describedAs("$kind $name").doesNotThrowAnyException()
-            }
-        }
-    }
-
     @Test
     fun `catalog names are lowercase only`() {
         val catalog = Regex(Identifiers.CATALOG_NAME_PATTERN)
@@ -48,29 +32,8 @@ class IdentifierCaseTest {
     }
 
     @Test
-    fun `sibling columns differing only by case pass the duplicate check`() {
-        // Current behaviour; intent unknown (VariantShredding refuses the same
-        // shape among shredded fields). An exact duplicate is refused.
-        assertThatCode {
-            ColumnTrees.validate(listOf(ColumnDef("Id", ColType.LONG), ColumnDef("id", ColType.LONG)))
-        }.doesNotThrowAnyException()
-        assertThatThrownBy {
-            ColumnTrees.validate(listOf(ColumnDef("id", ColType.LONG), ColumnDef("id", ColType.LONG)))
-        }.isInstanceOf(HoglakeException.Validation::class.java).hasMessageContaining("duplicate column names")
-    }
-
-    @Test
-    fun `the reserved column prefix is matched case-sensitively`() {
-        // Current behaviour; intent unknown. `_hog_row_id` is refused, `_HOG_row_id` is not.
-        assertThatThrownBy { Identifiers.validateColumn("_hog_row_id") }
-            .isInstanceOf(HoglakeException.Validation::class.java)
-        assertThatCode { Identifiers.validateColumn("_HOG_row_id") }.doesNotThrowAnyException()
-        assertThatCode { Identifiers.validateColumn("_Hog") }.doesNotThrowAnyException()
-    }
-
-    @Test
     fun `vocabulary words are case-insensitive on input and lowercase on output`() {
-        assertThat(ColType.fromWire("LONG")).isEqualTo(ColType.LONG)
+        // ColType's input case is ScalarTypeParityTest's.
         assertThat(ColType.fromWire("Uuid").wire).isEqualTo("uuid")
         assertThat(Transform.fromWire("Bucket")).isEqualTo(Transform.BUCKET)
         assertThat(SortDirection.fromWire("DESC").wire).isEqualTo("desc")

@@ -133,6 +133,15 @@ CREATE TABLE hog_namespace (
 );
 CREATE UNIQUE INDEX hog_namespace_live_name
     ON hog_namespace (catalog_id, name) WHERE NOT dropped;
+-- V38: names are compared after folding ASCII case
+-- (docs/identifier-case.md), and a lookup's predicate is
+-- lower(name COLLATE "C"), which the index above cannot serve. "C"
+-- because lower() is locale-aware otherwise and only A-Z may fold. NOT
+-- unique yet: a database may hold fold-equal names from before the rule,
+-- and the service enforces it until a later migration can.
+CREATE INDEX hog_namespace_live_name_folded
+    ON hog_namespace (catalog_id, lower(name COLLATE "C"))
+    WHERE NOT dropped;
 -- V33: one live contained namespace per (catalog, field, value).
 CREATE UNIQUE INDEX hog_namespace_live_containment
     ON hog_namespace (catalog_id, contained_field, contained_value)
@@ -198,6 +207,12 @@ CREATE TABLE hog_table_version (
 );
 CREATE UNIQUE INDEX hog_table_version_live_name
     ON hog_table_version (catalog_id, namespace_id, name)
+    WHERE end_snapshot IS NULL;
+-- V38: the folded lookup of a live table name; see
+-- hog_namespace_live_name_folded. Also what a view create reads, since a
+-- table and a view of one namespace may not share a fold-equal name.
+CREATE INDEX hog_table_version_live_name_folded
+    ON hog_table_version (catalog_id, namespace_id, lower(name COLLATE "C"))
     WHERE end_snapshot IS NULL;
 -- Non-partial: the deferred namespace FK's RI trigger cannot use the
 -- partial live-name index; without this, a namespace or catalog delete
@@ -601,6 +616,12 @@ CREATE TABLE hog_view (
 );
 CREATE UNIQUE INDEX hog_view_live_name
     ON hog_view (catalog_id, namespace_id, name) WHERE end_snapshot IS NULL;
+-- V38: the folded lookup of a live view name; see
+-- hog_namespace_live_name_folded. Also what a table create or rename
+-- reads, for the shared table-and-view name scope.
+CREATE INDEX hog_view_live_name_folded
+    ON hog_view (catalog_id, namespace_id, lower(name COLLATE "C"))
+    WHERE end_snapshot IS NULL;
 -- Same RI-trigger rationale as hog_table_version_namespace.
 CREATE INDEX hog_view_namespace
     ON hog_view (catalog_id, namespace_id);

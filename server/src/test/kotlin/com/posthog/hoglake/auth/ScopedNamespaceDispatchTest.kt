@@ -214,6 +214,9 @@ class ScopedNamespaceDispatchTest {
                 check(!guardLegacy) { "legacy store must not run: ${method.name}" }
                 when (method.name) {
                     "liveContainment" -> NamespaceContainment("team_id", 42)
+                    "liveContainedNamespace" ->
+                        NamespaceInfo(99, args!![1] as String, NamespaceContainment("team_id", 42))
+                    "namespaceIdAt" -> 99L
                     "getNamespace" -> NamespaceInfo(99, args!![1] as String, NamespaceContainment("team_id", 42))
                     "getTable" ->
                         TableInfo(
@@ -966,6 +969,86 @@ class ScopedNamespaceDispatchTest {
             assertThat(legacy).isEmpty()
         }
 
+    /**
+     * Names are compared after an ASCII fold (docs/identifier-case.md), and on
+     * this path the owner resolves them: hoglake forwards the spelling asked
+     * for with the session's own token, which reaches no lookup but the
+     * owner's. hoglited 588542c8 matches `COLLATE BINARY`
+     * (`scoped_namespace.go`, `scopedNamespaceSQL`), so another spelling is
+     * its `not_found`, which must be the answer for a name that does not
+     * exist. An owner that resolves by fold echoes the STORED spelling, which
+     * is the answer and is carried forward; only a name the request does not
+     * fold to is a backend fault.
+     */
+    @Test
+    fun `a read session takes the owner's stored spelling and answers another spelling it misses as a missing name`() =
+        testApplication {
+            val cfg = config(withReadSession = true)
+            application { harness(cfg, readFixture = true) }
+            val jwt = readVector["token"].asText()
+
+            suspend fun get(path: String) =
+                client.get(path) { header(HttpHeaders.Authorization, "Bearer $jwt") }
+                    .let { it.status.value to it.bodyAsText() }
+            val upper = "/v1/catalogs/example-catalog/namespaces/REPORTS"
+            val absent = "/v1/catalogs/example-catalog/namespaces/absent"
+            val unavailable = 503
+
+            // Today's owner: another spelling is its miss, and the miss of a name that does not exist.
+            status = 404
+            body = """{"code":"not_found"}"""
+            for ((asked, missing) in listOf(
+                upper to absent,
+                "$upper/tables/METRICS" to "$absent/tables/metrics",
+                "$upper/tables/METRICS/scan?snapshot=5&table_uuid=$tableUuid" to
+                    "$absent/tables/metrics/scan?snapshot=5&table_uuid=$tableUuid",
+            )) {
+                val answer = get(asked)
+                assertThat(answer.first).describedAs(asked).isEqualTo(404)
+                assertThat(answer).describedAs(asked).isEqualTo(get(missing))
+            }
+            // The spelling asked for is what reaches the owner: hoglake guesses no other.
+            assertThat(requests.map { it.first }).contains(
+                "GET /v1/t/fixture_3/metadata/v1/catalogs/example-catalog/namespaces/REPORTS",
+                "GET /v1/t/fixture_3/metadata/v1/catalogs/example-catalog/namespaces/REPORTS/tables/METRICS",
+            )
+
+            // An owner that resolves by fold: its stored spelling is the answer, never a 503.
+            // MUTATION: compare either name exactly (decodeNamespace, readScopedNamespace) and this is the 503.
+            status = 200
+            body = success
+            val namespace = get(upper)
+            assertThat(namespace.first).describedAs(namespace.second).isEqualTo(200)
+            assertThat(mapper.readTree(namespace.second)["name"].asText()).isEqualTo("reports")
+            // MUTATION: compare either name exactly (decodeTable) and this is the 503; take the
+            // requested spellings into the TableDto and these read REPORTS and METRICS.
+            body = tableSuccess
+            val table = get("$upper/tables/METRICS")
+            assertThat(table.first).describedAs(table.second).isEqualTo(200)
+            assertThat(mapper.readTree(table.second)["namespace"].asText()).isEqualTo("reports")
+            assertThat(mapper.readTree(table.second)["name"].asText()).isEqualTo("metrics")
+            // MUTATION: compare the namespace exactly (decodeScan) and this is the 503.
+            body = scanSuccess
+            val scan = get("$upper/tables/METRICS/scan?snapshot=5&table_uuid=$tableUuid")
+            assertThat(scan.first).describedAs(scan.second).isEqualTo(200)
+            assertThat(mapper.readTree(scan.second)[0]["data_file"]["path"].asText())
+                .isEqualTo("s3://example-customer/tables/data.parquet")
+
+            // A name the request does not fold to is still the owner answering for something else.
+            // MUTATION: accept any echoed name in decodeTable or decodeScan and that one is admitted (the
+            // namespace decoder's is HogliteScopedNamespaceClientTest's; readScopedNamespace's repeats it).
+            body = success.replace("\"name\":\"reports\"", "\"name\":\"reportz\"")
+            assertThat(get(upper).first).isEqualTo(unavailable)
+            body = tableSuccess.replace("\"namespace\": \"reports\"", "\"namespace\": \"reportz\"")
+            assertThat(get("$upper/tables/METRICS").first).isEqualTo(unavailable)
+            body = tableSuccess.replace("\"name\": \"metrics\"", "\"name\": \"metricz\"")
+            assertThat(get("$upper/tables/METRICS").first).isEqualTo(unavailable)
+            body = scanSuccess.replace("\"namespace\": \"reports\"", "\"namespace\": \"reportz\"")
+            assertThat(get("$upper/tables/METRICS/scan?snapshot=5&table_uuid=$tableUuid").first)
+                .isEqualTo(unavailable)
+            assertThat(legacy).isEmpty()
+        }
+
     @Test
     fun `unsupported outcomes cannot trigger a legacy retry or disclose peer bodies`() =
         testApplication {
@@ -1298,9 +1381,7 @@ class ScopedNamespaceDispatchTest {
                 LOCAL_ONLY_PREFIX,
                 "$LOCAL_ONLY_PREFIX/",
                 "$LOCAL_ONLY_PREFIX/catalogs/example-catalog",
-                "$LOCAL_ONLY_PREFIX/catalogs/example-catalog/namespaces",
                 "$LOCAL_ONLY_PREFIX//catalogs/example-catalog/namespaces/reports",
-                localOnly("$readPath/tables"),
                 localOnly("$readTablePath/files"),
                 "$LOCAL_ONLY_PREFIX/namespaces/reports",
             )) {
@@ -1316,7 +1397,7 @@ class ScopedNamespaceDispatchTest {
                         setBody("{}")
                     }
                 assertThat(posted.status).describedAs(target).isEqualTo(HttpStatusCode.MethodNotAllowed)
-                assertThat(posted.headers[HttpHeaders.Allow]).isEqualTo("GET")
+                assertThat(posted.headers[HttpHeaders.Allow]).isEqualTo("GET, DELETE")
                 assertThat(posted.headers[LOCAL_ONLY_MARKER]).isNull()
                 val head = client.head(localOnly(target)) { header(HttpHeaders.Authorization, "Bearer $jwt") }
                 assertThat(head.status).describedAs(target).isEqualTo(HttpStatusCode.MethodNotAllowed)
@@ -1409,6 +1490,211 @@ class ScopedNamespaceDispatchTest {
                 "GET /v1/t/fixture_3/metadata/v1/catalogs/example-catalog/namespaces/reports",
                 "GET /v1/t/fixture_3/metadata/v1/catalogs/example-catalog/namespaces/reports/tables/metrics",
                 "GET /v1/t/fixture_3/metadata/v1/catalogs/example-catalog/namespaces/reports/tables/metrics",
+            )
+            assertThat(legacy).isEmpty()
+        }
+
+    @Test
+    fun `local-only list and write routes enforce writable sessions and primary prefix bounds`() =
+        testApplication {
+            val cfg = config(withReadSession = true)
+            application { harness(cfg, readFixture = true) }
+            val readJwt = readVector["token"].asText()
+            val writeJwt =
+                vectors["vectors"]
+                    .first { it["name"].asText() == "complete writable session" }["token"]
+                    .asText()
+            val nsBase = "$LOCAL_ONLY_PREFIX/catalogs/example-catalog/namespaces"
+
+            // Read-only session can list namespaces and tables, but is refused (403) on mutations before Hoglite.
+            body =
+                """{"namespaces":[{"namespace_id":17,"name":"reports",""" +
+                """"containment":{"field":"team_id","value":42}}]}"""
+            val listed = client.get(nsBase) { header(HttpHeaders.Authorization, "Bearer $readJwt") }
+            assertThat(listed.status).isEqualTo(HttpStatusCode.OK)
+            assertThat(listed.headers[LOCAL_ONLY_MARKER]).isEqualTo("true")
+
+            val roCreate =
+                client.post(nsBase) {
+                    header(HttpHeaders.Authorization, "Bearer $readJwt")
+                    setBody("""{"name":"scratch"}""")
+                }
+            assertThat(roCreate.status).isEqualTo(HttpStatusCode.Forbidden)
+            assertThat(roCreate.headers[LOCAL_ONLY_MARKER]).isEqualTo("true")
+
+            // Writable session creating a reserved namespace is refused (403) before Hoglite.
+            val reservedCreate =
+                client.post(nsBase) {
+                    header(HttpHeaders.Authorization, "Bearer $writeJwt")
+                    setBody("""{"name":"team_42"}""")
+                }
+            assertThat(reservedCreate.status).isEqualTo(HttpStatusCode.Forbidden)
+
+            // Writable session committing an out-of-scope file URI is refused (403) before Hoglite.
+            val badCommit =
+                client.post("$nsBase/reports/tables/metrics/commit") {
+                    header(HttpHeaders.Authorization, "Bearer $writeJwt")
+                    setBody(
+                        """{"table_uuid":"$tableUuid","base_snapshot_id":1,""" +
+                            """"add_files":[{"path":"s3://example-customer/data/team_43/x.parquet",""" +
+                            """"record_count":1,"file_size_bytes":10}]}""",
+                    )
+                }
+            assertThat(badCommit.status).isEqualTo(HttpStatusCode.Forbidden)
+
+            // Valid writable session create and commit forward to Hoglite with the original token.
+            body = """{"namespace_id":18,"name":"scratch","containment":{"field":"team_id","value":42}}"""
+            val created =
+                client.post(nsBase) {
+                    header(HttpHeaders.Authorization, "Bearer $writeJwt")
+                    setBody("""{"name":"scratch"}""")
+                }
+            assertThat(created.status).isEqualTo(HttpStatusCode.OK)
+            assertThat(created.headers[LOCAL_ONLY_MARKER]).isEqualTo("true")
+
+            body = """{"snapshot_id":2,"table_uuid":"$tableUuid","files_added":1,"deletes_added":0}"""
+            val committed =
+                client.post("$nsBase/reports/tables/metrics/commit") {
+                    header(HttpHeaders.Authorization, "Bearer $writeJwt")
+                    setBody(
+                        """{"table_uuid":"$tableUuid","base_snapshot_id":1,""" +
+                            """"add_files":[{"path":"s3://example-customer/data/team_42/x.parquet",""" +
+                            """"record_count":1,"file_size_bytes":10}]}""",
+                    )
+                }
+            assertThat(committed.status).isEqualTo(HttpStatusCode.OK)
+            assertThat(requests.map { it.first }).containsExactly(
+                "GET /v1/t/fixture_3/metadata/v1/catalogs/example-catalog/namespaces",
+                "POST /v1/t/fixture_3/metadata/v1/catalogs/example-catalog/namespaces",
+                "POST /v1/t/fixture_3/metadata/v1/catalogs/example-catalog/namespaces/reports/tables/metrics/commit",
+            )
+            assertThat(legacy).isEmpty()
+        }
+
+    @Test
+    fun `local-only commit rejects percent-encoded traversal backslashes and whitespace in file paths`() =
+        testApplication {
+            val cfg = config(withReadSession = true)
+            application { harness(cfg, readFixture = true) }
+            val writeJwt =
+                vectors["vectors"]
+                    .first { it["name"].asText() == "complete writable session" }["token"]
+                    .asText()
+            val commitUrl = "$LOCAL_ONLY_PREFIX/catalogs/example-catalog/namespaces/reports/tables/metrics/commit"
+
+            for (badPath in listOf(
+                "s3://example-customer/data/team_42/%2e%2e/team_43/x.parquet",
+                "s3://example-customer/data/team_42/%2E%2E/team_43/x.parquet",
+                "s3://example-customer/data/team_42/a%2fb.parquet",
+                "s3://example-customer/data/team_42/a%2Fb.parquet",
+                "s3://example-customer/data/team_42/a\\\\b.parquet",
+                "s3://example-customer/data/team_42/a b.parquet",
+            )) {
+                val resp =
+                    client.post(commitUrl) {
+                        header(HttpHeaders.Authorization, "Bearer $writeJwt")
+                        setBody(
+                            """{"table_uuid":"$tableUuid","base_snapshot_id":1,""" +
+                                """"add_files":[{"path":"$badPath","record_count":1,"file_size_bytes":10}]}""",
+                        )
+                    }
+                assertThat(resp.status).describedAs(badPath).isEqualTo(HttpStatusCode.Forbidden)
+                assertThat(resp.headers[LOCAL_ONLY_MARKER]).isEqualTo("true")
+            }
+            assertThat(requests).isEmpty()
+            assertThat(legacy).isEmpty()
+        }
+
+    @Test
+    fun `local-only forward routes strictly allowlist query parameters and reject smuggled params`() =
+        testApplication {
+            val cfg = config(withReadSession = true)
+            application { harness(cfg, readFixture = true) }
+            val readJwt = readVector["token"].asText()
+            val writeJwt =
+                vectors["vectors"]
+                    .first { it["name"].asText() == "complete writable session" }["token"]
+                    .asText()
+            val nsBase = "$LOCAL_ONLY_PREFIX/catalogs/example-catalog/namespaces"
+            val nsItem = "$nsBase/reports"
+            val tablesBase = "$nsItem/tables"
+            val tableItem = "$tablesBase/metrics"
+
+            // Invalid GET queries on list namespaces and list tables.
+            for (badUrl in listOf(
+                "$nsBase?",
+                "$nsBase?extra=1",
+                "$nsBase?after=",
+                "$nsBase?after=reports&extra=1",
+                "$nsBase?after=reports&after=other",
+                "$nsBase?after=..",
+                "$nsBase?after=reports%26extra=1",
+                "$tablesBase?",
+                "$tablesBase?extra=1",
+                "$tablesBase?after=",
+                "$tablesBase?after=metrics&extra=1",
+                "$tablesBase?after=metrics&after=other",
+                "$tablesBase?after=..",
+            )) {
+                val resp = client.get(badUrl) { header(HttpHeaders.Authorization, "Bearer $readJwt") }
+                assertThat(resp.status).describedAs("GET $badUrl").isEqualTo(HttpStatusCode.BadRequest)
+                assertThat(resp.headers[LOCAL_ONLY_MARKER]).isEqualTo("true")
+            }
+
+            // Invalid DELETE queries on drop namespace and drop table (smuggled params, duplicates, non-canonical).
+            for (badUrl in listOf(
+                "$nsItem?",
+                "$nsItem?extra=1",
+                "$nsItem?namespace_id=",
+                "$nsItem?namespace_id=0",
+                "$nsItem?namespace_id=-1",
+                "$nsItem?namespace_id=017",
+                "$nsItem?namespace_id=+17",
+                "$nsItem?namespace_id=abc",
+                "$nsItem?namespace_id=17&extra=1",
+                "$nsItem?namespace_id=17&namespace_id=17",
+                "$tableItem?",
+                "$tableItem?extra=1",
+                "$tableItem?table_uuid=",
+                "$tableItem?table_uuid=not-a-uuid",
+                "$tableItem?table_uuid=${tableUuid.uppercase()}",
+                "$tableItem?table_uuid=$tableUuid&extra=1",
+                "$tableItem?table_uuid=$tableUuid&table_uuid=$tableUuid",
+            )) {
+                val resp = client.delete(badUrl) { header(HttpHeaders.Authorization, "Bearer $writeJwt") }
+                assertThat(resp.status).describedAs("DELETE $badUrl").isEqualTo(HttpStatusCode.BadRequest)
+                assertThat(resp.headers[LOCAL_ONLY_MARKER]).isEqualTo("true")
+            }
+
+            assertThat(requests).isEmpty()
+
+            // Valid allowlisted queries forward cleanly.
+            body = """{"namespaces":[]}"""
+            assertThat(
+                client.get("$nsBase?after=reports") { header(HttpHeaders.Authorization, "Bearer $readJwt") }.status,
+            ).isEqualTo(HttpStatusCode.OK)
+            body = """{"namespace_id":17,"namespace":"reports","tables":[]}"""
+            assertThat(
+                client.get("$tablesBase?after=metrics") { header(HttpHeaders.Authorization, "Bearer $readJwt") }.status,
+            ).isEqualTo(HttpStatusCode.OK)
+            body = """{"snapshot_id":2}"""
+            assertThat(
+                client.delete("$nsItem?namespace_id=17") {
+                    header(HttpHeaders.Authorization, "Bearer $writeJwt")
+                }.status,
+            ).isEqualTo(HttpStatusCode.OK)
+            assertThat(
+                client.delete("$tableItem?table_uuid=$tableUuid") {
+                    header(HttpHeaders.Authorization, "Bearer $writeJwt")
+                }.status,
+            ).isEqualTo(HttpStatusCode.OK)
+
+            val metaPrefix = "/v1/t/fixture_3/metadata/v1/catalogs/example-catalog/namespaces"
+            assertThat(requests.map { it.first }).containsExactly(
+                "GET $metaPrefix?after=reports",
+                "GET $metaPrefix/reports/tables?after=metrics",
+                "DELETE $metaPrefix/reports?namespace_id=17",
+                "DELETE $metaPrefix/reports/tables/metrics?table_uuid=$tableUuid",
             )
             assertThat(legacy).isEmpty()
         }

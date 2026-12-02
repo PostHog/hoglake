@@ -3,6 +3,9 @@ package com.posthog.hoglake
 import org.assertj.core.api.Assertions.assertThat
 import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.io.TempDir
+import java.nio.file.Files
+import java.nio.file.Path
 
 /**
  * The two ways retirement can be configured into SILENCE, refused where
@@ -19,6 +22,28 @@ import org.junit.jupiter.api.Test
  * `require` block, so it reds in the fast lane with no Docker.
  */
 class RetirementConfigTest {
+    @TempDir
+    lateinit var dir: Path
+
+    /** A pod whose backends file names one Hoglite backend; the file needs an auth mode. */
+    private fun withHoglite(
+        retirementIntervalMs: Long = 0,
+        retirementQueueCeiling: Long = Config.DEFAULT_RETIREMENT_QUEUE_CEILING,
+        retirementBatch: Int = 1_000,
+    ): Config =
+        Config(
+            backendsFile =
+                Files
+                    .writeString(
+                        dir.resolve("backends.json"),
+                        """{"backends":[{"id":"$HOGLITE_ID","kind":"hoglite","url":"http://localhost:1"}]}""",
+                    ).toString(),
+            authMode = "warn",
+            retirementIntervalMs = retirementIntervalMs,
+            retirementQueueCeiling = retirementQueueCeiling,
+            retirementBatch = retirementBatch,
+        )
+
     @Test
     fun `a zero queue ceiling with the loop ON is refused at boot, naming both knobs`() {
         // `count(*) > 0` is true of any catalog holding a single
@@ -75,5 +100,41 @@ class RetirementConfigTest {
         assertThat(api.retirementQueueCeiling)
             .describedAs("the ceiling keeps its default even where the loop is off")
             .isEqualTo(Config.DEFAULT_RETIREMENT_QUEUE_CEILING)
+    }
+
+    @Test
+    fun `a zero queue ceiling with a Hoglite backend is refused at boot even with the loop off`() {
+        // Hoglite retirement runs after every manual expiry (#674), with
+        // no interval to turn it off: the loop-off exemption above does
+        // not reach it, so a ceiling of 0 is "never run" on such a pod.
+        //
+        // MUTATION: delete the Hoglite ceiling `require` and this Config
+        // constructs happily, with Hoglite retirement silently dead.
+        assertThatThrownBy { withHoglite(retirementQueueCeiling = 0) }
+            .isInstanceOf(IllegalArgumentException::class.java)
+            .hasMessageContaining("HOGLAKE_RETIREMENT_QUEUE_CEILING=0")
+            .hasMessageContaining("would disable Hoglite retirement silently")
+        // Without a Hoglite backend the API replicas' pair stays legal.
+        Config(retirementIntervalMs = 0, retirementQueueCeiling = 0)
+        withHoglite(retirementQueueCeiling = 1)
+    }
+
+    @Test
+    fun `a batch below 1 with a Hoglite backend is refused at boot`() {
+        // The store builds Hoglite retirement with every manual expiry,
+        // so a batch below 1 would fail the expiry, not just retirement.
+        //
+        // MUTATION: delete the Hoglite batch `require` and this Config
+        // constructs happily, and every Hoglite expiry fails.
+        assertThatThrownBy { withHoglite(retirementBatch = 0) }
+            .isInstanceOf(IllegalArgumentException::class.java)
+            .hasMessageContaining("HOGLAKE_RETIREMENT_BATCH=0")
+            .hasMessageContaining("would fail every Hoglite manual expiry")
+        Config(retirementBatch = 0)
+        withHoglite(retirementBatch = 1)
+    }
+
+    private companion object {
+        const val HOGLITE_ID = "5b0c6d0e-1f2a-4b3c-9d4e-5f6a7b8c9d0e"
     }
 }

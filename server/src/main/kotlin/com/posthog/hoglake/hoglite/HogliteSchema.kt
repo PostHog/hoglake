@@ -257,6 +257,49 @@ internal object HogliteSchema {
             // First-release ordering indexes avoid a later tenant migration.
             "CREATE INDEX IF NOT EXISTS files_listing ON files(table_id, begin_snapshot, row_id_start, id)",
             "CREATE INDEX IF NOT EXISTS dvs_changes ON dvs(table_id, begin_snapshot, delete_file_id)",
+            // Paged reads (#686). Namespace rows are never purged, so the
+            // namespaces dropped after a pinned head are a seek, not a scan
+            // of every namespace ever created. storageUsage pages DVs by
+            // delete_file_id, and a containment mark's race arm seeks it:
+            // the allocator never reuses one, and SQLite reuses the rowid
+            // of a deleted last row. A later head-listing page rolls back
+            // only its own tables' ended files.
+            "CREATE INDEX IF NOT EXISTS namespaces_dropped ON namespaces(dropped_snapshot, name) " +
+                "WHERE dropped_snapshot IS NOT NULL",
+            "CREATE INDEX IF NOT EXISTS dvs_delete_file ON dvs(delete_file_id)",
+            "CREATE INDEX IF NOT EXISTS files_table_ended ON files(table_id, end_snapshot) " +
+                "WHERE end_snapshot IS NOT NULL",
+        )
+
+    /**
+     * The fold lookups' indexes (docs/identifier-case.md, "Hoglite"):
+     * `COLLATE NOCASE` cannot use the BINARY live-name indexes for the
+     * name, so without these a lookup scans the namespace's live names.
+     * NOT unique, for the reason PostgreSQL's folded indexes start out not unique: a tenant
+     * may hold fold-equal names from before the rule, and uniqueness is the
+     * store's staged transaction guard. Partial on the live predicate the
+     * lookups repeat. Laid down by the bootstrap only, and no operation
+     * depends on them for its answer: a tenant created before them answers
+     * the same, scanning one namespace's live names per lookup, until a
+     * tenant upgrade adds them. That upgrade (which the KDoc above requires
+     * before an operation READS a new shape, and these are not read) is
+     * these statements alone: `CREATE INDEX IF NOT EXISTS`, no table rebuilt.
+     */
+    val NAME_NOCASE_INDEXES =
+        listOf(
+            "CREATE INDEX IF NOT EXISTS namespaces_live_name_nocase " +
+                "ON namespaces(name COLLATE NOCASE) WHERE dropped_snapshot IS NULL",
+            "CREATE INDEX IF NOT EXISTS tables_live_name_nocase " +
+                "ON tables(namespace, name COLLATE NOCASE) WHERE dropped_snapshot IS NULL",
+            "CREATE INDEX IF NOT EXISTS views_live_name_nocase " +
+                "ON views(namespace, name COLLATE NOCASE) WHERE dropped_snapshot IS NULL",
+            // A table at a snapshot (HogliteCatalogStore.TABLE_AT_SQL), and the
+            // failure-path probes over ended versions: NOT partial, because time
+            // travel reads ended versions too. Without it the lookup reads the
+            // namespace's whole version history through table_versions_name's
+            // namespace_id prefix and sorts it.
+            "CREATE INDEX IF NOT EXISTS table_versions_name_nocase " +
+                "ON table_versions(namespace_id, name COLLATE NOCASE, end_snapshot)",
         )
 
     /** At most one live deletion vector per data file. */
@@ -563,9 +606,12 @@ internal object HogliteSchema {
              * queue an object path here; the cleanup drain claims with a
              * lease, deletes the object, and settles with an outcome.
              * claimed_* is the cleanup worker's lease on the row.
+             * AUTOINCREMENT: the drained-ledger purge deletes rows, the
+             * newest included, and a containment mark's race arm reads
+             * only ids above its watermark, so an id is never reused.
              */
             """CREATE TABLE IF NOT EXISTS removals(
-                id INTEGER PRIMARY KEY,
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
                 path TEXT NOT NULL,
                 file_kind TEXT NOT NULL CHECK (file_kind IN ('data', 'delete')),
                 reason TEXT NOT NULL CHECK (reason IN ($REMOVAL_REASONS)),
@@ -639,7 +685,7 @@ internal object HogliteSchema {
             )""",
             "CREATE INDEX IF NOT EXISTS maintenance_runs_task ON maintenance_runs(task, id)",
             "CREATE INDEX IF NOT EXISTS maintenance_runs_started_at ON maintenance_runs(started_at, id)",
-        ) + SCALE_INDEXES
+        ) + SCALE_INDEXES + NAME_NOCASE_INDEXES
 
     private val TS_FORMAT: DateTimeFormatter =
         DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'").withZone(ZoneOffset.UTC)

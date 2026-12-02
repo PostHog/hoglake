@@ -4,6 +4,7 @@ import com.posthog.hoglake.api.BlockingDispatchPhase
 import com.posthog.hoglake.api.NamespaceDto
 import com.posthog.hoglake.model.HoglakeException
 import com.posthog.hoglake.model.NamespaceContainment
+import com.posthog.hoglake.model.NamespaceInfo
 import com.posthog.hoglake.observability.Metrics
 import com.posthog.hoglake.store.CatalogBinding
 import com.posthog.hoglake.store.CatalogStoreSelector
@@ -52,16 +53,30 @@ internal val PendingNamespaceKey = AttributeKey<AuthDecision.ByNamespace>("Hogla
  *
  * [containment] is `(catalog, namespace) -> its containment`, null when the
  * namespace is missing, dropped or uncontained. One indexed read
- * (`hog_namespace_live_name`) per scoped request on these routes.
+ * (`hog_namespace_live_name_folded`) per scoped request on these routes.
+ *
+ * The namespace resolves by fold, as the handler resolves it, so `TEAM_5` is
+ * authorized as `team_5` is, on the mark of the namespace it resolves to. A
+ * name that resolves to a legacy pair, neither spelled as asked, is the 404
+ * of a missing namespace here, never the 422 a caller that is not scoped
+ * gets: the caller's view of the store answers it as missing
+ * (StoreGrant.kt, [scopedLookup]).
  */
 fun Application.installNamespaceGate(
     /** The catalog's data_path, null when it is missing: a scoped upload claim's check (ScopedWrites.kt). */
     dataPath: (catalog: String) -> String? = { null },
+    /**
+     * The contained namespace a name resolves to, with its stored name: what a
+     * scoped upload claim's prefix must spell. No default: one that answered
+     * null would let a claim's segment through unchecked (scopedClaimNamespace).
+     */
+    containedNamespace: (catalog: String, namespace: String) -> NamespaceInfo?,
     containment: (catalog: String, namespace: String) -> NamespaceContainment?,
 ) {
     installCallNamespaceGate(
         dataPath = { _, catalog -> dataPath(catalog) },
         containment = { _, catalog, namespace -> containment(catalog, namespace) },
+        containedNamespace = { _, catalog, namespace -> containedNamespace(catalog, namespace) },
     )
 }
 
@@ -83,6 +98,9 @@ fun Application.installNamespaceGate(selector: CatalogStoreSelector) {
                 namespace,
             ->
             selector.forCatalog(call, catalog).liveContainment(catalog, namespace)
+        },
+        containedNamespace = { call, catalog, namespace ->
+            selector.forCatalog(call, catalog).liveContainedNamespace(catalog, namespace)
         },
         containedFor = { call, catalog, field, value ->
             selector.forCatalog(call, catalog).liveContainedFor(catalog, field, value)
@@ -137,6 +155,7 @@ fun Application.installNamespaceGate(selector: CatalogStoreSelector) {
 private fun Application.installCallNamespaceGate(
     dataPath: (ApplicationCall, String) -> String?,
     containment: (ApplicationCall, String, String) -> NamespaceContainment?,
+    containedNamespace: (ApplicationCall, String, String) -> NamespaceInfo?,
     containedFor: (
         ApplicationCall,
         String,
@@ -157,7 +176,16 @@ private fun Application.installCallNamespaceGate(
         NamespaceGatePhase,
     )
     attributes.put(NamespaceGateKey, Unit)
-    attributes.put(ScopedLookupsKey, ScopedLookups(containment, dataPath, containedFor, refuseRemoteSchemas))
+    attributes.put(
+        ScopedLookupsKey,
+        ScopedLookups(
+            containment = containment,
+            dataPath = dataPath,
+            containedNamespace = containedNamespace,
+            containedFor = containedFor,
+            refuseRemoteSchemas = refuseRemoteSchemas,
+        ),
+    )
     intercept(NamespaceGatePhase) {
         val pending = call.attributes.getOrNull(PendingNamespaceKey) ?: return@intercept
         val caller = call.hoglakeAuth.callerOrNull
@@ -205,9 +233,10 @@ private fun Application.installCallNamespaceGate(
                     return@intercept
                 }
             val mark = result?.containment
-            if (result != null && mark != null && caller != null &&
-                caller.mayUseContained(pending.catalog, mark.field, mark.value, null, pending.required)
-            ) {
+            val markAllowed =
+                mark == null ||
+                    caller?.mayUseContained(pending.catalog, mark.field, mark.value, null, pending.required) == true
+            if (result != null && caller != null && markAllowed) {
                 Metrics.authRequest(service.mode.wire, service.listener, "ok", service.clientClass(call))
                 call.respond(result)
             } else {

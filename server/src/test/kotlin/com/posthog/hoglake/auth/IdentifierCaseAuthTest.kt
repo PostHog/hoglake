@@ -12,6 +12,8 @@ import java.security.interfaces.ECPublicKey
  * a catalog grant names the catalog byte for byte, and catalog names are
  * lowercase only (Identifiers.CATALOG_NAME_PATTERN), so an uppercase grant
  * can never match a catalog. Scope words are lowercase wire names.
+ * Namespace and table path parameters reach the policy as spelled; the
+ * store folds and resolves them later (docs/identifier-case.md).
  */
 class IdentifierCaseAuthTest {
     private val pair: KeyPair = TestTokens.keyPair()

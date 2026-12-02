@@ -60,6 +60,22 @@ class ValidationError(HoglakeError):
     """422 — invalid request (bad op, bad stats shape, unknown field ids...)."""
 
 
+class AmbiguousNameError(ValidationError):
+    """422 ``ambiguous_name`` — a name two stored siblings answer, neither
+    spelled as requested (``events`` against ``Events`` and ``EVENTS``).
+
+    A server that resolves names after folding ASCII case (capability
+    ``case-insensitive-names-v1``) answers this only for a pair that
+    predates its uniqueness rule. ``detail`` names both stored spellings,
+    and spelling either one exactly always resolves to it.
+
+    A :class:`ValidationError`, so a ladder that treats 422 as "the
+    request is wrong, do not retry" (hedgerow's permanent errors) keeps
+    doing so. Never a :class:`NotFoundError`: a caller that creates on 404
+    must not create a third name here.
+    """
+
+
 class VariantEncodingError(ValidationError):
     """A VARIANT value that cannot be encoded, or storage that does not
     decode — raised client-side, so ``status_code`` is None.

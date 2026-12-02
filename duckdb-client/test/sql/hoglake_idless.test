@@ -1,0 +1,143 @@
+# name: test/sql/hoglake_idless.test
+# description: data files WITHOUT parquet field ids (#761), registered by
+#   the fixture as an external writer would. A field with an id binds by
+#   id; an id-less field binds to the column spelled exactly like it, else
+#   to its one fold-equal (ASCII case) column; a column no field matches
+#   reads NULL; two id-less fields fold-equal to one column are an error
+#   naming the file, the column and the fields (docs/identifier-case.md,
+#   "Ingestion and file registration"); an id-less field binds only when
+#   its type is the column's or converts to it without changing a value.
+#   Before the fix every value of such a file read as NULL.
+# group: [hoglake]
+
+require hoglake
+
+require parquet
+
+require httpfs
+
+require-env HOGLAKE_URL
+
+require-env DUCKEXT_S3_ENDPOINT
+
+statement ok
+CREATE SECRET duckext_minio (TYPE s3, KEY_ID 'hoglake', SECRET 'hoglake123',
+    ENDPOINT '{DUCKEXT_S3_ENDPOINT}', URL_STYLE 'path', USE_SSL false)
+
+statement ok
+ATTACH 'hoglake:duckext-idless' AS lakeid (ENDPOINT '{HOGLAKE_URL}')
+
+# three files, as registered: the stack's compaction (five inputs at
+# least) has not rewritten them, so the reads below see the raw footers
+query II
+SELECT table_name, file_count FROM hoglake_table_info('lakeid')
+WHERE table_name IN ('idless', 'idless_alltypes') ORDER BY 1
+----
+idless	3
+idless_alltypes	2
+
+# file 1, no ids: `id` exact and `UserId` in another case; `absent` is in
+# no file. File 2 puts id-less `UserID` and `ID` before `id`, which carries
+# its field id: `UserID` folds to userid, and `ID` binds to nothing because
+# `id` holds that column by id. File 3 has `userid` exact beside `USERID`,
+# and the exact one wins.
+query III
+SELECT id, userid, absent FROM lakeid.ns1.idless ORDER BY id
+----
+1	10	NULL
+2	20	NULL
+3	30	NULL
+4	40	NULL
+
+# a filter on a column bound by name reaches the right field
+query II
+SELECT id, userid FROM lakeid.ns1.idless WHERE userid = 20
+----
+2	20
+
+# a filter on a column no file holds (not pinning: an unbound column and
+# a missing one both read NULL)
+query I
+SELECT count(*) FROM lakeid.ns1.idless WHERE absent IS NULL
+----
+4
+
+# an id-less field binds across the widenings compaction also accepts:
+# int32 `UserId` under the long `userid`, float `score` under double
+query III
+SELECT id, userid, score FROM lakeid.ns1.idless_widen
+----
+1	2147483647	0.5
+
+# a double `userid` under a long column would read 1.5 as 2: refused,
+# naming the file, the field, the column and both types
+statement error
+SELECT * FROM lakeid.ns1.idless_type
+----
+<REGEX>:.*data file ".*idless_type/.*\.parquet" has no field id for its field "userid" \(DOUBLE\), which matches column "userid" \(BIGINT\).*
+
+# every type the extension maps, written as pyhoglake writes it, with no
+# field ids and in another case: each value reads back. Row 2 holds a
+# json-annotated string and a bare 16-byte uuid, both value-preserving
+query IIIIIIIIIIIIII
+SELECT id, b, i, l, f, d, s, bin, dt, tm, ts, tstz, u, dec FROM lakeid.ns1.idless_alltypes ORDER BY id
+----
+1	1	-7	-1099511627776	1.5	2.25	héllo	\x00\x01	2026-12-01	01:02:03.000004	2026-12-01 01:02:03.000004	2026-12-01 01:02:03.000004+00	12345678-1234-5678-1234-567812345678	12345678.1234
+2	NULL	NULL	NULL	NULL	NULL	{"a":1}	NULL	NULL	NULL	NULL	NULL	87654321-4321-8765-4321-876543218765	NULL
+
+# a uuid binds from a 16-byte FIXED_LEN_BYTE_ARRAY only, never from
+# variable-length bytes, which DuckDB also reads as BLOB
+statement error
+SELECT * FROM lakeid.ns1.idless_uuid_bytes
+----
+<REGEX>:.*has no field id for its field "u" \(BLOB\), which matches column "u" \(UUID\).*
+
+# two fields spelled exactly `userid`: refused, saying so
+statement error
+SELECT * FROM lakeid.ns1.idless_dup
+----
+<REGEX>:.*data file ".*idless_dup/.*\.parquet" has 2 fields spelled exactly "userid" and no field ids.*
+
+# idless_dml gains a data file per run of this file without the fixture
+# (the UPDATE writes one); at the stack's compaction minimum of five, a
+# server binding id-less names exactly would rewrite them without
+# `UserId`. Stop at three so the run leaves at most four
+query I
+SELECT file_count <= 3 FROM hoglake_table_info('lakeid') WHERE table_name = 'idless_dml'
+----
+true
+
+# a delete finds its rows through a field bound by name
+statement ok
+DELETE FROM lakeid.ns1.idless_dml WHERE userid = 20
+
+query II
+SELECT id, userid FROM lakeid.ns1.idless_dml ORDER BY id
+----
+1	10
+3	30
+
+# an update rewrites a row read through a field bound by name
+statement ok
+UPDATE lakeid.ns1.idless_dml SET absent = 7 WHERE userid = 30
+
+query III
+SELECT id, userid, absent FROM lakeid.ns1.idless_dml ORDER BY id
+----
+1	10	NULL
+3	30	7
+
+# `UserId` and `USERID` both fold to `userid`, neither exact: refuse,
+# never NULL and never the first match
+statement error
+SELECT * FROM lakeid.ns1.idless_ambig
+----
+<REGEX>:.*data file ".*idless_ambig/.*\.parquet" has no field ids for its fields "UserId", "USERID", which all match column "userid".*
+
+query I
+SELECT 'alive'
+----
+alive
+
+statement ok
+DETACH lakeid
