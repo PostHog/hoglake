@@ -84,6 +84,31 @@ string GetString(yyjson_val *obj, const char *key, const string &default_value =
 	return string(yyjson_get_str(val), yyjson_get_len(val));
 }
 
+//! The server's 422 for a name that matches two fold-equal names and
+//! neither exactly (docs/identifier-case.md "Resolution")
+bool IsAmbiguousName(int status, const string &body) {
+	if (status != 422) {
+		return false;
+	}
+	JsonDoc doc(body);
+	auto root = doc.Root();
+	auto error = root && yyjson_is_obj(root) ? yyjson_obj_get(root, "error") : nullptr;
+	return error && yyjson_is_str(error) && string(yyjson_get_str(error)) == "ambiguous_name";
+}
+
+//! A server that resolves case answers the STORED spelling, and the caller
+//! builds paths and commit names from it (DESIGN.md "Identifier case").
+//! Adopt it only when it is the name asked for after folding ASCII case
+//! (CIEquals is exactly that fold); anything else is some other table,
+//! never something to read or write
+void RequireFoldEqualAnswer(const string &ns, const string &table, const string &answered) {
+	if (!StringUtil::CIEquals(answered, table)) {
+		throw IOException("hoglake: GET table \"%s.%s\" answered table \"%s\", which is not the requested name "
+		                  "ignoring case; refusing to use it",
+		                  ns, table, answered);
+	}
+}
+
 //! EXCEPTION TAXONOMY for wire input (load-bearing for the catalog
 //! containment boundaries in hoglake_schema_entry / metadata
 //! functions, which catch CatalogException + InvalidInputException):
@@ -590,6 +615,15 @@ void HoglakeApiClient::ThrowFor(const Response &response, const string &what, bo
 		}
 	}
 	auto message = StringUtil::Format("hoglake: %s failed: %s%s%s", what, error, detail.empty() ? "" : " — ", detail);
+	if (response.status == 422 && error == "ambiguous_name") {
+		// a lookup by name found two names that differ only by case and
+		// neither spelled as asked (docs/identifier-case.md "Resolution").
+		// Scoped to that one name, so it is a CatalogException even on a
+		// request that carried a snapshot: never the travel refusal below
+		throw CatalogException("%s (names that differ only by case, none spelled as typed: type one exactly as "
+		                       "stored)",
+		                       message);
+	}
 	// REQUEST-SCOPED refusals apply to every object of the catalog and
 	// must propagate past the per-table containment boundaries (a
 	// contained one makes a listing report an EMPTY schema — the
@@ -783,18 +817,46 @@ vector<HoglakeTableSummary> HoglakeApiClient::ListTables(const string &ns) {
 }
 
 unique_ptr<HoglakeTableInfo> HoglakeApiClient::TryGetTable(const string &ns, const string &table,
-                                                           const HoglakeTravel &travel) {
+                                                           const HoglakeTravel &travel, bool *ambiguous) {
 	auto path = CatalogPath("/namespaces/" + EncodeSegment(ns) + "/tables/" + EncodeSegment(table)) +
 	            TravelQuery(travel);
 	auto response = Request("GET", path, string());
 	if (response.status == 404) {
 		return nullptr;
 	}
+	if (ambiguous && IsAmbiguousName(response.status, response.body)) {
+		*ambiguous = true;
+		return nullptr;
+	}
 	if (response.status != 200) {
 		ThrowFor(response, "GET table \"" + ns + "." + table + "\"", !travel.IsHead());
 	}
 	JsonDoc doc(response.body);
-	return make_uniq<HoglakeTableInfo>(ParseTableInfo(ParseObjectResponse(doc, "GET table")));
+	auto info = make_uniq<HoglakeTableInfo>(ParseTableInfo(ParseObjectResponse(doc, "GET table")));
+	RequireFoldEqualAnswer(ns, table, info->name);
+	return info;
+}
+
+string HoglakeApiClient::TryResolveTableName(const string &ns, const string &table, const HoglakeTravel &travel,
+                                             bool &ambiguous) {
+	ambiguous = false;
+	auto path = CatalogPath("/namespaces/" + EncodeSegment(ns) + "/tables/" + EncodeSegment(table)) +
+	            TravelQuery(travel);
+	auto response = Request("GET", path, string());
+	if (response.status == 404) {
+		return string();
+	}
+	if (IsAmbiguousName(response.status, response.body)) {
+		ambiguous = true;
+		return string();
+	}
+	if (response.status != 200) {
+		ThrowFor(response, "GET table \"" + ns + "." + table + "\"", !travel.IsHead());
+	}
+	JsonDoc doc(response.body);
+	auto name = GetString(ParseObjectResponse(doc, "GET table"), "name");
+	RequireFoldEqualAnswer(ns, table, name);
+	return name;
 }
 
 HoglakeTableInfo HoglakeApiClient::CreateTable(const string &ns, const string &name,

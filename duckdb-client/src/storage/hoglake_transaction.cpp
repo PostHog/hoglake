@@ -8,9 +8,11 @@
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types/uuid.hpp"
 #include "duckdb/main/client_context.hpp"
+#include <algorithm>
 #include <chrono>
 #include <thread>
 #include "duckdb/parser/parsed_data/create_schema_info.hpp"
+#include "common/hoglake_names.hpp"
 #include "common/hoglake_types.hpp"
 #include "storage/hoglake_catalog.hpp"
 #include "storage/hoglake_schema_entry.hpp"
@@ -594,6 +596,14 @@ static unique_ptr<HoglakeSchemaEntry> NewSchemaEntry(HoglakeCatalog &catalog, Ho
 	return make_uniq<HoglakeSchemaEntry>(catalog, schema_info, transaction, remote);
 }
 
+HoglakeSchemaEntry &HoglakeTransaction::SchemaEntryFor(const string &stored, bool remote) {
+	auto entry = schema_entries.find(stored);
+	if (entry == schema_entries.end()) {
+		entry = schema_entries.emplace(stored, NewSchemaEntry(hoglake_catalog, *this, stored, remote)).first;
+	}
+	return *entry->second;
+}
+
 void HoglakeTransaction::LoadSchemas() {
 	if (schemas_loaded) {
 		return;
@@ -601,68 +611,63 @@ void HoglakeTransaction::LoadSchemas() {
 	// NOTE (wire): /namespaces is head-only — the listing itself is not
 	// versioned by the pinned snapshot. Tables ARE fetched at the pinned
 	// snapshot. Documented as a server finding in DESIGN.md.
-	auto listed = Api().ListNamespaces();
-	// group CI-equal names first: a case-colliding namespace pair is
-	// unaddressable from DuckDB and must error as ambiguous (same
-	// policy as tables), never silently bind first-listed-wins
-	case_insensitive_map_t<vector<string>> grouped;
-	case_insensitive_map_t<bool> remote;
-	for (auto &ns : listed) {
-		grouped[ns.name].push_back(ns.name);
-		remote[ns.name] = ns.remote;
-	}
-	for (auto &group : grouped) {
-		auto &exact_names = group.second;
-		if (exact_names.size() > 1) {
-			ambiguous_schemas[exact_names[0]] = exact_names;
-			continue;
+	for (auto &ns : Api().ListNamespaces()) {
+		// both halves of a case-only pair are listed: each is addressable
+		// by its exact spelling (HoglakeNames::Resolve)
+		auto &fold_equal = listed_schema_index[ns.name];
+		if (std::find(fold_equal.begin(), fold_equal.end(), ns.name) == fold_equal.end()) {
+			fold_equal.push_back(ns.name);
+			listed_schemas.push_back(ns.name);
 		}
-		auto &ns = exact_names[0];
-		if (schemas.find(ns) != schemas.end()) {
-			continue;
-		}
-		schemas.emplace(ns, NewSchemaEntry(hoglake_catalog, *this, ns, remote[ns]));
+		SchemaEntryFor(ns.name, ns.remote);
 	}
 	schemas_loaded = true;
 }
 
 optional_ptr<HoglakeSchemaEntry> HoglakeTransaction::GetSchema(const string &name, bool probe) {
 	std::lock_guard<std::recursive_mutex> guard(transaction_lock);
-	if (!schemas_loaded) {
+	if (!hoglake_catalog.ResolvesNameCase()) {
+		// a server that matches names exactly: resolve against the listing,
+		// by the server's own rule
 		LoadSchemas();
+		auto listed = listed_schema_index.find(name);
+		if (listed != listed_schema_index.end()) {
+			bool ambiguous;
+			auto stored = HoglakeNames::Resolve(listed->second, name, ambiguous);
+			if (ambiguous) {
+				throw CatalogException("hoglake: namespace identifier \"%s\" is ambiguous: the server holds "
+				                       "namespaces whose names differ only by case (%s) and none is spelled \"%s\". "
+				                       "Type one exactly as stored",
+				                       name, StringUtil::Join(listed->second, ", "), name);
+			}
+			return schema_entries.find(stored)->second.get();
+		}
 	}
-	auto ambiguous = ambiguous_schemas.find(name);
-	if (ambiguous != ambiguous_schemas.end()) {
-		throw CatalogException("hoglake: namespace identifier \"%s\" is ambiguous: the server holds multiple "
-		                       "namespaces whose names differ only by case (%s). Rename one via another client to "
-		                       "make them addressable from DuckDB",
-		                       name, StringUtil::Join(ambiguous->second, ", "));
-	}
-	auto entry = schemas.find(name);
-	if (entry != schemas.end()) {
-		return entry->second.get();
-	}
-	// not listed (a `*` caller lists no team schemas): ask once, and let
-	// the answer, never the name, say whether the schema is remote AND
-	// how the namespace is spelled: a server that resolves case finds
-	// `team_5` for `TEAM_5`, and every path, URL and commit name built
-	// from the entry must use the stored spelling (object paths are
-	// bytes). The key is the typed name in a case-insensitive map, so
-	// every spelling reaches the one entry; TryGetNamespace refuses an
-	// answer that is not fold-equal to the request
-	auto probed = probed_schemas.find(name);
-	if (probed == probed_schemas.end()) {
+	// ask the server for the typed name, once per transaction and spelling:
+	// a server that resolves case finds `team_5` for `TEAM_5` (and decides
+	// a case-only pair as everywhere else: the exact spelling, else
+	// ambiguous_name), and its answer, never the typed name, says how the
+	// namespace is spelled and whether it is remote. Every path, URL and
+	// commit name built from the entry uses that stored spelling (object
+	// paths are bytes); TryGetNamespace refuses an answer that is not
+	// fold-equal to the request. A name the listing of an exact-matching
+	// server does not hold (a `*` caller lists no team schemas) goes the
+	// same way, and stays out of ScanSchemas
+	auto lookup = schema_lookups.find(name);
+	if (lookup == schema_lookups.end()) {
 		if (!probe) {
 			return nullptr;
 		}
-		unique_ptr<HoglakeSchemaEntry> schema;
 		auto info = Api().TryGetNamespace(name);
 		if (info) {
-			schema = NewSchemaEntry(hoglake_catalog, *this, info->name, info->remote);
+			SchemaEntryFor(info->name, info->remote);
 		}
-		probed = probed_schemas.emplace(name, std::move(schema)).first;
+		lookup = schema_lookups.emplace(name, info ? info->name : string()).first;
 	}
-	return probed->second.get();
+	if (lookup->second.empty()) {
+		return nullptr;
+	}
+	return schema_entries.find(lookup->second)->second.get();
 }
 
 void HoglakeTransaction::ScanSchemas(const std::function<void(HoglakeSchemaEntry &)> &callback) {
@@ -675,8 +680,8 @@ void HoglakeTransaction::ScanSchemas(const std::function<void(HoglakeSchemaEntry
 	{
 		std::lock_guard<std::recursive_mutex> guard(transaction_lock);
 		LoadSchemas();
-		for (auto &entry : schemas) {
-			entries.push_back(entry.second.get());
+		for (auto &name : listed_schemas) {
+			entries.push_back(schema_entries.find(name)->second.get());
 		}
 	}
 	for (auto entry : entries) {
@@ -687,9 +692,21 @@ void HoglakeTransaction::ScanSchemas(const std::function<void(HoglakeSchemaEntry
 HoglakeSchemaEntry &HoglakeTransaction::AddSchema(unique_ptr<HoglakeSchemaEntry> schema) {
 	std::lock_guard<std::recursive_mutex> guard(transaction_lock);
 	auto name = schema->name.GetIdentifierName();
-	auto &result = *schema;
-	schemas[name] = std::move(schema);
-	return result;
+	auto entry = schema_entries.find(name);
+	if (entry == schema_entries.end()) {
+		entry = schema_entries.emplace(name, std::move(schema)).first;
+	}
+	auto &fold_equal = listed_schema_index[name];
+	if (std::find(fold_equal.begin(), fold_equal.end(), name) == fold_equal.end()) {
+		fold_equal.push_back(name);
+		listed_schemas.push_back(name);
+	}
+	// a spelling that found nothing earlier in this transaction may find
+	// this namespace now
+	for (auto lookup = schema_lookups.begin(); lookup != schema_lookups.end();) {
+		lookup = lookup->second.empty() ? schema_lookups.erase(lookup) : std::next(lookup);
+	}
+	return *entry->second;
 }
 
 } // namespace duckdb
