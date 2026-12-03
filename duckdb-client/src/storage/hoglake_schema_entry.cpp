@@ -161,6 +161,15 @@ void HoglakeSchemaEntry::ForgetNameInternal(const string &exact) {
 	table_lookups.clear();
 }
 
+bool HoglakeSchemaEntry::DroppedFoldEqualInternal(const string &typed_name) {
+	for (auto &dropped : dropped_tables) {
+		if (StringUtil::CIEquals(dropped, typed_name)) {
+			return true;
+		}
+	}
+	return false;
+}
+
 optional_ptr<CatalogEntry> HoglakeSchemaEntry::CachedTableInternal(const string &exact) {
 	auto existing = tables.find(exact);
 	if (existing != tables.end()) {
@@ -250,7 +259,26 @@ optional_ptr<CatalogEntry> HoglakeSchemaEntry::LookupTableInternal(HoglakeTransa
 		}
 		// the server resolves the name at the pin by its rule and answers
 		// the stored spelling (a 422 ambiguous_name is a CatalogException)
-		auto table_info = transaction.Api().TryGetTable(ns, typed_name, transaction.Travel());
+		auto travel = transaction.Travel();
+		unique_ptr<HoglakeTableInfo> table_info;
+		bool past_own_ddl = false;
+		try {
+			table_info = transaction.Api().TryGetTable(ns, typed_name, travel);
+			past_own_ddl = table_info && dropped_tables.find(table_info->name) != dropped_tables.end();
+		} catch (CatalogException &) {
+			if (!DroppedFoldEqualInternal(typed_name)) {
+				throw;
+			}
+			past_own_ddl = true;
+		}
+		if (past_own_ddl) {
+			// the pin answered with, or could not choose past, a table this
+			// transaction dropped or renamed away. The listing is head, where
+			// that DDL already is, so the same rule over it decides among
+			// what this transaction still sees (a pair's survivor)
+			auto listed = ResolveListedNameInternal(transaction, typed_name);
+			table_info = listed.empty() ? nullptr : transaction.Api().TryGetTable(ns, listed, travel);
+		}
 		if (!table_info || dropped_tables.find(table_info->name) != dropped_tables.end()) {
 			// none at the pin, or this transaction dropped or renamed it
 			table_lookups[typed_name] = string();
@@ -265,7 +293,7 @@ optional_ptr<CatalogEntry> HoglakeSchemaEntry::LookupTableInternal(HoglakeTransa
 			return existing;
 		}
 		try {
-			auto read_travel = HoglakeTransaction::EntryTravel(ns, remote, *table_info, transaction.Travel());
+			auto read_travel = HoglakeTransaction::EntryTravel(ns, remote, *table_info, travel);
 			return &CacheTableInternal(transaction, std::move(*table_info), read_travel, false);
 		} catch (CatalogException &ex) {
 			unrepresentable_tables[exact] = ErrorData(ex).RawMessage();
@@ -578,7 +606,9 @@ void HoglakeSchemaEntry::DropEntry(ClientContext &context, DropInfo &info) {
 		// the entry's wire name is the server's exact name
 		auto &exact = entry->Cast<HoglakeTableEntry>().GetWireInfo().name;
 		transaction.RequireDDLAllowed(ns, exact, "DROP");
-		transaction.Api().DropTable(ns, exact);
+		// the incarnation this transaction bound: the server resolves the
+		// name again at head, where it may name another table by now
+		transaction.Api().DropTable(ns, exact, entry->Cast<HoglakeTableEntry>().GetTableUUID());
 		// forget the name: the pin predates the drop, so server reads
 		// would resurrect it without this
 		ForgetNameInternal(exact);
@@ -849,11 +879,12 @@ void HoglakeSchemaEntry::Alter(CatalogTransaction transaction, AlterInfo &info) 
 	}
 
 	// eager DDL: one atomic /alter commit (its own server snapshot)
-	auto altered = hoglake_transaction.Api().AlterTable(ns, exact_name, {op});
+	auto altered = hoglake_transaction.Api().AlterTable(ns, exact_name, {op}, table.GetTableUUID());
 	// the table now carries a post-pin table_altered change: commits
 	// with deletes must not touch it (RequireDMLAllowed)
 	hoglake_transaction.RecordAlteredTable(ns, exact_name);
-	if (!StringUtil::CIEquals(new_entry_name, exact_name)) {
+	if (altered.name != exact_name) {
+		// a rename, a case change included: later DML names the new one
 		hoglake_transaction.RecordAlteredTable(ns, altered.name);
 	}
 

@@ -92,6 +92,9 @@ private:
 	//! This transaction's DDL made / removed `exact` here
 	void RecordOwnNameInternal(const string &exact);
 	void ForgetNameInternal(const string &exact);
+	//! This transaction dropped or renamed away a table here whose name
+	//! equals `typed_name` after folding ASCII case
+	bool DroppedFoldEqualInternal(const string &typed_name);
 	//! The cached entry for a stored name; rethrows a table's targeted
 	//! error when it could not be represented
 	optional_ptr<CatalogEntry> CachedTableInternal(const string &exact);

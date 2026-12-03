@@ -64,14 +64,15 @@ optional_ptr<CatalogEntry> HoglakeCatalog::CreateSchema(CatalogTransaction trans
 	auto schema_name = info.SchemaName().GetIdentifierName();
 	if (info.on_conflict == OnCreateConflict::IGNORE_ON_CONFLICT ||
 	    info.on_conflict == OnCreateConflict::ERROR_ON_CONFLICT) {
-		// IF NOT EXISTS asks the server for the typed name: a server that
-		// resolves case answers `team_5` for `TEAM_5`, and creating
-		// `TEAM_5` beside it would make a twin that the next statement
-		// writes into. A plain CREATE SCHEMA asks nothing beyond what the
-		// transaction holds and leaves an existing namespace to the
-		// server's 409
+		// a server that resolves case answers `team_5` for `TEAM_5`, and
+		// creating `TEAM_5` beside it would make a twin (that the next
+		// statement of an IF NOT EXISTS writes into). Such a server is
+		// asked for the typed name before either form creates one: its own
+		// refusal can be off (HOGLAKE_REFUSE_COLLIDING_NAMES=false). Against
+		// an older server a plain CREATE SCHEMA checks the listing only and
+		// keeps its request lines
 		auto existing = hoglake_transaction.GetSchema(
-		    schema_name, info.on_conflict == OnCreateConflict::IGNORE_ON_CONFLICT);
+		    schema_name, info.on_conflict == OnCreateConflict::IGNORE_ON_CONFLICT || ResolvesNameCase());
 		if (existing) {
 			if (info.on_conflict == OnCreateConflict::IGNORE_ON_CONFLICT) {
 				return existing.get();

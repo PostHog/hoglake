@@ -17,6 +17,7 @@
 #include "duckdb/common/case_insensitive_map.hpp"
 #include "duckdb/common/set.hpp"
 #include "duckdb/common/unordered_map.hpp"
+#include "duckdb/common/unordered_set.hpp"
 #include "rest/hoglake_api_client.hpp"
 #include "duckdb/planner/tableref/bound_at_clause.hpp"
 
@@ -157,9 +158,9 @@ private:
 	//! buffered deletes, one entry per (namespace, table); at most one
 	//! file registration per data_file_id
 	vector<HoglakeTableDeletes> buffered_deletes;
-	//! tables this transaction ran eager ALTERs on ("ns.table" keys;
-	//! renames record both names)
-	case_insensitive_map_t<bool> altered_tables;
+	//! tables this transaction ran eager ALTERs on ("ns.table" of the
+	//! stored names, compared exactly; renames record both names)
+	unordered_set<string> altered_tables;
 };
 
 } // namespace duckdb

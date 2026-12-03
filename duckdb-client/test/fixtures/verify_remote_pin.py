@@ -62,11 +62,14 @@ class Stub:
     it does not), "r7" (ns1.t answers remote), "nopin" (team_42.events
     answers without read_snapshot_id), "folds" (a server that resolves
     case: it advertises case-insensitive-names-v1, resolves names by the
-    server's rule and holds the legacy pair ns1.PAIR / ns1.Pair)."""
+    server's rule, except a remote schema's, which matches exactly, holds
+    the legacy pair ns1.PAIR / ns1.Pair, and drops a table: a read at a
+    snapshot still sees it, the head and the listing do not)."""
 
     def __init__(self, mode="listed"):
         self.mode = mode
         self.lines = []
+        self.dropped = set()
         self.pins = {"events": 9001, "orders": 7001}
         self.lock = threading.Lock()
         owner = self
@@ -132,12 +135,21 @@ class Stub:
         path, query = url.path, parse_qs(url.query)
         if method == "POST" and path == PREFIX + "/namespaces":
             return 201, {"name": "ns2", "namespace_id": 2}
+        folds = self.mode == "folds"
+        if folds and method == "DELETE" and path.startswith(PREFIX + "/namespaces/ns1/tables/"):
+            table = path.rsplit("/", 1)[1]
+            expected = query.get("expected_table_uuid", [None])[0]
+            if expected is not None and expected != UUIDS.get(("ns1", table)):
+                return 409, {"error": "table_recreated", "detail": "another incarnation"}
+            self.dropped.add(table)
+            return 200, {"snapshot_id": HEAD + 1, "schema_version": 2}
         if method != "GET" or not path.startswith(PREFIX):
             return 403, {"error": "read_only", "detail": "the stub serves reads only"}
         parts = path[len(PREFIX) :].strip("/").split("/") if path != PREFIX else []
-        folds = self.mode == "folds"
+        # a read at a snapshot predates the stub's drops; head does not
+        pinned = "snapshot" in query
         namespaces = {
-            "ns1": ["t"] + (["PAIR", "Pair"] if folds else []),
+            "ns1": [t for t in ["t"] + (["PAIR", "Pair"] if folds else []) if pinned or t not in self.dropped],
             "team_42": ["events", "orders"],
         }
         if parts == []:
@@ -150,7 +162,9 @@ class Stub:
             }
         ambiguous = {"error": "ambiguous_name", "detail": "names differ only by case"}
         if folds and len(parts) >= 2 and parts[0] == "namespaces":
-            parts[1], twins = resolve(list(namespaces), parts[1])
+            # a remote schema's route matches its name exactly
+            local = [ns for ns in namespaces if ns != "team_42"] + [n for n in ["team_42"] if parts[1] == n]
+            parts[1], twins = resolve(local, parts[1])
             if twins:
                 return 422, ambiguous
             if parts[1] and len(parts) >= 4 and parts[2] == "tables":
@@ -425,6 +439,38 @@ class FoldingServer(RemotePinTest):
             ["GET /namespaces/team_42", T42]
             + [f"{T42}/events", f"{T42}/events/scan?snapshot=9001"],
         )
+
+    def test_16_a_twin_survives_this_transactions_drop_of_the_other(self):
+        # the pin still holds both halves, so after dropping "PAIR" the
+        # server's answer at the pin names it (or cannot choose); the
+        # listing at head, where the drop is, decides: the survivor
+        self.run_sql(
+            'BEGIN; SELECT count(*) FROM lake.ns1."PAIR"; DROP TABLE lake.ns1."PAIR";'
+            ' SELECT count(*) FROM lake.ns1.pair; SELECT count(*) FROM lake.ns1."PAIR"; COMMIT;'
+        )
+        lines = self.requests()
+        # the drop names the incarnation the transaction bound
+        drops = [line for line in lines if line.startswith("DELETE ")]
+        self.assertEqual(len(drops), 1, lines)
+        self.assertIn("expected_table_uuid=" + UUIDS[("ns1", "PAIR")], drops[0])
+        self.assertEqual(lines.count("GET /namespaces/ns1/tables/Pair/scan?snapshot=5"), 2, lines)
+
+    def test_17_remote_schema_in_another_case_resolves_through_the_listing(self):
+        # its route matches exactly, so the typed name misses; the listing
+        # resolves it, and every later request uses the stored spelling
+        self.run_sql("SELECT count(*) FROM lake.TEAM_42.events;")
+        self.assertEqual(
+            self.requests("/namespaces"),
+            ["GET /namespaces/TEAM_42", "GET /namespaces", T42]
+            + [f"{T42}/events", f"{T42}/events/scan?snapshot=9001"],
+        )
+
+    def test_18_plain_create_schema_of_a_twin_is_refused_before_posting(self):
+        # the server's own refusal can be off (HOGLAKE_REFUSE_COLLIDING_NAMES
+        # =false), so a server that resolves case is asked first
+        sent = self.refused("CREATE SCHEMA lake.NS1;", "already exists")
+        self.assertEqual([line for line in sent if line.startswith("POST")], [])
+        self.assertIn(f"GET {PREFIX}/namespaces/NS1", sent)
 
     def test_15_listings_still_list_every_table(self):
         result = self.run_sql(

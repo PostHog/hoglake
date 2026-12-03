@@ -134,6 +134,15 @@ HoglakeTravel HoglakeTransaction::EntryTravel(const string &ns, bool remote, con
 // Write buffers
 //===--------------------------------------------------------------------===//
 
+//! Whether a buffered write is for (ns, table). Callers pass the STORED
+//! names of the entries they write through, compared exactly: two tables
+//! whose names differ only by case are two tables (DESIGN.md "Identifier
+//! case"), and merging their writes would register one's files to the other.
+template <class T>
+static bool SameTable(const T &write, const string &ns, const string &table) {
+	return write.namespace_name == ns && write.table_name == table;
+}
+
 void HoglakeTransaction::AddAppend(const string &ns, const string &table, const string &expected_table_uuid,
                                    idx_t read_snapshot, vector<HoglakeFileRegistration> files) {
 	if (files.empty()) {
@@ -144,7 +153,7 @@ void HoglakeTransaction::AddAppend(const string &ns, const string &table, const 
 		append_read_snapshot = read_snapshot;
 	}
 	for (auto &append : buffered_appends) {
-		if (StringUtil::CIEquals(append.namespace_name, ns) && StringUtil::CIEquals(append.table_name, table)) {
+		if (SameTable(append, ns, table)) {
 			for (auto &file : files) {
 				append.files.push_back(std::move(file));
 			}
@@ -166,7 +175,7 @@ void HoglakeTransaction::AddDeletes(const string &ns, const string &table, const
 	}
 	std::lock_guard<std::recursive_mutex> guard(transaction_lock);
 	for (auto &deletes : buffered_deletes) {
-		if (StringUtil::CIEquals(deletes.namespace_name, ns) && StringUtil::CIEquals(deletes.table_name, table)) {
+		if (SameTable(deletes, ns, table)) {
 			for (auto &file : files) {
 				// one live DV per data file per commit: a later
 				// statement's registration (whose positions are a
@@ -200,7 +209,7 @@ set<idx_t> HoglakeTransaction::GetBufferedDeletePositions(const string &ns, cons
                                                           int64_t data_file_id) {
 	std::lock_guard<std::recursive_mutex> guard(transaction_lock);
 	for (auto &deletes : buffered_deletes) {
-		if (!StringUtil::CIEquals(deletes.namespace_name, ns) || !StringUtil::CIEquals(deletes.table_name, table)) {
+		if (!SameTable(deletes, ns, table)) {
 			continue;
 		}
 		for (auto &file : deletes.files) {
@@ -220,12 +229,12 @@ bool HoglakeTransaction::HasBufferedWrites() {
 bool HoglakeTransaction::HasBufferedWritesFor(const string &ns, const string &table) {
 	std::lock_guard<std::recursive_mutex> guard(transaction_lock);
 	for (auto &append : buffered_appends) {
-		if (StringUtil::CIEquals(append.namespace_name, ns) && StringUtil::CIEquals(append.table_name, table)) {
+		if (SameTable(append, ns, table)) {
 			return true;
 		}
 	}
 	for (auto &deletes : buffered_deletes) {
-		if (StringUtil::CIEquals(deletes.namespace_name, ns) && StringUtil::CIEquals(deletes.table_name, table)) {
+		if (SameTable(deletes, ns, table)) {
 			return true;
 		}
 	}
@@ -234,7 +243,7 @@ bool HoglakeTransaction::HasBufferedWritesFor(const string &ns, const string &ta
 
 void HoglakeTransaction::RecordAlteredTable(const string &ns, const string &table) {
 	std::lock_guard<std::recursive_mutex> guard(transaction_lock);
-	altered_tables[ns + "." + table] = true;
+	altered_tables.insert(ns + "." + table);
 }
 
 bool HoglakeTransaction::IsAlteredTable(const string &ns, const string &table) {
@@ -260,7 +269,7 @@ void HoglakeTransaction::RequireDMLAllowed(const string &ns, const string &table
 		// committing sequentially-wrong data). Wrong data beats no
 		// data: refuse loudly.
 		for (auto &append : buffered_appends) {
-			if (StringUtil::CIEquals(append.namespace_name, ns) && StringUtil::CIEquals(append.table_name, table)) {
+			if (SameTable(append, ns, table)) {
 				throw TransactionException(
 				    "hoglake: cannot DELETE/UPDATE table \"%s.%s\": this transaction already inserted or "
 				    "updated rows in it, and uncommitted inserts are invisible to the transaction's own scans — "
@@ -659,10 +668,29 @@ optional_ptr<HoglakeSchemaEntry> HoglakeTransaction::GetSchema(const string &nam
 			return nullptr;
 		}
 		auto info = Api().TryGetNamespace(name);
+		string stored;
 		if (info) {
 			SchemaEntryFor(info->name, info->remote);
+			stored = info->name;
+		} else if (hoglake_catalog.ResolvesNameCase()) {
+			// a remote schema's route still matches its name exactly
+			// (docs/identifier-case.md: the capability does not reach it), so
+			// a miss in another case is resolved against the listing before
+			// it counts as absent. Only a miss pays for the listing
+			LoadSchemas();
+			auto listed = listed_schema_index.find(name);
+			if (listed != listed_schema_index.end()) {
+				bool ambiguous;
+				stored = HoglakeNames::Resolve(listed->second, name, ambiguous);
+				if (ambiguous) {
+					throw CatalogException("hoglake: namespace identifier \"%s\" is ambiguous: the server holds "
+					                       "namespaces whose names differ only by case (%s) and none is spelled "
+					                       "\"%s\". Type one exactly as stored",
+					                       name, StringUtil::Join(listed->second, ", "), name);
+				}
+			}
 		}
-		lookup = schema_lookups.emplace(name, info ? info->name : string()).first;
+		lookup = schema_lookups.emplace(name, stored).first;
 	}
 	if (lookup->second.empty()) {
 		return nullptr;

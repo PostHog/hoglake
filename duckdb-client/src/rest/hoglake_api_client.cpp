@@ -68,6 +68,17 @@ void AddDDLMetadata(JsonMutDoc &body, yyjson_mut_val *root, const string &messag
 	yyjson_mut_obj_add_strcpy(body.doc, root, "message", message.c_str());
 }
 
+//! The incarnation guard of a DDL request on an existing table: the server
+//! resolves the name again at head (by fold), so without it a DROP or ALTER
+//! of the table this transaction bound could reach another one that holds
+//! the name by then; with it, that is a 409 `table_recreated`
+string ExpectedTableQuery(const string &expected_table_uuid, const char *separator) {
+	if (expected_table_uuid.empty()) {
+		return string();
+	}
+	return separator + string("expected_table_uuid=") + HoglakeApiClient::EncodeSegment(expected_table_uuid);
+}
+
 string DDLMetadataQuery(const string &message, bool claim_author) {
 	return string(claim_author ? "?author=duckdb-client&" : "?") +
 	       "message=" + HoglakeApiClient::EncodeSegment(message);
@@ -840,8 +851,10 @@ unique_ptr<HoglakeTableInfo> HoglakeApiClient::TryGetTable(const string &ns, con
 string HoglakeApiClient::TryResolveTableName(const string &ns, const string &table, const HoglakeTravel &travel,
                                              bool &ambiguous) {
 	ambiguous = false;
-	auto path = CatalogPath("/namespaces/" + EncodeSegment(ns) + "/tables/" + EncodeSegment(table)) +
-	            TravelQuery(travel);
+	// totals=false: the identity read, which reads no file metadata
+	auto query = TravelQuery(travel);
+	auto path = CatalogPath("/namespaces/" + EncodeSegment(ns) + "/tables/" + EncodeSegment(table)) + query +
+	            (query.empty() ? "?" : "&") + "totals=false";
 	auto response = Request("GET", path, string());
 	if (response.status == 404) {
 		return string();
@@ -886,10 +899,12 @@ HoglakeTableInfo HoglakeApiClient::CreateTable(const string &ns, const string &n
 	return ParseTableInfo(ParseObjectResponse(doc, "create table"));
 }
 
-HoglakeCommitResult HoglakeApiClient::DropTable(const string &ns, const string &table) {
+HoglakeCommitResult HoglakeApiClient::DropTable(const string &ns, const string &table,
+                                                const string &expected_table_uuid) {
 	auto response = Request("DELETE",
 	                        CatalogPath("/namespaces/" + EncodeSegment(ns) + "/tables/" + EncodeSegment(table)) +
-	                            DDLMetadataQuery("DROP TABLE " + ns + "." + table, !Authenticated()),
+	                            DDLMetadataQuery("DROP TABLE " + ns + "." + table, !Authenticated()) +
+	                            ExpectedTableQuery(expected_table_uuid, "&"),
 	                        string());
 	if (response.status != 200) {
 		ThrowFor(response, "drop table \"" + ns + "." + table + "\"");
@@ -1087,7 +1102,7 @@ HoglakeCommitOutcome HoglakeApiClient::TryCommit(const HoglakeCommitRequest &req
 
 
 HoglakeTableInfo HoglakeApiClient::AlterTable(const string &ns, const string &table,
-                                              const vector<HoglakeAlterOp> &ops) {
+                                              const vector<HoglakeAlterOp> &ops, const string &expected_table_uuid) {
 	JsonMutDoc body;
 	auto root = yyjson_mut_obj(body.doc);
 	yyjson_mut_doc_set_root(body.doc, root);
@@ -1139,7 +1154,9 @@ HoglakeTableInfo HoglakeApiClient::AlterTable(const string &ns, const string &ta
 		}
 	}
 	auto response = Request(
-	    "POST", CatalogPath("/namespaces/" + EncodeSegment(ns) + "/tables/" + EncodeSegment(table) + "/alter"),
+	    "POST",
+	    CatalogPath("/namespaces/" + EncodeSegment(ns) + "/tables/" + EncodeSegment(table) + "/alter") +
+	        ExpectedTableQuery(expected_table_uuid, "?"),
 	    body.Write());
 	if (response.status != 200) {
 		ThrowFor(response, "alter table \"" + ns + "." + table + "\"");

@@ -120,10 +120,13 @@ public:
 	string TryResolveTableName(const string &ns, const string &table, const HoglakeTravel &travel,
 	                           bool &ambiguous);
 	HoglakeTableInfo CreateTable(const string &ns, const string &name, const vector<HoglakeColumnDef> &columns);
-	HoglakeCommitResult DropTable(const string &ns, const string &table);
+	//! `expected_table_uuid` (when not empty) guards the incarnation: a table
+	//! of another uuid under the name is 409 `table_recreated`
+	HoglakeCommitResult DropTable(const string &ns, const string &table, const string &expected_table_uuid);
 	//! One atomic DDL commit applying ops in order; returns the table
 	//! after evolution.
-	HoglakeTableInfo AlterTable(const string &ns, const string &table, const vector<HoglakeAlterOp> &ops);
+	HoglakeTableInfo AlterTable(const string &ns, const string &table, const vector<HoglakeAlterOp> &ops,
+	                            const string &expected_table_uuid);
 
 	// -- views -------------------------------------------------------------
 	vector<HoglakeViewInfo> ListViews(const string &ns);

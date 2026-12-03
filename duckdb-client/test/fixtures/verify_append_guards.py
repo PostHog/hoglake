@@ -123,6 +123,13 @@ class CommitProxy:
         self.aliased = []
         # every GET path, in order
         self.gets = []
+        # (namespace, twin) -> real table of the proxy's catalog: GETs of the
+        # twin are served from the real table under the twin's name, and a
+        # listing of the namespace lists the twin beside it, so the
+        # extension sees a case-only pair the server does not hold
+        self.table_twins = {}
+        # called with (method, path) before a request is forwarded
+        self.before_forward = lambda method, path: None
         # forwarded /commit answers as (status, body); a lost ack records
         # the server's real answer here and tells the client 503
         self.commit_results = []
@@ -149,6 +156,7 @@ class CommitProxy:
                     path = urlsplit(self.path)
                     if self.command == "GET":
                         owner.gets.append(path.path)
+                    owner.before_forward(self.command, path.path)
                     if self.command == "DELETE" or (
                         self.command == "POST"
                         and path.path.endswith(
@@ -235,6 +243,16 @@ class CommitProxy:
                             if owner.poison_metadata and self.command == "GET"
                             else None
                         )
+                        segments = path.path.split("/")
+                        if (
+                            owner.table_twins
+                            and self.command == "GET"
+                            and len(segments) > 7
+                            and segments[6] == "tables"
+                            and (segments[5], segments[7]) in owner.table_twins
+                        ):
+                            segments[7] = owner.table_twins[(segments[5], segments[7])]
+                            twin = "/".join(segments)
                         target = self.path
                         if twin is not None:
                             target = twin + (f"?{path.query}" if path.query else "")
@@ -256,6 +274,15 @@ class CommitProxy:
                             headers={"Content-Type": "application/json"},
                         )
                     body = response.json()
+                    parts = path.path.split("/")
+                    if response.is_success and owner.table_twins and self.command == "GET":
+                        if len(parts) == 7 and parts[6] == "tables":
+                            for (ns, twin_name), real in owner.table_twins.items():
+                                if ns == parts[5] and any(entry["name"] == real for entry in body):
+                                    real_entry = next(entry for entry in body if entry["name"] == real)
+                                    body.append(dict(real_entry, name=twin_name))
+                        elif len(parts) == 8 and (parts[5], parts[7]) in owner.table_twins:
+                            body["name"] = parts[7]
                     if response.is_success and owner.poison_metadata:
                         parts = path.path.split("/")
                         if twin is not None and len(parts) in (6, 8):
@@ -1174,6 +1201,51 @@ class AppendGuards(unittest.TestCase):
         self.assertIn(base, self.proxy.gets)
         self.assertIn(f"{base}/{stored}/tables", self.proxy.gets)
         self.assertEqual(len(self.files("x")), 1)
+
+    def test_twins_buffer_their_writes_apart(self):
+        # a case-only pair is two tables (DESIGN.md "Identifier case"), so
+        # one transaction writing to both sends two appends, each under its
+        # own name and table uuid; merged, one table would register the
+        # other's files. The proxy makes `X` a twin of `x` (served from it,
+        # so the server, which resolves `X` to `x`, takes both appends)
+        stored = self._testMethodName
+        self.proxy.table_twins = {(stored, "X"): "x"}
+        self.run_sql(
+            f'BEGIN; INSERT INTO lake.{stored}.x VALUES (1, 2); INSERT INTO lake.{stored}."X" VALUES (3, 4); COMMIT;'
+        )
+        appends = [entry for commit in self.proxy.commits for entry in commit["appends"]]
+        self.assertEqual(sorted(entry["table"] for entry in appends), ["X", "x"])
+        self.assertTrue(all(len(entry["files"]) == 1 for entry in appends), appends)
+
+    def ddl_names_the_incarnation_it_bound(self, sql, table, request_suffix):
+        # the transaction binds `table` at its pin; just before the DDL
+        # request, another client recreates it. The server resolves the name
+        # again at head, so only the bound incarnation's uuid keeps the DDL
+        # off the new table: 409 table_recreated
+        bound = self.ns.table(table).table_uuid
+
+        def recreate(method, path):
+            if method != "GET" and path.endswith(request_suffix) and self.proxy.before_forward is recreate:
+                self.proxy.before_forward = lambda method, path: None
+                self.ns.table(table).drop(author="duckdb-client-tests", message="recreate")
+                self.ns.create_table(table, SCHEMA)
+
+        self.proxy.before_forward = recreate
+        prefix = f"lake.{self._testMethodName}."
+        result = self.run_sql(f"BEGIN; SELECT count(*) FROM {prefix}{table}; {sql.format(prefix)}", succeeds=False)
+        self.assertIn("table_recreated", result.stderr)
+        survivor = self.ns.table(table)
+        self.assertNotEqual(survivor.table_uuid, bound)
+        return survivor
+
+    def test_drop_names_the_incarnation_it_bound(self):
+        self.ddl_names_the_incarnation_it_bound("DROP TABLE {}x;", "x", "/tables/x")
+
+    def test_alter_names_the_incarnation_it_bound(self):
+        survivor = self.ddl_names_the_incarnation_it_bound(
+            "ALTER TABLE {}y ADD COLUMN c BIGINT;", "y", "/tables/y/alter"
+        )
+        self.assertEqual([column.name for column in survivor.columns], ["a", "b"])
 
     def own_ddl_resolves_past_the_pin(self):
         # the pin predates this transaction's own DDL, so the names it made

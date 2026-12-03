@@ -355,6 +355,10 @@ returned it; a create sends the typed spelling.
   rule (`HoglakeNames::Resolve`) and every wire call sends the listed
   name. A namespace the listing does not show (a `*` caller lists no
   team schemas) is asked of the server by the typed name, as above.
+  With the capability, a namespace the server does not find by the
+  typed name is resolved against the listing before it counts as
+  absent: a remote schema's route still matches its name exactly, so
+  `TEAM_42` misses `team_42` there.
 - **Listings stay** for what needs every table or namespace: `SHOW
   TABLES`, `duckdb_tables()`, `information_schema`, DuckDB's "did you
   mean" suggestions and `hoglake_table_info`.
@@ -363,7 +367,20 @@ returned it; a create sends the typed spelling.
   created or renamed to resolves from the transaction first, and one it
   dropped or renamed away is never read back from the pin
   (`verify_append_guards.py`'s `test_own_ddl_resolves_past_the_pin*`,
-  with and without the capability).
+  with and without the capability). When the pin answers with such a
+  table, or finds the name ambiguous where this transaction dropped one
+  of the fold-equal tables, the head listing (where that DDL already
+  is) decides by the same rule, so the survivor of a pair resolves
+  (`verify_remote_pin.py` `test_16`).
+- **A table is its stored name, compared exactly**, everywhere the
+  transaction keys by table: buffered appends and deletes, and the
+  guards over them and over its own DDL. Two halves of a pair written in
+  one transaction are two commit entries, each with its own table uuid
+  (`test_twins_buffer_their_writes_apart`). A DROP or ALTER sends the
+  bound entry's `expected_table_uuid`: the server resolves the name
+  again at head, where it may name another table by then, and refuses
+  that with 409 `table_recreated` (`test_drop_names_the_incarnation_it_bound`,
+  `test_alter_names_the_incarnation_it_bound`).
 - **Columns** resolve case-insensitively against the wire columns;
   table entries, write column names and partition directories come from
   the table response.
@@ -378,9 +395,10 @@ returned it; a create sends the typed spelling.
   unrepresentable in DuckDB's ColumnList. `CREATE SCHEMA IF NOT EXISTS`
   asks the server for the typed name and, when it answers one, uses it
   instead of creating `TEAM_5` beside `team_5`. A plain `CREATE SCHEMA`
-  asks nothing beyond what the transaction already holds (the listing,
-  without the capability; `verify_remote_pin.py` pins its requests) and
-  leaves a fold-equal namespace to the server's 409.
+  asks the server too where it resolves case, and refuses a fold-equal
+  namespace before posting (the server's own refusal can be off); against
+  an older server it checks the listing only and keeps its request lines
+  (`verify_remote_pin.py` `test_10`).
 - **A table whose columns differ only by case** cannot be represented:
   a targeted per-table error on lookup, skipped in listings.
 
