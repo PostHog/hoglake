@@ -170,7 +170,8 @@ class RemotePinTest(unittest.TestCase):
             LOAD '{BUILD / "extension/hoglake/hoglake.duckdb_extension"}';
             ATTACH 'hoglake:{CATALOG}' AS lake (ENDPOINT '{self.stub.url}'{attach});
         """
-        command = [str(BUILD / "duckdb"), "-unsigned", "-batch"]
+        # -no-agent: plain-text errors even when AI_AGENT is set (DuckDB 2.0)
+        command = [str(BUILD / "duckdb"), "-no-agent", "-unsigned", "-batch"]
         if bail:
             command += ["-bail", "-no-stdin", "-c", setup + sql]
         # without bail, one statement per line on stdin: the shell goes on

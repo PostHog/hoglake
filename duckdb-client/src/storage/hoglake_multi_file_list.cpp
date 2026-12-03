@@ -151,7 +151,9 @@ unique_ptr<MultiFileList> HoglakeMultiFileList::ComplexFilterPushdown(ClientCont
 					} catch (...) {
 						continue;
 					}
-				} else if (!wire_value.DefaultTryCastAs(key_filter.type, typed_value, nullptr)) {
+				} else if (auto cast = wire_value.DefaultTryCastAs(key_filter.type)) {
+					typed_value = std::move(*cast);
+				} else {
 					continue;
 				}
 				if (CanPruneOnValue(context, key_filter.filter.get(), typed_value)) {

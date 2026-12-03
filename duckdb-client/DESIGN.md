@@ -29,7 +29,8 @@ duckdb-client/
 │   ├── hoglake_extension.cpp   # entry: storage extension + functions + settings
 │   ├── include/…               # headers mirror src/ layout; common/hoglake_wire.hpp = wire DTOs
 │   ├── common/
-│   │   └── hoglake_types.cpp   # hoglake column types <-> LogicalType
+│   │   ├── hoglake_types.cpp   # hoglake column types <-> LogicalType
+│   │   └── hoglake_parquet_footer.cpp  # a file's top-level field names, from its footer
 │   ├── rest/
 │   │   └── hoglake_api_client.cpp  # HTTP transport + error taxonomy
 │   └── storage/
@@ -440,7 +441,13 @@ needs no fold-equal pair on the server and runs with
    other file. The names it compares are the FOOTER's: DuckDB's parquet
    reader renames a field that equals an earlier sibling ignoring case
    (`USERID` beside `UserId` reads as `USERID_1`), so they are read from
-   the reader's parsed footer. The extension's types are flat, so there
+   the file's footer. The extension decodes the footer itself
+   (`HoglakeParquetFooter`, a minimal Thrift compact-protocol reader
+   over the bytes the parquet reader usually left in DuckDB's external
+   file cache): on DuckDB 2.0 the reader a scan hands over wraps the
+   parquet scan and keeps its parsed footer private, and no
+   parquet-extension symbol links into a loadable extension. The
+   extension's types are flat, so there
    are no struct children to bind. Before #761 the extension mapped such
    files with DuckDB's by-name mapper, which looked each column up by its
    field id rendered as a string, matched nothing and read every value
@@ -587,12 +594,16 @@ loops.
 
 ## Deps & build
 
-- **duckdb** pinned to the ducklake-fork's submodule commit
-  `ac5c6d11c3b0915fcc0fa43080d31893269d6448` (fork describes it
-  v1.5.5-dev); **extension-ci-tools** pinned to
-  `795096d04b009c0d087468439ebb526a5460dfac` (v1.4.3-6). Same makefile
-  pattern as ducklake (`EXT_NAME=hoglake`, include
-  `extension-ci-tools/makefiles/duckdb_extension.Makefile`).
+- **duckdb** pinned to release v2.0.1
+  (`8d78114e90a53823803660bf821f6073ac87da8c`); **extension-ci-tools**
+  pinned to `43dae9ec2b843bf9c6200ea4bbe5ad703cd01f77` (branch
+  `v2.0-cyanoptera`). Same makefile pattern as ducklake
+  (`EXT_NAME=hoglake`, include
+  `extension-ci-tools/makefiles/duckdb_extension.Makefile`). The
+  Makefile passes `OVERRIDE_GIT_DESCRIBE` from `DUCKDB_TAG` in
+  `fetch-deps.sh`: DuckDB's build otherwise stamps the extension with
+  the commit hash as a dev version, and a released DuckDB refuses to
+  load it.
 - Because `duckdb-client/` lives inside the hoglake monorepo and this
   branch may not touch the repo root, the two trees are **fetched by
   `scripts/fetch-deps.sh`** (clones from the local ducklake-fork

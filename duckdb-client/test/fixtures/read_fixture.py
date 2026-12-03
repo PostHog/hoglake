@@ -410,7 +410,7 @@ def main() -> None:
 
         idless_schema = pa.schema([pa.field(n, pa.int64()) for n in ("id", "userid", "absent")])
         idless_tables = ("idless", "idless_ambig", "idless_widen", "idless_type", "idless_dup", "idless_dml",
-                         "idless_alltypes", "idless_uuid_bytes")
+                         "idless_alltypes", "idless_uuid_bytes", "idless_wide")
         for name in idless_tables:
             try:
                 id_ns.table(name).drop(author="duckdb-client-tests", message="drop test fixture")
@@ -471,6 +471,11 @@ def main() -> None:
         id_ns.create_table("idless_uuid_bytes", pa.schema([pa.field("id", pa.int64()), pa.field("u", pa.uuid())]))
         register_raw("idless_uuid_bytes", ["id", ("u", pa.binary())], {},
                      [(1, _uuid.UUID("12345678-1234-5678-1234-567812345678").bytes)])
+        # a footer whose schema alone outgrows the extension's first 64 KiB
+        # read of it (3,002 fields), the bound fields last
+        id_ns.create_table("idless_wide", pa.schema([pa.field(n, pa.int64()) for n in ("id", "userid")]))
+        padding = [f"padding_field_with_a_long_name_{i:04d}" for i in range(3000)]
+        register_raw("idless_wide", padding + ["id", "UserId"], {}, [tuple([0] * len(padding)) + (1, 10)])
         # Every table here holds fewer files than the compose stack's
         # HOGLAKE_COMPACTION_MIN_INPUT_FILES (5), so the maintenance loop
         # never rewrites them; hoglake_idless.test checks idless's count.

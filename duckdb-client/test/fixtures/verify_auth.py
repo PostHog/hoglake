@@ -260,6 +260,8 @@ class AuthBase(unittest.TestCase):
         result = subprocess.run(
             [
                 str(BUILD / "duckdb"),
+                # plain-text errors even when AI_AGENT is set (DuckDB 2.0)
+                "-no-agent",
                 "-unsigned",
                 "-csv",
                 "-bail",

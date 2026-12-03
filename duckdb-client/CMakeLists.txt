@@ -15,11 +15,6 @@ include_directories(src/include)
 # yyjson (wire codec; compiled into duckdb core).
 include_directories(${CMAKE_CURRENT_LIST_DIR}/duckdb/third_party/httplib)
 include_directories(${CMAKE_CURRENT_LIST_DIR}/duckdb/third_party/yyjson/include)
-# the parquet reader's parsed footer (data members only, no parquet-extension
-# symbols): the original spellings of fields it renamed on a case collision
-include_directories(${CMAKE_CURRENT_LIST_DIR}/duckdb/extension/parquet/include)
-include_directories(${CMAKE_CURRENT_LIST_DIR}/duckdb/third_party/parquet)
-include_directories(${CMAKE_CURRENT_LIST_DIR}/duckdb/third_party/thrift)
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
   add_compile_options(-Wreturn-std-move)
@@ -39,6 +34,7 @@ include_directories(${ROARING_INCLUDE_DIRS})
 
 set(EXTENSION_SOURCES
     src/hoglake_extension.cpp
+    src/common/hoglake_parquet_footer.cpp
     src/common/hoglake_types.cpp
     src/functions/hoglake_metadata_functions.cpp
     src/rest/hoglake_api_client.cpp

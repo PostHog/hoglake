@@ -34,7 +34,7 @@ struct HoglakeFunctionInfo : public TableFunctionInfo {
 class HoglakeFunctions {
 public:
 	static TableFunction GetHoglakeScanFunction(DatabaseInstance &instance);
-	static unique_ptr<FunctionData> BindHoglakeScan(ClientContext &context, TableFunction &function);
+	static unique_ptr<FunctionData> BindHoglakeScan(ClientContext &context, const TableFunction &function);
 };
 
 } // namespace duckdb
