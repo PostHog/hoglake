@@ -17,7 +17,7 @@ EXT_DIR = os.environ.get("SCALING_EXT_DIR", "/Users/gwyang/projects/catalog-scal
 EXTENSIONS = {
     # One directory per build: DuckDB derives the entrypoint from the file name.
     "ducklake-release": f"{EXT_DIR}/ducklake-08089b16dc/ducklake.duckdb_extension",
-    "ducklake-main": f"{EXT_DIR}/ducklake-c482d5166e/ducklake.duckdb_extension",
+    "ducklake-main": f"{EXT_DIR}/ducklake-c4c50e75/ducklake.duckdb_extension",
     "hoglake": f"{EXT_DIR}/hoglake-f04f85c6/hoglake.duckdb_extension",
 }
 PG_PORTS = {"ducklake-release": 5541, "ducklake-main": 5544, "hoglake": 5542}

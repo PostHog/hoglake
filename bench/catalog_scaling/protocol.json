@@ -28,9 +28,9 @@
     },
     "ducklake-main": {
       "duckdb": "v2.0.1",
-      "extension": "ducklake c482d5166e (upstream main, built locally against DuckDB v2.0.1)",
+      "extension": "ducklake c4c50e75 (duckdb/ducklake main, 2026-11-27, 63 commits after local-01's c482d5166e), built locally against DuckDB v2.0.1 8d78114e90 with OVERRIDE_GIT_DESCRIBE=v2.0.1; ext/ducklake-c4c50e75/ducklake.duckdb_extension sha256 0c88fbe0f631399888bbdb7bccbc4381f8cb630a446577f1c987e9121b8ecd5b",
       "catalog_format": "2.0-dev1 (main's default for a new catalog)",
-      "status": "not measured in local-02; see changes_from_v1"
+      "status": "spot check only; see amendments"
     },
     "hoglake": {
       "duckdb": "v2.0.1",
@@ -121,5 +121,23 @@
     "experiment_3_steps": "0, 2K, 4K, 8K, 16K dropped tables (as local-01), engines concurrently.",
     "experiment_5": "On each engine's ladder catalog at the last common rung, 3 minutes idle then 3 minutes under maintenance; one engine at a time.",
     "experiment_6": "30 minutes per engine, one engine at a time."
-  }
+  },
+  "amendments": [
+    {
+      "date": "2026-12-03",
+      "written": "after the local-02 main sequence finished, before any ducklake-main measurement",
+      "decision": "Owner approved: rebuild DuckLake main from current upstream and spot-check it at 4K and 8K.",
+      "spot_check": {
+        "engines": [
+          "ducklake-main",
+          "ducklake-release"
+        ],
+        "why_release_too": "A fresh DuckLake release catalog runs alongside as a paired control, so release and main share contention. The release ladder ran concurrently with the Hoglake ladder instead.",
+        "command": "ladder.py run --engine E --out local-02/spot-4k-8k --rungs 4000,8000 --retry-check, both engines concurrently, fresh catalogs",
+        "probes": "the ladder probes and ANALYZE rule at 4K and 8K; the catalog grows through the same create/drop/append pattern without probing at 1K and 2K",
+        "stop_rules": "not applied; both rungs run",
+        "known_difference": "release's Postgres also holds local-02's earlier DuckLake catalogs (ladder, dropped-table experiment, smoke); main's holds only a smoke catalog."
+      }
+    }
+  ]
 }
