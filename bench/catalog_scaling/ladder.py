@@ -258,7 +258,7 @@ def decide(engine: str, rungs: list[dict], hoglake_rungs: list[dict], elapsed_s:
 # --- the ladder ----------------------------------------------------------------------
 
 
-def run(engine: str, out: Path, max_rung: int, retry_check: bool) -> None:
+def run(engine: str, out: Path, max_rung: int, retry_check: bool, rungs: list[int] = RUNGS) -> None:
     out.mkdir(parents=True, exist_ok=True)
     state_path = out / f"{engine}.state.json"
     log = out / f"{engine}.events.jsonl"
@@ -278,7 +278,7 @@ def run(engine: str, out: Path, max_rung: int, retry_check: bool) -> None:
         append_jsonl(log, {"utc": now(), "kind": "start", "catalog": catalog, "versions": lake.versions()})
 
     done = {r["rung"] for r in read_jsonl(results)}
-    for rung in RUNGS:
+    for rung in rungs:
         if rung > max_rung:
             break
         if rung in done:
@@ -319,7 +319,7 @@ def run(engine: str, out: Path, max_rung: int, retry_check: bool) -> None:
         )
 
         hog_rungs = read_jsonl(out / "hoglake.rungs.jsonl")
-        later = [r for r in RUNGS if r > rung and r <= max_rung]
+        later = [r for r in rungs if r > rung and r <= max_rung]
         decision = decide(engine, read_jsonl(results), hog_rungs, time.time() - state["started"], later[0] if later else None)
         append_jsonl(decisions, {"utc": now(), "engine": engine, "after_rung": rung, **decision})
         print(f"  decision: {decision['rule']} (continue={decision['continue']})", flush=True)
@@ -337,6 +337,8 @@ def main() -> None:
     r.add_argument("--out", required=True, type=Path)
     r.add_argument("--max-rung", type=int, default=RUNGS[-1])
     r.add_argument("--retry-check", action="store_true", help="also run the model probe with tuned DuckLake retries")
+    r.add_argument("--rungs", default=",".join(map(str, RUNGS)),
+                   help="probe only at these rungs (a spot check); the catalog still grows through the same pattern")
     b = sub.add_parser("new-bucket", help="create a fresh MinIO bucket for one run")
     b.add_argument("name")
     args = parser.parse_args()
@@ -344,7 +346,7 @@ def main() -> None:
         new_bucket(args.name)
         return
     os.chdir(HERE)
-    run(args.engine, args.out.resolve(), args.max_rung, args.retry_check)
+    run(args.engine, args.out.resolve(), args.max_rung, args.retry_check, [int(x) for x in args.rungs.split(",")])
 
 
 if __name__ == "__main__":
