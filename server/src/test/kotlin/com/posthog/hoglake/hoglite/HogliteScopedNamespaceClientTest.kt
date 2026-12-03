@@ -764,6 +764,52 @@ class HogliteScopedNamespaceClientTest {
     }
 
     @Test
+    fun `scan read serves a deletion vector as puffin-dv and refuses any other format`() {
+        val tableUuid = UUID.fromString("11111111-1111-4111-8111-111111111111")
+
+        fun payload(formatField: String): ByteArray =
+            (
+                """{"namespace_id":17,"namespace":"reports","table_uuid":"$tableUuid","read_snapshot_id":5,""" +
+                    """"files":[{"data_file":{"data_file_id":1,"path":"s3://b/k","file_format":"parquet",""" +
+                    """"record_count":1,"file_size_bytes":10,"row_id_start":0,"stats_state":"none",""" +
+                    """"begin_snapshot":1,"explicit_row_ids":false},"delete_file":{"delete_file_id":2,""" +
+                    """"path":"s3://b/d","delete_count":1,"file_size_bytes":10,"begin_snapshot":1$formatField}}]}"""
+            ).toByteArray()
+
+        val responses =
+            listOf(
+                // hoglite#37 and later
+                payload(""","file_format":"puffin-dv""""),
+                // before hoglite#37
+                payload(""),
+                payload(""","file_format":"puffin""""),
+                payload(""","file_format":"PUFFIN-DV""""),
+                payload(""","file_format":"""""),
+                payload(""","file_format":1"""),
+            )
+        val index = AtomicInteger()
+        val server = serve { reply(it, responses[index.getAndIncrement()]) }
+        HogliteClient(url(server)).use { base ->
+            val client = base.forRequest(TOKEN)
+            repeat(2) {
+                val found =
+                    client.readScopedScan("tenant_1", "lake", "reports", "metrics", 5L, tableUuid) as
+                        ScopedReadOutcome.Found
+                assertThat(found.value.single().deleteFile!!.fileFormat).isEqualTo("puffin-dv")
+            }
+
+            repeat(4) {
+                assertThatThrownBy {
+                    client.readScopedScan("tenant_1", "lake", "reports", "metrics", 5L, tableUuid)
+                }.isExactlyInstanceOf(HoglakeException.BackendUnavailable::class.java)
+                    .hasMessage("hoglite scoped scan read unavailable")
+                    .hasNoCause()
+            }
+        }
+        assertThat(index.get()).isEqualTo(responses.size)
+    }
+
+    @Test
     fun `transport failure remains sanitized unavailable`() {
         val server = serve { reply(it, validBody().toByteArray()) }
         server.stop(0)

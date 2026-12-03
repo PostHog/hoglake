@@ -13,6 +13,7 @@ import com.posthog.hoglake.api.NamespaceContainmentDto
 import com.posthog.hoglake.api.NamespaceDto
 import com.posthog.hoglake.api.ScanFileDto
 import com.posthog.hoglake.api.TableDto
+import com.posthog.hoglake.model.DeleteFile
 import com.posthog.hoglake.model.HoglakeException
 import com.posthog.hoglake.service.Identifiers
 import java.io.ByteArrayOutputStream
@@ -613,8 +614,10 @@ internal object HogliteScopedNamespaceRead {
             node.get("data_file_id")?.takeIf { !it.isNull }?.positiveLong(::scanUnavailable)?.also {
                 if (it != expectedDataFileId) throw scanUnavailable()
             } ?: expectedDataFileId
+        // A hoglite before hoglite#37 sends no format; the only one it can mean is ours.
         val fileFormat =
-            node.get("file_format")?.takeIf { !it.isNull }?.nonEmptyText(::scanUnavailable) ?: "puffin"
+            node.get("file_format")?.takeIf { !it.isNull }?.nonEmptyText(::scanUnavailable) ?: DeleteFile.FORMAT
+        if (fileFormat != DeleteFile.FORMAT) throw scanUnavailable()
         return DeleteFileDto(
             deleteFileId = node["delete_file_id"].positiveLong(::scanUnavailable),
             dataFileId = dataFileId,

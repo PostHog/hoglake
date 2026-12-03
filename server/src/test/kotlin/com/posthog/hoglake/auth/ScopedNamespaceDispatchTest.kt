@@ -661,7 +661,7 @@ class ScopedNamespaceDispatchTest {
             assertThat(secondTree[0]["data_file"]["explicit_row_ids"].asBoolean()).isTrue()
             assertThat(secondTree[0]["delete_file"]["delete_file_id"].asLong()).isEqualTo(9L)
             assertThat(secondTree[0]["delete_file"]["data_file_id"].asLong()).isEqualTo(7L)
-            assertThat(secondTree[0]["delete_file"]["file_format"].asText()).isEqualTo("puffin")
+            assertThat(secondTree[0]["delete_file"]["file_format"].asText()).isEqualTo("puffin-dv")
             assertThat(secondTree[0]["delete_file"]["path"].asText())
                 .isEqualTo("s3://example-customer/tables/team_id=42/dv(1).puffin")
 
