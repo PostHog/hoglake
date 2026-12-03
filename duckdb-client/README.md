@@ -106,13 +106,9 @@ own community-extension repo.
 
 The sqllogictests run one file at a time. DuckDB 2.0's parallel runner
 (`duckdb/scripts/ci/run_tests.py`) races test files that share a
-catalog, so `run-live-tests.sh` sets `TEST_RUNNER_SCRIPT=/nonexistent`
-unless you set it, and the extension Makefile then runs the `unittest`
-binary directly. Pass the same variable to a direct `make test`:
-
-```bash
-TEST_RUNNER_SCRIPT=/nonexistent make test
-```
+catalog, so the Makefile defaults `TEST_RUNNER_SCRIPT` to a path that does
+not exist, and `make test` (which `run-live-tests.sh` runs) then runs the
+`unittest` binary directly. Setting `TEST_RUNNER_SCRIPT` overrides it.
 
 It fails — loudly, non-zero — if a fixture gate the suite needs was not
 exported, if the runner skipped any file, if fewer test files ran than

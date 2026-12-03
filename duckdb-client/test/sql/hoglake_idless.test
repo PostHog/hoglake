@@ -134,6 +134,13 @@ SELECT * FROM lakeid.ns1.idless_ambig
 ----
 <REGEX>:.*data file ".*idless_ambig/.*\.parquet" has no field ids for its fields "UserId", "USERID", which all match column "userid".*
 
+# a footer whose schema outgrows the first read of it: the fields are read
+# from a longer one, and `UserId` (the 3,002nd field) still folds to userid
+query II
+SELECT id, userid FROM lakeid.ns1.idless_wide
+----
+1	10
+
 query I
 SELECT 'alive'
 ----

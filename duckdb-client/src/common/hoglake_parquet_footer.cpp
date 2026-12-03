@@ -37,13 +37,19 @@ static constexpr idx_t MAX_DEPTH = 64;
 //! parquet.thrift: Type.FIXED_LEN_BYTE_ARRAY
 static constexpr int32_t FIXED_LEN_BYTE_ARRAY = 7;
 
+//! Thrown by a reader over a PREFIX of the footer that ran out of bytes:
+//! read more of the footer and decode again
+struct FooterPrefixTooShort {};
+
 //! A bounds-checked reader of the compact protocol. It decodes only what a
 //! schema needs and skips every other field, so later additions to
-//! parquet.thrift decode as unknown fields do.
+//! parquet.thrift decode as unknown fields do. `prefix`: the bytes are the
+//! start of the footer, not all of it, so running out asks for more rather
+//! than calling the footer corrupt.
 class CompactReader {
 public:
-	CompactReader(const string &file_p, const_data_ptr_t data_p, idx_t size_p)
-	    : file(file_p), data(data_p), size(size_p) {
+	CompactReader(const string &file_p, const_data_ptr_t data_p, idx_t size_p, bool prefix_p)
+	    : file(file_p), data(data_p), size(size_p), prefix(prefix_p) {
 	}
 
 	uint8_t Byte() {
@@ -183,6 +189,9 @@ public:
 private:
 	void Need(idx_t count) const {
 		if (count > size - pos) {
+			if (prefix) {
+				throw FooterPrefixTooShort();
+			}
 			throw Corrupt("it ends early");
 		}
 	}
@@ -194,6 +203,7 @@ private:
 	const string &file;
 	const_data_ptr_t data;
 	idx_t size;
+	bool prefix;
 	idx_t pos = 0;
 };
 
@@ -235,9 +245,12 @@ SchemaElement ReadSchemaElement(CompactReader &reader) {
 
 } // namespace
 
-vector<HoglakeFooterField> HoglakeParquetFooter::ParseTopLevelFields(const string &file, const_data_ptr_t footer,
-                                                                     idx_t size) {
-	CompactReader reader(file, footer, size);
+//! The top-level fields of a FileMetaData (`size` bytes of it). With
+//! `prefix`, the bytes are only its start: running out throws
+//! FooterPrefixTooShort rather than calling the footer corrupt.
+static vector<HoglakeFooterField> DecodeTopLevelFields(const string &file, const_data_ptr_t footer, idx_t size,
+                                                       bool prefix) {
+	CompactReader reader(file, footer, size, prefix);
 	// FileMetaData: 1 version, 2 schema (the field tree, flattened depth
 	// first under one root), then fields this does not need
 	vector<SchemaElement> schema;
@@ -286,11 +299,33 @@ vector<HoglakeFooterField> HoglakeParquetFooter::ParseTopLevelFields(const strin
 	return fields;
 }
 
+//! DecodeTopLevelFields over the start of the footer. The schema is its
+//! second field, ahead of the row groups that make up most of a large
+//! footer, so a prefix usually holds it; false says it did not.
+static bool TryDecodeTopLevelFields(const string &file, const_data_ptr_t footer, idx_t size, bool prefix,
+                                    vector<HoglakeFooterField> &fields) {
+	try {
+		fields = DecodeTopLevelFields(file, footer, size, prefix);
+		return true;
+	} catch (FooterPrefixTooShort &) {
+		return false;
+	}
+}
+
+vector<HoglakeFooterField> HoglakeParquetFooter::ParseTopLevelFields(const string &file, const_data_ptr_t footer,
+                                                                     idx_t size) {
+	return DecodeTopLevelFields(file, footer, size, false);
+}
+
 vector<HoglakeFooterField> HoglakeParquetFooter::ReadTopLevelFields(ClientContext &context, const OpenFileInfo &file) {
 	// through the external file cache, which usually still holds the bytes
 	// the parquet reader read for the same footer
 	auto fs = CachingFileSystem::Get(context);
-	auto handle = fs.OpenFile(QueryContext(context), file, FileFlags::FILE_FLAGS_READ);
+	// sized by the reader, as the parquet reader's own handle is: a cache
+	// sized read would round each small read up to a whole cache block
+	FileOpenFlags flags = FileFlags::FILE_FLAGS_READ;
+	flags.SetRequestSizing(RequestSizing::BY_READER);
+	auto handle = fs.OpenFile(QueryContext(context), file, flags);
 	auto file_size = handle->GetFileSize();
 	static constexpr idx_t TAIL_SIZE = 8;
 	if (file_size < 12) {
@@ -312,9 +347,18 @@ vector<HoglakeFooterField> HoglakeParquetFooter::ReadTopLevelFields(ClientContex
 		                  "cannot hold",
 		                  file.path, footer_size, file_size);
 	}
-	auto footer = make_unsafe_uniq_array<data_t>(footer_size);
-	handle->Read(footer_size, file_size - TAIL_SIZE - footer_size).CopyTo(footer.get(), footer_size);
-	return ParseTopLevelFields(file.path, footer.get(), footer_size);
+	// decode from the start of the footer, reading more only when the schema
+	// does not fit: the row groups after it are most of a large footer
+	static constexpr idx_t FIRST_READ = 64 * 1024;
+	auto footer_start = file_size - TAIL_SIZE - footer_size;
+	for (idx_t length = MinValue<idx_t>(footer_size, FIRST_READ);; length = MinValue<idx_t>(footer_size, length * 8)) {
+		auto bytes = make_unsafe_uniq_array<data_t>(length);
+		handle->Read(length, footer_start).CopyTo(bytes.get(), length);
+		vector<HoglakeFooterField> fields;
+		if (TryDecodeTopLevelFields(file.path, bytes.get(), length, length < footer_size, fields)) {
+			return fields;
+		}
+	}
 }
 
 } // namespace duckdb

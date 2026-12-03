@@ -6,18 +6,13 @@
 #   HOGLAKE_URL          default http://localhost:8080
 #   DUCKEXT_S3_ENDPOINT  default localhost:9000 (host:port, no scheme)
 #   PYHOGLAKE_DIR        default ~/src/hoglake/pyhoglake
-#   TEST_RUNNER_SCRIPT   default /nonexistent (serial; see below)
+#   TEST_RUNNER_SCRIPT   default /nonexistent: serial (the Makefile's default)
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
 export HOGLAKE_URL="${HOGLAKE_URL:-http://localhost:8080}"
 export DUCKEXT_S3_ENDPOINT="${DUCKEXT_S3_ENDPOINT:-localhost:9000}"
 PYHOGLAKE_DIR="${PYHOGLAKE_DIR:-$HOME/src/hoglake/pyhoglake}"
-# Serial sqllogictests. DuckDB 2.0's runner (duckdb/scripts/ci/run_tests.py)
-# runs test files in parallel, and these files share catalogs; given a
-# runner path that does not exist, the extension Makefile runs the unittest
-# binary directly, one file at a time.
-export TEST_RUNNER_SCRIPT="${TEST_RUNNER_SCRIPT:-/nonexistent}"
 
 echo "== fixtures (pyhoglake) =="
 (cd "$PYHOGLAKE_DIR" && HOGLAKE_S3_ENDPOINT="http://$DUCKEXT_S3_ENDPOINT" \
