@@ -1,11 +1,7 @@
 {
   "protocol": "catalog-scaling-v2",
   "supersedes": "catalog-scaling-v1 (archived with local-01 in benchmark-artifacts/catalog-scaling-20261124/driver/protocol.json)",
-  "frozen_before_first_measurement": false,
-  "open_before_freeze": [
-    "ducklake-main: full line, a 4K/8K spot check, or dropped (owner decision pending)",
-    "hoglake server and extension commits: merged PostHog/hoglake main once the extension PRs (per-transaction listing removed, DuckDB v2.0.1 port) land"
-  ],
+  "frozen_before_first_measurement": true,
   "changes_from_v1": [
     {
       "change": "ANALYZE the engine's whole catalog database after every build step and before the probes that follow it: each ladder rung, each experiment-3 step and its expiry phase, and the setup of experiments 5 and 6. Same for every engine; its duration is recorded as analyze_s.",
@@ -20,7 +16,7 @@
       "why": "On 2026-12-02 15:41:53 UTC a scratch server on a restored local-01 catalog database ran its cleanup loop against bucket `scaling` and deleted 84 data files of maint_24b213."
     },
     {
-      "change": "ducklake-main: OPEN, see open_before_freeze.",
+      "change": "ducklake-main is not measured in local-02. The owner has not yet chosen between a 4K/8K spot check, a full line, or dropping it. Whatever is chosen runs afterwards as a dated amendment and does not change the release or Hoglake measurements.",
       "why": "In local-01 release and main were within noise on everything except the first query after attach (8K tables: 2.82 s release, 1.28 s main)."
     }
   ],
@@ -34,12 +30,13 @@
       "duckdb": "v2.0.1",
       "extension": "ducklake c482d5166e (upstream main, built locally against DuckDB v2.0.1)",
       "catalog_format": "2.0-dev1 (main's default for a new catalog)",
-      "status": "OPEN: full line | 4K/8K spot check | dropped"
+      "status": "not measured in local-02; see changes_from_v1"
     },
     "hoglake": {
       "duckdb": "v2.0.1",
-      "extension": "hoglake duckdb-client from merged PostHog/hoglake main (commit recorded at freeze), built against DuckDB v2.0.1 with OVERRIDE_GIT_DESCRIBE=v2.0.1",
-      "server": "hoglake-server from the same merged main, built on the host (gradle :installDist, then server.Dockerfile), PostgreSQL backend"
+      "extension": "hoglake duckdb-client at PostHog/hoglake main f04f85c6 (#780 DuckDB v2.0.1 port, #781 server-side name lookup, no per-transaction listing), built against DuckDB v2.0.1 8d78114e90 with OVERRIDE_GIT_DESCRIBE=v2.0.1; ext/hoglake-f04f85c6/hoglake.duckdb_extension sha256 ef37a2fdee4a83c0fb3111d096318a7336dfd8c4c892da13e292d97a630cdef0",
+      "server": "hoglake-server 1.4.12 from the same main f04f85c6, gradle :installDist on the host, image hoglake-server:catalog-scaling-f04f85c6 (9ced9a461840), PostgreSQL backend",
+      "smoke_test": "duckdb-client live suite against this server: 14 test files, 726 assertions, 0 skipped; 48 append-guard and 19 remote-pin checks"
     }
   },
   "settings_held_equal": {
@@ -116,5 +113,13 @@
       "Postgres busy time",
       "rollbacks/conflicts from the Postgres error log"
     ]
+  },
+  "frozen_utc": "2026-12-03, before the local-02 bucket was created",
+  "execution": {
+    "bucket": "catalog-scaling-local-02",
+    "ladders": "ducklake-release and hoglake run concurrently, as local-01's DuckLake and shipped Hoglake ladders did.",
+    "experiment_3_steps": "0, 2K, 4K, 8K, 16K dropped tables (as local-01), engines concurrently.",
+    "experiment_5": "On each engine's ladder catalog at the last common rung, 3 minutes idle then 3 minutes under maintenance; one engine at a time.",
+    "experiment_6": "30 minutes per engine, one engine at a time."
   }
 }

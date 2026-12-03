@@ -128,6 +128,8 @@ def new_bucket(name: str) -> None:
 
 
 def pg_activity_reset(engine: str) -> None:
+    # shared_preload_libraries loads the module; each database still needs the extension
+    pg(engine, "CREATE EXTENSION IF NOT EXISTS pg_stat_statements")
     pg(engine, "SELECT pg_stat_statements_reset()")
     pg(engine, "SELECT pg_stat_reset()")
 
