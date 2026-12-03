@@ -77,11 +77,16 @@ def models_chart(out: Path, rungs: dict[str, list[dict]]):
                 xs.append(j + (i - (len(engines) - 1) / 2) * width)
                 ys.append(100 * m["models_published"] / m["models_scheduled"])
         ax.bar(xs, ys, width=width, color=ENGINES[engine]["color"], label=ENGINES[engine]["label"])
+        # a measured zero has no bar; label it so it does not read as "not measured"
+        for x, y in zip(xs, ys):
+            if y == 0:
+                ax.text(x, 1.5, "0", ha="center", va="bottom", fontsize=9, fontweight="bold",
+                        color=ENGINES[engine]["color"])
     ax.set_xticks(range(len(xt)), [f"{x // 1000}K" for x in xt])
-    ax.set_ylim(0, 105)
+    ax.set_ylim(0, 120)
     style(ax, "Model rebuilds published while a writer commits every second",
           "Scheduled models published (%)")
-    ax.legend(frameon=False, fontsize=9, loc="lower left")
+    ax.legend(frameon=False, fontsize=9, loc="upper left", ncol=len(engines))
     fig.tight_layout()
     fig.savefig(out / "charts" / "2-models-published.png", dpi=150)
     plt.close(fig)
