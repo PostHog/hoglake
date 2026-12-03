@@ -233,9 +233,10 @@ first. Tested in `hoglake_txn.test` (both corruption shapes refused,
 the legal orders verified).
 
 **Remote schemas.** A schema is remote exactly when the server says
-`"remote": true` for it: in its listing entry, or, for a name the listing
-does not hold (a `*` token lists no team schemas), in the
-`GET /namespaces/{ns}` answer the extension asks once per transaction.
+`"remote": true` for it: in the `GET /namespaces/{ns}` answer the
+extension asks once per transaction (for every name on a server that
+resolves case; otherwise for a name the listing does not hold, as a `*`
+token lists no team schemas), or in its listing entry.
 The name's shape never decides. This catalog's snapshot id means nothing
 on the remote side, so a remote table never uses the transaction pin. Its
 first get-table goes at head, or at the timestamp of an
@@ -318,65 +319,102 @@ commit wrong data.
 
 ## Identifier case
 
-DuckDB identifiers are case-insensitive and case-preserving. hoglake
-is moving to the same rule ([identifier-case.md](../docs/identifier-case.md)):
-a server that advertises `case-insensitive-names-v1` compares names
-after folding ASCII `A`-`Z` and answers the STORED spelling; an older
-server matches names exactly. Object paths are bytes either way
+DuckDB identifiers are case-insensitive and case-preserving, and so are
+hoglake's ([identifier-case.md](../docs/identifier-case.md)): a server
+that advertises `case-insensitive-names-v1` compares names after folding
+ASCII `A`-`Z` and answers the STORED spelling; an older server matches
+names exactly. Object paths are bytes either way
 (`data/<namespace>/<table>/`), so every EXISTING object the extension
 names, writes into or builds a path from is named as the server
-returned it; a create sends the typed spelling. That holds against both
-servers, and the extension does not read the capability:
+returned it; a create sends the typed spelling.
 
-- **Tables and namespaces resolve through the listings.** Every lookup
-  and every DDL/DML wire call CI-resolves the typed identifier to the
-  listed name and sends THAT. Listed namespaces and tables therefore
-  already carry the stored spelling.
-- **A namespace the listing does not show** (a `*` caller lists no
-  team schemas) is probed with `GET .../namespaces/{typed}`, once per
-  transaction, and its schema entry takes the ANSWER's `name`, so the
-  write paths, scan and commit URLs and commit names all use the stored
-  spelling. An answer whose name is not the typed name after folding
-  ASCII case is refused (`answered namespace "..."`), never adopted.
-  Against an exact-matching server the answer is the name asked for,
-  and another spelling is a 404 (`does not exist`).
-  `verify_append_guards.py`'s `test_unlisted_namespace_*` cover both:
-  its proxy forwards the typed spelling to the stored namespace, so the
-  stored-spelling test runs as against a folding server on any server,
-  through INSERT, DELETE, UPDATE, CREATE TABLE, CTAS and ALTER.
-- **Columns** resolve the same way against the wire columns; table
-  entries, write column names and partition directories come from the
-  table response.
-- **Creates send the typed case** (case-preserving), and the extension
-  still CI-conflict-checks DDL TARGETS itself before the eager server
-  commit (CREATE TABLE, ADD/RENAME COLUMN, RENAME TABLE; self
-  case-change renames stay legal): a committed CI column collision is
-  unrepresentable in DuckDB's ColumnList, and a server with
-  `HOGLAKE_REFUSE_COLLIDING_NAMES=false` (on by default) still accepts
-  a case twin.
-  `CREATE SCHEMA IF NOT EXISTS` probes a namespace the listing does
-  not show and, when the server answers one, uses it instead of
-  creating `TEAM_5` beside `team_5`. A plain `CREATE SCHEMA` keeps its
-  request lines (no probe; `verify_remote_pin.py` pins them), so a twin
-  of an unlisted namespace reaches the server, which refuses it unless
-  that flag is set off.
-- **Case-colliding pairs** (legacy, or created by other clients where
-  the server's flag is set off) error as ambiguous on lookup and are
-  skipped in listings — for tables, columns (a targeted per-table
-  error; the rest of the catalog stays browsable), and namespaces
-  alike. The extension never relies on the server's exact-match-first
-  rule for a pair. A probe the server answers 422 `ambiguous_name`
-  (a pair, neither spelled as typed, hidden from the listing) surfaces
-  as `Invalid Input Error: hoglake: GET namespace "..." failed:
-  ambiguous_name — ...`.
+- **One rule for a name, the server's**: the name spelled exactly as
+  typed, else the one name equal to it after folding ASCII case; two or
+  more such names and none spelled as typed is an error, never the
+  first. A legacy case-only pair (`events` and `Events`, from before the
+  server refused them, or where it runs with
+  `HOGLAKE_REFUSE_COLLIDING_NAMES=false`) is therefore addressable by
+  each exact spelling, and both halves list.
+- **With the capability, the server resolves each typed name, one
+  request per name, never a listing.** A namespace is
+  `GET .../namespaces/{typed}` at head, once per transaction and
+  spelling; a table is `GET .../tables/{typed}?snapshot=<pin>`, which
+  resolves the name and fetches the table at the transaction's pin in
+  one request. The schema and table entries take the ANSWER's `name`,
+  so scan, commit and DDL URLs, commit names and write paths all use the
+  stored spelling; an answer whose name is not the typed name after
+  folding ASCII case is refused (`answered namespace "..."`,
+  `answered table "..."`). The server's 422 `ambiguous_name` is a
+  `CatalogException` naming the server's detail, also on a request that
+  carried a snapshot (it is not a refusal of the snapshot). Before this,
+  every transaction listed the namespace's tables to resolve one name,
+  and the listing grows with the namespace: at 8,000 tables its query
+  alone took 26 ms of a 66 ms commit (p50).
+- **Without the capability**, and in a remote schema (its host may run
+  a build that matches exactly), the listings resolve names by the same
+  rule (`HoglakeNames::Resolve`) and every wire call sends the listed
+  name. A namespace the listing does not show (a `*` caller lists no
+  team schemas) is asked of the server by the typed name, as above.
+  With the capability, a namespace the server does not find by the
+  typed name is resolved against the listing before it counts as
+  absent: a remote schema's route still matches its name exactly, so
+  `TEAM_42` misses `team_42` there.
+- **Listings stay** for what needs every table or namespace: `SHOW
+  TABLES`, `duckdb_tables()`, `information_schema`, DuckDB's "did you
+  mean" suggestions and `hoglake_table_info`.
+- **This transaction's own DDL resolves past its pin.** The pin
+  predates an eager CREATE, RENAME or DROP, so a table this transaction
+  created or renamed to resolves from the transaction first, and one it
+  dropped or renamed away is never read back from the pin
+  (`verify_append_guards.py`'s `test_own_ddl_resolves_past_the_pin*`,
+  with and without the capability). When the pin answers with such a
+  table, or finds the name ambiguous where this transaction dropped one
+  of the fold-equal tables, the head listing (where that DDL already
+  is) decides by the same rule, so the survivor of a pair resolves
+  (`verify_remote_pin.py` `test_16`).
+- **A table is its stored name, compared exactly**, everywhere the
+  transaction keys by table: buffered appends and deletes, and the
+  guards over them and over its own DDL. Two halves of a pair written in
+  one transaction are two commit entries, each with its own table uuid
+  (`test_twins_buffer_their_writes_apart`). A DROP or ALTER sends the
+  bound entry's `expected_table_uuid`: the server resolves the name
+  again at head, where it may name another table by then, and refuses
+  that with 409 `table_recreated` (`test_drop_names_the_incarnation_it_bound`,
+  `test_alter_names_the_incarnation_it_bound`).
+- **Columns** resolve case-insensitively against the wire columns;
+  table entries, write column names and partition directories come from
+  the table response.
+- **Creates send the typed case**, and the extension still checks DDL
+  targets for a fold-equal name before the eager server commit: CREATE
+  TABLE and RENAME TABLE against the name at head (`GET
+  .../tables/{typed}` with the capability, the listing without; a
+  rename to a case change of the table itself stays legal), and ADD and
+  RENAME COLUMN against the table's columns. The server refuses such a
+  name too, unless it runs with `HOGLAKE_REFUSE_COLLIDING_NAMES=false`
+  or is an older build, and a committed case-only column pair is
+  unrepresentable in DuckDB's ColumnList. `CREATE SCHEMA IF NOT EXISTS`
+  asks the server for the typed name and, when it answers one, uses it
+  instead of creating `TEAM_5` beside `team_5`. A plain `CREATE SCHEMA`
+  asks the server too where it resolves case, and refuses a fold-equal
+  namespace before posting (the server's own refusal can be off); against
+  an older server it checks the listing only and keeps its request lines
+  (`verify_remote_pin.py` `test_10`).
+- **A table whose columns differ only by case** cannot be represented:
+  a targeted per-table error on lookup, skipped in listings.
 
 `hoglake_case.test` covers cold-cache lookups, DDL, DML, the conflict
-checks, and the ambiguous pairs. The fixture creates only `ambig_t` and
-`ambigns`; the sqllogictests proxy (`verify_append_guards.py`) lists the
-twins `Ambig_T` and `AmbigNs` beside them and serves each twin from its
-real half. Ambiguity is decided from the listings alone, so the suite
-needs no fold-equal pair on the server and runs with
-`HOGLAKE_REFUSE_COLLIDING_NAMES` on or off.
+checks, and the legacy pairs: each half by its exact spelling, a third
+spelling refused as ambiguous, and both halves listed. The fixture
+creates only `ambig_t` and `ambigns`; the sqllogictests proxy
+(`verify_append_guards.py`) lists the twins `Ambig_T` and `AmbigNs`
+beside them, serves each twin from its real half, and answers a third
+spelling with the server's 422 `ambiguous_name`, so the suite needs no
+fold-equal pair on the server and runs with
+`HOGLAKE_REFUSE_COLLIDING_NAMES` on or off. `verify_remote_pin.py`'s
+`FoldingServer` pins the request lines against a server that resolves
+case (no table listing for a lookup, the stored spelling after it, a
+remote schema still listed), and `verify_append_guards.py` checks both
+paths against the live server.
 
 ## Read path
 

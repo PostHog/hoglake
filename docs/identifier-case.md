@@ -297,13 +297,10 @@ Every lookup by name, at head or at a snapshot, runs one rule:
 5. Two rows, neither exact: refuse as ambiguous.
 
 Step 4 keeps a legacy pair addressable by clients that spell names
-exactly (pyhoglake, the console). The DuckDB extension gets it only for
-a namespace its listing does not show, which it probes on the server by
-the typed name (`HoglakeTransaction::GetSchema`); a pair it lists, and
-any pair of tables, it reports as ambiguous whatever the typed case,
-because it resolves through its own case-insensitive listing index
-(`ResolveTableNameInternal`). Step 5 is all Trino can get for such a
-pair, and it is what truffle's DuckLake connector answers.
+exactly (pyhoglake, the console, the DuckDB extension, which applies
+this rule to its listings too where the server does not resolve names).
+Step 5 is all Trino can get for such a pair, and it is what truffle's
+DuckLake connector answers.
 
 A destructive request through another spelling reaches the same object:
 `DELETE .../tables/events` drops `Events`. That is what every SQL engine
@@ -901,7 +898,7 @@ Two more rules fall out of keying on the resolved id:
 | Server: hydrator and compaction | Bind a file field without an id by exact name only (`FooterStats.bindIndex`) | Id and exact name first, then the one untaken fold-equal id-less sibling (`FooterStats.Binder`); an ambiguous match, or one only truffle's Unicode case mapping makes, binds nothing ([Ingestion](#ingestion-and-file-registration)) |
 | Trino harness (`server/trino/`) | No mixed-case case | A namespace, table and column created in mixed case through the REST API, read through Trino in lowercase. A file without field ids whose column is spelled in another case, read before and after compaction. Both are in `HoglakeTrinoIntegrationTest` (`mixedCaseNamesAreReadThroughTrinoInLowercase`, `idlessColumnSpelledInAnotherCaseReadsTheSameAfterCompaction`) |
 | pyhoglake | Exact names. `Catalog.namespace()` keeps the caller's spelling on its fallback path; table paths come from `TableInfo` | Takes namespace, table and view names from responses, and builds URLs, commit names and object paths from them; 422 `ambiguous_name` is `AmbiguousNameError`. Ships with the server at step 3: its fallback would otherwise build paths from the caller's spelling. Arrow columns keep matching exactly, and the refusal names a column that differs only by case ([open question 3](#open-questions)) |
-| duckdb-client | Resolves through listings; conflict-checks DDL itself | Has truffle's hazard: for a namespace its listing does not show, it builds the write path from the name the user typed (`HoglakeTransaction::GetSchema`'s probe). The fix is PostHog/hoglake#762, which, like truffle's, ships before step 3 reaches a server the extension writes to. It binds a file without field ids by the server's rule from PostHog/hoglake#766 on, which fixes #761 ([Ingestion](#ingestion-and-file-registration)). One gap remains: `CREATE SCHEMA` checks only the listing, not the server, for a fold-equal namespace. With the capability it may later drop the listing round trip, and it still takes the namespace's and table's spelling from the server's answer (#762 makes that a rule in `duckdb-client/DESIGN.md`) |
+| duckdb-client | Resolves through listings; conflict-checks DDL itself | Has truffle's hazard: for a namespace its listing does not show, it builds the write path from the name the user typed (`HoglakeTransaction::GetSchema`'s probe). The fix is PostHog/hoglake#762, which, like truffle's, ships before step 3 reaches a server the extension writes to. It binds a file without field ids by the server's rule from PostHog/hoglake#766 on, which fixes #761 ([Ingestion](#ingestion-and-file-registration)). Step 5 is done: with the capability it asks the server for each typed name (a namespace at head, a table at the transaction's pin) instead of listing the namespace's tables, and resolves a case-only pair by the server's rule; it takes every spelling from the server's answer, and keeps the listings for an older server, a remote schema and `SHOW TABLES` (`duckdb-client/DESIGN.md` §Identifier case) |
 | hedgerow | Matches source and destination columns by exact name | None |
 | millrace | Looks configured columns up by exact name | None |
 | webui | Routes by names from listings | None required |
@@ -1002,9 +999,13 @@ that create is refused.
    the flag with its old default, off. The same holds for a rollback to
    either. From here the uniqueness rule holds for everything new. The
    flag is then removed in a later release.
-5. **Other clients.** The DuckDB extension may drop its listing round
-   trip; it still builds paths from the spelling the server answers
-   (#762). (pyhoglake was planned here and moved to step 3.)
+5. **Other clients.** Done for the DuckDB extension: against a server
+   that advertises `case-insensitive-names-v1` it asks for each typed
+   name instead of listing the namespace's tables in every transaction,
+   resolves a case-only pair by the rule above (the exact spelling, else
+   `ambiguous_name`), and still builds paths from the spelling the
+   server answers (#762). (pyhoglake was planned here and moved to
+   step 3.)
 6. **Enforce in the database.** Once the flag is on and three audits
    are empty in every environment (case-only pairs, tables and views
    that share a name, live version rows on dropped tables), a later

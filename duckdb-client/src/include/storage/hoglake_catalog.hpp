@@ -49,6 +49,13 @@ public:
 	bool HasCapability(const string &capability) const {
 		return capabilities.find(capability) != capabilities.end();
 	}
+	//! The server resolves namespace and table names by ASCII case fold and
+	//! answers the stored spelling (docs/identifier-case.md), so a typed
+	//! name is resolved by one request for it rather than a listing
+	//! (DESIGN.md "Identifier case").
+	bool ResolvesNameCase() const {
+		return HasCapability("case-insensitive-names-v1");
+	}
 	//! Attach-scoped pin: valid when SNAPSHOT_VERSION was given.
 	optional_idx AttachSnapshotVersion() const {
 		return options.snapshot_version;
