@@ -92,7 +92,8 @@ def pg(engine: str, sql: str) -> list[tuple]:
     with psycopg.connect(
         host="127.0.0.1", port=PG_PORTS[engine], dbname=PG_DB[engine], user="bench", password="bench", autocommit=True
     ) as conn:
-        return conn.execute(sql).fetchall()
+        cur = conn.execute(sql)
+        return cur.fetchall() if cur.description else []
 
 
 def catalog_rows(engine: str, catalog: str) -> dict:
