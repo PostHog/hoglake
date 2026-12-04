@@ -1018,8 +1018,15 @@ class HogliteExpiryIntegrationTest {
         val (c, t1) = setup()
         store.createTable(c, "ns", "t2", listOf(ColumnDef("id", ColType.LONG)))
         val sharedPath = "s3://hoglake-it/$c/data/shared.parquet"
+        val otherPath = "s3://hoglake-it/$c/data/other.parquet"
         store.commit(c, appendReq(c, "shared.parquet"))
-        store.commit(c, appendReq(c, "shared.parquet", table = "t2"))
+        store.commit(c, appendReq(c, "other.parquet", table = "t2"))
+        // Simulate a legacy catalog where two tables share the same immutable S3 path.
+        store.catalogOperation(c) {
+            val tx = HogliteTx()
+            tx.add("UPDATE files SET path = ? WHERE path = ?", sharedPath, otherPath)
+            store.runTx(c, HogliteCatalogStore.freshTxid("seed-shared-path"), null, tx)
+        }
 
         // End t1's row and expire snapshots; t1's ended row is purged without queueing sharedPath.
         store.truncateTable(c, "ns", "t", t1.tableUuid, "test", "end t1 reference")
