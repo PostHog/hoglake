@@ -1012,4 +1012,40 @@ class HogliteExpiryIntegrationTest {
         val json = store.json.readTree(run[0].asString())
         assertThat(json["purge_remaining"]?.isNull != false).isTrue()
     }
+
+    @Test
+    fun `expiry purge skips queueing a path still referenced by a live file in another table`() {
+        val (c, t1) = setup()
+        val t2 = store.createTable(c, "ns", "t2", listOf(ColumnDef("id", ColType.LONG)))
+        val sharedPath = "s3://hoglake-it/$c/data/shared.parquet"
+        val otherPath = "s3://hoglake-it/$c/data/other.parquet"
+        store.commit(c, appendReq(c, "shared.parquet"))
+        store.commit(c, appendReq(c, "other.parquet", table = "t2"))
+        // Simulate a legacy catalog where two tables share the same immutable S3 path.
+        store.catalogOperation(c) {
+            val tx = HogliteTx()
+            tx.add("UPDATE files SET path = ? WHERE path = ?", sharedPath, otherPath)
+            store.runTx(c, HogliteCatalogStore.freshTxid("seed-shared-path"), null, tx)
+        }
+
+        // End t1's row and expire snapshots; t1's ended row is purged without queueing sharedPath.
+        store.truncateTable(c, "ns", "t", t1.tableUuid, "test", "end t1 reference")
+        shortRetention(c)
+        ageSnapshots(c)
+
+        val retirement = HogliteRetirement(store, queueCeiling = 1)
+        val result = HogliteExpiry(store, 100, 10_000, retirement = retirement).runOnce(c, 100)
+        assertThat(result.dataFilesPurged).isEqualTo(1)
+        // MUTATION: remove the NOT EXISTS guard and removals holds 1 undrained row for sharedPath,
+        // stalling retirement at queueCeiling = 1.
+        assertThat(n(c, "SELECT COUNT(*) FROM removals WHERE path = ?", sharedPath)).isZero()
+        assertThat(n(c, "SELECT COUNT(*) FROM files WHERE path = ?", sharedPath)).isEqualTo(1)
+
+        // Now drop t2; retirement at ceiling=1 succeeds cleanly and queues sharedPath once.
+        store.dropTable(c, "ns", "t2", t2.tableUuid, "test", "retire")
+        ageSnapshots(c)
+        HogliteExpiry(store, 100, 10_000, retirement = retirement).runOnce(c, 100)
+        assertThat(n(c, "SELECT COUNT(*) FROM files WHERE path = ?", sharedPath)).isZero()
+        assertThat(n(c, "SELECT COUNT(*) FROM removals WHERE path = ?", sharedPath)).isEqualTo(1)
+    }
 }
