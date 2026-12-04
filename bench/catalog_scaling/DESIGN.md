@@ -215,9 +215,6 @@ line running at a time: DuckLake 2.52 s, Hoglake 0.10 s.
   [mixed v2](MIXED-V2.md).
 - **Disclose configuration** next to every chart: DuckLake defaults
   (inlining on), the retry settings, one table shape.
-- **Ask the DuckLake maintainers to review the setup** before the post,
-  as Raasveldt et al. [6] recommend for comparisons run by one system's
-  authors.
 
 ## 9. Limitations
 
