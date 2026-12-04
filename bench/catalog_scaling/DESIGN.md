@@ -3,7 +3,7 @@
 | | |
 | --- | --- |
 | Specification | v3 draft. v2 (frozen `protocol.json`, archived with local-02) governs local-02. |
-| Status | Local phase done (local-02). v3 smoke run done (§7.2). AWS phase not started. |
+| Status | Local phase done (local-02). v3 smoke run done (§7.2). AWS phase dropped; production-scale results come from [mixed v2](MIXED-V2.md). |
 | Owner | Bill Guowei Yang · last updated 2026-12-04 |
 | Driver | [`ladder.py`](ladder.py), [`experiments.py`](experiments.py), [`probes.py`](probes.py), [`report.py`](report.py), [`docker-compose.yml`](docker-compose.yml) |
 
@@ -21,6 +21,12 @@ maintenance completes, and writer memory.
 
 It tests the catalog claims of the Hoglake post. Claims 3
 (observability) and 4 (tenant isolation) are out of scope.
+
+**Role.** This is the supporting benchmark. [Mixed v2](MIXED-V2.md)
+measures capacity on PostHog's workload at production size and gives the
+post its headline. This benchmark explains it: it isolates the catalog
+at many catalog sizes, runs locally in hours, and doubles as a
+regression check for Hoglake's DuckDB client.
 
 | Claim | Hypothesis | Workload |
 | --- | --- | --- |
@@ -87,6 +93,7 @@ benchmark; it grows files in one table, this grows tables.
 | W2 | Attach + first query | 10 new processes: `ATTACH`, `SELECT count(*)` on `static`, a 1,000-row table nothing writes to (v3; v2 read `hot`) | p50 attach, first query, total |
 | W3 | Models published under writes | 3 min: writer appends every 1 s; a `CREATE TABLE AS` model starts every 15 s, 60 s timeout | Models published of 12; writer errors |
 | W3s | Write-rate sweep (v3) | W3 with the writer every 4 s and every 0.25 s | Same |
+| W3w | Writer-count sweep (planned) | W3 with 1, 8 and 32 concurrent writers on `hot`, matching Millpond's replicas per table | Same |
 | W4 | Dropped history and expiry | 1K live tables; add 0, 2K, 4K, 8K, 16K dropped; W1 after each; expire and clean up; W1 again | Commit p50 per step; expiry time and outcome |
 | W5 | Writes during maintenance | 8K catalog: writer every 1 s, 3 min idle then 3 min with compaction, expiry and cleanup every 10 s | Writer p50/p99 idle vs during; maintenance errors |
 | W6 | Writer memory | 30 min: writer every 1 s; another session creates, alters, drops tables | Writer RSS |
@@ -200,22 +207,17 @@ line running at a time: DuckLake 2.52 s, Hoglake 0.10 s.
   Hoglake W2 growth (0.30 → 0.49 s) is mostly this effect. DuckLake's
   W2 cost is catalog-wide and did not change with the table read.
 
-## 8. Before publishing
+## 8. Next steps
 
-- **Run the AWS phase:** us-east-1, one DuckDB host and one catalog
-  database host per line, S3, rungs to 59K, three passes in randomized
-  order, median and range reported. Inputs needed: production DuckLake
-  Postgres setup, credentials (`aws sso login --profile mw-dev-write`),
-  approval of the $300 cap.
-- **Freeze v3** (this document's v3 items) before the AWS phase.
+- **Run W3w** (writer-count sweep) locally, then a v3 local run (local-03)
+  at 1K–32K with every v3 change, to replace local-02 in the appendix.
+- **No AWS phase.** Production size and production load are covered by
+  [mixed v2](MIXED-V2.md).
 - **Disclose configuration** next to every chart: DuckLake defaults
   (inlining on), the retry settings, one table shape.
-- **Ask the DuckLake maintainers to review the setup** before
-  publishing, as Raasveldt et al. [6] recommend for comparisons run by
-  one system's authors.
-- **Charts for the post:** commit p50 against tables (W1), and models
-  published under writes (W3). This document is the linked
-  full-disclosure appendix.
+- **Ask the DuckLake maintainers to review the setup** before the post,
+  as Raasveldt et al. [6] recommend for comparisons run by one system's
+  authors.
 
 ## 9. Limitations
 
