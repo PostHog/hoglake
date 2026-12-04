@@ -569,7 +569,8 @@ Deliberate omissions:
   Not quite: today's verifier ignores an unknown claim, so `tab` beside a
   grant it reads would be dropped and widen to the catalog. The proposed
   append-only shape ([auth.md](auth.md#append-only-table-tokens), not
-  implemented) carries `tab` only on the new `append` word for that reason.
+  implemented) carries `tab` only on the new `append` word, in every catalog
+  of its token, for that reason, and recommends keying it on `table_uuid`.
 
 ### Routing amendment to §6.2
 
