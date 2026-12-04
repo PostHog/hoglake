@@ -684,6 +684,157 @@ nor `org`; a routed operator's `cat` must say `admin`), enforced in hoglake
 too. Operator tokens are therefore only as safe as the keys in
 the JWKS: whoever can sign with them is an operator.
 
+### Append-only table tokens
+
+**Status: PROPOSED, not implemented.** Nothing below is built; today's
+verifier does not know `append` or `tab`. The proposal is for a stream writer
+that appends to named tables and should hold nothing else: today the narrowest
+grant that commits is `write` on the whole catalog, which also drops,
+truncates and alters every table in it, and a `scoped` token narrows only to
+contained namespaces ([auth-tenancy.md](auth-tenancy.md) §6.2a), not to a table.
+
+**Claims.** A `tenant` token (`ten` absent or `tenant`) may carry:
+
+```jsonc
+"cat": { "lake": ["append"] },
+"tab": { "lake": ["events.raw", "events.raw_late"] }
+```
+
+- `append` is a scope word ordered `read < append < write`: it satisfies
+  `read`, and `write`, `maintenance` and `admin` satisfy it.
+- `tab` is `{"<catalog>": ["<namespace>.<table>", …]}`, the shape
+  [auth-tenancy.md](auth-tenancy.md) §6.2 reserved. Parsed strictly, nothing
+  dropped: an object; each key a catalog that `cat` grants exactly
+  `["append"]`; each value a non-empty array of at most 200 distinct strings,
+  each exactly one `.` between two valid identifiers. Names are matched as
+  the store resolves them, by ASCII case fold
+  ([identifier-case.md](identifier-case.md)); which helper does it is to verify.
+- The two come together: a catalog whose `cat` holds `append` must have a
+  `tab` entry and vice versa, and `append` may not sit beside any other word.
+  A `tab` on a `scoped`, `operator` or console-operator token, or beside
+  `scope`, `rtg`, `prd` or the session profile, refuses the token
+  (`invalid_token`). `dlg`, `cli` and `org` apply unchanged: with `dlg` the
+  commit's `author` is recorded as `<author> via <sub>` (`resolveActor`,
+  `AuthPlugin.kt:291`).
+- An integer `iat`, and `exp − iat` at most `HOGLAKE_AUTH_SCOPED_MAX_LIFETIME_SECONDS`,
+  as for a scoped token: the lifetime bounds how long a rollback must wait.
+- Not via the OAuth `scope` claim: `hoglake:<catalog>:append` refuses the
+  token, so the two spellings cannot disagree about a grant `tab` bounds.
+
+**Routes.** A `tab` caller is decided by an allowlist, as a scoped caller is
+by `AuthPolicy.SCOPED_ROUTES` (`AuthPolicy.kt:566`): a route not listed answers
+403 `insufficient_scope`, and a route added to the table stays closed to it.
+
+| route | answer |
+| --- | --- |
+| `GET /v1/catalogs` | its catalogs, as for any tenant (filtered by `cat`) |
+| `GET /v1/catalogs/{c}` | allowed; the body names no tables (`CatalogDto`, `Dto.kt:90`) |
+| `GET …/namespaces/{ns}/tables/{t}` and its `scan`, `files`, `files/{id}/stats`, `partitions`, `partitions/values`, `partitions/lookup`, `changes` | allowed when `ns.t` is in `tab`; otherwise 404, worded as a missing table |
+| `POST …/commit`, `POST …/commit/prepared` | allowed after the body check below |
+| every other route: namespace and table listings, snapshots, export, stats, table create/drop/truncate/alter, views, options, table creations, uploads, the other commit routes, receipts, consumers, publications, maintenance | 403 `insufficient_scope` |
+
+**The commit check.** Both commit routes parse `CommitRequestDto`
+(`Dto.kt:547`) strictly: unknown properties are a 400 (`WireJson.kt:84`), so
+the body is exactly `appends`, `deletes`, `read_snapshot`, `author`,
+`message`, `idempotency_key`. It carries no schema change, no partition-spec
+change and no compaction or rewrite marker: alters are their own route,
+replacements' `file_ends` are accepted only by `/commit/replacements/prepared`
+(`Routes.kt:712`), compaction is `maintenance`. So an append is exactly:
+`deletes` absent or empty, and every `appends[]` entry's
+`namespace.table` in `tab`. Anything else is refused before the commit reads
+or writes and before a receipt can replay, in `receiveCommit` beside
+`requireScopedNamespaces` (`Routes.kt:1286`): `deletes` with 403
+`insufficient_scope`, an unlisted table with the 404 above. The other commit
+routes stay closed although some carry appends only, since each exists for a
+contract a stream writer does not need (open question below).
+
+**What a commit can register.** Verified: a plain append may register any
+path under the catalog's `data_path` (`validatePathsUnderDataPath`,
+`CommitService.kt:1534`), including one another table's row already names:
+"duplicate paths against live/historical file rows stay legal"
+(`CommitService.kt:1035`); only a replacement refuses a recorded path
+(`CommitService.kt:1000`), and containment ([auth-tenancy.md](auth-tenancy.md) §6.2b) and the object-prefix
+layout bound paths only where configured. The cleanup drain does not delete
+an object while any file row names it, so this is not a delete primitive; but
+an append token could publish another table's files, and with them its rows,
+into its own table. Proposed: for a `tab` caller the commit also refuses (422)
+any path the catalog has recorded, live or ended, as replacements do. Whether
+to bind paths to a per-table prefix as well is open.
+
+**Under `warn`.** Every refusal above is answered in every mode, as a
+scoped token's are: `warn` lets through only callers that predate auth, and
+these are new. Today the bypass is keyed on the kind
+(`Caller.Kind.requiresEnforcement`, `Caller.kt:107`; `AuthPlugin.kt:517`),
+and a tenant's `InsufficientScope` is served with `warn_allowed`, so the check
+must key on the caller (a `tab` present), not on `TENANT`.
+
+**Older verifiers, verified.** Today `Scope.parseAll` drops an unknown word
+(`Scope.kt:67`), `tenantCat` drops a catalog left with no known word
+(`JwtVerifier.kt:691`), and a tenant token left with no catalog is refused
+`missing_claim` (`JwtVerifier.kt:825`). Unknown claims such as `tab` are
+ignored. So an append token on an older replica is refused, never read as an
+ordinary tenant token, but a refused token under `warn` is counted `invalid`
+and served as under `off` (`AuthPlugin.kt:507-526`), with the body's `author`
+taken as given (`AuthPlugin.kt:298`): the stream writer's commits succeed
+there with no bound at all. The rules:
+
+1. A claim that narrows authority must never be readable by an older
+   verifier as the authority it narrows. `tab` rides only on `append`, which
+   an older verifier cannot read as a grant; `tab` beside `write` is refused
+   here and must never be minted. §6.2's note that `tab` "can be added
+   without a version bump" holds only under this rule.
+2. A verifier that knows `tab` refuses a token whose `tab` it cannot fully
+   parse, and any other scope word, known or not, in a catalog `tab` names.
+3. No token shape makes an older `warn` replica fail closed, `crit`
+   included (today's verifier refuses any `crit`, `Jwt.kt:204`, and `warn`
+   serves that refusal too). So every replica serving the catalog runs the
+   new verifier before the first append token is minted, and a rollback never
+   goes below it while one is valid (at most the lifetime cap above).
+4. A hoglite backend verifies tokens itself; whether it drops `append` is
+   to verify, which is why `rtg` is refused beside `tab` here.
+
+**Schema evolution.** The append token cannot alter (`…/alter` is 403). A
+commit carries no schema; a file's provided `column_stats` naming a field id
+the table does not have is a 422 (`CommitService.kt:2181`); a schema change
+after the writer's `read_snapshot` is 409 `ddl_since_read_snapshot`,
+re-prepare. Whether a deferred-stats file whose footer has extra columns is
+accepted, and those columns ignored by readers, is to verify. So the writer's
+new columns must be added by a `write` or operator credential first; a writer
+that meets a 403 on `alter` should hold the batch, not drop the column.
+
+**Errors and audit.** No new reasons: `invalid_token` for a malformed or
+forbidden combination, 403 `insufficient_scope` and 404 as above. Each
+refusal writes the existing `auth_refused` audit line with
+`outcome=refused` (`countRefusal`, `AuthPlugin.kt:821`); its detail names
+the table and, for `deletes`, says so.
+
+**Vectors** in `contract-vectors.json`: `tenant_append_table` (accept);
+mutations refused `invalid_token`: `tab` beside `write`, `tab` without
+`append`, `append` without `tab`, `tab` on a `scoped` token, `tab` with `rtg`,
+a malformed `tab` entry, `hoglake:lake:append` in `scope`.
+
+Implementation checklist:
+
+- [ ] `Scope.APPEND` between `READ` and `WRITE`; `Caller.tables`; strict `tab`
+  parsing and the combination rules in `JwtVerifier`.
+- [ ] The route allowlist in `AuthPolicy`, with a totality test like
+  `SCOPED_ROUTES`'; enforcement under `warn` keyed on the caller.
+- [ ] The commit body check and the recorded-path refusal, before replay.
+- [ ] Vectors above; verifier tests that drop, truncate, alter, `deletes`,
+  an unlisted table and a recorded path are refused under `warn` and
+  `enforce`; a schema-drift test with an append token.
+- [ ] Hoglite: refuse, or implement, before `rtg` is allowed with `tab`.
+
+Open questions:
+
+- Bind `tab` to a table's uuid (as §10.3 does) rather than its name, so a
+  drop and recreate does not inherit the grant? The writer can send
+  `expected_table_uuid` meanwhile.
+- `/commit/uploads` and `/commit/transaction` with appends only, and the
+  upload claims a claimed-upload writer needs: open them to `tab` callers?
+- Per-table path prefixes for `tab` callers, beyond refusing recorded paths.
+- Catalog-wide `append` without `tab`.
+
 ### Errors
 
 - `401` with `WWW-Authenticate: Bearer error=<reason>` for a missing, malformed,
