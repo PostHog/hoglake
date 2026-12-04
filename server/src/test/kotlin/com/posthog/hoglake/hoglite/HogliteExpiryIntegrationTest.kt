@@ -1016,7 +1016,7 @@ class HogliteExpiryIntegrationTest {
     @Test
     fun `expiry purge skips queueing a path still referenced by a live file in another table`() {
         val (c, t1) = setup()
-        store.createTable(c, "ns", "t2", listOf(ColumnDef("id", ColType.LONG)))
+        val t2 = store.createTable(c, "ns", "t2", listOf(ColumnDef("id", ColType.LONG)))
         val sharedPath = "s3://hoglake-it/$c/data/shared.parquet"
         val otherPath = "s3://hoglake-it/$c/data/other.parquet"
         store.commit(c, appendReq(c, "shared.parquet"))
@@ -1042,7 +1042,7 @@ class HogliteExpiryIntegrationTest {
         assertThat(n(c, "SELECT COUNT(*) FROM files WHERE path = ?", sharedPath)).isEqualTo(1)
 
         // Now drop t2; retirement at ceiling=1 succeeds cleanly and queues sharedPath once.
-        store.dropTable(c, "ns", "t2")
+        store.dropTable(c, "ns", "t2", t2.tableUuid, "test", "retire")
         ageSnapshots(c)
         HogliteExpiry(store, 100, 10_000, retirement = retirement).runOnce(c, 100)
         assertThat(n(c, "SELECT COUNT(*) FROM files WHERE path = ?", sharedPath)).isZero()
