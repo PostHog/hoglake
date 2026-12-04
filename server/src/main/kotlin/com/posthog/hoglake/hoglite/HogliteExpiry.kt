@@ -486,10 +486,12 @@ internal class HogliteExpiry(
                 // (mirrors HogliteRetirement.retireBatch, PostHog/hoglake#773).
                 tx.add(
                     "INSERT INTO removals(path, file_kind, reason, queued_snapshot, queued_at) " +
-                        "SELECT DISTINCT r.path, 'delete', 'snapshot_expiry', ?, ? FROM dvs r " +
-                        "WHERE r.delete_file_id IN ($victimIds) " +
-                        "AND r.end_snapshot IS NOT NULL AND r.end_snapshot <= ? " +
-                        "AND NOT EXISTS (SELECT 1 FROM files o WHERE o.path = r.path) " +
+                        "SELECT r.path, 'delete', 'snapshot_expiry', ?, ? FROM (" +
+                        "SELECT DISTINCT path FROM dvs " +
+                        "WHERE delete_file_id IN ($victimIds) " +
+                        "AND end_snapshot IS NOT NULL AND end_snapshot <= ?" +
+                        ") r " +
+                        "WHERE NOT EXISTS (SELECT 1 FROM files o WHERE o.path = r.path) " +
                         "AND NOT EXISTS (" +
                         "SELECT 1 FROM dvs o WHERE o.path = r.path " +
                         "AND NOT (o.delete_file_id IN ($victimIds) " +
@@ -553,9 +555,10 @@ internal class HogliteExpiry(
                 // upload still references it (PostHog/hoglake#773).
                 tx.add(
                     "INSERT INTO removals(path, file_kind, reason, queued_snapshot, queued_at) " +
-                        "SELECT DISTINCT r.path, 'delete', 'snapshot_expiry', ?, ? FROM dvs r " +
-                        "WHERE r.data_file_id IN ($victimIds) " +
-                        "AND NOT EXISTS (" +
+                        "SELECT r.path, 'delete', 'snapshot_expiry', ?, ? FROM (" +
+                        "SELECT DISTINCT path FROM dvs WHERE data_file_id IN ($victimIds)" +
+                        ") r " +
+                        "WHERE NOT EXISTS (" +
                         "SELECT 1 FROM files o WHERE o.path = r.path " +
                         "AND NOT (o.id IN ($victimIds) AND o.end_snapshot IS NOT NULL AND o.end_snapshot <= ?)" +
                         ") " +
@@ -571,10 +574,12 @@ internal class HogliteExpiry(
                     tx.add("DELETE FROM dvs WHERE data_file_id IN ($victimIds)")
                 tx.add(
                     "INSERT INTO removals(path, file_kind, reason, queued_snapshot, queued_at) " +
-                        "SELECT DISTINCT r.path, 'data', 'snapshot_expiry', ?, ? FROM files r " +
-                        "WHERE r.id IN ($victimIds) " +
-                        "AND r.end_snapshot IS NOT NULL AND r.end_snapshot <= ? " +
-                        "AND NOT EXISTS (" +
+                        "SELECT r.path, 'data', 'snapshot_expiry', ?, ? FROM (" +
+                        "SELECT DISTINCT path FROM files " +
+                        "WHERE id IN ($victimIds) " +
+                        "AND end_snapshot IS NOT NULL AND end_snapshot <= ?" +
+                        ") r " +
+                        "WHERE NOT EXISTS (" +
                         "SELECT 1 FROM files o WHERE o.path = r.path " +
                         "AND NOT (o.id IN ($victimIds) AND o.end_snapshot IS NOT NULL AND o.end_snapshot <= ?)" +
                         ") " +
