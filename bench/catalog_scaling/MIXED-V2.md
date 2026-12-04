@@ -19,7 +19,13 @@ same query engine (DuckDB v2.0.1) and the same hardware. Only the
 catalog and its native ingestion path differ. The intended headline:
 
 > At 59K tables, a DuckLake stack stops keeping modeled data fresh at
-> load M×; Hoglake sustains N× on the same engine and hardware.
+> M× PostHog's commit load; Hoglake sustains N× on the same engine and
+> hardware.
+
+The catalog's load is commits, not rows: how often writers commit, how
+many commit at once, how large the catalog is, and model commits landing
+between ingestion commits. So the benchmark keeps those at production
+level and scales down row volume and engine hardware (§4.2).
 
 Catalog scaling explains *why* (per-commit catalog cost, session load,
 snapshot conflicts). This benchmark shows *what it costs a user*.
@@ -31,7 +37,7 @@ snapshot conflicts). This benchmark shows *what it costs a user*.
 | Engine | Hoglake on Trino, DuckLake on DuckDB 1.5.6 | DuckDB v2.0.1 on every line |
 | Ingestion | Benchmark writer | Millpond's production sink code, driven by the replay |
 | Lines | Hoglake, DuckLake | Hoglake, DuckLake, Iceberg |
-| Load | 1× only | Steps 1×, 2×, 4×, 8×, bisect; plus single-load sweeps |
+| Load | 1× only, 10K rows/s | Production commit load at 1/10 row volume; steps 1×, 2×, 4×, 8×, bisect; plus single-load sweeps |
 | Catalog database | Postgres in the pod | RDS matched to production |
 
 Mixed v1's query and S3-request gaps came from Trino vs DuckDB, not the
@@ -63,13 +69,14 @@ the catalog effect v2 sets out to measure cleanly.
 
 | Component | Per line |
 | --- | --- |
-| Engine and Millpond hosts | 2× `r7gd.12xlarge`, 58 vCPUs and 256 GiB allocated (as mixed v1) |
+| Engine and Millpond host | 1× `r7gd.8xlarge` (32 vCPUs, 256 GiB), sized for 1/10 row volume |
 | Catalog database | RDS `db.m8gd.2xlarge`, Postgres 16, multi-AZ, 500 GB: production megaduck's configuration |
 | Object store | S3, one bucket prefix per run |
 | Region | us-east-1, one availability zone for compute |
 
-Multi-AZ adds synchronous replication to every catalog commit, as in
-production. All lines get it.
+The catalog database stays at production size: it is the system under
+test. Multi-AZ adds synchronous replication to every catalog commit, as
+in production. All lines get it.
 
 ## 4. Workload
 
@@ -81,22 +88,26 @@ production. All lines get it.
   accumulate-and-flush loop, fed by the replay. Kafka consumption costs
   the same on every line and is not the catalog. Acknowledgement is the
   sink's successful write (for Iceberg, icebox's commit); offsets are
-  not modeled. Each sink keeps its production flush policy (DuckLake 256 MB or 60 s;
-  Hoglake 2 GiB or 120 s). This favors neither sink's design but makes
-  Hoglake commit less often, which the write-up states.
+  not modeled. Each sink keeps its production flush policy (DuckLake
+  256 MB or 60 s; Hoglake 2 GiB or 120 s), with size thresholds divided
+  by the row-scale factor so flushes fire at production cadence. Hoglake
+  commits less often than DuckLake, as in production; the write-up
+  states it.
 - **Writers:** production replica counts at 1× (DuckLake 32, Hoglake 16
-  on `events`), multiplied by the load step, capped at the partition
-  count.
+  on `events`), multiplied by the load step, so each writer keeps its
+  production cadence.
 - **Models:** mixed v1's M1 (every minute), M2 (5 min), M3 (15 min) per
   cohort.
 - **Queries:** 55% dashboard, 30% drilldown, 15% broad (mixed v1's set).
 
 ### 4.1 Load
 
-1× is PostHog's measured production `events` rate: **41,800 rows/s**
-(2026-09-23). Models and queries keep mixed v1's ratio to ingestion
-(per 10K rows/s: 1 query/s, 76 models/h) until production model counts
-and query rates replace it.
+1× is PostHog's production `events` commit load: production writer
+counts and flush cadence, measured at **41,800 rows/s** on 2026-09-23,
+replayed at 1/10 row volume (4,180 rows/s). Models and queries keep
+mixed v1's ratio to production-equivalent ingestion (per 10K rows/s:
+1 query/s, 76 models/h, so about 4 queries/s and 318 models/h at 1×)
+until production model counts and query rates replace it.
 
 | Run set | What varies | What stays at 1× | Answers |
 | --- | --- | --- | --- |
@@ -107,12 +118,31 @@ and query rates replace it.
 Query-only scaling is left out: with one engine on every line it tests
 DuckDB, not the catalog.
 
+### 4.2 What is scaled down, and why it is safe
+
+| Kept at production level | Scaled down |
+| --- | --- |
+| Catalog size (10K, 59K tables) | Rows per flush, by 10× |
+| Writers per table and their commit cadence | Engine host: one `r7gd.8xlarge` instead of two `r7gd.12xlarge` |
+| Model schedule, and the 100M-row seed models scan, so model build times and their conflict windows stay realistic | Measured hold: 30 minutes instead of an hour |
+| Catalog database (RDS class, multi-AZ) | |
+
+Two guards:
+
+1. **Host saturation voids a step.** If the engine host's CPU, memory or
+   network exceeds 70% for more than 5 minutes, the step is not counted
+   as a catalog result.
+2. **Production anchor.** Each line runs one step (1× at 59K tables) at
+   full row volume on mixed v1's hardware. The scaled result stands only
+   if the anchor agrees with it on pass or fail and on freshness within
+   2×.
+
 ## 5. Sustainable criteria (pre-registered)
 
-A step passes only if all hold over the measured hour:
+A step passes only if all hold over the 30-minute measured hold:
 
 1. Ingestion backlog (released but not yet acknowledged rows) is not
-   growing (slope over the last 30 minutes ≤ 0 within noise).
+   growing (slope over the last 20 minutes ≤ 0 within noise).
 2. p95 release-to-visible ≤ 30 s. For Iceberg the bound is its commit
    interval plus 30 s, and its freshness is reported beside the others.
 3. ≥ 95% of scheduled models publish on time.
@@ -128,8 +158,9 @@ bisection.
   size.
 - **Per step:** p95 release-to-visible, ingestion backlog, models published on
   time, p95 data age of served models, query p95 by class.
-- **Cost:** EC2, RDS and S3 requests per run; cost per million rows
-  ingested at the capacity step.
+- **Cost:** EC2, RDS and S3 requests per run. Cost per unit of work is
+  not a headline: row volume is scaled, so it would not reflect
+  production.
 - **Explanatory:** catalog database CPU and `pg_stat_statements` (split
   as in catalog scaling), commit conflicts and retries, writer memory.
 
@@ -153,29 +184,33 @@ bisection.
 
 ## 8. Phases and cost
 
-Estimates use on-demand rates: 2× `r7gd.12xlarge` $6.53/h (as billed in
-mixed v1) and RDS `db.m8gd.2xlarge` multi-AZ about $1.6/h (to verify),
-so about **$8.1 per line-hour**. A run is
-about 1.75 h (restore, warmup, hour, drain, audit). Updated after each
-phase with billed numbers.
+Estimates use on-demand rates: `r7gd.8xlarge` about $2.2/h and RDS
+`db.m8gd.2xlarge` multi-AZ about $1.6/h (to verify), so about **$3.8 per
+line-hour**. A run is about 1 h (restore, warmup, 30-minute hold, drain,
+audit). The anchor uses mixed v1's hardware ($8.1 per line-hour, about
+1.75 h). Updated after each phase with billed numbers.
 
 | Phase | Runs | Estimate | Actual |
 | --- | ---: | ---: | ---: |
 | P0 local qualification, 3 lines | — | $0 | |
-| P1 fixtures: 3 lines × 10K and 59K, built once | 6 builds, ~4 h each line | ~$100 | |
-| P2 combined ladder: 3 lines × 2 sizes × ~5 steps | ~30 | ~$425 | |
-| P3 repeats at capacity and first failure | ~24 | ~$340 | |
-| P4 ingestion and modeling sweeps, 59K only | ~24 | ~$340 | |
-| Contingency (25%) | | ~$300 | |
-| **Total** | | **~$1,505** | |
+| P1 fixtures: 3 lines × 10K and 59K, built once | 6 builds, ~4 h each line | ~$45 | |
+| P2 combined ladder: 3 lines × 2 sizes × ~5 steps | ~30 | ~$115 | |
+| P2a production anchor: 3 lines, 1× at 59K, full volume | 3 | ~$45 | |
+| P3 repeats at capacity and first failure | ~24 | ~$90 | |
+| P4 ingestion and modeling sweeps, 59K only | ~24 | ~$90 | |
+| Contingency (25%) | | ~$95 | |
+| **Total** | | **~$480** | |
 
-P2 alone gives the headline (~$525 with P1). P3 and P4 make it robust
+P1, P2 and P2a give the headline (~$205). P3 and P4 make it robust
 and explain it; each can be decided after P2's results.
 
 ## 9. Fairness and disclosure
 
 - Same engine, hardware, catalog database class and workload on every
   line; each catalog uses its own native ingestion path.
+- Row volume is 1/10 of production; commit load, catalog size and the
+  catalog database are production level (§4.2). Stated with every
+  chart.
 - Configuration listed next to every chart: versions, flush policies,
   retry settings, data inlining (DuckLake default, on), Iceberg's commit
   interval.
