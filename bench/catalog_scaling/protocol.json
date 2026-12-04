@@ -13,10 +13,6 @@
       "why": "v1 and v2 specified the sweep but never ran it; whether a DuckLake model publishes depends on writer cadence."
     },
     {
-      "change": "New line ducklake-noinline: the release extension with DATA_INLINING_ROW_LIMIT 0, on its own Postgres (pg-ducklake-noinline, port 5545).",
-      "why": "With inlining on, DuckLake creates one Postgres table per table and schema version even for 1,000-row inserts (8,051 at 8K); the line separates that cost."
-    },
-    {
       "change": "Each run uses a fresh database per line (SCALING_PG_DB; the Hoglake server's HOGLAKE_JDBC_URL points at it).",
       "why": "In the local-02 spot check, release's Postgres also held earlier catalogs; DuckLake's session load scans the whole database's schema."
     },
@@ -42,12 +38,6 @@
       "extension": "hoglake duckdb-client at PostHog/hoglake main f04f85c6 (#780 DuckDB v2.0.1 port, #781 server-side name lookup, no per-transaction listing), built against DuckDB v2.0.1 8d78114e90 with OVERRIDE_GIT_DESCRIBE=v2.0.1; ext/hoglake-f04f85c6/hoglake.duckdb_extension sha256 ef37a2fdee4a83c0fb3111d096318a7336dfd8c4c892da13e292d97a630cdef0",
       "server": "hoglake-server 1.4.12 from the same main f04f85c6, gradle :installDist on the host, image hoglake-server:catalog-scaling-f04f85c6 (9ced9a461840), PostgreSQL backend",
       "smoke_test": "duckdb-client live suite against this server: 14 test files, 726 assertions, 0 skipped; 48 append-guard and 19 remote-pin checks"
-    },
-    "ducklake-noinline": {
-      "duckdb": "v2.0.1",
-      "extension": "same binary as ducklake-release",
-      "attach_option": "DATA_INLINING_ROW_LIMIT 0",
-      "catalog_format": "1.1"
     }
   },
   "settings_held_equal": {
@@ -55,7 +45,7 @@
     "object_store": "one MinIO; one fresh bucket per run, a separate prefix per engine and catalog",
     "duckdb_threads": 4,
     "duckdb_memory_limit": "4GB",
-    "data_inlining": "DuckLake default (on) for ducklake-release and ducklake-main; off for ducklake-noinline.",
+    "data_inlining": "DuckLake default (on). Reported, not disabled: it is what a user gets.",
     "catalog_statistics": "ANALYZE of the whole catalog database after every build step (see changes_from_v1); autovacuum at Postgres defaults"
   },
   "ducklake_retry_settings": {

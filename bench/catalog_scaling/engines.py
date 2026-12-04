@@ -18,18 +18,14 @@ EXTENSIONS = {
     # One directory per build: DuckDB derives the entrypoint from the file name.
     "ducklake-release": f"{EXT_DIR}/ducklake-08089b16dc/ducklake.duckdb_extension",
     "ducklake-main": f"{EXT_DIR}/ducklake-c4c50e75/ducklake.duckdb_extension",
-    # The release build with data inlining off (v3): separates inlining's per-table Postgres tables from the rest.
-    "ducklake-noinline": f"{EXT_DIR}/ducklake-08089b16dc/ducklake.duckdb_extension",
     "hoglake": f"{EXT_DIR}/hoglake-f04f85c6/hoglake.duckdb_extension",
 }
-PG_PORTS = {"ducklake-release": 5541, "ducklake-main": 5544, "ducklake-noinline": 5545, "hoglake": 5542}
-PG_CONTAINERS = {"ducklake-release": "pg-ducklake", "ducklake-main": "pg-ducklake-main",
-                 "ducklake-noinline": "pg-ducklake-noinline", "hoglake": "pg-hoglake"}
+PG_PORTS = {"ducklake-release": 5541, "ducklake-main": 5544, "hoglake": 5542}
+PG_CONTAINERS = {"ducklake-release": "pg-ducklake", "ducklake-main": "pg-ducklake-main", "hoglake": "pg-hoglake"}
 # SCALING_PG_DB puts every line in a fresh database of the same name (v3: one database per run).
 # For Hoglake the server must point at the same database (HOGLAKE_JDBC_URL).
 PG_DB = {engine: os.environ.get("SCALING_PG_DB") or default for engine, default in
-         {"ducklake-release": "ducklake", "ducklake-main": "ducklake", "ducklake-noinline": "ducklake",
-          "hoglake": "hoglake"}.items()}
+         {"ducklake-release": "ducklake", "ducklake-main": "ducklake", "hoglake": "hoglake"}.items()}
 HOGLAKE_API = os.environ.get("SCALING_HOGLAKE_API", "http://127.0.0.1:8180")
 # One bucket per run (protocol v2). A catalog database restored from a
 # pg_dump still names its run's bucket, and a server started on it will
@@ -89,9 +85,7 @@ class Lake:
                     con.execute(f"SET {key} = {value}")
             con.execute(
                 f"ATTACH 'ducklake:postgres:{pg_dsn(self.engine)}' AS lake "
-                f"(DATA_PATH '{self.data_path()}', METADATA_SCHEMA '{self.catalog}'"
-                + (", DATA_INLINING_ROW_LIMIT 0" if self.engine == "ducklake-noinline" else "")
-                + ")"
+                f"(DATA_PATH '{self.data_path()}', METADATA_SCHEMA '{self.catalog}')"
             )
         else:
             con.execute(f"LOAD '{EXTENSIONS[self.engine]}'")

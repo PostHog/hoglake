@@ -59,7 +59,6 @@ benchmark; it grows files in one table, this grows tables.
 | Line | Extension | Catalog |
 | --- | --- | --- |
 | DuckLake release | `ducklake` 08089b16dc, what DuckDB v2.0.1 installs | Postgres, format 1.1, defaults |
-| DuckLake, inlining off (v3) | same, `DATA_INLINING_ROW_LIMIT 0` | Postgres, format 1.1 |
 | Hoglake | `duckdb-client` at main f04f85c6 | Hoglake server f04f85c6 on Postgres |
 | DuckLake main (spot check only) | `ducklake` c4c50e75, upstream main | Postgres, format 2.0-dev1 |
 
@@ -68,10 +67,9 @@ benchmark; it grows files in one table, this grows tables.
 - **DuckLake defaults are the headline.** Tuned retries (100 retries,
   20 ms, backoff 1.05) are reported separately, as ClickBench lists
   tuned entries.
-- **Why the inlining-off line:** with inlining on, DuckLake creates a
-  Postgres table per DuckLake table and schema version even for
-  1,000-row inserts (8,051 at 8K). The line separates that cost from
-  the rest of DuckLake's design.
+- **Data inlining stays at DuckLake's default (on).** DuckLake then
+  creates a Postgres table per DuckLake table and schema version, even
+  for 1,000-row inserts (8,051 at 8K).
 - **Table shape:** 77 columns (26 `BIGINT`, 26 `DOUBLE`, 25 `VARCHAR`),
   100 rows; one 1,000-row `hot` table takes all probe writes.
 - **Population:** through each line's own extension, in transactions of
@@ -164,42 +162,37 @@ Full write-up: `benchmark-artifacts/catalog-scaling-20261203/local-02/README.md`
 
 ### 7.2 v3 smoke run (2026-12-04)
 
-Driver v3 at 1K, 2K and 4K. Three lines ran concurrently, each on a
-fresh database, with one new bucket. One run per point. Raw results and
-charts are in `catalog-scaling-deps/results/smoke-v3/`.
+Driver v3 at 1K, 2K and 4K, each line on a fresh database, one new
+bucket, one run per point. Raw results and charts are in
+`catalog-scaling-deps/results/smoke-v3/`. The run also had an
+exploratory DuckLake line with inlining off, since removed; its data
+stays in that directory.
 
-| Tables | Commit p50: release / inlining off / Hoglake | Warm commit, Postgres ms | Session-load rows |
+| Tables | Commit p50, DuckLake / Hoglake | Warm commit, Postgres ms | Session-load rows |
 | ---: | ---: | ---: | ---: |
-| 1K | 28 / 29 / 23 ms | 8.4 / 8.4 / 0.6 | 555K / 233K / 100 |
-| 2K | 27 / 29 / 22 ms | 14.0 / 13.0 / 0.8 | 1.1M / 466K / 1.1K |
-| 4K | 34 / 36 / 23 ms | 24.9 / 22.5 / 1.2 | 2.2M / 931K / 2.0K |
+| 1K | 28 / 23 ms | 8.4 / 0.6 | 555K / 100 |
+| 2K | 27 / 22 ms | 14.0 / 0.8 | 1.1M / 1.1K |
+| 4K | 34 / 23 ms | 24.9 / 1.2 | 2.2M / 2.0K |
 
-| Writer every | Models published of 12 at 1K / 2K / 4K: release | inlining off | Hoglake |
-| ---: | ---: | ---: | ---: |
-| 4 s | 12 / 12 / 12 | 12 / 12 / 12 | 12 / 12 / 12 |
-| 1 s | 12 / 12 / **0** | 12 / 12 / 12 | 12 / 12 / 12 |
-| 0.25 s | **0** / **0** / **0** | 12 / 12 / **0** | 12 / 12 / 12 |
+| Writer every | Models published of 12 at 1K / 2K / 4K: DuckLake | Hoglake |
+| ---: | ---: | ---: |
+| 4 s | 12 / 12 / 12 | 12 / 12 / 12 |
+| 1 s | 12 / 12 / **0** | 12 / 12 / 12 |
+| 0.25 s | **0** / **0** / **0** | 12 / 12 / 12 |
 
 Attach plus first query at 4K, re-measured on a static table with one
-line running at a time: release 2.52 s, inlining off 0.69 s, Hoglake
-0.10 s.
+line running at a time: DuckLake 2.52 s, Hoglake 0.10 s.
 
-- **Model publishing depends on writer rate, and inlining moves the
-  edge.** DuckLake release fails at 1K when the writer commits every
-  0.25 s, and at 4K when it commits every second. With inlining off,
-  DuckLake publishes up to 4K at 1 s, and fails at 4K at 0.25 s. Every
-  failure logged `ducklake_snapshot_pkey` conflicts: 731 in release's
-  Postgres, 301 with inlining off. Tuned retries did not change any
-  result. Hoglake published every model.
-- **Inlining explains most of DuckLake's session start, but not its
-  commit.** With inlining off there is one inlined-data table, against
-  4,086. Session-load rows fall by 58%, and attach + first query falls
-  by 3.7x at 4K. Session-load rows still double with each doubling of
-  tables. Warm-commit Postgres time is the same with and without
-  inlining, and grows 3x from 1K to 4K, while rows returned per commit
-  stay at 318. That fits a scan whose cost grows with the catalog but
-  whose result size does not. Hoglake's warm commit is 95 rows in
-  0.6–1.2 ms.
+- **Model publishing depends on writer rate.** DuckLake fails at 1K
+  when the writer commits every 0.25 s, and at 4K when it commits every
+  second. Every failure logged `ducklake_snapshot_pkey` conflicts (731).
+  Tuned retries did not change any result. Hoglake published every
+  model.
+- **DuckLake's commit cost grows with the catalog, not with what it
+  reads.** Warm-commit Postgres time grows 3x from 1K to 4K while rows
+  returned per commit stay at 318: a scan whose cost grows with the
+  catalog but whose result size does not. Hoglake's warm commit is 95
+  rows in 0.6–1.2 ms.
 - **The v2 W2 probe was confounded.** It read `hot`, and on Hoglake the
   first query lists that table's files. Those files grow with every
   probe write: 1,939 at 4K in this run. Read on `hot`, Hoglake's attach
@@ -215,8 +208,8 @@ line running at a time: release 2.52 s, inlining off 0.69 s, Hoglake
   Postgres setup, credentials (`aws sso login --profile mw-dev-write`),
   approval of the $300 cap.
 - **Freeze v3** (this document's v3 items) before the AWS phase.
-- **Disclose configuration** next to every chart: DuckLake defaults,
-  inlining on and off, the retry settings, one table shape.
+- **Disclose configuration** next to every chart: DuckLake defaults
+  (inlining on), the retry settings, one table shape.
 - **Ask the DuckLake maintainers to review the setup** before
   publishing, as Raasveldt et al. [6] recommend for comparisons run by
   one system's authors.
@@ -229,7 +222,7 @@ line running at a time: release 2.52 s, inlining off 0.69 s, Hoglake
 - **Local results are shape, not capacity.** One run per point on one
   laptop (Docker capped at 5 CPUs, 8 GiB), with ladders sharing it.
 - **The authors build Hoglake.** Mitigations: same engine, DuckLake at
-  released defaults plus tuned and inlining-off variants, pinned
+  released defaults plus a tuned-retry variant, pinned
   binaries, published raw results.
 - **One table shape.**
 - **W3 depends on writer cadence**, which is why the sweep exists.

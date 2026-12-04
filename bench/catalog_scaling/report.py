@@ -20,7 +20,6 @@ import matplotlib.pyplot as plt  # noqa: E402
 ENGINES = {
     "ducklake-release": {"label": "DuckLake 2.0 release", "color": "#d95f02", "marker": "o"},
     "ducklake-main": {"label": "DuckLake main (c4c50e75)", "color": "#e6ab02", "marker": "s"},
-    "ducklake-noinline": {"label": "DuckLake release, inlining off", "color": "#1b9e77", "marker": "^"},
     "hoglake": {"label": "Hoglake", "color": "#7570b3", "marker": "^"},
 }
 

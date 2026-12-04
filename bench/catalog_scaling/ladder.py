@@ -365,7 +365,7 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("run")
-    r.add_argument("--engine", required=True, choices=["ducklake-release", "ducklake-main", "ducklake-noinline", "hoglake"])
+    r.add_argument("--engine", required=True, choices=["ducklake-release", "ducklake-main", "hoglake"])
     r.add_argument("--out", required=True, type=Path)
     r.add_argument("--max-rung", type=int, default=RUNGS[-1])
     r.add_argument("--retry-check", action="store_true", help="also run the model probe with tuned DuckLake retries")
