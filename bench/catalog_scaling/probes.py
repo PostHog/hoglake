@@ -60,11 +60,18 @@ def summarize(values: list[float]) -> dict:
 # --- experiment 1: commit latency -------------------------------------------------
 
 
-def commit_latency(lake: Lake, table: str, *, warmup: int = 40, measured: int = 60) -> dict:
-    """Sequential appends of one 1,000-row batch to a fixed live table."""
+def commit_latency(lake: Lake, table: str, *, warmup: int = 40, measured: int = 60, on_warm=None) -> dict:
+    """Sequential appends of one 1,000-row batch to a fixed live table.
+
+    `on_warm` is called once after the warm-up appends, before the first
+    measured one (v3: the driver resets pg_stat_statements there, so the
+    catalog work it reads afterwards is warm commits only).
+    """
     insert = f"INSERT INTO {lake.rel(table)} SELECT {row_select('{n}')} FROM range({BATCH_ROWS}) r(i)"
     times, errors = [], []
     for n in range(warmup + measured):
+        if n == warmup and on_warm is not None:
+            on_warm()
         elapsed, err = lake.timed(insert.format(n=n * BATCH_ROWS))
         if n < warmup:
             continue
@@ -224,6 +231,7 @@ def model_publish_under_writes(
         "models_started": len(builds),
         "models_published": published,
         "model_errors": sum(1 for b in builds if b["error"]),
+        "model_error_samples": sorted({b["error"] for b in builds if b["error"]})[:3],
         "build_s": summarize([b["build_s"] for b in builds if b["published"]]),
         "writes": {**summarize(write_times), "errors": len(write_errors), "error_samples": write_errors[:3]},
         "builds": builds,

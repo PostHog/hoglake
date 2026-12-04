@@ -19,7 +19,8 @@ import matplotlib.pyplot as plt  # noqa: E402
 
 ENGINES = {
     "ducklake-release": {"label": "DuckLake 2.0 release", "color": "#d95f02", "marker": "o"},
-    "ducklake-main": {"label": "DuckLake main (c482d51)", "color": "#e6ab02", "marker": "s"},
+    "ducklake-main": {"label": "DuckLake main (c4c50e75)", "color": "#e6ab02", "marker": "s"},
+    "ducklake-noinline": {"label": "DuckLake release, inlining off", "color": "#1b9e77", "marker": "^"},
     "hoglake": {"label": "Hoglake", "color": "#7570b3", "marker": "^"},
 }
 
@@ -63,13 +64,13 @@ def rungs_chart(out: Path, rungs: dict[str, list[dict]], key, title: str, ylabel
     plt.close(fig)
 
 
-def models_chart(out: Path, rungs: dict[str, list[dict]]):
+def _models_bars(ax, rungs: dict[str, list[dict]], probe) -> list[str]:
+    """Grouped bars of models published (%) per rung; `probe(r)` returns the W3 result or None."""
     engines = [e for e in ENGINES if rungs.get(e)]
     xt = sorted({r["rung"] for e in engines for r in rungs[e]})
     width = 0.8 / max(1, len(engines))
-    fig, ax = plt.subplots(figsize=(8, 5))
     for i, engine in enumerate(engines):
-        by_rung = {r["rung"]: r["model_publish_under_writes"] for r in rungs[engine]}
+        by_rung = {r["rung"]: probe(r) for r in rungs[engine] if probe(r)}
         xs, ys = [], []
         for j, x in enumerate(xt):
             if x in by_rung:
@@ -84,11 +85,40 @@ def models_chart(out: Path, rungs: dict[str, list[dict]]):
                         color=ENGINES[engine]["color"])
     ax.set_xticks(range(len(xt)), [f"{x // 1000}K" for x in xt])
     ax.set_ylim(0, 120)
+    return engines
+
+
+def models_chart(out: Path, rungs: dict[str, list[dict]]):
+    fig, ax = plt.subplots(figsize=(8, 5))
+    engines = _models_bars(ax, rungs, lambda r: r["model_publish_under_writes"])
     style(ax, "Model rebuilds published while a writer commits every second",
           "Scheduled models published (%)")
     ax.legend(frameon=False, fontsize=9, loc="upper left", ncol=len(engines))
     fig.tight_layout()
     fig.savefig(out / "charts" / "2-models-published.png", dpi=150)
+    plt.close(fig)
+
+
+def _at_interval(r: dict, interval: float):
+    if interval == r["model_publish_under_writes"].get("write_interval_s", 1.0):
+        return r["model_publish_under_writes"]
+    return next((m for m in r.get("model_publish_sweep", []) if m["write_interval_s"] == interval), None)
+
+
+def sweep_chart(out: Path, rungs: dict[str, list[dict]]):
+    """v3 write-rate sweep: one panel per writer interval."""
+    intervals = sorted({m["write_interval_s"] for rows in rungs.values() for r in rows
+                        for m in r.get("model_publish_sweep", [])} | {1.0}, reverse=True)
+    if len(intervals) < 2:
+        return
+    fig, axes = plt.subplots(1, len(intervals), figsize=(4.5 * len(intervals), 4.5), sharey=True)
+    for ax, interval in zip(axes, intervals):
+        engines = _models_bars(ax, rungs, lambda r, i=interval: _at_interval(r, i))
+        style(ax, f"Writer every {interval:g} s", "Scheduled models published (%)" if ax is axes[0] else "")
+    axes[0].legend(frameon=False, fontsize=8, loc="upper left")
+    fig.suptitle("Model rebuilds published, by writer commit rate", fontweight="bold", x=0.01, ha="left")
+    fig.tight_layout()
+    fig.savefig(out / "charts" / "2b-models-by-write-rate.png", dpi=150)
     plt.close(fig)
 
 
@@ -180,13 +210,22 @@ def summary(out: Path, rungs: dict[str, list[dict]]) -> dict:
                 "models_scheduled": r["model_publish_under_writes"]["models_scheduled"],
                 "models_published_tuned_retry": (r.get("model_publish_under_writes_tuned") or {}).get("models_published"),
                 "writer_errors": r["model_publish_under_writes"]["writes"]["errors"],
-                "pg_rows_per_commit": round(r["commit_latency"]["pg"]["statements"]["rows"] / max(1, r["commit_latency"]["n"] + 40)),
-                "pg_ms_per_commit": round(r["commit_latency"]["pg"]["statements"]["exec_ms"] / max(1, r["commit_latency"]["n"] + 40), 1),
+                **pg_summary(r["commit_latency"]),
                 "catalog_rows": r["catalog_rows"],
             }
             for r in rows
         ]
     return result
+
+
+def pg_summary(c: dict) -> dict:
+    if "pg_warm" in c:  # v3: session load and warm commits read separately
+        load = c["pg_session_load"]["statements"]
+        return {"session_load_rows": load["rows"], "session_load_statements": load["calls"],
+                "session_load_pg_ms": load["exec_ms"], **{f"warm_commit_{k}": v for k, v in c["warm_per_commit"].items()}}
+    # v2: one reading over the whole W1 session (mixes the session load into "per commit")
+    return {"pg_rows_per_commit": round(c["pg"]["statements"]["rows"] / max(1, c["n"] + 40)),
+            "pg_ms_per_commit": round(c["pg"]["statements"]["exec_ms"] / max(1, c["n"] + 40), 1)}
 
 
 def main() -> None:
@@ -200,10 +239,19 @@ def main() -> None:
     rungs_chart(out, rungs, lambda r: r["connect_first_query"]["total"]["p50_ms"] / 1000,
                 "New session: attach and run a first query, by catalog size", "Seconds (p50, log scale)",
                 "4-first-query.png")
-    rungs_chart(out, rungs, lambda r: r["commit_latency"]["pg"]["statements"]["rows"] / (r["commit_latency"]["n"] + 40),
-                "Catalog rows Postgres returns per commit", "Rows per commit (log scale)",
-                "1b-catalog-rows-per-commit.png")
+    if all("pg_warm" in r["commit_latency"] for rows in rungs.values() for r in rows):
+        rungs_chart(out, rungs, lambda r: max(1, r["commit_latency"]["pg_session_load"]["statements"]["rows"]),
+                    "Catalog rows Postgres returns to start a session (attach + one query)", "Rows (log scale)",
+                    "1b-session-load-rows.png")
+        rungs_chart(out, rungs, lambda r: r["commit_latency"]["warm_per_commit"]["exec_ms"],
+                    "Catalog database time per warm commit", "Postgres ms per commit (log scale)",
+                    "1c-warm-commit-pg-ms.png")
+    else:
+        rungs_chart(out, rungs, lambda r: r["commit_latency"]["pg"]["statements"]["rows"] / (r["commit_latency"]["n"] + 40),
+                    "Catalog rows Postgres returns per commit", "Rows per commit (log scale)",
+                    "1b-catalog-rows-per-commit.png")
     models_chart(out, rungs)
+    sweep_chart(out, rungs)
     dropped_chart(out)
     maintenance_chart(out)
     memory_chart(out)

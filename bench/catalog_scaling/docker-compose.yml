@@ -65,6 +65,18 @@ services:
     volumes:
       - pg-ducklake-main:/var/lib/postgresql
 
+  # v3: DuckLake release with data inlining off (DATA_INLINING_ROW_LIMIT 0).
+  pg-ducklake-noinline:
+    <<: *postgres
+    environment:
+      POSTGRES_DB: ducklake
+      POSTGRES_USER: bench
+      POSTGRES_PASSWORD: bench
+    ports:
+      - "5545:5432"
+    volumes:
+      - pg-ducklake-noinline:/var/lib/postgresql
+
   pg-hoglake:
     <<: *postgres
     environment:
@@ -105,7 +117,7 @@ services:
         condition: service_healthy
     environment:
       HOGLAKE_INSTANCE_NAME: catalog-scaling
-      HOGLAKE_JDBC_URL: jdbc:postgresql://pg-hoglake:5432/hoglake
+      HOGLAKE_JDBC_URL: jdbc:postgresql://pg-hoglake:5432/${SCALING_PG_DB:-hoglake}
       HOGLAKE_DB_USER: bench
       HOGLAKE_DB_PASSWORD: bench
       HOGLAKE_S3_ENDPOINT: http://minio:9000
@@ -125,5 +137,6 @@ services:
 volumes:
   pg-ducklake:
   pg-ducklake-main:
+  pg-ducklake-noinline:
   pg-hoglake:
   minio-data:

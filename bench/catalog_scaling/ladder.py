@@ -22,7 +22,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import probes
-from engines import PG_DB, PG_PORTS, S3, Lake
+from engines import PG_CONTAINERS, PG_DB, PG_PORTS, S3, Lake
 
 RUNGS = [1000, 2000, 4000, 8000, 16000, 32000]
 BATCH_TABLES = 64
@@ -135,6 +135,10 @@ def pg_activity_reset(engine: str) -> None:
     pg(engine, "SELECT pg_stat_reset()")
 
 
+# v3: count only this run's database; another database on the same Postgres (an earlier run's) is not this probe's work
+THIS_DB = "dbid = (SELECT oid FROM pg_database WHERE datname = current_database())"
+
+
 def pg_activity(engine: str) -> dict:
     db = PG_DB[engine]
     stat = pg(
@@ -145,9 +149,10 @@ def pg_activity(engine: str) -> dict:
     top = pg(
         engine,
         "SELECT calls, rows, round(total_exec_time::numeric, 1), left(regexp_replace(query, '\\s+', ' ', 'g'), 160) "
-        "FROM pg_stat_statements ORDER BY total_exec_time DESC LIMIT 5",
+        f"FROM pg_stat_statements WHERE {THIS_DB} ORDER BY total_exec_time DESC LIMIT 5",
     )
-    totals = pg(engine, "SELECT coalesce(sum(calls),0), coalesce(sum(rows),0), coalesce(sum(total_exec_time),0) FROM pg_stat_statements")[0]
+    totals = pg(engine, "SELECT coalesce(sum(calls),0), coalesce(sum(rows),0), coalesce(sum(total_exec_time),0) "
+                f"FROM pg_stat_statements WHERE {THIS_DB}")[0]
     return {
         "xact_commit": stat[0], "xact_rollback": stat[1], "blks_read": stat[2], "blks_hit": stat[3],
         "tup_returned": stat[4], "tup_fetched": stat[5], "active_ms": float(stat[6] or 0),
@@ -160,7 +165,7 @@ def pg_snapshot(engine: str, catalog: str, out: Path, rung: int) -> dict:
     """Save the catalog database so this rung can be restored without rebuilding."""
     dest = out / "snapshots" / engine / f"rung-{rung}.dump"
     dest.parent.mkdir(parents=True, exist_ok=True)
-    container = {"ducklake-release": "pg-ducklake", "ducklake-main": "pg-ducklake-main", "hoglake": "pg-hoglake"}[engine]
+    container = PG_CONTAINERS[engine]
     t = time.perf_counter()
     with dest.open("wb") as f:
         proc = subprocess.run(
@@ -258,7 +263,8 @@ def decide(engine: str, rungs: list[dict], hoglake_rungs: list[dict], elapsed_s:
 # --- the ladder ----------------------------------------------------------------------
 
 
-def run(engine: str, out: Path, max_rung: int, retry_check: bool, rungs: list[int] = RUNGS) -> None:
+def run(engine: str, out: Path, max_rung: int, retry_check: bool, rungs: list[int] = RUNGS,
+        write_intervals: tuple[float, ...] = (1.0,)) -> None:
     out.mkdir(parents=True, exist_ok=True)
     state_path = out / f"{engine}.state.json"
     log = out / f"{engine}.events.jsonl"
@@ -275,6 +281,8 @@ def run(engine: str, out: Path, max_rung: int, retry_check: bool, rungs: list[in
     if state["built"] == 0:
         lake.execute(f"CREATE TABLE {lake.rel('hot')} ({probes.column_ddl()})")
         lake.execute(f"INSERT INTO {lake.rel('hot')} SELECT {probes.row_select()} FROM range(1000) r(i)")
+        # v3: W2 reads a table nothing writes to, so its first query does not grow with hot's file count
+        lake.execute(f"CREATE TABLE {lake.rel('static')} AS SELECT {probes.row_select()} FROM range(1000) r(i)")
         append_jsonl(log, {"utc": now(), "kind": "start", "catalog": catalog, "versions": lake.versions()})
 
     done = {r["rung"] for r in read_jsonl(results)}
@@ -293,18 +301,42 @@ def run(engine: str, out: Path, max_rung: int, retry_check: bool, rungs: list[in
         record = {"utc": now(), "engine": engine, "catalog": catalog, "rung": rung, "grow": grow_info, **stats,
                   "data_path": Lake(engine, catalog).data_path(), "catalog_rows": rows}
 
-        # commit latency, with Postgres activity scoped to the probe
-        lake = Lake(engine, catalog).connect()
+        # commit latency. Catalog work is read in two parts (v3): the session
+        # load (attach and one query) and the warm commits (the 60 measured
+        # appends after 40 warm-up ones). v2's single "pg" mixed the two.
         pg_activity_reset(engine)
-        record["commit_latency"] = probes.commit_latency(lake, "hot")
-        record["commit_latency"]["pg"] = pg_activity(engine)
+        lake = Lake(engine, catalog).connect()
+        lake.execute(f"SELECT count(*) FROM {lake.rel('static')}").fetchone()
+        session_load = pg_activity(engine)
+        record["commit_latency"] = probes.commit_latency(lake, "hot", on_warm=lambda: pg_activity_reset(engine))
+        warm = pg_activity(engine)
+        n = record["commit_latency"]["n"] + record["commit_latency"]["errors"]
+        record["commit_latency"]["pg_session_load"] = session_load
+        record["commit_latency"]["pg_warm"] = warm
+        record["commit_latency"]["warm_per_commit"] = {
+            "statements": round(warm["statements"]["calls"] / n, 1),
+            "rows": round(warm["statements"]["rows"] / n, 1),
+            "exec_ms": round(warm["statements"]["exec_ms"] / n, 2),
+        }
         lake.close()
 
-        record["connect_first_query"] = probes.connect_first_query(engine, catalog, "hot")
+        record["connect_first_query"] = probes.connect_first_query(engine, catalog, "static")
 
         pg_activity_reset(engine)
         record["model_publish_under_writes"] = probes.model_publish_under_writes(engine, catalog, "hot", tag=f"m{rung}")
         record["model_publish_under_writes"]["pg"] = pg_activity(engine)
+        # W3 write-rate sweep (v3): the same probe at other writer cadences.
+        # The headline stays the 1 s cadence above; the stop rules read only it.
+        sweep = []
+        for interval in write_intervals:
+            if interval == 1.0:
+                continue
+            m = probes.model_publish_under_writes(engine, catalog, "hot", write_interval_s=interval,
+                                                  tag=f"w{rung}_{str(interval).replace('.', '_')}")
+            m.pop("builds", None)
+            sweep.append(m)
+        if sweep:
+            record["model_publish_sweep"] = sweep
         if retry_check and engine.startswith("ducklake"):
             record["model_publish_under_writes_tuned"] = probes.model_publish_under_writes(
                 engine, catalog, "hot", retry="tuned", tag=f"t{rung}"
@@ -333,12 +365,14 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("run")
-    r.add_argument("--engine", required=True, choices=["ducklake-release", "ducklake-main", "hoglake"])
+    r.add_argument("--engine", required=True, choices=["ducklake-release", "ducklake-main", "ducklake-noinline", "hoglake"])
     r.add_argument("--out", required=True, type=Path)
     r.add_argument("--max-rung", type=int, default=RUNGS[-1])
     r.add_argument("--retry-check", action="store_true", help="also run the model probe with tuned DuckLake retries")
     r.add_argument("--rungs", default=",".join(map(str, RUNGS)),
                    help="probe only at these rungs (a spot check); the catalog still grows through the same pattern")
+    r.add_argument("--write-intervals", default="1",
+                   help="W3 writer intervals in seconds; values other than 1 form the write-rate sweep (v3: 4,1,0.25)")
     b = sub.add_parser("new-bucket", help="create a fresh MinIO bucket for one run")
     b.add_argument("name")
     args = parser.parse_args()
@@ -346,7 +380,8 @@ def main() -> None:
         new_bucket(args.name)
         return
     os.chdir(HERE)
-    run(args.engine, args.out.resolve(), args.max_rung, args.retry_check, [int(x) for x in args.rungs.split(",")])
+    run(args.engine, args.out.resolve(), args.max_rung, args.retry_check, [int(x) for x in args.rungs.split(",")],
+        tuple(float(x) for x in args.write_intervals.split(",")))
 
 
 if __name__ == "__main__":

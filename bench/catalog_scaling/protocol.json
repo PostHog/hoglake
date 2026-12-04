@@ -1,23 +1,28 @@
 {
-  "protocol": "catalog-scaling-v2",
-  "supersedes": "catalog-scaling-v1 (archived with local-01 in benchmark-artifacts/catalog-scaling-20261124/driver/protocol.json)",
-  "frozen_before_first_measurement": true,
-  "changes_from_v1": [
+  "protocol": "catalog-scaling-v3-draft",
+  "supersedes": "catalog-scaling-v2 (frozen for local-02; archived in benchmark-artifacts/catalog-scaling-20261203/driver/protocol.json)",
+  "frozen_before_first_measurement": false,
+  "status": "Draft. Smoke-tested locally on 2026-12-04 (results/smoke-v3; the static-table W2 was re-measured there at 4K only). To be frozen before the AWS phase.",
+  "changes_from_v2": [
     {
-      "change": "ANALYZE the engine's whole catalog database after every build step and before the probes that follow it: each ladder rung, each experiment-3 step and its expiry phase, and the setup of experiments 5 and 6. Same for every engine; its duration is recorded as analyze_s.",
-      "why": "In local-01 Hoglake's namespace table listing ran on a plan Postgres picked with stale statistics: 1.9 s at 4K tables before ANALYZE, 15 ms after. The probes measured the planner's timing, not the catalog design."
+      "change": "Catalog work during W1 is read in two parts: session load (attach plus one query) and warm commits (the 60 measured appends, pg_stat_statements reset after the 40 warm-up ones). pg_stat_statements totals count only the run's database.",
+      "why": "v2's 'rows per commit' divided a once-per-session schema load (3.2M rows on DuckLake at 8K) together with warm commit work by 100 commits."
     },
     {
-      "change": "The hoglake-cached line is not measured.",
-      "why": "It was a local benchmark-only extension build (listing cache, c058c835). The upstream extension is removing its per-transaction listing instead."
+      "change": "W3 write-rate sweep runs at every rung: writer every 4 s and every 0.25 s, besides the 1 s headline (`--write-intervals 4,1,0.25`). Stop rules read only the 1 s result.",
+      "why": "v1 and v2 specified the sweep but never ran it; whether a DuckLake model publishes depends on writer cadence."
     },
     {
-      "change": "One fresh MinIO bucket per run (made with `ladder.py new-bucket`, which fails if the bucket exists), passed as SCALING_S3_BUCKET; each catalog keeps its own engine/catalog prefix. Never start a Hoglake server on a restored catalog database whose data paths point at a bucket in use; copy the objects to a fresh bucket or prefix first.",
-      "why": "On 2026-12-02 15:41:53 UTC a scratch server on a restored local-01 catalog database ran its cleanup loop against bucket `scaling` and deleted 84 data files of maint_24b213."
+      "change": "New line ducklake-noinline: the release extension with DATA_INLINING_ROW_LIMIT 0, on its own Postgres (pg-ducklake-noinline, port 5545).",
+      "why": "With inlining on, DuckLake creates one Postgres table per table and schema version even for 1,000-row inserts (8,051 at 8K); the line separates that cost."
     },
     {
-      "change": "ducklake-main is not measured in local-02. The owner has not yet chosen between a 4K/8K spot check, a full line, or dropping it. Whatever is chosen runs afterwards as a dated amendment and does not change the release or Hoglake measurements.",
-      "why": "In local-01 release and main were within noise on everything except the first query after attach (8K tables: 2.82 s release, 1.28 s main)."
+      "change": "Each run uses a fresh database per line (SCALING_PG_DB; the Hoglake server's HOGLAKE_JDBC_URL points at it).",
+      "why": "In the local-02 spot check, release's Postgres also held earlier catalogs; DuckLake's session load scans the whole database's schema."
+    },
+    {
+      "change": "W2 (connect_first_query) and the session-load reading query a `static` 1,000-row table created with the catalog and never written to, instead of `hot`.",
+      "why": "In the v3 smoke run Hoglake's first query listed hot's data files (1,939 at 4K, growing with every probe write): 0.59 s on hot against 0.10 s on static at 4K. The v2 probe measured hot's file count, not catalog size."
     }
   ],
   "engines": {
@@ -37,6 +42,12 @@
       "extension": "hoglake duckdb-client at PostHog/hoglake main f04f85c6 (#780 DuckDB v2.0.1 port, #781 server-side name lookup, no per-transaction listing), built against DuckDB v2.0.1 8d78114e90 with OVERRIDE_GIT_DESCRIBE=v2.0.1; ext/hoglake-f04f85c6/hoglake.duckdb_extension sha256 ef37a2fdee4a83c0fb3111d096318a7336dfd8c4c892da13e292d97a630cdef0",
       "server": "hoglake-server 1.4.12 from the same main f04f85c6, gradle :installDist on the host, image hoglake-server:catalog-scaling-f04f85c6 (9ced9a461840), PostgreSQL backend",
       "smoke_test": "duckdb-client live suite against this server: 14 test files, 726 assertions, 0 skipped; 48 append-guard and 19 remote-pin checks"
+    },
+    "ducklake-noinline": {
+      "duckdb": "v2.0.1",
+      "extension": "same binary as ducklake-release",
+      "attach_option": "DATA_INLINING_ROW_LIMIT 0",
+      "catalog_format": "1.1"
     }
   },
   "settings_held_equal": {
@@ -44,7 +55,7 @@
     "object_store": "one MinIO; one fresh bucket per run, a separate prefix per engine and catalog",
     "duckdb_threads": 4,
     "duckdb_memory_limit": "4GB",
-    "data_inlining": "DuckLake default (on). Reported, not disabled: it is what a user gets.",
+    "data_inlining": "DuckLake default (on) for ducklake-release and ducklake-main; off for ducklake-noinline.",
     "catalog_statistics": "ANALYZE of the whole catalog database after every build step (see changes_from_v1); autovacuum at Postgres defaults"
   },
   "ducklake_retry_settings": {
@@ -93,7 +104,7 @@
   },
   "experiments": {
     "1_commit_latency": "Ladder probe above.",
-    "2_model_publish_under_writes": "Ladder probe above at every rung; plus a write-rate sweep (0.25, 1, 4 commits/s) at 1K, the last DuckLake rung and the rung between.",
+    "2_model_publish_under_writes": "Ladder probe at every rung, writer every 1 s (headline); write-rate sweep with the writer every 4 s and every 0.25 s at every rung.",
     "3_dropped_table_growth": "1K live tables fixed; add dropped tables 0 -> 32K in steps; probe commit latency after each; then expire snapshots and clean up, probe again.",
     "5_writes_during_maintenance": "At the last common rung: writer commits once per second for 3 minutes while compaction, expiry and cleanup run; writer commit p50/p99 against an idle baseline.",
     "6_writer_memory": "One long-lived DuckDB writer appends once per second while a second process creates and drops tables; RSS sampled every 5s for 30 minutes.",
@@ -109,35 +120,9 @@
       "writer RSS"
     ],
     "explanatory": [
-      "catalog rows read per commit (pg_stat_statements)",
-      "Postgres busy time",
+      "session-load catalog rows and statements (attach plus one query)",
+      "warm-commit catalog rows, statements and Postgres time per commit",
       "rollbacks/conflicts from the Postgres error log"
     ]
-  },
-  "frozen_utc": "2026-12-03, before the local-02 bucket was created",
-  "execution": {
-    "bucket": "catalog-scaling-local-02",
-    "ladders": "ducklake-release and hoglake run concurrently, as local-01's DuckLake and shipped Hoglake ladders did.",
-    "experiment_3_steps": "0, 2K, 4K, 8K, 16K dropped tables (as local-01), engines concurrently.",
-    "experiment_5": "On each engine's ladder catalog at the last common rung, 3 minutes idle then 3 minutes under maintenance; one engine at a time.",
-    "experiment_6": "30 minutes per engine, one engine at a time."
-  },
-  "amendments": [
-    {
-      "date": "2026-12-03",
-      "written": "after the local-02 main sequence finished, before any ducklake-main measurement",
-      "decision": "Owner approved: rebuild DuckLake main from current upstream and spot-check it at 4K and 8K.",
-      "spot_check": {
-        "engines": [
-          "ducklake-main",
-          "ducklake-release"
-        ],
-        "why_release_too": "A fresh DuckLake release catalog runs alongside as a paired control, so release and main share contention. The release ladder ran concurrently with the Hoglake ladder instead.",
-        "command": "ladder.py run --engine E --out local-02/spot-4k-8k --rungs 4000,8000 --retry-check, both engines concurrently, fresh catalogs",
-        "probes": "the ladder probes and ANALYZE rule at 4K and 8K; the catalog grows through the same create/drop/append pattern without probing at 1K and 2K",
-        "stop_rules": "not applied; both rungs run",
-        "known_difference": "release's Postgres also holds local-02's earlier DuckLake catalogs (ladder, dropped-table experiment, smoke); main's holds only a smoke catalog."
-      }
-    }
-  ]
+  }
 }
