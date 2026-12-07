@@ -75,6 +75,11 @@ data class Caller(
      * `prd` holds, with `read`. Empty on every other token.
      */
     val remoteSchemaFamilies: Set<String> = emptySet(),
+    /**
+     * `tab`, on an append-only table token: catalog name -> canonical lowercase
+     * table UUIDs the caller may read and append to. Empty on every other token.
+     */
+    val tables: Map<String, Set<String>> = emptyMap(),
 ) {
     enum class Kind {
         /** A tenant. Every catalog it may touch is enumerated in [catalogScopes]. */
@@ -106,6 +111,19 @@ data class Caller(
 
         fun requiresEnforcement(): Boolean = this == SCOPED || isConsoleOperator()
     }
+
+    /** True when this caller is an append-only table token restricted by `tab`. */
+    val isAppendTableRestricted: Boolean
+        get() = tables.isNotEmpty()
+
+    /** True when this verified caller must be enforced even in `warn` mode. */
+    fun requiresEnforcement(): Boolean = kind.requiresEnforcement() || isAppendTableRestricted
+
+    /** True when this caller's `tab` claim grants [tableUuid] in [catalog]. */
+    fun allowsTable(
+        catalog: String,
+        tableUuid: UUID,
+    ): Boolean = tables[catalog]?.contains(tableUuid.toString()) == true
 
     /**
      * The audit `actor`: stable, attributable, and never client-chosen. A

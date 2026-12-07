@@ -430,6 +430,7 @@ internal class HoglitePartitions(
         limit: Int,
         offset: Int,
         filters: List<PartitionListingService.Filter>,
+        allowedTableUuids: Set<String>?,
     ): PartitionListing =
         store.catalogOperation(catalog) {
             if (limit <= 0) throw HoglakeException.Validation("limit must be positive (got $limit)")
@@ -438,12 +439,24 @@ internal class HoglitePartitions(
             val descending = desc ?: sort.descendingByDefault
 
             // The 404 before the read, as on the Postgres path.
-            store.liveTable(catalog, namespace, table)
+            val live = store.liveTable(catalog, namespace, table)
+            if (allowedTableUuids != null && live.tableUuid.toString() !in allowedTableUuids) {
+                throw HoglakeException.NotFound(
+                    "table '$namespace.$table' in catalog '$catalog'",
+                    auditAt = "append_table",
+                )
+            }
             val (t, headSpec, groups) =
                 atHead(catalog) { head ->
                     // Both resolved at this head, as the manifest is.
                     val ns = store.namespaceAt(catalog, namespace, head)
                     val t = store.tableAt(catalog, ns.namespaceId, namespace, table, head, ns.name)
+                    if (allowedTableUuids != null && t.tableUuid.toString() !in allowedTableUuids) {
+                        throw HoglakeException.NotFound(
+                            "table '$namespace.$table' in catalog '$catalog'",
+                            auditAt = "append_table",
+                        )
+                    }
                     val headSpec = store.specAt(catalog, t.tableId, head)
                     val arity = headSpec?.fields?.size ?: 0
                     filters.firstOrNull { it.keyIndex < 0 || it.keyIndex >= arity }?.let {
@@ -541,6 +554,7 @@ internal class HoglitePartitions(
                 total = matching.size,
                 staleSpecGroups = matching.count { it.specId != headSpec?.specId },
                 partitions = ordered.drop(offset).take(cappedLimit).map { it.group },
+                tableUuid = t.tableUuid,
             )
         }
 
