@@ -81,6 +81,7 @@ class HogliteUnfoldedNameParityIntegrationTest {
         fixture(lite) { store, cat ->
             store.createNamespace(cat, "ns")
             val first = store.createTable(cat, "ns", "t", listOf(ColumnDef("id", ColType.LONG)))
+            // Table u exists only to move the catalog head past first's snapshot.
             store.createTable(cat, "ns", "u", listOf(ColumnDef("id", ColType.LONG)))
             val later = store.getCatalog(cat).headSnapshotId
             store.commitOffset(cat, "Reader", first.tableUuid, first.readSnapshotId)
