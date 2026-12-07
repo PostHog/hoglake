@@ -191,10 +191,27 @@ class AppendTableTokenIntegrationTest {
             assertThat(replay.body()).isEqualTo(first.body())
             assertThat(headSnapshot()).isEqualTo(snapAfterFirst)
 
+            // 1b. Unknown receipt fingerprint version fails closed (422) for append-only table tokens.
+            val unknownVerKey = UUID.randomUUID()
+            val unknownVerBody =
+                appendBody("main", "events", eventsUuid, "$dataPath/data/main/events/part-ver.parquet", unknownVerKey)
+            val seeded = call(port, token, "POST", "/commit/prepared", unknownVerBody)
+            assertThat(seeded.statusCode()).describedAs(seeded.body()).isEqualTo(200)
+            val snapAfterSeeded = headSnapshot()
+            db.jdbi.useHandle<RuntimeException> { h ->
+                h.createUpdate(
+                    "UPDATE hog_commit_receipt SET fingerprint = set_byte(fingerprint, 0, 127) " +
+                        "WHERE idempotency_key = :key",
+                ).bind("key", unknownVerKey).execute()
+            }
+            val unverifiedReplay = call(port, token, "POST", "/commit/prepared", unknownVerBody)
+            assertThat(unverifiedReplay.statusCode()).describedAs(unverifiedReplay.body()).isEqualTo(422)
+            assertThat(headSnapshot()).isEqualTo(snapAfterSeeded)
+
             // 2. Re-registering an already-recorded hog_data_file path returns 422 and leaves snapshot unchanged.
             val dupData = call(port, token, "POST", "/commit", appendBody("main", "events", eventsUuid, dataFilePath))
             assertThat(dupData.statusCode()).describedAs(dupData.body()).isEqualTo(422)
-            assertThat(headSnapshot()).isEqualTo(snapAfterFirst)
+            assertThat(headSnapshot()).isEqualTo(snapAfterSeeded)
 
             // 2b. Duplicate path within the same append request returns 422 and leaves snapshot unchanged.
             val freshDupPath = "$dataPath/data/main/events/dup-same-req.parquet"
@@ -219,7 +236,7 @@ class AppendTableTokenIntegrationTest {
                     """.trimIndent(),
                 )
             assertThat(sameReqDup.statusCode()).describedAs(sameReqDup.body()).isEqualTo(422)
-            assertThat(headSnapshot()).isEqualTo(snapAfterFirst)
+            assertThat(headSnapshot()).isEqualTo(snapAfterSeeded)
 
             // 3. Seed a deletion vector in hog_delete_file using a write token, then try to append that path -> 422.
             val filesResp = call(port, writeToken(), "GET", "/namespaces/main/tables/events/files")
@@ -234,7 +251,7 @@ class AppendTableTokenIntegrationTest {
                     "/commit",
                     """
                     {
-                        "read_snapshot": $snapAfterFirst,
+                        "read_snapshot": $snapAfterSeeded,
                         "deletes": [{
                             "namespace": "main",
                             "table": "events",

@@ -140,7 +140,11 @@ internal fun ApplicationCall.resolveAppendTableSnapshot(
     if (!isAppendTableCaller) return snapshot
     val info =
         appendTableRead(catalog, namespace, table) {
-            store.getTable(catalog, namespace, table, snapshot, atTimestamp, totals = false)
+            // Pin unpinned reads to the catalog head snapshot first so both
+            // this preflight check and the downstream read resolve the
+            // namespace and table historically at the exact same snapshot.
+            val pinned = snapshot ?: if (atTimestamp == null) store.getCatalog(catalog).headSnapshotId else null
+            store.getTable(catalog, namespace, table, pinned, atTimestamp, totals = false)
         }
     requireAppendTableUuid(catalog, namespace, table, info.tableUuid)
     return info.readSnapshotId

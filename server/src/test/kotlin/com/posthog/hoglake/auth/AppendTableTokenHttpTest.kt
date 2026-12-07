@@ -103,6 +103,8 @@ class AppendTableTokenHttpTest {
         val recordedPaths = linkedSetOf<String>()
         val receipts = linkedMapOf<UUID, CommitResult>()
         val totalsRequestedFor = mutableListOf<Pair<String, Long?>>()
+        val preflightSnapshots = mutableListOf<Pair<String, Long?>>()
+        val downstreamSnapshots = mutableListOf<Pair<String, Long?>>()
         var nextSnapshot = 3L
 
         private val idCol =
@@ -193,19 +195,32 @@ class AppendTableTokenHttpTest {
                         val table = args!![2] as String
                         val snapshot = args[3] as Long?
                         val totals = args[5] as Boolean
-                        if (totals) totalsRequestedFor += table to snapshot
+                        if (totals) {
+                            totalsRequestedFor += table to snapshot
+                        } else {
+                            preflightSnapshots += table to snapshot
+                        }
                         tableInfo(args[1] as String, table, snapshot)
                     }
-                    "planScan" -> emptyList<Any>()
-                    "listFiles" -> emptyList<Any>()
-                    "changes" ->
+                    "planScan" -> {
+                        downstreamSnapshots += (args!![2] as String) to (args[3] as Long?)
+                        emptyList<Any>()
+                    }
+                    "listFiles" -> {
+                        downstreamSnapshots += (args!![2] as String) to (args[3] as Long?)
+                        emptyList<Any>()
+                    }
+                    "changes" -> {
+                        val toSnap = args!![4] as Long?
+                        downstreamSnapshots += (args[2] as String) to toSnap
                         ChangesPlan(
                             tableUuid = allowedUuid,
-                            fromSnapshot = args!![3] as Long,
-                            toSnapshot = (args[4] as Long?) ?: 2L,
+                            fromSnapshot = args[3] as Long,
+                            toSnapshot = toSnap ?: 2L,
                             files = emptyList(),
                             deleteFiles = emptyList(),
                         )
+                    }
                     "dropTable" -> CommitResult(nextSnapshot++, 1)
                     "commit" -> {
                         val req = args!![1] as CommitRequest
@@ -466,6 +481,12 @@ class AppendTableTokenHttpTest {
             // Table totals are never computed for ungranted or non-current tables,
             // and unpinned table reads stay unpinned (snapshot=null) for fast sampled totals.
             assertThat(state.totalsRequestedFor).containsOnly("events" to null)
+            // Unpinned downstream reads (scan, files, changes) pin the preflight getTable
+            // and downstream read to the exact same head snapshot (2L).
+            assertThat(state.preflightSnapshots).isNotEmpty()
+            assertThat(state.preflightSnapshots.map { it.second }).allMatch { it != null }
+            assertThat(state.downstreamSnapshots).isNotEmpty()
+            assertThat(state.downstreamSnapshots).containsOnly("events" to 2L)
 
             // Drop, truncate, alter, and listings are refused with 403.
             assertThat(

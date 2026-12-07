@@ -652,7 +652,18 @@ class CommitService(
         // enforces (`HOGLAKE_RECEIPT_RETENTION_SECONDS`, 7 days; see
         // CleanupService.purgeCommitReceipts for why a receipt has to
         // outlive any payload a client may still replay).
-        read.receipt?.let { return replayedReceipt(h, catalogId, catalogName, it, requestJson, fingerprint, req) }
+        read.receipt?.let {
+            return replayedReceipt(
+                h,
+                catalogId,
+                catalogName,
+                it,
+                requestJson,
+                fingerprint,
+                req,
+                appendTableRestricted = appendTableRestricted,
+            )
+        }
 
         if (req.idempotencyKey != null) validatePathsUnderDataPath(dataPath, req, pathAuditAt)
 
@@ -1483,6 +1494,7 @@ class CommitService(
         requestJson: String?,
         fingerprint: ByteArray?,
         req: CommitRequest,
+        appendTableRestricted: Boolean = false,
     ): CommitResult {
         val stored = receipt.fingerprint
         val same =
@@ -1529,8 +1541,10 @@ class CommitService(
                     // standing nonzero rate means a version bump is being
                     // answered by this arm and the operator should know how
                     // many replays it covers.
+                    // Append-only table tokens fail closed: never return
+                    // stored receipt metadata without a verified payload match.
                     Metrics.commitReceiptUnknownDigestVersion(catalogName)
-                    true
+                    !appendTableRestricted
                 }
                 else ->
                     // THE V24 PATH: 33 bytes against 33 bytes, deciding
