@@ -455,7 +455,7 @@ object FuzzSeedGenerator {
                        "expected_table_uuid":"123e4567-e89b-12d3-a456-426614174009",
                        "files":[{"data_file_id":0,"data_file_path":"s3://b/g.parquet",
                        "path":"s3://b/g.dv","delete_count":1,"file_size_bytes":20}]}]}""",
-            ) + scanStatsSamples() + scanPageTokenSamples()
+            ) + scanStatsSamples() + scanPageTokenSamples() + scanPageSizeSamples()
         for ((name, value) in samples) {
             write(out, name, value.trimIndent().toByteArray(Charsets.UTF_8))
         }
@@ -541,6 +541,26 @@ object FuzzSeedGenerator {
                 ScanPageToken(2, 3, 10, 100, hash).encode().let { it.dropLast(1) + (it.last() + 1) },
         )
     }
+
+    /**
+     * GET .../scan/pages' `page_size` (api/Routes.kt `parseScanPaging`),
+     * which the DTO target reads from the whole input against its digits-only
+     * grammar: both bounds, one past each, leading zeros (accepted), a sign,
+     * a space and a non-ASCII decimal digit (refused).
+     */
+    private fun scanPageSizeSamples(): Map<String, String> =
+        mapOf(
+            "scan_page_size_one" to "1",
+            "scan_page_size_max" to "${ScanPageLimits.MAX_PAGE_SIZE_CEILING}",
+            "scan_page_size_zero" to "0",
+            "scan_page_size_over" to "${ScanPageLimits.MAX_PAGE_SIZE_CEILING + 1}",
+            "scan_page_size_leading_zero" to "00001",
+            "scan_page_size_plus" to "+2",
+            "scan_page_size_leading_zeros_two" to "00002",
+            // trailing: every sample is written through trimIndent, which strips a leading space
+            "scan_page_size_space" to "2 ",
+            "scan_page_size_arabic_indic" to "\u0662",
+        )
 
     // ---- type_params.shredding -------------------------------------------------
 

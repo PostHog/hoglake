@@ -6,6 +6,7 @@ import com.posthog.hoglake.model.ColumnStats
 import com.posthog.hoglake.model.DataFile
 import com.posthog.hoglake.model.DeleteFile
 import com.posthog.hoglake.model.FileColumnStats
+import com.posthog.hoglake.model.HoglakeException
 import com.posthog.hoglake.model.ScanFile
 import com.posthog.hoglake.model.StatsState
 import com.posthog.hoglake.stats.IcebergSingleValue
@@ -54,6 +55,37 @@ class ScanPagingTest {
         val none = ScanService.ColumnStatsRequest(setOf(999))
         assertThat(ScanPageLimits(pageStatsEntries = 100).effectivePageSize(50_000, none, leaves)).isEqualTo(50_000)
         assertThat(limits.effectivePageSize(50_000, ScanService.ColumnStatsRequest(), emptySet())).isEqualTo(50_000)
+    }
+
+    @Test
+    fun `a page serves at most the configured maximum whatever was asked`() {
+        val lowered = ScanPageLimits(maxPageSize = 100)
+        assertThat(lowered.effectivePageSize(50_000, null, leaves)).isEqualTo(100)
+        assertThat(lowered.effectivePageSize(99, null, leaves)).isEqualTo(99)
+        // the stats clamp applies below the maximum: 250,000 / 25 > 100
+        assertThat(lowered.effectivePageSize(50_000, ScanService.ColumnStatsRequest(), leaves)).isEqualTo(100)
+    }
+
+    @Test
+    fun `the requested page size is the one sent, else the token's, else the maximum`() {
+        val token = ScanPageToken(1, 0, 0, 7, "a".repeat(64))
+        val lowered = ScanPageLimits(maxPageSize = 3)
+        assertThat(ScanPaging(5, token).requestedPageSize(lowered)).isEqualTo(5)
+        // the token keeps its size even past a lowered maximum, so its scope still matches
+        assertThat(ScanPaging(null, token).requestedPageSize(lowered)).isEqualTo(7)
+        assertThat(ScanPaging(null, null).requestedPageSize(lowered)).isEqualTo(3)
+        assertThat(ScanPaging(null, null).requestedPageSize(limits)).isEqualTo(ScanPageLimits.MAX_PAGE_SIZE_CEILING)
+    }
+
+    @Test
+    fun `a token is refused only when its scope differs`() {
+        val scope = "a".repeat(64)
+        ScanPaging(null, null).requireScope(scope)
+        ScanPaging(null, ScanPageToken(1, 0, 0, 7, scope)).requireScope(scope)
+        assertThatThrownBy { ScanPaging(null, ScanPageToken(1, 0, 0, 7, "b".repeat(64))).requireScope(scope) }
+            .isInstanceOfSatisfying(HoglakeException.ScanPageTokenInvalid::class.java) {
+                assertThat(it.reason).isEqualTo("mismatch")
+            }
     }
 
     @Test
@@ -123,11 +155,14 @@ class ScanPagingTest {
         val controls = String(CharArray(64) { (it % 0x20).toChar() })
         val quotes = "\"\\".repeat(32)
         val emoji = "\uD83D\uDE80".repeat(16)
+        // Unpaired surrogates: no store returns one, but the wire mapper
+        // writes each as its own 6-byte escape where UTF-8 encoding gives `?`.
+        val lone = "\uD800a\uDC00".repeat(8)
         val dv =
             DeleteFile(
                 Long.MAX_VALUE,
                 Long.MAX_VALUE,
-                "s3://b/$controls$emoji.puffin",
+                "s3://b/$controls$emoji$lone.puffin",
                 DeleteFile.FORMAT,
                 Long.MAX_VALUE,
                 Long.MAX_VALUE,
@@ -181,6 +216,9 @@ class ScanPagingTest {
                         .let { stat(ColType.DECIMAL, it, it, mapOf("precision" to 38, "scale" to 38)) },
                     stat(ColType.UUID_T, IcebergSingleValue.encodeUuid(UUID.randomUUID()), null),
                     stat(ColType.BINARY, ByteArray(100) { it.toByte() }, ByteArray(1)),
+                    // type_params the renderer cannot read render `null` (4) for
+                    // any type, wider than an empty binary's `""`
+                    stat(ColType.BINARY, ByteArray(0), ByteArray(0), mapOf("scale" to "x")),
                     // Fixed-width types carry their widest rendering on BOTH bounds,
                     // so one bound's slack cannot cover the other's shortfall.
                     IcebergSingleValue.encodeDouble(-2.2250738585072014E-308).let { stat(ColType.DOUBLE, it, it) },
@@ -214,9 +252,9 @@ class ScanPagingTest {
             mapOf(
                 "bare" to file(),
                 "int64 maxima, dv, team" to
-                    file(path = "s3://b/$controls$quotes$emoji", maxed = true)
+                    file(path = "s3://b/$controls$quotes$emoji$lone", maxed = true)
                         .copy(deleteFile = dv, teamId = Long.MAX_VALUE),
-                "partition values" to file(partitionValues = listOf(controls, null, quotes, "東京", "", emoji)),
+                "partition values" to file(partitionValues = listOf(controls, null, quotes, "東京", "", emoji, lone)),
                 "split offsets" to file(splitOffsets = List(1_000) { Long.MAX_VALUE - it }),
                 "every bound type" to file(columnStats = stats),
                 "typical 25 string stats" to
@@ -247,7 +285,7 @@ class ScanPagingTest {
         }
         // Each partition value alone, the same way: null, empty, plain, and
         // each escape.
-        for (value in listOf(null, "", "abc", "\\".repeat(8), "\"".repeat(8), "\u0001".repeat(8), emoji)) {
+        for (value in listOf(null, "", "abc", "\\".repeat(8), "\"".repeat(8), "\u0001".repeat(8), emoji, lone)) {
             val one = file(partitionValues = listOf(value))
             val two = file(partitionValues = listOf(value, value))
             assertThat(ScanPageBudget.estimate(two) - ScanPageBudget.estimate(one))
@@ -285,12 +323,18 @@ class ScanPagingTest {
                 { file(partitionValues = listOf(it)) },
                 { file(columnStats = listOf(stat(it))) },
             )
-        // over "aa": 東京 is 6 UTF-8 bytes, written as is; 🚀 is 4, written
-        // as the 12-byte escape `\ud83d\ude80`
+        // over "aa": ñé is 4 UTF-8 bytes and 東京 6, both written as is;
+        // 🚀 is 4, written as the 12-byte escape `\ud83d\ude80`
         for (build in builds) {
             val aa = ScanPageBudget.estimate(build("aa"))
             assertThat(ScanPageBudget.estimate(build("東京")) - aa).isEqualTo(4L)
+            assertThat(ScanPageBudget.estimate(build("ñé")) - aa).isEqualTo(2L)
             assertThat(ScanPageBudget.estimate(build("\uD83D\uDE80")) - aa).isEqualTo(10L)
+        }
+        // an unpaired surrogate in a path or partition value is its own
+        // 6-byte escape (bounds are bytes, and never one)
+        for (build in builds.take(3)) {
+            assertThat(ScanPageBudget.estimate(build("\uD800")) - ScanPageBudget.estimate(build("a"))).isEqualTo(5L)
         }
     }
 

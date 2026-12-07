@@ -5,6 +5,7 @@ import com.posthog.hoglake.model.DataFile
 import com.posthog.hoglake.model.DeleteFile
 import com.posthog.hoglake.model.HoglakeException
 import com.posthog.hoglake.model.ScanFile
+import com.posthog.hoglake.model.ScanPage
 import com.posthog.hoglake.model.StatsState
 import com.posthog.hoglake.persistence.CatalogRepo
 import com.posthog.hoglake.persistence.FileRepo
@@ -54,7 +55,11 @@ import java.time.Instant
  * were requested and some file is `provided`) ONE column query and ONE
  * stats query. Never a statement per file.
  */
-class ScanService(private val jdbi: Jdbi) {
+class ScanService(
+    private val jdbi: Jdbi,
+    /** HOGLAKE_SCAN_PAGE_*: the bounds of one page of [planScanPage]. */
+    private val pageLimits: ScanPageLimits = ScanPageLimits.DEFAULT,
+) {
     companion object {
         /**
          * Most `column_stats` entries ONE scan plan may carry — the
@@ -100,6 +105,74 @@ class ScanService(private val jdbi: Jdbi) {
          * fact and not a route one.
          */
         const val SCAN_COLUMN_STATS_MAX_ENTRIES: Long = 1_000_000
+
+        /** Most split-offset bytes (8 per entry) one by-id read of a page's long arrays selects. */
+        private const val SPLIT_OFFSET_BATCH_BYTES = 16L * 1024 * 1024
+
+        /**
+         * [planScanPage]'s page statement, exposed so the plan test EXPLAINs
+         * the production text. The window is the next `:examine` keys of
+         * the table after `(:afterRow, :afterId)`, visible or not, a range
+         * of `hog_data_file_maintenance_scan (catalog_id, table_id,
+         * row_id_start, data_file_id)` that selects only each row's key and
+         * whether the snapshot sees it. Only the first `:limit` visible rows
+         * of the window (the most the page can return) read their payload
+         * back by primary key and probe their DV and partition values, each
+         * a LATERAL by the row's key (`OFFSET 0` keeps the probe from being
+         * flattened into a join, so the planner cannot hash the catalog's
+         * deletion vectors); the other rows cost their index entry and heap
+         * visibility check, nothing more. A split-offset array longer than
+         * `:inlineOffsets` is left out and counted instead.
+         */
+        internal fun pageSql(): String =
+            """
+            WITH win AS MATERIALIZED (
+                SELECT df.row_id_start, df.data_file_id,
+                       (${FileRepo.visibleAt("df")}) AS visible
+                  FROM hog_data_file df
+                 WHERE df.catalog_id = :catalogId AND df.table_id = :tableId
+                   AND (df.row_id_start, df.data_file_id) > (:afterRow, :afterId)
+                 ORDER BY df.row_id_start, df.data_file_id
+                 LIMIT :examine
+            ), ranked AS (
+                SELECT w.*, count(*) FILTER (WHERE w.visible)
+                           OVER (ORDER BY w.row_id_start, w.data_file_id ROWS UNBOUNDED PRECEDING) AS visible_rank
+                  FROM win w
+            )
+            SELECT r.row_id_start, r.data_file_id, r.visible, f.*, pv.partition_values,
+                   dv.delete_file_id AS dv_id, dv.path AS dv_path,
+                   dv.file_format AS dv_format, dv.delete_count AS dv_delete_count,
+                   dv.file_size_bytes AS dv_file_size_bytes,
+                   dv.begin_snapshot AS dv_begin_snapshot
+              FROM ranked r
+              LEFT JOIN LATERAL (
+                    SELECT df.table_id, df.path, df.file_format, df.record_count, df.file_size_bytes,
+                           df.footer_size, df.stats_state, df.begin_snapshot, df.spec_id, df.explicit_row_ids,
+                           CASE WHEN :splitOffsets THEN cardinality(df.split_offsets) END AS split_offset_count,
+                           CASE WHEN :splitOffsets AND cardinality(df.split_offsets) <= :inlineOffsets
+                                THEN df.split_offsets END AS split_offsets
+                      FROM hog_data_file df
+                     WHERE r.visible AND r.visible_rank <= :limit
+                       AND df.catalog_id = :catalogId AND df.data_file_id = r.data_file_id
+                    OFFSET 0
+                   ) f ON true
+              LEFT JOIN LATERAL (
+                    SELECT d.delete_file_id, d.path, d.file_format, d.delete_count,
+                           d.file_size_bytes, d.begin_snapshot
+                      FROM hog_delete_file d
+                     WHERE r.visible AND r.visible_rank <= :limit AND d.catalog_id = :catalogId
+                       AND d.data_file_id = r.data_file_id
+                       AND ${FileRepo.visibleAt("d")}
+                    OFFSET 0
+                   ) dv ON true
+              LEFT JOIN LATERAL (
+                    SELECT array_agg(v.value ORDER BY v.key_index) AS partition_values
+                      FROM hog_file_partition_value v
+                     WHERE r.visible AND r.visible_rank <= :limit AND v.catalog_id = :catalogId
+                       AND v.data_file_id = r.data_file_id
+                   ) pv ON true
+             ORDER BY r.row_id_start, r.data_file_id
+            """
     }
 
     /**
@@ -223,6 +296,225 @@ class ScanService(private val jdbi: Jdbi) {
                     }
                 }
         }
+
+    /**
+     * One page of the plan [planScan] answers whole, in the same order and
+     * with the same files, DVs, partition values, offsets and statistics
+     * (GET .../scan/pages). Autocommit, no transaction, as [planScan].
+     *
+     * ONE PAGE STATEMENT ([pageSql]) walks the keyset `(row_id_start,
+     * data_file_id)` after the token's key on `hog_data_file_maintenance_scan`
+     * and examines at most the page's file count plus
+     * [ScanPageLimits.skipAllowance] index entries, visible at the snapshot
+     * or not, so its cost is bounded however many rows of the table the
+     * snapshot does not see; a run longer than that yields a short or empty
+     * page whose token resumes after it. Only the window's first page-size
+     * visible rows read their payload, DV and partition values, so what the
+     * statement returns scales with the page, not with the window; inline
+     * split offsets are capped so those rows' arrays fit the byte target.
+     * Statistics are read by id for the page's provided files, long split
+     * offsets by id for the files it returns. Measured
+     * (ScanPagePlanIntegrationTest, 120,000 files over two tables, half of
+     * the subject's not visible): about 11 shared buffers per file read
+     * back (primary key 4, DV probe 2, two partition values 5) plus the
+     * window's index range and visibility checks, 59 buffers for 1,100
+     * entries in key order; 6,122 buffers and about 6 ms (11 µs per file)
+     * for a page of 1,000 that reads back 550 files.
+     *
+     * The page closes at its file count or when [ScanPageBudget] refuses a
+     * file; the next token resumes after the last row CONSUMED.
+     *
+     * THE FLOOR IS READ LAST. A file visible at the snapshot loses its rows
+     * only to an expiry or retirement whose floor advance committed first
+     * and which the floor never undoes (ExpiryService), so a floor read
+     * after the page's statements that is still at or below the snapshot
+     * proves no row of the page was missing when they ran; above it, the
+     * page is [HoglakeException.Expired] and the client plans again.
+     */
+    fun planScanPage(
+        catalog: String,
+        namespace: String,
+        table: String,
+        snapshot: Long?,
+        atTimestamp: Instant?,
+        columnStats: ColumnStatsRequest?,
+        splitOffsets: Boolean,
+        paging: ScanPaging,
+    ): ScanPage =
+        jdbi.withHandleUnchecked { h ->
+            val target = paging.resolving { resolve(h, catalog, namespace, table, snapshot, atTimestamp) }
+            val cat = target.cat
+            val at = target.at
+            val t = target.t
+            val pageSize = paging.requestedPageSize(pageLimits)
+            val scope =
+                ScanPageToken.scopeOf(
+                    cat.catalogId,
+                    t.tableId,
+                    t.tableUuid,
+                    at,
+                    pageSize,
+                    columnStats,
+                    splitOffsets,
+                )
+            paging.requireScope(scope)
+            val byFieldId = columnStats?.let { columnsByFieldId(TableRepo.columnsAt(h, cat.catalogId, t.tableId, at)) }
+            val leafIds = byFieldId?.filterValues { (_, column) -> column.children.isEmpty() }?.keys.orEmpty()
+            val limit = pageLimits.effectivePageSize(pageSize, columnStats, leafIds)
+            val examine = limit.toLong() + pageLimits.skipAllowance
+            // The page's inline arrays stay under its byte target: at most `limit`
+            // rows select theirs, 8 bytes an entry. A longer one is read by id,
+            // charged the same 20 bytes an entry, so the page closes where it would.
+            val inlineOffsets = minOf(pageLimits.inlineSplitOffsets.toLong(), pageLimits.pageTargetBytes / (8L * limit))
+            val rows =
+                h.createQuery(pageSql())
+                    .bind("catalogId", cat.catalogId)
+                    .bind("tableId", t.tableId)
+                    .bind("snapshot", at)
+                    .bind("splitOffsets", splitOffsets)
+                    .bind("inlineOffsets", inlineOffsets)
+                    .bind("afterRow", paging.token?.afterRow ?: -1L)
+                    .bind("afterId", paging.token?.afterId ?: -1L)
+                    .bind("examine", examine)
+                    .bind("limit", limit)
+                    .map { rs, _ ->
+                        PageRow(
+                            rowIdStart = rs.getLong("row_id_start"),
+                            dataFileId = rs.getLong("data_file_id"),
+                            visible = rs.getBoolean("visible"),
+                            // `path` is NOT NULL: null here is a row the statement did not read back.
+                            file = if (rs.getString("path") == null) null else scanFile(rs),
+                            splitOffsetCount = rs.getLong("split_offset_count").let { if (rs.wasNull()) 0L else it },
+                        )
+                    }
+                    .list()
+            // Statistics for the visible rows the page could return (the
+            // statement selected at most `limit`), read before the budget
+            // decides, which charges each file whole.
+            var candidates = rows.mapNotNull { it.file }
+            if (byFieldId != null) {
+                val provided = candidates.filter { it.dataFile.statsState == StatsState.PROVIDED }
+                val statsByFile =
+                    FileRepo.providedColumnStatsOf(
+                        h,
+                        cat.catalogId,
+                        t.tableId,
+                        provided.map { it.dataFile.dataFileId },
+                        columnStats.fieldIds,
+                    )
+                candidates =
+                    candidates.map { file ->
+                        if (file.dataFile.statsState != StatsState.PROVIDED) return@map file
+                        val stats = resolveColumnStats(statsByFile[file.dataFile.dataFileId].orEmpty(), byFieldId)
+                        file.copy(dataFile = file.dataFile.copy(columnStats = stats))
+                    }
+            }
+            val byId = candidates.associateBy { it.dataFile.dataFileId }
+            val budget = ScanPageBudget(pageLimits.pageTargetBytes)
+            val accepted = mutableListOf<ScanFile>()
+            val longOffsets = mutableMapOf<Long, Long>()
+            var last: PageRow? = null
+            var stopped = false
+            for (row in rows) {
+                if (row.visible) {
+                    if (accepted.size == limit) {
+                        stopped = true
+                        break
+                    }
+                    val file = byId.getValue(row.dataFileId)
+                    // An array past the inline length is read below; its 20 bytes
+                    // per entry are charged from its length now.
+                    val alone = splitOffsets && row.splitOffsetCount > inlineOffsets
+                    val extra = if (alone) 20L * row.splitOffsetCount else 0L
+                    if (!budget.tryAdd(ScanPageBudget.estimate(file) + extra)) {
+                        stopped = true
+                        break
+                    }
+                    accepted += file
+                    if (alone) longOffsets[row.dataFileId] = row.splitOffsetCount
+                }
+                last = row
+            }
+            val files =
+                if (longOffsets.isEmpty()) {
+                    accepted
+                } else {
+                    withLongSplitOffsets(
+                        h,
+                        cat.catalogId,
+                        accepted,
+                        longOffsets,
+                    )
+                }
+            val floor = TimeTravelRepo.expiryFloor(h, cat.catalogId)
+            if (at < floor.earliestSnapshotId) {
+                throw HoglakeException.Expired(
+                    "snapshot $at expired while the scan was paged (earliest retained snapshot is " +
+                        "${floor.earliestSnapshotId}${floor.reachedAtSuffix()}) for catalog '${cat.name}'; " +
+                        "plan again from the first page",
+                )
+            }
+            val next =
+                if (!stopped && rows.size < examine) {
+                    null
+                } else {
+                    val key = checkNotNull(last) { "a page that is not the last consumed no row" }
+                    ScanPageToken(at, key.rowIdStart, key.dataFileId, pageSize, scope).encode()
+                }
+            ScanPage(at, t.tableUuid, files, next)
+        }
+
+    /**
+     * One row of [pageSql]: its key, whether the snapshot sees it, and the
+     * file when it is one of the window's first `limit` visible rows.
+     */
+    private class PageRow(
+        val rowIdStart: Long,
+        val dataFileId: Long,
+        val visible: Boolean,
+        val file: ScanFile?,
+        val splitOffsetCount: Long,
+    )
+
+    /**
+     * [files] with the split offsets of the ones in [counts] (file id ->
+     * entries) read by id, in statements of at most 16 MiB of offsets
+     * (8 bytes each).
+     */
+    private fun withLongSplitOffsets(
+        h: Handle,
+        catalogId: Long,
+        files: List<ScanFile>,
+        counts: Map<Long, Long>,
+    ): List<ScanFile> {
+        val offsets = mutableMapOf<Long, List<Long>?>()
+        val batch = mutableListOf<Long>()
+        var entries = 0L
+
+        fun read() {
+            if (batch.isEmpty()) return
+            h.createQuery(
+                "SELECT data_file_id, split_offsets FROM hog_data_file " +
+                    "WHERE catalog_id = :c AND data_file_id = ANY(:ids)",
+            )
+                .bind("c", catalogId)
+                .bindArray("ids", Long::class.javaObjectType, batch.toList())
+                .map { rs, _ -> rs.getLong("data_file_id") to rs.getBigintListOrNull("split_offsets") }
+                .forEach { (id, list) -> offsets[id] = list }
+            batch.clear()
+            entries = 0
+        }
+        for ((id, count) in counts) {
+            if (batch.isNotEmpty() && (entries + count) * 8 > SPLIT_OFFSET_BATCH_BYTES) read()
+            batch += id
+            entries += count
+        }
+        read()
+        return files.map { file ->
+            val id = file.dataFile.dataFileId
+            if (id in counts) file.copy(dataFile = file.dataFile.copy(splitOffsets = offsets[id])) else file
+        }
+    }
 
     /** A plan's resolved read target: the catalog, the snapshot read at, and the table alive at it. */
     private data class ScanTarget(

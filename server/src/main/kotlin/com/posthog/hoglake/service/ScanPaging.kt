@@ -1,6 +1,7 @@
 package com.posthog.hoglake.service
 
 import com.posthog.hoglake.model.ColType
+import com.posthog.hoglake.model.HoglakeException
 import com.posthog.hoglake.model.ScanFile
 
 /**
@@ -38,7 +39,9 @@ data class ScanPageLimits(
     val skipAllowance: Int = 10_000,
     /**
      * PostgreSQL: the longest `split_offsets` array the page statement
-     * selects inline; a longer one is read by file id afterwards.
+     * selects inline, lowered for a page of many files so that its inline
+     * arrays (8 bytes an entry) stay under [pageTargetBytes]; a longer one
+     * is read by file id afterwards.
      */
     val inlineSplitOffsets: Int = 4_096,
 ) {
@@ -55,8 +58,8 @@ data class ScanPageLimits(
     }
 
     /**
-     * The files one page holds when [pageSize] were asked for: [pageSize],
-     * clamped when `column_stats` is requested so the page's entries
+     * The files one page holds when [pageSize] were asked for: [pageSize]
+     * up to [maxPageSize], clamped when `column_stats` is requested so the page's entries
      * (files x requested visible leaf columns, the arithmetic of
      * [enforceScanColumnStatsEntryCap]) stay within [pageStatsEntries].
      * A clamp, never a refusal; at least one file.
@@ -66,7 +69,8 @@ data class ScanPageLimits(
         columnStats: ScanService.ColumnStatsRequest?,
         visibleLeafFieldIds: Set<Long>,
     ): Int {
-        if (columnStats == null) return pageSize
+        val served = minOf(pageSize, maxPageSize)
+        if (columnStats == null) return served
         val requested = columnStats.fieldIds
         val columns =
             if (requested == null) {
@@ -74,8 +78,8 @@ data class ScanPageLimits(
             } else {
                 requested.count { it in visibleLeafFieldIds }.toLong()
             }
-        if (columns == 0L) return pageSize
-        return minOf(pageSize.toLong(), maxOf(1L, pageStatsEntries / columns)).toInt()
+        if (columns == 0L) return served
+        return minOf(served.toLong(), maxOf(1L, pageStatsEntries / columns)).toInt()
     }
 
     companion object {
@@ -85,11 +89,57 @@ data class ScanPageLimits(
     }
 }
 
-/** One paged-scan request: the page size asked for and the continuation, null on the first page. */
+/**
+ * One paged-scan request: the `page_size` sent (null when omitted) and the
+ * continuation, null on the first page.
+ */
 data class ScanPaging(
-    val pageSize: Int,
+    val pageSize: Int?,
     val token: ScanPageToken?,
-)
+) {
+    /**
+     * The page size the request stands for, which the token and its scope
+     * carry: the one sent, else the continuation's, else [limits]'s
+     * maximum. A page serves at most [ScanPageLimits.maxPageSize] files
+     * whatever was asked, so lowering the maximum shrinks the pages of a
+     * scan in progress instead of refusing its token.
+     */
+    fun requestedPageSize(limits: ScanPageLimits): Int = pageSize ?: token?.pageSize ?: limits.maxPageSize
+
+    /**
+     * [resolve], the read's snapshot resolution, for this request: the
+     * store's own, and any that runs before it (BoundCatalogStore's grant,
+     * a served namespace's `authorizedAt`), so every caller gets the same
+     * refusal. A
+     * continuation's snapshot the catalog cannot read as given (past its
+     * head: another catalog's, or a forgery) was not minted by this catalog,
+     * so the token is refused as a mismatch rather than the request as a
+     * 422; a snapshot expired since is still the resolver's 410.
+     */
+    fun <T> resolving(resolve: () -> T): T {
+        if (token == null) return resolve()
+        try {
+            return resolve()
+        } catch (e: HoglakeException.Validation) {
+            throw HoglakeException.ScanPageTokenInvalid(
+                "mismatch",
+                "page_token names snapshot ${token.snapshot}, which this catalog cannot read; " +
+                    "plan again from the first page",
+            )
+        }
+    }
+
+    /** Refuse a continuation minted for a different request than the one [scope] digests. */
+    fun requireScope(scope: String) {
+        if (token != null && token.scope != scope) {
+            throw HoglakeException.ScanPageTokenInvalid(
+                "mismatch",
+                "page_token belongs to a different scan (another table incarnation, page_size, include " +
+                    "or stats_fields); plan again from the first page",
+            )
+        }
+    }
+}
 
 /**
  * The estimated rendered size of one page. [tryAdd] each file before it is
@@ -182,7 +232,8 @@ class ScanPageBudget(
             return when (type) {
                 // An invalid UTF-8 bound renders `null`, which can be longer than its bytes.
                 ColType.STRING, ColType.JSON -> maxOf(4L, 2 + escaped(bytes))
-                ColType.BINARY -> 2 + 4L * ((bytes.size + 2) / 3)
+                // `type_params` the renderer cannot read (a bad `scale`) render `null` for any type.
+                ColType.BINARY -> maxOf(4L, 2 + 4L * ((bytes.size + 2) / 3))
                 ColType.BOOLEAN -> 5
                 ColType.INT8, ColType.INT16, ColType.UINT8, ColType.UINT16, ColType.INT -> 11
                 ColType.UINT32, ColType.LONG -> 20
@@ -197,10 +248,29 @@ class ScanPageBudget(
             }
         }
 
-        private fun jsonString(value: String): Long = 2 + escaped(value.toByteArray(Charsets.UTF_8))
+        /**
+         * A Kotlin string's JSON-escaped UTF-8 length, counted by char: a
+         * control character 6 (`\uXXXX`), `"` and `\` 2, otherwise its UTF-8
+         * length, except that a surrogate is 6, so a pair is its 12-byte
+         * escape and an unpaired one its own `\uXXXX`.
+         */
+        private fun jsonString(value: String): Long =
+            2 +
+                value.sumOf { ch ->
+                    val c = ch.code
+                    when {
+                        c < 0x20 -> 6L
+                        ch == '"' || ch == '\\' -> 2L
+                        c < 0x80 -> 1L
+                        c < 0x800 -> 2L
+                        ch.isSurrogate() -> 6L
+                        else -> 3L
+                    }
+                }
 
         /**
-         * JSON-escaped length of UTF-8 [bytes]: control characters as
+         * JSON-escaped length of a bound's UTF-8 [bytes] (strictly valid, or
+         * not rendered at all): control characters as
          * `\uXXXX`, `"` and `\` doubled, and a supplementary-plane character
          * as its surrogate pair `\uXXXX\uXXXX` (12 bytes: 9 for its four-byte
          * sequence's lead byte, 1 for each continuation byte).

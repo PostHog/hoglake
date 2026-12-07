@@ -57,7 +57,14 @@ class RemoteSchemaClientIntegrationTest {
     private val cat = "lake"
     private val dataPath = "s3://bucket/$cat"
     private val schema = "/v1/catalogs/$cat/namespaces/posthog"
-    private val relayed = listOf(schema, "$schema/tables", "$schema/tables/events", "$schema/tables/events/scan")
+    private val relayed =
+        listOf(
+            schema,
+            "$schema/tables",
+            "$schema/tables/events",
+            "$schema/tables/events/scan",
+            "$schema/tables/events/scan/pages",
+        )
     private val hostAnswer = """{ "served_by":"host",  "remote":true }"""
 
     init {
@@ -229,7 +236,7 @@ class RemoteSchemaClientIntegrationTest {
     }
 
     @Test
-    fun `the four routes are relayed for the schema's reader and are a missing namespace for everyone else`() {
+    fun `the five routes are relayed for the schema's reader and are a missing namespace for everyone else`() {
         StubHost().use { host ->
             val before = head()
             withClient(host.port) { port ->

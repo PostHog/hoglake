@@ -11,11 +11,14 @@ import com.posthog.hoglake.model.FileRegistration
 import com.posthog.hoglake.model.HoglakeException
 import com.posthog.hoglake.model.MaintenanceTrigger
 import com.posthog.hoglake.model.PartitionFieldDef
+import com.posthog.hoglake.model.ScanPage
 import com.posthog.hoglake.model.TableAppend
 import com.posthog.hoglake.model.TableDeletes
 import com.posthog.hoglake.model.Transform
 import com.posthog.hoglake.persistence.PartialResult
 import com.posthog.hoglake.service.PatchField
+import com.posthog.hoglake.service.ScanPageToken
+import com.posthog.hoglake.service.ScanPaging
 import com.posthog.hoglake.wireObjectMapper
 import com.sun.net.httpserver.HttpServer
 import org.assertj.core.api.Assertions.assertThat
@@ -859,7 +862,7 @@ class HogliteExpiryIntegrationTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = ["pinned", "head", "files", "scan", "stats", "listing", "partition-values"])
+    @ValueSource(strings = ["pinned", "head", "files", "scan", "scan-page", "stats", "listing", "partition-values"])
     fun `metadata reads refuse expiry after their initial floor check`(mode: String) {
         val (c, _) = setup()
         val sort =
@@ -925,6 +928,17 @@ class HogliteExpiryIntegrationTest {
                         snapshot = at,
                         columnStats = com.posthog.hoglake.service.ScanService.ColumnStatsRequest(),
                     )
+                "scan-page" ->
+                    pstore.planScanPage(
+                        c,
+                        "ns",
+                        "t",
+                        at,
+                        null,
+                        com.posthog.hoglake.service.ScanService.ColumnStatsRequest(),
+                        false,
+                        ScanPaging(null, null),
+                    )
                 "stats" -> pstore.fileStats(c, "ns", "t", file.dataFileId, snapshot = at)
                 "listing" -> pstore.listTables(c, "ns", snapshot = at)
                 else -> pstore.partitionValues(c, "ns", "t", snapshot = at)
@@ -932,6 +946,91 @@ class HogliteExpiryIntegrationTest {
         }.isExactlyInstanceOf(HoglakeException.Expired::class.java)
         assertThat(hook.remaining).isZero()
         assertThat(store.getCatalog(c).earliestSnapshotId).isGreaterThan(at)
+    }
+
+    /**
+     * Six files at the pin, two to a page; after the first page every file
+     * of the table is ended and two new ones appended, then [sweep] runs
+     * the real expiry before the rest of the pages are asked for.
+     */
+    private fun pagedScanAcrossExpiry(sweep: (c: String, pin: Long) -> Unit): Pair<List<ScanPage>, Throwable?> {
+        val (c, t) = setup()
+        store.commit(
+            c,
+            CommitRequest(
+                idempotencyKey = UUID.randomUUID(),
+                appends =
+                    listOf(
+                        TableAppend(
+                            "ns",
+                            "t",
+                            (1..6).map { FileRegistration("s3://hoglake-it/$c/data/a$it.parquet", 10, 100, 50) },
+                        ),
+                    ),
+            ),
+        )
+        val pin = head(c)
+        val plan = store.planScan(c, "ns", "t", pin)
+        assertThat(plan).hasSize(6)
+
+        fun page(token: ScanPageToken?) = store.planScanPage(c, "ns", "t", pin, null, null, false, ScanPaging(2, token))
+
+        val pages = mutableListOf(page(null))
+        store.truncateTable(c, "ns", "t", t.tableUuid, author = "test", message = "rewrite")
+        store.commit(c, appendReq(c, "b1.parquet"))
+        sweep(c, pin)
+        val failure =
+            runCatching {
+                var token = pages.last().nextPageToken?.let(ScanPageToken::parse)
+                while (token != null) {
+                    pages += page(token)
+                    token = pages.last().nextPageToken?.let(ScanPageToken::parse)
+                }
+            }.exceptionOrNull()
+        if (failure == null) assertThat(pages.flatMap { it.files }).isEqualTo(plan)
+        return pages to failure
+    }
+
+    private fun sweepTo(
+        c: String,
+        below: Long,
+    ) {
+        HogliteOptions(store).patch(
+            c,
+            PatchField.Set(3600L),
+            consumerFloor = false,
+            author = "test",
+            message = "retain",
+        )
+        edit(c, "UPDATE snapshots SET ts = ? WHERE id < ?", "2001-01-01T00:00:00.000Z", below)
+        val result = store.catalogOperation(c) { HogliteExpiry(store, 100, 10_000).runOnce(c, 1_000) }
+        assertThat(result.newEarliestSnapshotId).isEqualTo(below)
+    }
+
+    @Test
+    fun `a paged scan whose pin the sweep keeps finishes with exactly the plan`() {
+        val (pages, failure) =
+            pagedScanAcrossExpiry { c, pin ->
+                sweepTo(c, pin)
+                // the pin's files, ended after it, are kept
+                assertThat(n(c, "SELECT COUNT(*) FROM files WHERE path LIKE '%/a%'")).isEqualTo(6)
+            }
+        assertThat(failure).isNull()
+        assertThat(pages.map { it.files.size }).containsExactly(2, 2, 2)
+    }
+
+    @Test
+    fun `a sweep past the pin that purges its files makes the next page a 410, never a short page`() {
+        val (pages, failure) =
+            pagedScanAcrossExpiry { c, _ ->
+                sweepTo(c, head(c))
+                assertThat(n(c, "SELECT COUNT(*) FROM files WHERE path LIKE '%/a%'")).isZero()
+            }
+        assertThat(pages).hasSize(1)
+        // the floor moved before the page: the resolver refuses; the in-page case is the scan-page arm above
+        assertThat(failure)
+            .isExactlyInstanceOf(HoglakeException.Expired::class.java)
+            .hasMessageContaining("is below the expiry floor")
     }
 
     @ParameterizedTest

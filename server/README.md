@@ -594,6 +594,56 @@ plan. Like `column_stats`, it is a scan-plan-only property: the files
 listing and the changefeed never carry it. Where the lists come from is
 under "File registration" above.
 
+**Paged scan planning**, `GET .../scan/pages`, returns the same plan one
+page at a time: the same files, DVs, partition values, `column_stats`
+and `split_offsets`, in `(row_id_start, data_file_id)` order, every page
+read at the snapshot the first page pinned (`ScanService.planScanPage`,
+`HogliteCatalogStore.planScanPage`). None of `/scan`'s whole-plan caps
+apply, so a table past the `column_stats` cap above is planned page by
+page with its statistics. A page closes at the first of:
+
+| Bound | Default | Setting |
+|---|---|---|
+| files (`page_size`, at most this) | 50,000 | `HOGLAKE_SCAN_PAGE_MAX_SIZE` (lower only) |
+| `column_stats` entries (files x requested visible leaf columns) | 250,000 | `HOGLAKE_SCAN_PAGE_STATS_ENTRIES` |
+| estimated response bytes (`ScanPageBudget.estimate`, an upper bound) | 32 MiB | `HOGLAKE_SCAN_PAGE_TARGET_BYTES` |
+| PostgreSQL: rows not visible at the snapshot passed by one page | 10,000 | `HOGLAKE_SCAN_PAGE_SKIP_ALLOWANCE` |
+
+A file that alone exceeds the byte target is a page of its own. A page
+may also hold no file and still continue (on PostgreSQL, after a run of
+rows not visible at the snapshot), so only `next_page_token = null` ends
+the plan. Both backends close a page at
+the same files: each file is charged its estimate whole, in key order.
+On PostgreSQL one page statement walks `hog_data_file_maintenance_scan`
+for at most the page's files plus the skip allowance, reading the
+payload, DV and partition values only for its first `page_size` visible
+rows; a `split_offsets` list longer than
+`HOGLAKE_SCAN_PAGE_INLINE_SPLIT_OFFSETS` (4,096, lowered for a page of
+many files so its inline lists fit the byte target) is read by id
+afterwards (`ScanPagePlanIntegrationTest`). No schema change on either
+backend.
+
+The page token is unsigned base64url carrying the snapshot, the last
+key the page consumed, the page size and a SHA-256 of the request
+(catalog and table incarnation, snapshot, page size, `include`,
+`stats_fields`). A later page must repeat the first page's `include`
+and `stats_fields` (`page_size` it may omit or repeat); anything else,
+or a token this server did not issue, is 400
+`bad_request`. There is no lease: the floor is read after each page, and
+a snapshot that expired since the first page is a 410, so **a paged scan
+must finish within the catalog's retention** and then plans again.
+Lowering `HOGLAKE_SCAN_PAGE_MAX_SIZE` shrinks the pages of a scan in
+progress without refusing its token. A served namespace's stream table
+answers its whole plan as one page, read sessions plan with `/scan`
+only, and a remote schema relays the request to its host: upgrade Hosts
+before Guests, since a Host without the route answers 401 or 403 when it
+enforces auth, which the Guest relays as its caller's own refusal, and
+otherwise a 404 that the Guest reports as an invalid answer. Metrics:
+`hoglake_scan_requests_total{mode}` and `hoglake_scan_files{mode}`
+(`unpaged`, `first`, `continuation`), and
+`hoglake_scan_page_token_refusals_total{reason}` (`malformed`,
+`mismatch`, `expired`).
+
 ### Partitioning
 
 A table carries a versioned **partition spec** (`hog_partition_spec` /

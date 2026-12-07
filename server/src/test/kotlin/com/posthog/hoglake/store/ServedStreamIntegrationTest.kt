@@ -17,6 +17,7 @@ import com.posthog.hoglake.persistence.FileRepo
 import com.posthog.hoglake.persistence.TableRepo
 import com.posthog.hoglake.service.CatalogService
 import com.posthog.hoglake.service.CollidingNames
+import com.posthog.hoglake.service.ScanPageToken
 import com.posthog.hoglake.testing.PgTestSupport
 import com.posthog.hoglake.wireObjectMapper
 import io.ktor.server.engine.embeddedServer
@@ -610,6 +611,33 @@ class ServedStreamIntegrationTest {
             // The imports are read as before.
             assertThat(json(get(port, "$ns/tables/pageviews", scoped()))["namespace"].asText()).isEqualTo("team_42")
             assertThat(get(port, "$ns/tables/pageviews/scan", scoped()).body()).contains(importFile)
+        }
+    }
+
+    @Test
+    fun `the paged scan answers a stream table as one last page and pages an import through its store`() {
+        withHost { port, _ ->
+            val unpaged = json(get(port, "$ns/tables/events/scan", scoped()))
+            val page = json(get(port, "$ns/tables/events/scan/pages?page_size=1", scoped()))
+            assertThat(page["next_page_token"].isNull).isTrue()
+            assertThat(page["table_uuid"].asText()).isEqualTo(events.tableUuid.toString())
+            assertThat(ids(page["files"])).isEqualTo(ids(unpaged)).containsExactly(1L, 2L)
+            assertThat(teams(page["files"])).containsExactly(42L)
+
+            val import = json(get(port, "$ns/tables/pageviews/scan/pages", scoped()))
+            assertThat(import["files"].toString()).contains(importFile)
+            assertThat(import["next_page_token"].isNull).isTrue()
+            // an import's token past the source's head is a mismatch, as on a local catalog, and names no head
+            val past = ScanPageToken(import["snapshot_id"].asLong() + 5, -1, -1, 1, "0".repeat(64)).encode()
+            val forged = get(port, "$ns/tables/pageviews/scan/pages?page_token=$past", scoped())
+            assertThat(forged.statusCode()).describedAs(forged.body()).isEqualTo(400)
+            assertThat(code(forged)).isEqualTo("bad_request")
+            assertThat(forged.body()).doesNotContain("out of range")
+            // a stream table mints no token, so any well-formed one is another scan's
+            val token = ScanPageToken(page["snapshot_id"].asLong(), -1, -1, 1, "0".repeat(64)).encode()
+            val refused = get(port, "$ns/tables/events/scan/pages?page_token=$token", scoped())
+            assertThat(refused.statusCode()).isEqualTo(400)
+            assertThat(code(refused)).isEqualTo("bad_request")
         }
     }
 

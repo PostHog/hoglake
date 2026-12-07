@@ -1,0 +1,243 @@
+package com.posthog.hoglake.service
+
+import com.fasterxml.jackson.databind.JsonNode
+import com.posthog.hoglake.model.ColType
+import com.posthog.hoglake.model.ColumnDef
+import com.posthog.hoglake.testing.PgTestSupport
+import com.posthog.hoglake.wireObjectMapper
+import org.assertj.core.api.Assertions.assertThat
+import org.jdbi.v3.core.kotlin.useHandleUnchecked
+import org.jdbi.v3.core.kotlin.withHandleUnchecked
+import org.junit.jupiter.api.AfterAll
+import org.junit.jupiter.api.BeforeAll
+import org.junit.jupiter.api.Tag
+import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.TestInstance
+
+/**
+ * [ScanService.pageSql], the paged scan's page statement, in its custom
+ * and generic plans: a range of `hog_data_file_maintenance_scan` that
+ * stops at `:examine` entries wherever the keyset starts and filters none
+ * of them, with the payload read-back and the DV and partition-value
+ * probes run once for each of the window's first `:limit` visible rows
+ * and for no other row, never a scan of the table or of the catalog's
+ * other tables.
+ */
+@Tag("integration")
+@TestInstance(TestInstance.Lifecycle.PER_CLASS)
+class ScanPagePlanIntegrationTest {
+    private companion object {
+        const val FILES = 120_000
+        const val EXAMINE = 1_100
+
+        /**
+         * Shared buffers per page row: its read-back by primary key, its DV
+         * probe and its partition-value probe. Measured 11.0 on this fixture
+         * (4 + 2 + 5, two partition keys): 6,122 buffers for a page of 1,000
+         * reading back the 550 visible rows of an 1,100-entry window, about
+         * 6 ms (11 µs per file returned); 1,161 at a page of 100, about 3 ms.
+         */
+        const val BUFFERS_PER_PAGE_ROW = 12
+
+        /**
+         * Shared buffers of the window's index range and heap visibility
+         * checks for [EXAMINE] entries: measured 59, the fixture's heap being
+         * in key order. Not a per-row figure for a table whose files were
+         * committed out of key order.
+         */
+        const val WINDOW_BUFFERS = 120
+    }
+
+    private val db = PgTestSupport.freshDatabase(productionSession = true)
+    private val json = wireObjectMapper()
+    private val explain = "EXPLAIN (ANALYZE, BUFFERS, VERBOSE, FORMAT JSON) "
+    private var catalogId = 0L
+    private var tableId = 0L
+    private var snapshot = 0L
+
+    @AfterAll
+    fun close() = db.close()
+
+    @BeforeAll
+    fun seed() {
+        val catalogs = CatalogService(db.jdbi)
+        catalogs.createCatalog("plan", "s3://plan")
+        catalogs.createNamespace("plan", "ns")
+        for (name in listOf("t", "u")) catalogs.createTable("plan", "ns", name, listOf(ColumnDef("id", ColType.LONG)))
+        db.jdbi.useHandleUnchecked { h ->
+            catalogId =
+                h.createQuery("SELECT catalog_id FROM hog_catalog WHERE name = 'plan'").mapTo(Long::class.java).one()
+            val tables =
+                h.createQuery("SELECT name, table_id FROM hog_table_version WHERE catalog_id = ?")
+                    .bind(0, catalogId)
+                    .map { rs, _ -> rs.getString(1) to rs.getLong(2) }
+                    .list()
+                    .toMap()
+            tableId = tables.getValue("t")
+            snapshot = db.head("plan")
+            // Half the subject's rows ended at the snapshot (not visible), interleaved;
+            // a neighbour table of the same size; a DV on every 41st file.
+            h.createUpdate(
+                """
+                INSERT INTO hog_data_file (catalog_id, data_file_id, table_id, begin_snapshot, end_snapshot,
+                    path, record_count, file_size_bytes, row_id_start)
+                SELECT :c, g, CASE WHEN g % 2 = 0 THEN :t ELSE :u END, 0,
+                    CASE WHEN g % 4 = 0 THEN :s END,
+                    's3://plan/' || md5(g::text), 10, 100, g * 10
+                FROM generate_series(1, :n) g
+                """,
+            ).bind("c", catalogId).bind("t", tableId).bind("u", tables.getValue("u"))
+                .bind("s", snapshot).bind("n", FILES).execute()
+            h.execute(
+                """
+                INSERT INTO hog_delete_file (catalog_id, delete_file_id, table_id, data_file_id,
+                    begin_snapshot, path, delete_count, file_size_bytes)
+                SELECT catalog_id, data_file_id, table_id, data_file_id, 0, 's3://plan/dv/' || data_file_id, 1, 1
+                FROM hog_data_file WHERE catalog_id = ? AND data_file_id % 41 = 0
+                """,
+                catalogId,
+            )
+            h.execute(
+                """
+                INSERT INTO hog_file_partition_value (catalog_id, data_file_id, key_index, value)
+                SELECT catalog_id, data_file_id, k, 'day-' || (data_file_id % 2000)
+                FROM hog_data_file CROSS JOIN generate_series(0, 1) k WHERE catalog_id = ?
+                """,
+                catalogId,
+            )
+            for (relation in listOf("hog_data_file", "hog_delete_file", "hog_file_partition_value")) {
+                h.execute("VACUUM (ANALYZE) $relation")
+            }
+        }
+    }
+
+    private fun nodes(node: JsonNode): List<JsonNode> =
+        listOf(node) + (node["Plans"]?.flatMap { nodes(it) } ?: emptyList())
+
+    /** The rows of the window from the keyset start that the snapshot sees, counted apart from the statement. */
+    private fun visibleInWindow(
+        afterRow: Long,
+        afterId: Long,
+    ): Long =
+        db.jdbi.withHandleUnchecked { h ->
+            h.createQuery(
+                """
+                SELECT count(*) FILTER (WHERE begin_snapshot <= :s AND (end_snapshot IS NULL OR :s < end_snapshot))
+                  FROM (SELECT begin_snapshot, end_snapshot FROM hog_data_file
+                         WHERE catalog_id = :c AND table_id = :t AND (row_id_start, data_file_id) > (:r, :i)
+                         ORDER BY row_id_start, data_file_id LIMIT :n) w
+                """,
+            ).bind("s", snapshot).bind("c", catalogId).bind("t", tableId).bind("r", afterRow).bind("i", afterId)
+                .bind("n", EXAMINE).mapTo(Long::class.java).one()
+        }
+
+    private fun plan(
+        generic: Boolean,
+        afterRow: Long,
+        afterId: Long,
+        limit: Int,
+    ): JsonNode =
+        db.jdbi.withHandleUnchecked { h ->
+            h.begin()
+            try {
+                h.execute("SET LOCAL max_parallel_workers_per_gather = 0")
+                val params =
+                    linkedMapOf(
+                        "catalogId" to ("bigint" to "$catalogId"),
+                        "tableId" to ("bigint" to "$tableId"),
+                        "snapshot" to ("bigint" to "$snapshot"),
+                        "splitOffsets" to ("boolean" to "true"),
+                        "inlineOffsets" to ("bigint" to "4096"),
+                        "afterRow" to ("bigint" to "$afterRow"),
+                        "afterId" to ("bigint" to "$afterId"),
+                        "examine" to ("bigint" to "$EXAMINE"),
+                        "limit" to ("integer" to "$limit"),
+                    )
+                val text =
+                    if (generic) {
+                        h.execute("SET LOCAL plan_cache_mode = force_generic_plan")
+                        val positional =
+                            params.keys.foldIndexed(ScanService.pageSql()) { i, sql, name ->
+                                sql.replace(Regex(":$name\\b"), "\\$${i + 1}")
+                            }
+                        h.execute("PREPARE page_plan(${params.values.joinToString(",") { it.first }}) AS $positional")
+                        try {
+                            h.createQuery(
+                                "${explain}EXECUTE page_plan(${params.values.joinToString(",") { it.second }})",
+                            )
+                                .mapTo(String::class.java)
+                                .one()
+                        } finally {
+                            h.execute("DEALLOCATE page_plan")
+                        }
+                    } else {
+                        h.createQuery(explain + ScanService.pageSql())
+                            .bind("catalogId", catalogId)
+                            .bind("tableId", tableId)
+                            .bind("snapshot", snapshot)
+                            .bind("splitOffsets", true)
+                            .bind("inlineOffsets", 4096L)
+                            .bind("afterRow", afterRow)
+                            .bind("afterId", afterId)
+                            .bind("examine", EXAMINE.toLong())
+                            .bind("limit", limit)
+                            .mapTo(String::class.java)
+                            .one()
+                    }
+                json.readTree(text)[0]["Plan"]
+            } finally {
+                h.rollback()
+            }
+        }
+
+    @Test
+    fun `custom and generic plans read at most examine index entries and probe only the page's rows`() {
+        // the first page, the middle of the table, and its end
+        for ((afterRow, afterId) in listOf(
+            -1L to -1L,
+            (FILES / 2) * 10L to (FILES / 2).toLong(),
+            FILES * 10L to FILES.toLong(),
+        )) {
+            val visible = visibleInWindow(afterRow, afterId)
+            // A page larger than the window's visible rows, and one smaller: the read-back stops at the page.
+            for (limit in listOf(EXAMINE - 100, 100)) {
+                for (generic in listOf(false, true)) {
+                    val label = "generic=$generic after=($afterRow, $afterId) limit=$limit"
+                    val root = plan(generic, afterRow, afterId, limit)
+                    val all = nodes(root)
+                    val manifest = all.filter { it["Relation Name"]?.asText() == "hog_data_file" }
+                    val window = manifest.filter { it["Index Name"]?.asText() == "hog_data_file_maintenance_scan" }
+                    assertThat(window).describedAs(label).hasSize(1)
+                    val scan = window.single()
+                    assertThat(scan["Node Type"].asText()).describedAs(label).isEqualTo("Index Scan")
+                    assertThat(scan["Index Cond"].asText()).describedAs(label).contains("row_id_start", "data_file_id")
+                    val examined = scan["Actual Rows"].asLong() * scan["Actual Loops"].asLong()
+                    assertThat(examined).describedAs(label).isLessThanOrEqualTo(EXAMINE.toLong())
+                    // Visibility is selected, not filtered: every examined entry is a row of the answer.
+                    assertThat(scan["Rows Removed by Filter"]?.asLong() ?: 0L).describedAs(label).isZero()
+                    // The payload read-back and each probe run once per page row, entered by its key.
+                    val expected = minOf(visible, limit.toLong())
+                    val readBack = manifest.filter { it !== scan }
+                    assertThat(readBack).describedAs(label).hasSize(1)
+                    assertThat(
+                        readBack.single()["Index Name"].asText(),
+                    ).describedAs(label).isEqualTo("hog_data_file_pkey")
+                    val probed = setOf("hog_delete_file", "hog_file_partition_value")
+                    val probes = all.filter { it["Relation Name"]?.asText() in probed }
+                    assertThat(probes.map { it["Relation Name"].asText() }.toSet()).describedAs(label).isEqualTo(probed)
+                    for (probe in readBack + probes) {
+                        val what = "$label ${probe["Relation Name"]}"
+                        assertThat(probe["Node Type"].asText()).describedAs(what).doesNotContain("Seq Scan")
+                        assertThat(probe["Actual Loops"].asLong()).describedAs(what).isEqualTo(expected)
+                    }
+                    val buffers = root["Shared Hit Blocks"].asLong() + root["Shared Read Blocks"].asLong()
+                    val windowBuffers = scan["Shared Hit Blocks"].asLong() + scan["Shared Read Blocks"].asLong()
+                    assertThat(windowBuffers).describedAs(label).isLessThanOrEqualTo(WINDOW_BUFFERS.toLong())
+                    assertThat(
+                        buffers,
+                    ).describedAs(label).isLessThanOrEqualTo(windowBuffers + BUFFERS_PER_PAGE_ROW * expected)
+                }
+            }
+        }
+    }
+}

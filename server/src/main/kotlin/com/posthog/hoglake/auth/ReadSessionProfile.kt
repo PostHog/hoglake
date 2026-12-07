@@ -248,7 +248,11 @@ internal class ReadSessionProfile(
                 COMMIT_PATTERN to setOf(HttpMethod.Post),
             )
 
-        /** The four routes a remote schema relays (docs/auth-tenancy.md §6.5c). */
+        /**
+         * The routes a read session may use on a remote schema: four of the
+         * five a remote schema relays (docs/auth-tenancy.md §6.5c). The paged
+         * scan is not one; a read session plans unpaged.
+         */
         private val RELAY_PATTERNS = setOf(NAMESPACE_PATTERN, TABLES_PATTERN, TABLE_PATTERN, SCAN_PATTERN)
         internal const val MAX_TEAMS = 200
         private const val MAX_PROFILE_LENGTH = 256

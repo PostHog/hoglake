@@ -56,6 +56,14 @@ internal class HogliteScanReader(
 
     private val json = store.json
 
+    /** The columns visible at [at], read once, on first use. */
+    private val visible by lazy { store.columnsAt(catalog, tableId, at) }
+
+    /** The field ids of [visible]'s leaves, childless VARIANTs included: the columns that can carry statistics. */
+    val leafFieldIds: Set<Long> by lazy {
+        visible.flatMap { it.selfAndDescendants() }.filter { it.children.isEmpty() }.map { it.fieldId }.toSet()
+    }
+
     // Only requested payload travels over the wire. Keyset pages share
     // one logical snapshot AND the operation's immutable tenant binding.
     // `stats_fields` narrows the stored stats IN the engine, so a
@@ -223,12 +231,17 @@ internal class HogliteScanReader(
 
     /**
      * [files] with the requested statistics and split offsets attached,
-     * the plan's whole-scan statistics cap ([enforceScanColumnStatsEntryCap])
-     * checked first. The columns visible at [at] are read only when a file
-     * has statistics to resolve; their leaves match PostgreSQL's column-tree
-     * contract, childless VARIANTs included.
+     * the unpaged plan's whole-scan statistics cap
+     * ([enforceScanColumnStatsEntryCap]) checked first when [enforceCap]
+     * (a page is bounded by its own clamp instead). The columns visible at
+     * [at] are read only when a file has statistics to resolve; their
+     * leaves match PostgreSQL's column-tree contract, childless VARIANTs
+     * included.
      */
-    fun attach(files: List<Pair<ScanFile, FileRow>>): List<ScanFile> {
+    fun attach(
+        files: List<Pair<ScanFile, FileRow>>,
+        enforceCap: Boolean = true,
+    ): List<ScanFile> {
         var result = files
         val providedFiles =
             if (columnStats == null) {
@@ -237,11 +250,9 @@ internal class HogliteScanReader(
                 files.count { it.first.dataFile.statsState == StatsState.PROVIDED }.toLong()
             }
         if (columnStats != null && providedFiles > 0) {
-            val visible = store.columnsAt(catalog, tableId, at)
             // This does not generate rows for columns with no stored statistics.
-            val leafIds =
-                visible.flatMap { it.selfAndDescendants() }.filter { it.children.isEmpty() }.map { it.fieldId }.toSet()
-            enforceScanColumnStatsEntryCap(providedFiles, leafIds, columnStats)
+            val leafIds = leafFieldIds
+            if (enforceCap) enforceScanColumnStatsEntryCap(providedFiles, leafIds, columnStats)
             val wanted = columnStats.fieldIds?.intersect(leafIds) ?: leafIds
             val byId = columnsByFieldId(visible)
             result =

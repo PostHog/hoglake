@@ -15,6 +15,7 @@ import com.posthog.hoglake.hoglite.HogliteHydrator
 import com.posthog.hoglake.hydrator.FooterFetch
 import com.posthog.hoglake.service.OperatorTeamNamespaces
 import com.posthog.hoglake.service.ReservedNamespaces
+import com.posthog.hoglake.service.ScanPageLimits
 import com.posthog.hoglake.service.TeamNamespaces
 import com.posthog.hoglake.storage.BrokerUrls
 import com.posthog.hoglake.store.BackendKind
@@ -116,6 +117,27 @@ data class Config(
      * (user, 2026-11-09). 0 disables the cap.
      */
     val mountScanMaxConcurrent: Int = env("HOGLAKE_MOUNT_SCAN_MAX_CONCURRENT", "8").toInt(),
+    /**
+     * Paged scan planning (GET .../scan/pages), per page: the largest
+     * `page_size` accepted, at most [ScanPageLimits.MAX_PAGE_SIZE_CEILING]
+     * and lowered only. A page serves at most this many files whatever
+     * `page_size` asks, so lowering it shrinks the pages of a scan in
+     * progress without refusing its token.
+     */
+    val scanPageMaxSize: Int =
+        env("HOGLAKE_SCAN_PAGE_MAX_SIZE", "${ScanPageLimits.MAX_PAGE_SIZE_CEILING}").toInt(),
+    /** Most `column_stats` entries one page may carry ([ScanPageLimits.pageStatsEntries]). */
+    val scanPageStatsEntries: Long =
+        env("HOGLAKE_SCAN_PAGE_STATS_ENTRIES", "${ScanPageLimits.DEFAULT.pageStatsEntries}").toLong(),
+    /** Estimated rendered bytes one page may hold ([ScanPageLimits.pageTargetBytes]). */
+    val scanPageTargetBytes: Long =
+        env("HOGLAKE_SCAN_PAGE_TARGET_BYTES", "${ScanPageLimits.DEFAULT.pageTargetBytes}").toLong(),
+    /** PostgreSQL: rows not visible at the snapshot one page statement may pass ([ScanPageLimits.skipAllowance]). */
+    val scanPageSkipAllowance: Int =
+        env("HOGLAKE_SCAN_PAGE_SKIP_ALLOWANCE", "${ScanPageLimits.DEFAULT.skipAllowance}").toInt(),
+    /** PostgreSQL: the longest `split_offsets` selected inline ([ScanPageLimits.inlineSplitOffsets]). */
+    val scanPageInlineSplitOffsets: Int =
+        env("HOGLAKE_SCAN_PAGE_INLINE_SPLIT_OFFSETS", "${ScanPageLimits.DEFAULT.inlineSplitOffsets}").toInt(),
     /**
      * Client mode (plan row 1.3c). Optional JSON file naming the remote
      * hosts this server relays remote schemas to, and which namespace names each one
@@ -1619,6 +1641,17 @@ data class Config(
     val maintenanceSummaryBatch: Int = env("HOGLAKE_MAINTENANCE_SUMMARY_BATCH", "10000").toInt(),
     val maintenanceSummaryRefreshSeconds: Long = env("HOGLAKE_MAINTENANCE_SUMMARY_REFRESH_SECONDS", "60").toLong(),
 ) {
+    /** The `HOGLAKE_SCAN_PAGE_*` settings as the limits both backends page with; validated at boot. */
+    val scanPageLimits: ScanPageLimits
+        get() =
+            ScanPageLimits(
+                maxPageSize = scanPageMaxSize,
+                pageStatsEntries = scanPageStatsEntries,
+                pageTargetBytes = scanPageTargetBytes,
+                skipAllowance = scanPageSkipAllowance,
+                inlineSplitOffsets = scanPageInlineSplitOffsets,
+            )
+
     /**
      * Whether a PostgreSQL backend is part of this process: the default
      * one (`App` opens [jdbcUrl] at boot whenever [defaultBackend] is
@@ -1831,6 +1864,20 @@ data class Config(
         require(mountScanDeadlineMs >= 0) { "HOGLAKE_MOUNT_SCAN_DEADLINE_MS must be >= 0, got $mountScanDeadlineMs" }
         require(mountScanMaxConcurrent >= 0) {
             "HOGLAKE_MOUNT_SCAN_MAX_CONCURRENT must be >= 0, got $mountScanMaxConcurrent"
+        }
+        require(scanPageMaxSize in 1..ScanPageLimits.MAX_PAGE_SIZE_CEILING) {
+            "HOGLAKE_SCAN_PAGE_MAX_SIZE must be between 1 and ${ScanPageLimits.MAX_PAGE_SIZE_CEILING}, " +
+                "got $scanPageMaxSize"
+        }
+        require(scanPageStatsEntries >= 1) {
+            "HOGLAKE_SCAN_PAGE_STATS_ENTRIES must be >= 1, got $scanPageStatsEntries"
+        }
+        require(scanPageTargetBytes >= 1) { "HOGLAKE_SCAN_PAGE_TARGET_BYTES must be >= 1, got $scanPageTargetBytes" }
+        require(scanPageSkipAllowance >= 0) {
+            "HOGLAKE_SCAN_PAGE_SKIP_ALLOWANCE must be >= 0, got $scanPageSkipAllowance"
+        }
+        require(scanPageInlineSplitOffsets >= 0) {
+            "HOGLAKE_SCAN_PAGE_INLINE_SPLIT_OFFSETS must be >= 0, got $scanPageInlineSplitOffsets"
         }
         if (mountHosts.isNotEmpty()) {
             require(authMode.trim().lowercase() in setOf("warn", "enforce", "local")) {

@@ -25,6 +25,7 @@ import com.posthog.hoglake.api.parseExpectedTableUuid
 import com.posthog.hoglake.api.parseLongQuery
 import com.posthog.hoglake.api.parsePartitionFilter
 import com.posthog.hoglake.api.parsePartitionLookupValues
+import com.posthog.hoglake.api.parseScanPaging
 import com.posthog.hoglake.api.parseScanRequest
 import com.posthog.hoglake.api.parseScanStatsRequest
 import com.posthog.hoglake.commit.commitFingerprint
@@ -170,6 +171,27 @@ class WireDtoParseFuzzTest {
                     null
                 }
             check(actual == expected) { "scan page_token parse disagrees with the grammar: $actual != $expected" }
+        }
+
+        // `page_size` and `page_token` as the route reads them: a size is
+        // exactly the ASCII decimals of 1..50000 (no sign, no space), and a
+        // refusal is a 400, never another exception.
+        val rawParam = data.toString(Charsets.UTF_8)
+        val expectedSize =
+            rawParam.takeIf { Regex("^[0-9]{1,5}$").matches(it) }
+                ?.toInt()?.takeIf { it in 1..ScanPageLimits.MAX_PAGE_SIZE_CEILING }
+        try {
+            val paging = parseScanPaging(listOf(rawParam), null)
+            check(paging.pageSize == expectedSize && paging.token == null) { "page_size $rawParam read as $paging" }
+        } catch (e: Exception) {
+            check(e is io.ktor.server.plugins.BadRequestException && expectedSize == null) {
+                "page_size $rawParam escaped or was refused: $e"
+            }
+        }
+        try {
+            check(parseScanPaging(null, listOf(rawParam)).token == ScanPageToken.parse(rawParam))
+        } catch (e: Exception) {
+            check(e is HoglakeException.ScanPageTokenInvalid) { "page_token escaped: $e" }
         }
 
         try {

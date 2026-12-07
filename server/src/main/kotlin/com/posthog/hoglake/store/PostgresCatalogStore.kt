@@ -16,6 +16,7 @@ import com.posthog.hoglake.model.NamespaceContainment
 import com.posthog.hoglake.model.NamespaceInfo
 import com.posthog.hoglake.model.PartitionValues
 import com.posthog.hoglake.model.ScanFile
+import com.posthog.hoglake.model.ScanPage
 import com.posthog.hoglake.model.Snapshot
 import com.posthog.hoglake.model.SnapshotResolution
 import com.posthog.hoglake.model.StorageUsage
@@ -23,6 +24,7 @@ import com.posthog.hoglake.model.TableInfo
 import com.posthog.hoglake.model.TableSummaryInfo
 import com.posthog.hoglake.persistence.FileRepo
 import com.posthog.hoglake.service.CatalogService
+import com.posthog.hoglake.service.ScanPaging
 import com.posthog.hoglake.service.ScanService
 import org.jdbi.v3.core.Jdbi
 import java.time.Instant
@@ -46,7 +48,7 @@ class PostgresCatalogStore(
     constructor(jdbi: () -> Jdbi, cfg: Config) : this(
         { CatalogService(jdbi(), com.posthog.hoglake.service.CollidingNames(cfg.refuseCollidingNames)) },
         { CommitService(jdbi(), cfg.commitLockTimeoutMs, cfg.refuseBlindPartitionedAppends) },
-        { ScanService(jdbi()) },
+        { ScanService(jdbi(), cfg.scanPageLimits) },
     )
 
     private val catalogs by lazy(catalogProvider)
@@ -247,6 +249,27 @@ class PostgresCatalogStore(
         columnStats: ScanService.ColumnStatsRequest?,
         splitOffsets: Boolean,
     ): List<ScanFile> = scans.planScan(catalog, namespace, table, snapshot, atTimestamp, columnStats, splitOffsets)
+
+    override fun planScanPage(
+        catalog: String,
+        namespace: String,
+        table: String,
+        snapshot: Long?,
+        atTimestamp: Instant?,
+        columnStats: ScanService.ColumnStatsRequest?,
+        splitOffsets: Boolean,
+        paging: ScanPaging,
+    ): ScanPage =
+        scans.planScanPage(
+            catalog,
+            namespace,
+            table,
+            snapshot,
+            atTimestamp,
+            columnStats,
+            splitOffsets,
+            paging,
+        )
 
     override fun listConsumers(catalog: String): List<ConsumerTableOffset> = catalogs.listConsumers(catalog)
 

@@ -31,6 +31,7 @@ import com.posthog.hoglake.model.PartitionFieldValues
 import com.posthog.hoglake.model.PartitionSpec
 import com.posthog.hoglake.model.PartitionValues
 import com.posthog.hoglake.model.ScanFile
+import com.posthog.hoglake.model.ScanPage
 import com.posthog.hoglake.model.Snapshot
 import com.posthog.hoglake.model.SnapshotChange
 import com.posthog.hoglake.model.SnapshotResolution
@@ -48,6 +49,10 @@ import com.posthog.hoglake.service.CollidingNames
 import com.posthog.hoglake.service.ColumnTrees
 import com.posthog.hoglake.service.Identifiers
 import com.posthog.hoglake.service.NameResolution
+import com.posthog.hoglake.service.ScanPageBudget
+import com.posthog.hoglake.service.ScanPageLimits
+import com.posthog.hoglake.service.ScanPageToken
+import com.posthog.hoglake.service.ScanPaging
 import com.posthog.hoglake.service.ScanService
 import com.posthog.hoglake.service.columnsByFieldId
 import com.posthog.hoglake.service.requireOperationMetadata
@@ -139,6 +144,8 @@ class HogliteCatalogStore(
      * [createCatalog] refuses any other, and [HogliteHydrator] reads footers only under it (#675).
      */
     internal val dataPathTemplate: String? = null,
+    /** HOGLAKE_SCAN_PAGE_*: the bounds of one page of [planScanPage], the same as PostgreSQL's. */
+    internal val scanPageLimits: ScanPageLimits = ScanPageLimits.DEFAULT,
 ) : CatalogStore {
     internal val json: ObjectMapper = jacksonObjectMapper()
 
@@ -3290,6 +3297,97 @@ class HogliteCatalogStore(
                     afterId = rows.last().fileId
                 }
                 return reader.attach(collected)
+            }
+        }
+
+    /**
+     * One page of [planScan]'s plan, closing at the same files as
+     * PostgreSQL's ([ScanService.planScanPage]): each file is charged
+     * [ScanPageBudget.estimate] whole, statistics and offsets attached, in
+     * key order, and the page ends at its file count or the first file the
+     * budget refuses. The measured row sizes only decide how many rows are
+     * completed (payloads read alone, statistics resolved) at a time, about
+     * twice the room left, so a page never reads far past where it closes.
+     *
+     * The inner keyset filters visibility before its LIMIT, so every row a
+     * statement returns is visible and the token resumes after the last
+     * file returned. `retainedRead`'s floor check, after every statement,
+     * makes a snapshot expired since the first page a 410.
+     */
+    override fun planScanPage(
+        catalog: String,
+        namespace: String,
+        table: String,
+        snapshot: Long?,
+        atTimestamp: Instant?,
+        columnStats: ScanService.ColumnStatsRequest?,
+        splitOffsets: Boolean,
+        paging: ScanPaging,
+    ): ScanPage =
+        catalogOperation(catalog) {
+            val m = meta(catalog)
+            val at = paging.resolving { resolveRead(catalog, m, snapshot, atTimestamp) }
+            val headRead = snapshot == null && atTimestamp == null
+            return retainedRead(catalog, at) {
+                val ns = namespaceForRead(catalog, namespace, at, headRead)
+                val t = tableForRead(catalog, ns, namespace, table, at, headRead)
+                val pageSize = paging.requestedPageSize(scanPageLimits)
+                val scope =
+                    ScanPageToken.scopeOf(
+                        HoglitePartitionLookup.incarnationId(boundTenant(catalog)),
+                        t.tableId,
+                        t.tableUuid,
+                        at,
+                        pageSize,
+                        columnStats,
+                        splitOffsets,
+                    )
+                paging.requireScope(scope)
+                val reader = HogliteScanReader(this, catalog, t.tableId, at, columnStats, splitOffsets)
+                val leafIds = if (columnStats != null) reader.leafFieldIds else emptySet()
+                val limit = scanPageLimits.effectivePageSize(pageSize, columnStats, leafIds)
+                val budget = ScanPageBudget(scanPageLimits.pageTargetBytes)
+                val files = mutableListOf<ScanFile>()
+                var afterRow = paging.token?.afterRow ?: -1L
+                var afterId = paging.token?.afterId ?: -1L
+                var complete = false
+                walk@ while (true) {
+                    // A statement's last row is a look-ahead, never completed: when
+                    // the statement comes back full it tells a full page from the
+                    // last one, as PostgreSQL's window does, and is read again by
+                    // the next statement when the page has room for it.
+                    val remaining = limit - files.size
+                    val want = minOf(SCAN_PAGE_SIZE, remaining + 1)
+                    val fetched = reader.page(afterRow, afterId, want)
+                    val rows = fetched.take(want - 1)
+                    var start = 0
+                    while (start < rows.size) {
+                        val room = scanPageLimits.pageTargetBytes - budget.bytes
+                        var end = start + 1
+                        var measured = rows[start].responseBytes
+                        while (end < rows.size && measured + rows[end].responseBytes <= 2 * room) {
+                            measured += rows[end].responseBytes
+                            end++
+                        }
+                        val chunk = rows.subList(start, end)
+                        // Growth since the rows were measured is in each file's estimate.
+                        val completed = reader.attach(reader.toFiles(chunk) {}, enforceCap = false)
+                        for ((i, file) in completed.withIndex()) {
+                            if (!budget.tryAdd(ScanPageBudget.estimate(file))) break@walk
+                            files += file
+                            afterRow = chunk[i].rowIdStart
+                            afterId = chunk[i].fileId
+                        }
+                        start = end
+                    }
+                    if (fetched.size < want) {
+                        complete = true
+                        break
+                    }
+                    if (files.size == limit) break
+                }
+                val next = if (complete) null else ScanPageToken(at, afterRow, afterId, pageSize, scope).encode()
+                return ScanPage(at, t.tableUuid, files, next)
             }
         }
 

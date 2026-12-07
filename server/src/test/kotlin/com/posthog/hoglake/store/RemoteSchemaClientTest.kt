@@ -96,7 +96,14 @@ class RemoteSchemaClientTest {
     private val hogliteId = UUID.fromString("5b0c6d0e-1f2a-4b3c-9d4e-5f6a7b8c9d0e")
     private val postgresId = UUID.fromString("7b0c6d0e-1f2a-4b3c-9d4e-5f6a7b8c9d0e")
     private val schema = "/v1/catalogs/lake/namespaces/posthog"
-    private val relayed = listOf(schema, "$schema/tables", "$schema/tables/events", "$schema/tables/events/scan")
+    private val relayed =
+        listOf(
+            schema,
+            "$schema/tables",
+            "$schema/tables/events",
+            "$schema/tables/events/scan",
+            "$schema/tables/events/scan/pages",
+        )
 
     private data class Seen(
         val method: String,
@@ -428,7 +435,7 @@ class RemoteSchemaClientTest {
     private fun isRelayed(rule: AuthPolicy.Entry) = RemoteSchemaFixtures.isRelayed(rule)
 
     @Test
-    fun `the four routes go to the host with the caller's path, query and token, and the answer is unchanged`() {
+    fun `the five routes go to the host with the caller's path, query and token, and the answer is unchanged`() {
         StubHost().use { host ->
             // Odd spacing and fields this server does not know: a re-serialised body would differ.
             val body = """{ "name":"posthog",  "remote":true, "snapshot_id":41, "future_field":{"x":[1,2]} }"""
@@ -444,8 +451,12 @@ class RemoteSchemaClientTest {
                 val query = "snapshot=41&include=column_stats&include=nonsense&stats_fields=1,2&x=a%20b%26c"
                 assertThat(get("${relayed[3]}?$query", token).status).isEqualTo(HttpStatusCode.OK)
                 // The path is the caller's own: its catalog and the schema, not a name the Client holds.
-                assertThat(host.seen.map { it.rawPath }).isEqualTo(relayed + relayed[3])
-                assertThat(host.seen.map { it.rawQuery }).isEqualTo(listOf(null, null, null, null, query))
+                // The paged scan's parameters too: the Host pages the scan and judges its token.
+                val pageQuery = "page_size=7&page_token=MXxy-_fDN8&snapshot=41"
+                assertThat(get("${relayed[4]}?$pageQuery", token).status).isEqualTo(HttpStatusCode.OK)
+                assertThat(host.seen.map { it.rawPath }).isEqualTo(relayed + relayed[3] + relayed[4])
+                assertThat(host.seen.map { it.rawQuery })
+                    .isEqualTo(listOf(null, null, null, null, null, query, pageQuery))
                 for (seen in host.seen) {
                     assertThat(seen.method).isEqualTo("GET")
                     assertThat(seen.headers["authorization"]).containsExactly("Bearer $token")
@@ -471,7 +482,9 @@ class RemoteSchemaClientTest {
                 }
                 // Only the unrouted write token asks PostgreSQL; the verified rtg proves a hoglite catalog, so the
                 // engine is asked nothing.
-                assertThat(calls.map { it.first to it.second }).isEqualTo(List(4) { "getCatalog" to listOf("lake") })
+                assertThat(
+                    calls.map { it.first to it.second },
+                ).isEqualTo(List(relayed.size) { "getCatalog" to listOf("lake") })
                 assertThat(engine.requests.get()).isZero()
             }
         }
@@ -1244,12 +1257,14 @@ class RemoteSchemaClientTest {
         // The listing and the scan have no namespace field: a table named like the schema, and a path, stay.
         val listing = """[ {"name":"shared", "table_uuid":"$hiddenTable"} ]"""
         val scan = """[ {"data_file":{"path":"s3://bucket/data/shared/events/f.parquet"}} ]"""
+        val page = """{"files":$scan,"next_page_token":null}"""
         StubHost().use { host ->
             host.answer = { exchange ->
                 val path = exchange.requestURI.rawPath
                 val body =
                     when {
                         path.endsWith("/scan") -> scan
+                        path.endsWith("/scan/pages") -> page
                         path.endsWith("/tables") -> listing
                         path.endsWith("/tables/events") -> table
                         else -> namespace
@@ -1262,9 +1277,16 @@ class RemoteSchemaClientTest {
                 // The namespace segment is the host's name, and nothing else of the path or query changes.
                 assertThat(get("${relayed[3]}?snapshot=41&namespace=posthog", sharedReader()).status)
                     .isEqualTo(HttpStatusCode.OK)
-                val sent = listOf(shared, "$shared/tables", "$shared/tables/events", "$shared/tables/events/scan")
+                val sent =
+                    listOf(
+                        shared,
+                        "$shared/tables",
+                        "$shared/tables/events",
+                        "$shared/tables/events/scan",
+                        "$shared/tables/events/scan/pages",
+                    )
                 assertThat(host.seen.map { it.rawPath }).isEqualTo(sent + sent[3])
-                assertThat(host.seen.map { it.rawQuery }).isEqualTo(listOf(null, null, null, null, "snapshot=41"))
+                assertThat(host.seen.map { it.rawQuery }).isEqualTo(listOf(null, null, null, null, null, "snapshot=41"))
 
                 fun rewritten(
                     body: String,
@@ -1276,6 +1298,7 @@ class RemoteSchemaClientTest {
                 assertThat(answers[0].bodyAsText()).contains("123456789012345678901234567890", "1.10")
                 assertThat(answers[1].bodyAsText()).isEqualTo(listing)
                 assertThat(answers[3].bodyAsText()).isEqualTo(scan)
+                assertThat(answers[4].bodyAsText()).isEqualTo(page)
                 for (answer in answers) {
                     assertThat(answer.headers[HttpHeaders.ContentType]).startsWith("application/json")
                 }
@@ -1527,12 +1550,13 @@ class RemoteSchemaClientTest {
                     }
                 }
             }
-            // With an alias, the tables listing and the scan are still relayed unparsed.
+            // With an alias, the tables listing and both scans are still relayed unparsed.
             client(host, remoteNames = alias) {
                 assertThat(relayed.map { get(it, sharedReader()).status }).containsExactly(
                     HttpStatusCode.BadGateway,
                     HttpStatusCode.OK,
                     HttpStatusCode.BadGateway,
+                    HttpStatusCode.OK,
                     HttpStatusCode.OK,
                 )
             }

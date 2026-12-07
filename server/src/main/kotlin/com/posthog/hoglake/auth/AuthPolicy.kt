@@ -223,6 +223,11 @@ object AuthPolicy {
             ),
             Entry(
                 HttpMethod.Get,
+                "/v1/catalogs/$CATALOG/namespaces/{namespace}/tables/{table}/scan/pages",
+                Requirement.READ,
+            ),
+            Entry(
+                HttpMethod.Get,
                 "/v1/catalogs/$CATALOG/namespaces/{namespace}/tables/{table}/files",
                 Requirement.READ,
             ),
@@ -570,6 +575,7 @@ object AuthPolicy {
             HttpMethod.Get to "/v1/catalogs/$CATALOG/namespaces/{namespace}/tables",
             HttpMethod.Get to "/v1/catalogs/$CATALOG/namespaces/{namespace}/tables/{table}",
             HttpMethod.Get to "/v1/catalogs/$CATALOG/namespaces/{namespace}/tables/{table}/scan",
+            HttpMethod.Get to "/v1/catalogs/$CATALOG/namespaces/{namespace}/tables/{table}/scan/pages",
             HttpMethod.Get to "/v1/catalogs/$CATALOG/namespaces/{namespace}/tables/{table}/files",
             HttpMethod.Get to "/v1/catalogs/$CATALOG/namespaces/{namespace}/tables/{table}/files/{fileId}/stats",
             HttpMethod.Get to "/v1/catalogs/$CATALOG/namespaces/{namespace}/tables/{table}/partitions",

@@ -1111,6 +1111,123 @@ paths:
               schema: { $ref: "#/components/schemas/ApiError" }
         "503": { $ref: "#/components/responses/BackendUnavailable" }
 
+  /catalogs/{catalog}/namespaces/{namespace}/tables/{table}/scan/pages:
+    get:
+      operationId: planScanPages
+      summary: >
+        planScan's plan one page at a time: the same files, deletion
+        vectors, partition values, statistics and split offsets, in
+        `(row_id_start, data_file_id)` order, every page read at one
+        snapshot. A table of any size is planned page by page, so none of
+        planScan's whole-scan 422 caps apply.
+      description: >
+        The first page resolves `snapshot` / `at_timestamp` (or the head)
+        as planScan does and returns it as `snapshot_id`. Each later page
+        sends the previous page's `next_page_token` and repeats the first
+        page's `include` and `stats_fields`; `page_size` may be omitted,
+        as the token carries it, or repeated with the same value. The
+        token pins the snapshot, so `at_timestamp` is refused with it and
+        a `snapshot`, if sent, must equal the token's.
+
+        Only `next_page_token = null` ends the plan. A page may hold fewer
+        than `page_size` files, or none, and still have a next page: by
+        default a page also closes at about 32 MiB of response, at 250000
+        `column_stats` entries (so with statistics it holds at most
+        250000 / requested visible leaf columns files, and at least one),
+        and, on PostgreSQL, after passing 10000 rows of the table that are
+        not visible at the snapshot. A server serves at most its
+        configured maximum files per page whatever `page_size` asks. A
+        file, its deletion vector, statistics, split offsets and partition
+        values are always in the same page, and a file is in exactly one
+        page.
+
+        A paged scan must finish within the catalog's snapshot retention.
+        410 on any page means the pinned snapshot expired: discard every
+        page read and plan again. A 400 on a later page means the request
+        did not repeat the first page's parameters, or the token is not
+        one this server issued; the token cannot be used again, so plan
+        again from the first page. The token is opaque and unsigned: it
+        detects inconsistent parameters, not deliberate forgery.
+
+        A served namespace's stream table answers its whole plan as one
+        page with `next_page_token = null`. A read session plans with
+        planScan only. On a remote schema the request is relayed to the
+        serving host, which pages the scan.
+      parameters:
+        - { $ref: "#/components/parameters/catalog" }
+        - { $ref: "#/components/parameters/namespace" }
+        - { $ref: "#/components/parameters/table" }
+        - { $ref: "#/components/parameters/snapshot" }
+        - { $ref: "#/components/parameters/atTimestamp" }
+        - name: include
+          in: query
+          required: false
+          style: form
+          explode: true
+          description: As planScan's `include`; repeat it unchanged on every page.
+          schema:
+            type: array
+            items: { type: string, enum: [column_stats, split_offsets] }
+        - name: stats_fields
+          in: query
+          required: false
+          style: form
+          explode: true
+          description: As planScan's `stats_fields`; repeat it unchanged on every page.
+          schema:
+            type: array
+            items: { type: integer, format: int64 }
+        - name: page_size
+          in: query
+          required: false
+          description: >
+            Most files per page, 1 to 50000. Omitted, the server's
+            maximum. Send it at most once; on a later page, omit it or
+            send the same value.
+          schema: { type: integer, minimum: 1, maximum: 50000 }
+        - name: page_token
+          in: query
+          required: false
+          description: The previous page's `next_page_token`; omitted on the first page. Send it at most once.
+          schema: { type: string, maxLength: 1024 }
+      responses:
+        "200":
+          description: One page of the scan plan
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ScanPage" }
+        "400":
+          description: >
+            As planScan's 400; a `page_size` that is not an integer in
+            1..50000; a repeated `page_size` or `page_token`;
+            `at_timestamp` with `page_token`; or a `page_token` that is
+            malformed or belongs to another request (other `include`,
+            `stats_fields`, `page_size` or `snapshot`, or another
+            incarnation of the table), error `bad_request`.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ApiError" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "410":
+          description: >
+            The snapshot is below the expiry floor; on a later page, the
+            scan's snapshot expired since the first page. Plan again.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ApiError" }
+        "422":
+          description: >
+            Both snapshot and at_timestamp; a snapshot past the head; an
+            unknown include value; or stats_fields without
+            include=column_stats. A page_token whose snapshot is past the
+            head is a 400, as any token this catalog did not issue.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ApiError" }
+        "503": { $ref: "#/components/responses/BackendUnavailable" }
+
   /local-only/catalogs/{catalog}/namespaces:
     get:
       operationId: listLocalOnlyNamespaces
@@ -7917,6 +8034,24 @@ components:
             catalog's sample_reanchored (MaintenanceStatus) is above 0
             the scan judged later files at a newer snapshot, so this can
             name a snapshot after it.
+
+    ScanPage:
+      type: object
+      required: [snapshot_id, table_uuid, files, next_page_token]
+      properties:
+        snapshot_id:
+          type: integer
+          format: int64
+          description: The snapshot every page of this scan is read at.
+        table_uuid: { type: string, format: uuid }
+        files:
+          type: array
+          items: { $ref: "#/components/schemas/ScanFile" }
+        next_page_token:
+          type: string
+          nullable: true
+          maxLength: 1024
+          description: The next page's `page_token`; null only on the last page.
 
     PartitionLookup:
       type: object

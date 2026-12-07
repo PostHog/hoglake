@@ -6,6 +6,7 @@ import com.posthog.hoglake.model.CommitRequest
 import com.posthog.hoglake.model.FileRegistration
 import com.posthog.hoglake.model.HoglakeException
 import com.posthog.hoglake.model.TableAppend
+import com.posthog.hoglake.service.ScanPaging
 import org.assertj.core.api.Assertions.assertThat
 import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.junit.jupiter.api.AfterAll
@@ -162,6 +163,8 @@ class HoglitePinnedNamespaceIntegrationTest {
         return PinnedHistory(catalog, table.tableUuid, fileId, before, pinned, pinnedAt, dropped, recreated)
     }
 
+    private val firstPage = ScanPaging(null, null)
+
     /** The reads that take `at_timestamp`, by name, each pinned at [at]. */
     private fun timestampReads(
         h: PinnedHistory,
@@ -174,6 +177,7 @@ class HoglitePinnedNamespaceIntegrationTest {
             "partitionValues" to { store.partitionValues(h.catalog, "ns", "t", atTimestamp = at) },
             "fileStats" to { store.fileStats(h.catalog, "ns", "t", h.fileId, atTimestamp = at) },
             "planScan" to { store.planScan(h.catalog, "ns", "t", atTimestamp = at) },
+            "planScanPage" to { store.planScanPage(h.catalog, "ns", "t", null, at, null, false, firstPage) },
         )
 
     /** The table-level reads that take a pin, by name, each pinned at [at] (null: a head read). */
@@ -187,6 +191,7 @@ class HoglitePinnedNamespaceIntegrationTest {
             "partitionValues" to { store.partitionValues(h.catalog, "ns", "t", snapshot = at) },
             "fileStats" to { store.fileStats(h.catalog, "ns", "t", h.fileId, snapshot = at) },
             "planScan" to { store.planScan(h.catalog, "ns", "t", snapshot = at) },
+            "planScanPage" to { store.planScanPage(h.catalog, "ns", "t", at, null, null, false, firstPage) },
             "changes" to { store.changes(h.catalog, "ns", "t", fromSnapshot = 0, toSnapshot = at) },
         )
 
@@ -213,6 +218,10 @@ class HoglitePinnedNamespaceIntegrationTest {
         assertThat(store.fileStats(h.catalog, "ns", "t", h.fileId, snapshot = h.pinned).dataFileId).isEqualTo(h.fileId)
         assertThat(store.planScan(h.catalog, "ns", "t", snapshot = h.pinned).map { it.dataFile.dataFileId })
             .containsExactly(h.fileId)
+        val page = store.planScanPage(h.catalog, "ns", "t", h.pinned, null, null, false, ScanPaging(null, null))
+        assertThat(
+            page.tableUuid to page.files.map { it.dataFile.dataFileId },
+        ).isEqualTo(h.tableUuid to listOf(h.fileId))
         val feed = store.changes(h.catalog, "ns", "t", fromSnapshot = 0, toSnapshot = h.pinned)
         assertThat(feed.tableUuid).isEqualTo(h.tableUuid)
         assertThat(feed.files.map { it.dataFileId }).containsExactly(h.fileId)

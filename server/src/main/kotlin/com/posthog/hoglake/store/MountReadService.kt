@@ -5,6 +5,7 @@ import com.posthog.hoglake.model.DataFile
 import com.posthog.hoglake.model.DeleteFile
 import com.posthog.hoglake.model.HoglakeException
 import com.posthog.hoglake.model.ScanFile
+import com.posthog.hoglake.model.ScanPage
 import com.posthog.hoglake.model.StatsState
 import com.posthog.hoglake.model.TableInfo
 import com.posthog.hoglake.model.TableSummaryInfo
@@ -83,10 +84,10 @@ class MountReadService(
     )
 
     /** One scan under the shared cap, counted and timed against [label]: a mount's name or a stream's family label. */
-    private fun underCap(
+    private fun <R> underCap(
         label: String,
-        plan: () -> List<ScanFile>,
-    ): List<ScanFile> =
+        plan: () -> R,
+    ): R =
         withPermit(label) {
             val inFlight = Metrics.mountScanInFlight(label)?.also { it.incrementAndGet() }
             val started = System.nanoTime()
@@ -200,12 +201,31 @@ class MountReadService(
         atTimestamp: Instant?,
         columnStats: ScanService.ColumnStatsRequest?,
         splitOffsets: Boolean,
-    ): List<ScanFile> =
+    ): List<ScanFile> = streamScanPage(half, name, snapshot, atTimestamp, columnStats, splitOffsets).files
+
+    /**
+     * [streamScan] as the paged route answers it: the whole scoped plan as
+     * one page whose `next_page_token` is null. A stream scan is not paged
+     * yet, so it keeps its file budget.
+     */
+    fun streamScanPage(
+        half: StreamHalf,
+        name: String,
+        snapshot: Long?,
+        atTimestamp: Instant?,
+        columnStats: ScanService.ColumnStatsRequest?,
+        splitOffsets: Boolean,
+    ): ScanPage =
         underCap(half.label) {
             inScanTransaction(half.label) { h ->
                 val (at, table, fieldId) = requireStreamTable(h, half, name, snapshot, atTimestamp)
                 val scope = streamScope(h, half, table, fieldId, at)
-                scopedScan(h, half.label, table, scope, at, columnStats, splitOffsets)
+                ScanPage(
+                    at,
+                    table.tableUuid,
+                    scopedScan(h, half.label, table, scope, at, columnStats, splitOffsets),
+                    null,
+                )
             }
         }
 
