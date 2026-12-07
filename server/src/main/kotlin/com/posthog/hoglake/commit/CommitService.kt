@@ -1069,14 +1069,26 @@ class CommitService(
                         "table '${append.namespace}.${append.table}': append path(s) outside table prefix " +
                             "'$tablePrefix': " +
                             offending.sorted().take(5).joinToString(", ") +
-                            (if (offending.size > 5) " (+${offending.size - 1} more)" else ""),
+                            (if (offending.size > 5) " (+${offending.size - 5} more)" else ""),
                         auditAt = "append_path",
                     )
                 }
             }
-            // Recorded-path refusal: an append-only token cannot re-register any
-            // path already recorded as a data file or deletion vector.
+            // Reject duplicate paths within the same append request as well as
+            // any path already recorded as a data file or deletion vector.
             val allPaths = mergedAppends.values.flatMap { f -> f.map { it.path } }
+            val seenPaths = HashSet<String>(allPaths.size)
+            val duplicatePath = allPaths.firstOrNull { !seenPaths.add(it) }
+            if (duplicatePath != null) {
+                val tableName =
+                    resolvedAppends.firstOrNull { a -> a.files.any { it.path == duplicatePath } }
+                        ?.let { "${it.namespace}.${it.table}" }
+                val label = if (tableName != null) "table '$tableName': " else ""
+                throw HoglakeException.Validation(
+                    "${label}duplicate path in append request: $duplicatePath",
+                    auditAt = "append_path",
+                )
+            }
             val reused =
                 h.createQuery(
                     """

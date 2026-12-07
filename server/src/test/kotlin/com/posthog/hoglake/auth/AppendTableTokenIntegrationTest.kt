@@ -196,10 +196,35 @@ class AppendTableTokenIntegrationTest {
             assertThat(dupData.statusCode()).describedAs(dupData.body()).isEqualTo(422)
             assertThat(headSnapshot()).isEqualTo(snapAfterFirst)
 
+            // 2b. Duplicate path within the same append request returns 422 and leaves snapshot unchanged.
+            val freshDupPath = "$dataPath/data/main/events/dup-same-req.parquet"
+            val sameReqDup =
+                call(
+                    port,
+                    token,
+                    "POST",
+                    "/commit",
+                    """
+                    {
+                        "appends": [{
+                            "namespace": "main",
+                            "table": "events",
+                            "expected_table_uuid": "$eventsUuid",
+                            "files": [
+                                {"path": "$freshDupPath", "file_size_bytes": 128, "record_count": 4},
+                                {"path": "$freshDupPath", "file_size_bytes": 128, "record_count": 4}
+                            ]
+                        }]
+                    }
+                    """.trimIndent(),
+                )
+            assertThat(sameReqDup.statusCode()).describedAs(sameReqDup.body()).isEqualTo(422)
+            assertThat(headSnapshot()).isEqualTo(snapAfterFirst)
+
             // 3. Seed a deletion vector in hog_delete_file using a write token, then try to append that path -> 422.
             val filesResp = call(port, writeToken(), "GET", "/namespaces/main/tables/events/files")
             assertThat(filesResp.statusCode()).isEqualTo(200)
-            val dataFileId = json.readTree(filesResp.body()).first()["file_id"].asLong()
+            val dataFileId = json.readTree(filesResp.body()).first()["data_file_id"].asLong()
             val dvPath = "$dataPath/data/main/events/dv-1.puffin"
             val dvCommit =
                 call(

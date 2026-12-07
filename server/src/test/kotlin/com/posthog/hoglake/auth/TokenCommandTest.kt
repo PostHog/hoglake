@@ -317,5 +317,10 @@ class TokenCommandTest {
         val shortTooLong = run("mint", "--catalog", "lake=append", "--table", t1, "--ttl", "3m", env = shortEnv)
         assertThat(shortTooLong.exit).isEqualTo(2)
         assertThat(shortTooLong.err).contains("HOGLAKE_AUTH_SCOPED_MAX_LIFETIME_SECONDS")
+
+        // Malformed HOGLAKE_AUTH_SCOPED_MAX_LIFETIME_SECONDS does not break ordinary tenant or operator mints.
+        val badMaxEnv = env + ("HOGLAKE_AUTH_SCOPED_MAX_LIFETIME_SECONDS" to "not-a-number")
+        assertThat(run("mint", "--catalog", "lake=write", env = badMaxEnv).exit).isEqualTo(0)
+        assertThat(run("mint", "--operator", env = badMaxEnv).exit).isEqualTo(0)
     }
 }

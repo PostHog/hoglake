@@ -102,6 +102,7 @@ class AppendTableTokenHttpTest {
     private inner class FakeState {
         val recordedPaths = linkedSetOf<String>()
         val receipts = linkedMapOf<UUID, CommitResult>()
+        val totalsRequestedFor = mutableListOf<String>()
         var nextSnapshot = 3L
 
         private val idCol =
@@ -188,7 +189,12 @@ class AppendTableTokenHttpTest {
                         ).filter { visible == null || it.name in visible }
                     }
                     "getCatalog" -> CatalogInfo(1, args!![0] as String, dataPath, 2, 1)
-                    "getTable" -> tableInfo(args!![1] as String, args[2] as String, args[3] as Long?)
+                    "getTable" -> {
+                        val table = args!![2] as String
+                        val totals = args[5] as Boolean
+                        if (totals) totalsRequestedFor += table
+                        tableInfo(args[1] as String, table, args[3] as Long?)
+                    }
                     "planScan" -> emptyList<Any>()
                     "listFiles" -> emptyList<Any>()
                     "changes" ->
@@ -402,7 +408,7 @@ class AppendTableTokenHttpTest {
 
     @Test
     fun `enforce mode allows listed table reads and appends and refuses every forbidden operation`() =
-        withServer(AuthMode.ENFORCE) { _ ->
+        withServer(AuthMode.ENFORCE) { state ->
             val token = appendToken(allowedUuid, recreatedUuid)
 
             // Catalogs filtered to granted catalog.
@@ -456,6 +462,8 @@ class AppendTableTokenHttpTest {
                     setBody("""["2026-01-01"]""")
                 }
             assertThat(lookupOther.status).isEqualTo(HttpStatusCode.NotFound)
+            // Table totals are never computed for ungranted or non-current tables.
+            assertThat(state.totalsRequestedFor).containsOnly("events")
 
             // Drop, truncate, alter, and listings are refused with 403.
             assertThat(

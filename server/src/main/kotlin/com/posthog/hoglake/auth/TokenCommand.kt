@@ -119,16 +119,6 @@ object TokenCommand {
         val issuer = env("HOGLAKE_AUTH_ISSUER")?.trim()?.takeIf { it.isNotEmpty() } ?: LocalIssuer.DEFAULT_LOCAL_ISSUER
         val audience = env("HOGLAKE_AUTH_AUDIENCE")?.trim()?.takeIf { it.isNotEmpty() } ?: LocalIssuer.DEFAULT_AUDIENCE
         val local = LocalIssuer(key, issuer, audience, clock = now)
-        val maxAppendTtlSeconds =
-            env("HOGLAKE_AUTH_SCOPED_MAX_LIFETIME_SECONDS")?.trim()?.takeIf { it.isNotEmpty() }?.let { raw ->
-                raw.toLongOrNull()?.takeIf { it > 0 }
-                    ?: run {
-                        err.appendLine(
-                            "hoglake token mint: HOGLAKE_AUTH_SCOPED_MAX_LIFETIME_SECONDS must be positive: $raw",
-                        )
-                        return USAGE_EXIT
-                    }
-            } ?: JwtVerifier.DEFAULT_SCOPED_MAX_LIFETIME_SECONDS
         val isAppendMint =
             !parsed.operator &&
                 (
@@ -136,8 +126,22 @@ object TokenCommand {
                         parsed.scope == Scope.APPEND ||
                         parsed.catalogs.values.any { it == Scope.APPEND }
                 )
+        val maxAppendTtlSeconds =
+            if (isAppendMint) {
+                env("HOGLAKE_AUTH_SCOPED_MAX_LIFETIME_SECONDS")?.trim()?.takeIf { it.isNotEmpty() }?.let { raw ->
+                    raw.toLongOrNull()?.takeIf { it > 0 }
+                        ?: run {
+                            err.appendLine(
+                                "hoglake token mint: HOGLAKE_AUTH_SCOPED_MAX_LIFETIME_SECONDS must be positive: $raw",
+                            )
+                            return USAGE_EXIT
+                        }
+                } ?: JwtVerifier.DEFAULT_SCOPED_MAX_LIFETIME_SECONDS
+            } else {
+                null
+            }
         val ttlSeconds =
-            parsed.ttlSeconds ?: if (isAppendMint) maxAppendTtlSeconds else parseDuration(DEFAULT_TTL)
+            parsed.ttlSeconds ?: maxAppendTtlSeconds ?: parseDuration(DEFAULT_TTL)
         val token =
             try {
                 if (parsed.operator) {
@@ -146,7 +150,7 @@ object TokenCommand {
                         "an operator token does not grant append scope"
                     }
                 }
-                if (isAppendMint) {
+                if (maxAppendTtlSeconds != null) {
                     require(ttlSeconds <= maxAppendTtlSeconds) {
                         "--ttl (${ttlSeconds}s) exceeds the append token lifetime limit " +
                             "(${maxAppendTtlSeconds}s; HOGLAKE_AUTH_SCOPED_MAX_LIFETIME_SECONDS)"

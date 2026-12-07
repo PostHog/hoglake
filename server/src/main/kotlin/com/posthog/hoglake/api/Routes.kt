@@ -490,23 +490,50 @@ fun Application.installApiRoutes(
                                         call.respond(if (readSession) served.withoutTotals() else served)
                                     }
                                     is CatalogBinding.Local -> {
+                                        val reqSnapshot = call.longQuery("snapshot")
+                                        val reqAt = call.instantQuery("at_timestamp")
+                                        // Defaults TRUE: the field set a
+                                        // client already gets does not
+                                        // shrink because a parameter was
+                                        // added. `totals=false` is the
+                                        // identity read (#232), which no
+                                        // client in this tree sends yet —
+                                        // see CatalogService.getTable.
+                                        val wantTotals = call.boolQuery("totals") ?: true
                                         val info =
-                                            call.appendTableRead(catalog, namespace, table) {
-                                                binding.store.getTable(
-                                                    catalog,
-                                                    namespace,
-                                                    table,
-                                                    call.longQuery("snapshot"),
-                                                    call.instantQuery("at_timestamp"),
-                                                    // Defaults TRUE: the field set a
-                                                    // client already gets does not
-                                                    // shrink because a parameter was
-                                                    // added. `totals=false` is the
-                                                    // identity read (#232), which no
-                                                    // client in this tree sends yet —
-                                                    // see CatalogService.getTable.
-                                                    totals = call.boolQuery("totals") ?: true,
-                                                )
+                                            if (call.isAppendTableCaller && wantTotals) {
+                                                // Authorize the resolved table_uuid via a totals-free
+                                                // identity read before computing table totals.
+                                                val pinned =
+                                                    call.resolveAppendTableSnapshot(
+                                                        binding.store,
+                                                        catalog,
+                                                        namespace,
+                                                        table,
+                                                        reqSnapshot,
+                                                        reqAt,
+                                                    )
+                                                call.appendTableRead(catalog, namespace, table) {
+                                                    binding.store.getTable(
+                                                        catalog,
+                                                        namespace,
+                                                        table,
+                                                        pinned,
+                                                        null,
+                                                        totals = true,
+                                                    )
+                                                }
+                                            } else {
+                                                call.appendTableRead(catalog, namespace, table) {
+                                                    binding.store.getTable(
+                                                        catalog,
+                                                        namespace,
+                                                        table,
+                                                        reqSnapshot,
+                                                        reqAt,
+                                                        totals = wantTotals,
+                                                    )
+                                                }
                                             }
                                         call.requireAppendTableUuid(catalog, namespace, table, info.tableUuid)
                                         call.respond(info.toDto())
