@@ -10,12 +10,19 @@ import com.posthog.hoglake.auth.RouteMatch
 import com.posthog.hoglake.auth.RouteMatchKey
 import com.posthog.hoglake.auth.Scope
 import com.posthog.hoglake.auth.actorOrRefuse
+import com.posthog.hoglake.auth.appendAllowedTables
+import com.posthog.hoglake.auth.appendTableRead
+import com.posthog.hoglake.auth.auditAppendRefusal
 import com.posthog.hoglake.auth.countRefusal
 import com.posthog.hoglake.auth.hoglakeAuth
+import com.posthog.hoglake.auth.isAppendTableCaller
 import com.posthog.hoglake.auth.localOnlySelection
+import com.posthog.hoglake.auth.requireAppendCommitBody
+import com.posthog.hoglake.auth.requireAppendTableUuid
 import com.posthog.hoglake.auth.requireCatalogEntitlement
 import com.posthog.hoglake.auth.requireScopedNamespaces
 import com.posthog.hoglake.auth.resolveActor
+import com.posthog.hoglake.auth.resolveAppendTableSnapshot
 import com.posthog.hoglake.auth.verifiedBackendAuthority
 import com.posthog.hoglake.model.HoglakeException
 import com.posthog.hoglake.model.NamespaceContainment
@@ -482,24 +489,60 @@ fun Application.installApiRoutes(
                                             ).toDto().copy(remote = true)
                                         call.respond(if (readSession) served.withoutTotals() else served)
                                     }
-                                    is CatalogBinding.Local ->
-                                        call.respond(
-                                            binding.store.getTable(
-                                                call.catalog(),
-                                                call.namespace(),
-                                                call.table(),
-                                                call.longQuery("snapshot"),
-                                                call.instantQuery("at_timestamp"),
-                                                // Defaults TRUE: the field set a
-                                                // client already gets does not
-                                                // shrink because a parameter was
-                                                // added. `totals=false` is the
-                                                // identity read (#232), which no
-                                                // client in this tree sends yet —
-                                                // see CatalogService.getTable.
-                                                totals = call.boolQuery("totals") ?: true,
-                                            ).toDto(),
-                                        )
+                                    is CatalogBinding.Local -> {
+                                        val reqSnapshot = call.longQuery("snapshot")
+                                        val reqAt = call.instantQuery("at_timestamp")
+                                        // Defaults TRUE: the field set a
+                                        // client already gets does not
+                                        // shrink because a parameter was
+                                        // added. `totals=false` is the
+                                        // identity read (#232), which no
+                                        // client in this tree sends yet —
+                                        // see CatalogService.getTable.
+                                        val wantTotals = call.boolQuery("totals") ?: true
+                                        val info =
+                                            if (call.isAppendTableCaller && wantTotals) {
+                                                // Authorize the resolved table_uuid via a totals-free
+                                                // identity read before computing table totals.
+                                                val pinned =
+                                                    call.resolveAppendTableSnapshot(
+                                                        binding.store,
+                                                        catalog,
+                                                        namespace,
+                                                        table,
+                                                        reqSnapshot,
+                                                        reqAt,
+                                                    )
+                                                // Keep unpinned reads unpinned so PostgreSQL uses fast
+                                                // sampled totals instead of full time-travel aggregation;
+                                                // requireAppendTableUuid below re-checks the returned UUID.
+                                                val totalsSnapshot =
+                                                    if (reqSnapshot == null && reqAt == null) null else pinned
+                                                call.appendTableRead(catalog, namespace, table) {
+                                                    binding.store.getTable(
+                                                        catalog,
+                                                        namespace,
+                                                        table,
+                                                        totalsSnapshot,
+                                                        null,
+                                                        totals = true,
+                                                    )
+                                                }
+                                            } else {
+                                                call.appendTableRead(catalog, namespace, table) {
+                                                    binding.store.getTable(
+                                                        catalog,
+                                                        namespace,
+                                                        table,
+                                                        reqSnapshot,
+                                                        reqAt,
+                                                        totals = wantTotals,
+                                                    )
+                                                }
+                                            }
+                                        call.requireAppendTableUuid(catalog, namespace, table, info.tableUuid)
+                                        call.respond(info.toDto())
+                                    }
                                 }
                             }
                             delete {
@@ -614,13 +657,27 @@ fun Application.installApiRoutes(
                                             }
                                             keyIndex to v
                                         } ?: emptyMap()
+                                val catalog = call.catalog()
+                                val namespace = call.namespace()
+                                val table = call.table()
+                                val reqSnapshot = call.longQuery("snapshot")
+                                val reqAt = call.instantQuery("at_timestamp")
+                                val pinnedSnapshot =
+                                    call.resolveAppendTableSnapshot(
+                                        catalogs,
+                                        catalog,
+                                        namespace,
+                                        table,
+                                        reqSnapshot,
+                                        reqAt,
+                                    )
                                 call.respond(
                                     catalogs.listFiles(
-                                        call.catalog(),
-                                        call.namespace(),
-                                        call.table(),
-                                        call.longQuery("snapshot"),
-                                        call.instantQuery("at_timestamp"),
+                                        catalog,
+                                        namespace,
+                                        table,
+                                        pinnedSnapshot,
+                                        if (call.isAppendTableCaller) null else reqAt,
                                         sort = sort,
                                         desc = desc,
                                         limit = limit,
@@ -630,44 +687,83 @@ fun Application.installApiRoutes(
                                 )
                             }
                             get("/partitions/values") {
-                                val catalogs = selector.forCatalog(call, call.catalog())
+                                val catalog = call.catalog()
+                                val namespace = call.namespace()
+                                val table = call.table()
+                                val catalogs = selector.forCatalog(call, catalog)
+                                val reqSnapshot = call.longQuery("snapshot")
+                                val reqAt = call.instantQuery("at_timestamp")
+                                val pinnedSnapshot =
+                                    call.resolveAppendTableSnapshot(
+                                        catalogs,
+                                        catalog,
+                                        namespace,
+                                        table,
+                                        reqSnapshot,
+                                        reqAt,
+                                    )
                                 call.respond(
                                     catalogs.partitionValues(
-                                        call.catalog(),
-                                        call.namespace(),
-                                        call.table(),
-                                        call.longQuery("snapshot"),
-                                        call.instantQuery("at_timestamp"),
+                                        catalog,
+                                        namespace,
+                                        table,
+                                        pinnedSnapshot,
+                                        if (call.isAppendTableCaller) null else reqAt,
                                     ).toDto(),
                                 )
                             }
                             get("/files/{fileId}/stats") {
-                                val catalogs = selector.forCatalog(call, call.catalog())
+                                val catalog = call.catalog()
+                                val namespace = call.namespace()
+                                val table = call.table()
+                                val catalogs = selector.forCatalog(call, catalog)
+                                val reqSnapshot = call.longQuery("snapshot")
+                                val reqAt = call.instantQuery("at_timestamp")
+                                val pinnedSnapshot =
+                                    call.resolveAppendTableSnapshot(
+                                        catalogs,
+                                        catalog,
+                                        namespace,
+                                        table,
+                                        reqSnapshot,
+                                        reqAt,
+                                    )
                                 call.respond(
                                     catalogs.fileStats(
-                                        call.catalog(),
-                                        call.namespace(),
-                                        call.table(),
+                                        catalog,
+                                        namespace,
+                                        table,
                                         call.longPath("fileId"),
-                                        call.longQuery("snapshot"),
-                                        call.instantQuery("at_timestamp"),
+                                        pinnedSnapshot,
+                                        if (call.isAppendTableCaller) null else reqAt,
                                     ).toDto(),
                                 )
                             }
                             get("/changes") {
-                                val catalogs = selector.forCatalog(call, call.catalog())
+                                val catalog = call.catalog()
+                                val namespace = call.namespace()
+                                val table = call.table()
+                                val catalogs = selector.forCatalog(call, catalog)
                                 val from =
                                     call.longQuery("from_snapshot")
                                         ?: throw BadRequestException(
                                             "missing required query parameter 'from_snapshot'",
                                         )
+                                val toSnapshot =
+                                    call.resolveAppendTableSnapshot(
+                                        catalogs,
+                                        catalog,
+                                        namespace,
+                                        table,
+                                        call.longQuery("to_snapshot"),
+                                    )
                                 call.respond(
                                     catalogs.changes(
-                                        call.catalog(),
-                                        call.namespace(),
-                                        call.table(),
+                                        catalog,
+                                        namespace,
+                                        table,
                                         from,
-                                        call.longQuery("to_snapshot"),
+                                        toSnapshot,
                                     ).toDto(),
                                 )
                             }
@@ -696,14 +792,22 @@ fun Application.installApiRoutes(
                 // Dedicated endpoint prevents old servers silently ignoring the
                 // new request key and degrading retries to at-least-once.
                 post("/commit/prepared") {
-                    val commits = selector.forCatalog(call, call.catalog())
+                    val catalog = call.catalog()
+                    val commits = selector.forCatalog(call, catalog)
                     val req = call.receiveCommit()
                     if (req.idempotencyKey == null) {
                         throw com.posthog.hoglake.model.HoglakeException.Validation("idempotency_key is required")
                     }
-                    call.respond(
-                        commits.commit(call.catalog(), req.toModel(), call.request.userAgent()).toDto(),
-                    )
+                    val res =
+                        call.auditAppendValidation(catalog) {
+                            commits.commit(
+                                catalog,
+                                req.toModel(),
+                                call.request.userAgent(),
+                                allowedAppendTableUuids = call.appendAllowedTables(catalog),
+                            )
+                        }
+                    call.respond(res.toDto())
                 }
 
                 // Ends whole live files and appends in ONE snapshot. A dedicated
@@ -831,11 +935,19 @@ fun Application.installApiRoutes(
                 }
 
                 post("/commit") {
-                    val commits = selector.forCatalog(call, call.catalog())
+                    val catalog = call.catalog()
+                    val commits = selector.forCatalog(call, catalog)
                     val req = call.receiveCommit()
-                    call.respond(
-                        commits.commit(call.catalog(), req.toModel(), call.request.userAgent()).toDto(),
-                    )
+                    val res =
+                        call.auditAppendValidation(catalog) {
+                            commits.commit(
+                                catalog,
+                                req.toModel(),
+                                call.request.userAgent(),
+                                allowedAppendTableUuids = call.appendAllowedTables(catalog),
+                            )
+                        }
+                    call.respond(res.toDto())
                 }
 
                 get("/consumers") {
@@ -960,16 +1072,28 @@ fun Application.installScanRoutes(selector: CatalogStoreSelector) {
                 when (val binding = selector.resolve(call, call.catalog())) {
                     is CatalogBinding.RemoteSchema ->
                         error("a remote binding is relayed before the scan is parsed")
-                    is CatalogBinding.Local ->
+                    is CatalogBinding.Local -> {
+                        val reqSnapshot = call.longQuery("snapshot")
+                        val reqAt = call.instantQuery("at_timestamp")
+                        val pinnedSnapshot =
+                            call.resolveAppendTableSnapshot(
+                                binding.store,
+                                catalog,
+                                namespace,
+                                table,
+                                reqSnapshot,
+                                reqAt,
+                            )
                         binding.store.planScan(
-                            call.catalog(),
-                            call.namespace(),
-                            call.table(),
-                            call.longQuery("snapshot"),
-                            call.instantQuery("at_timestamp"),
+                            catalog,
+                            namespace,
+                            table,
+                            pinnedSnapshot,
+                            if (call.isAppendTableCaller) null else reqAt,
                             columnStats = request.columnStats,
                             splitOffsets = request.splitOffsets,
                         )
+                    }
                     is CatalogBinding.Served ->
                         binding.reader.scan(
                             call.table(),
@@ -1286,6 +1410,21 @@ internal fun parseExpectedTableUuid(raw: String): UUID =
 internal suspend fun ApplicationCall.receiveCommit(): CommitRequestDto =
     receive<CommitRequestDto>().attributed(hoglakeAuth).also { req ->
         requireScopedNamespaces(catalog(), req.appends.map { it.namespace } + req.deletes.map { it.namespace })
+        requireAppendCommitBody(catalog(), req)
+    }
+
+private inline fun <T> ApplicationCall.auditAppendValidation(
+    catalog: String,
+    block: () -> T,
+): T =
+    try {
+        block()
+    } catch (e: HoglakeException.Validation) {
+        e.auditAt?.let { auditAppendRefusal(e, catalog, it) }
+        throw e
+    } catch (e: HoglakeException.NotFound) {
+        e.auditAt?.let { auditAppendRefusal(e, catalog, it) }
+        throw e
     }
 
 /**

@@ -1,6 +1,9 @@
 package com.posthog.hoglake.api
 
 import com.fasterxml.jackson.annotation.JsonInclude
+import com.posthog.hoglake.auth.appendAllowedTables
+import com.posthog.hoglake.auth.appendTableRead
+import com.posthog.hoglake.auth.requireAppendTableUuid
 import com.posthog.hoglake.model.PartitionGroup
 import com.posthog.hoglake.model.PartitionListing
 import com.posthog.hoglake.model.PartitionListingValue
@@ -51,19 +54,27 @@ fun Application.installPartitionListingRoutes(
 ) {
     routing {
         get("/v1/catalogs/{catalog}/namespaces/{namespace}/tables/{table}/partitions") {
-            val listings = selector?.partitionListing(call, call.catalog(), listings) ?: listings()
-            call.respond(
-                listings.listPartitions(
-                    call.catalog(),
-                    call.namespace(),
-                    call.table(),
-                    sort = call.partitionSort(),
-                    desc = call.partitionOrder(),
-                    limit = call.partitionLimit(),
-                    offset = call.partitionOffset(),
-                    filters = call.partitionFilters(),
-                ).toDto(),
-            )
+            val catalog = call.catalog()
+            val namespace = call.namespace()
+            val table = call.table()
+            val listings = selector?.partitionListing(call, catalog, listings) ?: listings()
+            val listing =
+                call.appendTableRead(catalog, namespace, table) {
+                    listings.listPartitions(
+                        catalog,
+                        namespace,
+                        table,
+                        sort = call.partitionSort(),
+                        desc = call.partitionOrder(),
+                        limit = call.partitionLimit(),
+                        offset = call.partitionOffset(),
+                        filters = call.partitionFilters(),
+                        allowedTableUuids = call.appendAllowedTables(catalog),
+                    )
+                }
+            // Fail closed if a backend returned no tableUuid or an unlisted UUID.
+            call.requireAppendTableUuid(catalog, namespace, table, listing.tableUuid)
+            call.respond(listing.toDto())
         }
     }
 }

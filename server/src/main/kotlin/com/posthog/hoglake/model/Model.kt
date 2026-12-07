@@ -2792,7 +2792,11 @@ sealed class HoglakeException(message: String) : RuntimeException(message) {
 
     class PartitionLookupUnavailable(val reason: String, detail: String) : HoglakeException(detail)
 
-    class NotFound(what: String) : HoglakeException(what)
+    class NotFound(
+        what: String,
+        /** Internal audit tag for append-only table refusals; never sent on the wire. */
+        val auditAt: String? = null,
+    ) : HoglakeException(what)
 
     class AlreadyExists(what: String) : HoglakeException(what)
 
@@ -2886,6 +2890,7 @@ sealed class HoglakeException(message: String) : RuntimeException(message) {
         detail: String,
         val overlaps: String? = null,
         val redacted: String? = null,
+        val auditAt: String? = null,
     ) : HoglakeException(detail)
 
     /**

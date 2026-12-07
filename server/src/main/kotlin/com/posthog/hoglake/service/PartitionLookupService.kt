@@ -45,6 +45,7 @@ class PartitionLookupService(
         snapshot: Long?,
         limit: Int?,
         cursor: String?,
+        allowedTableUuids: Set<String>?,
     ): PartitionLookup {
         val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(statementTimeoutMs.toLong())
         if (specId <= 0) throw PartitionLookupInvalidRequest("spec_id must be positive")
@@ -116,6 +117,14 @@ class PartitionLookupService(
                         val resolved =
                             TableRepo.findAt(h, cat.catalogId, ns.namespaceId, table, at)
                                 ?: throw HoglakeException.NotFound("table '$namespace.$table' at snapshot $at")
+                        // Authorize append-only table callers at the resolved snapshot
+                        // before cursor scope checks, spec arity validation, or file reads.
+                        if (allowedTableUuids != null && resolved.tableUuid.toString() !in allowedTableUuids) {
+                            throw HoglakeException.NotFound(
+                                "table '$namespace.$table' in catalog '$catalog'",
+                                auditAt = "append_table",
+                            )
+                        }
                         val upper =
                             continuation?.upper
                                 ?: h.createQuery("SELECT next_file_id FROM hog_catalog WHERE catalog_id = :catalogId")
