@@ -1071,10 +1071,12 @@ class CommitService(
                         auditAt = "append_path",
                     )
                 }
-                // Reject percent-encoding in append-token paths so readers that
-                // percent-decode object URIs cannot alias a recorded path via
-                // an alternate encoding that slips past raw path equality.
-                val encoded = append.files.map { it.path }.filter { '%' in it }.distinct()
+                // Reject percent-encoding in the relative path suffix after the
+                // table prefix so readers that percent-decode object URIs cannot
+                // alias a recorded path via an alternate encoding, while catalogs
+                // whose own root prefix contains '%' remain usable.
+                val encoded =
+                    append.files.map { it.path }.filter { '%' in it.removePrefix(tablePrefix) }.distinct()
                 if (encoded.isNotEmpty()) {
                     throw HoglakeException.Validation(
                         "table '${append.namespace}.${append.table}': append path(s) must not contain '%': " +
@@ -1554,12 +1556,14 @@ class CommitService(
                     // answered by this arm and the operator should know how
                     // many replays it covers.
                     // Append-only table tokens fail closed with retryable 503
-                    // so mixed-version rollouts retry cleanly instead of
-                    // returning unverified receipt metadata or failing 422.
+                    // (`commit_outcome_unknown`) so mixed-version rollouts retry
+                    // cleanly and clients never mistake an exhausted retry for
+                    // definite non-publication.
                     Metrics.commitReceiptUnknownDigestVersion(catalogName)
                     if (appendTableRestricted) {
-                        throw HoglakeException.BackendUnavailable(
-                            "cannot verify idempotency_key receipt digest version on this replica; retry",
+                        throw HoglakeException.CommitOutcomeUnknown(
+                            txid = req.idempotencyKey?.toString() ?: "receipt",
+                            detail = "cannot verify idempotency_key receipt digest version on this replica; retry",
                         )
                     }
                     true

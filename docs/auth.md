@@ -717,7 +717,7 @@ the prerequisite. Keying `warn` on the caller (a `tab` present, as
   [auth-tenancy.md](auth-tenancy.md) §6.2 reserved, but keyed by uuid
   (decision below). Parsed strictly: an object; each value 1 to 200 distinct canonical
   lowercase UUIDs, with at most 200 total entries across all catalogs in one token
-  (~8 KB on-wire header budget). A 201st entry refuses the token; a grant is never
+  (~11 KiB on-wire JWT header after base64url encoding, claims, and signature). A 201st entry refuses the token; a grant is never
   truncated. 200 is a stream writer's handful, not §6.2's table ACL of
   thousands: a writer that needs more holds `write`.
 - The pairing is checked on the grants as `grants` reconciles them
@@ -876,8 +876,8 @@ Implementation checklist:
 Settled decisions:
 
 - **`tab` keys:** Canonical lowercase `table_uuid` strings, 1 to 200 distinct
-  entries per catalog and at most 200 total entries across all catalogs (~8 KB
-  header budget), never truncated.
+  entries per catalog and at most 200 total entries across all catalogs (~11 KiB
+  on-wire JWT header after base64url encoding, claims, and signature), never truncated.
 - **Positive path ownership:** Every appended path must stay under
   `<namespaceRoot>/<storedTable>/` (where `<namespaceRoot>` is
   `${dataPath}/data/<storedNamespace>/` or, for an org-marked contained

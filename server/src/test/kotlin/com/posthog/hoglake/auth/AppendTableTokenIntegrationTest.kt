@@ -206,6 +206,7 @@ class AppendTableTokenIntegrationTest {
             }
             val unverifiedReplay = call(port, token, "POST", "/commit/prepared", unknownVerBody)
             assertThat(unverifiedReplay.statusCode()).describedAs(unverifiedReplay.body()).isEqualTo(503)
+            assertThat(unverifiedReplay.body()).contains("commit_outcome_unknown")
             assertThat(headSnapshot()).isEqualTo(snapAfterSeeded)
 
             // 2. Re-registering an already-recorded hog_data_file path (raw or percent-encoded)
