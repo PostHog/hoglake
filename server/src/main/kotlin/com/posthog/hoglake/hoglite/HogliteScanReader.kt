@@ -252,7 +252,7 @@ internal class HogliteScanReader(
         if (columnStats != null && providedFiles > 0) {
             // This does not generate rows for columns with no stored statistics.
             val leafIds = leafFieldIds
-            if (enforceCap) enforceScanColumnStatsEntryCap(providedFiles, leafIds, columnStats)
+            if (enforceCap) enforceScanColumnStatsEntryCap(providedFiles, leafIds, columnStats, pageable = true)
             val wanted = columnStats.fieldIds?.intersect(leafIds) ?: leafIds
             val byId = columnsByFieldId(visible)
             result =

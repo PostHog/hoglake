@@ -546,17 +546,19 @@ it:
   x requested visible leaf columns, at a measured 106 bytes an entry,
   which is 66 MB for a 20,000-file 30-column table. It is capped at
   `ScanService.SCAN_COLUMN_STATS_MAX_ENTRIES` (1,000,000 entries,
-  ~100 MB) and a request past that is a 422 naming `stats_fields` as
-  the way back under it, decided from file and column metadata before
+  ~100 MB) and a request past that is a 422 naming `stats_fields` and
+  the paged scan as the ways back under it, decided from file and column metadata before
   a statistics row is read. **`stats_fields` divides only the second
   factor**, so a table with more than a million files carrying
   statistics is past the cap at every narrowing — one column still
   costs one entry per file — and `include=column_stats` is unreachable
-  for it: the engine plans without bounds. That is reachable at the top
-  of the fleet, where 3M files x 15 columns is 45x the cap and one
-  column of it is still 3x. The fix when a table needs it is a paged or
-  filtered statistics surface, not a bigger number here, because the
-  number bounds a response the server builds in memory;
+  for it on `/scan`. That is reachable at the top of the fleet, where 3M
+  files x 15 columns is 45x the cap and one column of it is still 3x.
+  Such a table is planned with `GET .../scan/pages` (below), whose pages
+  carry its statistics under a per-page bound; the 422 says so. A served
+  namespace's stream table is the exception: it answers whole on both
+  routes, so it keeps the cap and its 422 names no paged scan. The cap
+  stays, because it bounds a response the server builds in memory;
 - **the cap bounds the PAYLOAD, not the read.** A narrowed request
   returns fewer entries; the statement still reads the catalog's whole
   statistics relation to find them, because `hog_file_column_stats`

@@ -713,6 +713,51 @@ class ServedStreamIntegrationTest {
     }
 
     @Test
+    fun `a stream table's scoped plan past the column_stats cap is not sent to the paged scan`() {
+        // 1,001 of team 42's provided files x 1,000 leaf columns: one file past the cap, in a namespace of its own.
+        catalogs.createNamespace(streamCatalog, "wide")
+        val wide =
+            catalogs.createTable(
+                streamCatalog,
+                "wide",
+                "events",
+                listOf(ColumnDef("team_id", ColType.LONG)) + (1..999).map { ColumnDef("c$it", ColType.LONG) },
+            )
+        val begun = streamHead()
+        db.jdbi.useHandle<Exception> { h ->
+            val catId = catalogId(h, streamCatalog)
+            layout(h, catId, wide, "team_id")
+            h.execute(
+                "INSERT INTO hog_data_file (catalog_id, data_file_id, table_id, begin_snapshot, end_snapshot, path, " +
+                    "record_count, file_size_bytes, row_id_start, spec_id, stats_state, prefix_quarantined) " +
+                    "SELECT ?, g, ?, ?, NULL, 's3://bucket/millrace/$streamCatalog/data/wide/events/team_id=42/w' " +
+                    "|| g || '.parquet', 10, 100, g * 10, 1, 'provided', false FROM generate_series(100001, 101001) g",
+                catId,
+                wide.tableId,
+                begun,
+            )
+            h.execute(
+                "INSERT INTO hog_file_partition_value (catalog_id, data_file_id, key_index, value) " +
+                    "SELECT ?, g, 0, '42' FROM generate_series(100001, 101001) g",
+                catId,
+            )
+        }
+        withHost(namespace = "wide") { port, _ ->
+            assertThat(json(get(port, "$ns/tables/events/scan", scoped())).size()).isEqualTo(1001)
+            // The stream answers whole on both routes, so the refusal names no paged scan.
+            for (route in listOf("scan", "scan/pages")) {
+                val refused = get(port, "$ns/tables/events/$route?include=column_stats", scoped())
+                assertThat(refused.statusCode()).describedAs(route).isEqualTo(422)
+                assertThat(refused.body())
+                    .describedAs(route)
+                    .contains("1001000 entries")
+                    .contains("planned without bounds")
+                    .doesNotContain("scan/pages")
+            }
+        }
+    }
+
+    @Test
     fun `files whose stats are not proven, or that are quarantined, are never returned`() {
         withHost { port, _ ->
             for (token in listOf(scoped(), star())) {

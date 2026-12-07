@@ -85,14 +85,13 @@ class ScanService(
          * IT ONLY DIVIDES THE SECOND FACTOR. One column costs one entry
          * per file, so a table with more than a million provided files
          * is past this cap at every narrowing and `include=column_stats`
-         * is unreachable for it — an engine planning such a table gets
-         * no bounds and must read every file. That is not hypothetical
-         * at the top of the fleet: 3M files x 15 columns is 45x the
-         * cap, and one column of it is still 3x. Raising the cap is not
-         * the answer either, because the number it bounds is a RESPONSE
-         * this server builds in memory; the answer, when a table needs
-         * it, is a paged or filtered statistics surface, which this
-         * endpoint is not and which is not built here.
+         * is unreachable for it on this endpoint. That is not
+         * hypothetical at the top of the fleet: 3M files x 15 columns is
+         * 45x the cap, and one column of it is still 3x. Raising the cap
+         * is not the answer either, because the number it bounds is a
+         * RESPONSE this server builds in memory; such a table is planned
+         * with GET .../scan/pages, whose pages carry its statistics
+         * under a per-page bound, and the refusal says so.
          *
          * This bounds the STATISTICS only. The plan's file list is
          * uncapped and stays that way: a scan that returned some of a
@@ -676,6 +675,7 @@ class ScanService(
             files.count { it.dataFile.statsState == StatsState.PROVIDED }.toLong(),
             leafFieldIds,
             request,
+            pageable = true,
         )
         val rowsByFile =
             FileRepo.providedColumnStatsAt(h, catalogId, tableId, at, request.fieldIds)
@@ -690,20 +690,22 @@ class ScanService(
 /**
  * Refuse a plan whose `column_stats` array would exceed
  * [ScanService.SCAN_COLUMN_STATS_MAX_ENTRIES] entries, stating the arithmetic
- * and the one parameter that changes it.
+ * and what changes it.
  *
  * THE ARITHMETIC IS `provided files x requested visible leaf
  * columns`, and the message says so, because only one of the two
  * factors is under the caller's control. `stats_fields` divides the
- * second. Nothing divides the first: `/scan` plans a table at one
- * snapshot and has no range, page or limit parameter, so a table
- * whose FILE count alone exceeds the cap cannot reach these
- * statistics at any narrowing — one column still costs one entry
- * per file. That is a real, reachable state (see the spec's 422
- * text and server/README.md), and the honest answer for such a
- * table is that the engine plans without bounds; suggesting a
- * range this endpoint does not have would send the caller looking
- * for a parameter that is not there.
+ * second. Nothing in one plan divides the first, so a table whose
+ * FILE count alone exceeds the cap cannot reach these statistics at
+ * any narrowing — one column still costs one entry per file. That
+ * is a real, reachable state (see the spec's 422 text and
+ * server/README.md). When [pageable], the caller's way back is
+ * `GET .../scan/pages`, whose pages carry the statistics under a
+ * per-page bound, and the message names it. A plan that cannot page
+ * (a served stream table's scoped plan, which answers whole even on
+ * the paged route) is told the honest answer instead: the engine
+ * plans without bounds. Naming a route that does not help would send
+ * the caller looking for a remedy that is not there.
  *
  * 422 and not 400: the request is well-formed and would have been
  * legal against a smaller table, which is the same line
@@ -717,6 +719,7 @@ internal fun enforceScanColumnStatsEntryCap(
     providedFiles: Long,
     visibleLeafFieldIds: Set<Long>,
     request: ScanService.ColumnStatsRequest,
+    pageable: Boolean,
 ) {
     val requested = request.fieldIds
     val columns =
@@ -728,13 +731,21 @@ internal fun enforceScanColumnStatsEntryCap(
     val entries = providedFiles * columns
     if (entries > ScanService.SCAN_COLUMN_STATS_MAX_ENTRIES) {
         val narrowed = if (requested == null) "" else " already narrowed by stats_fields;"
+        val max = ScanService.SCAN_COLUMN_STATS_MAX_ENTRIES
+        val remedy =
+            if (pageable) {
+                ", or plan it page by page with GET .../scan/pages, whose pages carry column_stats without " +
+                    "this cap — one column costs one entry per file, so a table with more than $max files " +
+                    "carries column_stats only paged"
+            } else {
+                " — one column costs one entry per file, so a table with more than $max files cannot carry " +
+                    "column_stats at all and must be planned without bounds"
+            }
         throw HoglakeException.Validation(
             "column_stats would carry up to $entries entries ($providedFiles files with statistics " +
-                "x $columns requested column(s)), over the maximum ${ScanService.SCAN_COLUMN_STATS_MAX_ENTRIES} " +
+                "x $columns requested column(s)), over the maximum $max " +
                 "per scan;$narrowed narrow it with stats_fields, naming only the field ids a " +
-                "predicate prunes on — one column costs one entry per file, so a table with more " +
-                "than ${ScanService.SCAN_COLUMN_STATS_MAX_ENTRIES} files cannot carry column_stats at all and " +
-                "must be planned without bounds",
+                "predicate prunes on$remedy",
         )
     }
 }

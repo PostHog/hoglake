@@ -482,6 +482,7 @@ class MountReadService(
             files.count { it.dataFile.statsState == StatsState.PROVIDED }.toLong(),
             leafFieldIds,
             request,
+            pageable = false,
         )
         val provided = files.filter { it.dataFile.statsState == StatsState.PROVIDED }.map { it.dataFile.dataFileId }
         val rowsByFile =

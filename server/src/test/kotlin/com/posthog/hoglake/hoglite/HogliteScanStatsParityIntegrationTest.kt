@@ -337,6 +337,7 @@ class HogliteScanStatsParityIntegrationTest {
             assertThatThrownBy { store.planScan(cat, "ns", "t", columnStats = ScanService.ColumnStatsRequest()) }
                 .isInstanceOf(HoglakeException.Validation::class.java)
                 .hasMessageContaining("up to 1001000 entries (1001 files with statistics x 1000 requested column(s))")
+                .hasMessageContaining("plan it page by page with GET .../scan/pages")
             assertThat(
                 store.planScan(cat, "ns", "t", columnStats = ScanService.ColumnStatsRequest(setOf(1))),
             ).hasSize(1001)

@@ -1045,8 +1045,8 @@ paths:
             Field ids narrowing column_stats to those columns — the ones
             an engine's pushed-down predicate names, so a one-column
             filter over a wide table fetches files x 1 entries rather
-            than files x columns. It is also the lever out of the 422
-            below.
+            than files x columns. It is also a lever out of the 422
+            below; the paged scan (GET .../scan/pages) is the other.
 
             Comma-separated in one occurrence, repeated, or both: as with
             `include`, every occurrence is read and the ids UNION, and
@@ -1092,15 +1092,19 @@ paths:
             request whose answer would exceed 1000000 entries.
 
             The entry count is `provided files x requested visible leaf
-            columns`. `stats_fields` divides the second factor and is
-            the only lever: /scan plans a table at one snapshot and has
-            no range, page or limit parameter, so a table with more than
-            1000000 files carrying statistics is past the cap at EVERY
-            narrowing — one column still costs one entry per file — and
-            `include=column_stats` is simply unreachable for it. An
-            engine planning such a table gets no bounds and must plan
-            without pruning. Container (list/struct/map) field ids never
-            count, because they never have a statistics row.
+            columns`. `stats_fields` divides the second factor, and
+            nothing in /scan divides the first, so a table with more
+            than 1000000 files carrying statistics is past the cap at
+            EVERY narrowing — one column still costs one entry per
+            file. Plan such a table with GET .../scan/pages, whose pages
+            carry `column_stats` under a per-page bound instead of this
+            cap; a served namespace's stream table, which answers whole on
+            both routes, is the exception and keeps it. Container (list/struct/map) field ids never count,
+            because they never have a statistics row.
+
+            On a Hoglite catalog, also a plan past 1000000 files, 512 MiB
+            of response, or 64 MiB of requested statistics and split
+            offsets; plan such a table with GET .../scan/pages.
 
             The ceiling is on what the plan COULD carry, counted from
             the file and column metadata before any statistics row is
@@ -1221,8 +1225,11 @@ paths:
           description: >
             Both snapshot and at_timestamp; a snapshot past the head; an
             unknown include value; or stats_fields without
-            include=column_stats. A page_token whose snapshot is past the
-            head is a 400, as any token this catalog did not issue.
+            include=column_stats; or, for a served namespace's stream
+            table, which answers its whole plan as one page, a
+            column_stats request past planScan's 1000000-entry cap. A
+            page_token whose snapshot is past the head is a 400, as any
+            token this catalog did not issue.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/ApiError" }
