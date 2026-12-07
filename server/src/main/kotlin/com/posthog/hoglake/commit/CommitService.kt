@@ -751,12 +751,17 @@ class CommitService(
                         }
                 if (allowedAppendTableUuids != null && live.tableUuid.toString() !in allowedAppendTableUuids) {
                     // Authorize before revealing any conflict about an ungranted table.
-                    // Preserve a redacted 409 table_recreated only when the caller's
-                    // expected_table_uuid was a prior dropped incarnation of this target.
+                    // Preserve a redacted 409 table_recreated only when one of the caller's
+                    // granted expected_table_uuid values was a prior dropped incarnation.
+                    val grantedExpected =
+                        expectedUuids[key].orEmpty()
+                            .filter { it.toString() in allowedAppendTableUuids }
+                            .distinct()
                     val staleExpected =
-                        expectedUuids[key].orEmpty().firstOrNull { expected ->
-                            expected.toString() in allowedAppendTableUuids &&
-                                wasDroppedTableIncarnation(h, catalogId, ns.namespaceId, table, expected)
+                        if (grantedExpected.isEmpty()) {
+                            null
+                        } else {
+                            findDroppedTableIncarnation(h, catalogId, ns.namespaceId, table, grantedExpected)
                         }
                     if (staleExpected != null) {
                         throw HoglakeException.TableRecreated(
@@ -1035,6 +1040,28 @@ class CommitService(
         // the table's layout. A table without the option skips it whole.
         // Its DVs are checked in planDeletes, after their conflicts.
         validatedAppends.forEach { checkObjectPrefix(it, dataPath) }
+        // Positive ownership for append-only table tokens runs BEFORE
+        // general namespace containment so a path pointing at another
+        // contained namespace fails with the table-prefix 422 (at=append_path)
+        // instead of a containment error naming that other namespace.
+        if (appendTableRestricted && mergedAppends.isNotEmpty()) {
+            for (append in resolvedAppends) {
+                val nsRoot =
+                    read.contained[append.namespace]?.let { Containment.namespaceRoot(dataPath, append.namespace, it) }
+                        ?: "${dataPath.trimEnd('/')}/data/${append.namespace}/"
+                val tablePrefix = "$nsRoot${append.table}/"
+                val offending = append.files.map { it.path }.filter { !pathStaysUnder(it, tablePrefix) }.distinct()
+                if (offending.isNotEmpty()) {
+                    throw HoglakeException.Validation(
+                        "table '${append.namespace}.${append.table}': append path(s) outside table prefix " +
+                            "'$tablePrefix': " +
+                            offending.sorted().take(5).joinToString(", ") +
+                            (if (offending.size > 5) " (+${offending.size - 5} more)" else ""),
+                        auditAt = "append_path",
+                    )
+                }
+            }
+        }
         // 4a'. Namespace containment (V33), on every registered path, data
         // and DV: the containment of each name was read in the one
         // statement above, under the lock marking also takes.
@@ -1055,25 +1082,6 @@ class CommitService(
         // namespace it is registered in is refused first, so this answer never
         // depends on what is recorded elsewhere in the catalog.
         if (appendTableRestricted && mergedAppends.isNotEmpty()) {
-            // Positive ownership: every appended path must stay under the
-            // resolved table's own prefix using exact stored spelling and
-            // containment-aware namespace root (handles org-marked namespaces).
-            for (append in resolvedAppends) {
-                val nsRoot =
-                    read.contained[append.namespace]?.let { Containment.namespaceRoot(dataPath, append.namespace, it) }
-                        ?: "${dataPath.trimEnd('/')}/data/${append.namespace}/"
-                val tablePrefix = "$nsRoot${append.table}/"
-                val offending = append.files.map { it.path }.filter { !pathStaysUnder(it, tablePrefix) }.distinct()
-                if (offending.isNotEmpty()) {
-                    throw HoglakeException.Validation(
-                        "table '${append.namespace}.${append.table}': append path(s) outside table prefix " +
-                            "'$tablePrefix': " +
-                            offending.sorted().take(5).joinToString(", ") +
-                            (if (offending.size > 5) " (+${offending.size - 5} more)" else ""),
-                        auditAt = "append_path",
-                    )
-                }
-            }
             // Reject duplicate paths within the same append request as well as
             // any path already recorded as a data file or deletion vector.
             val allPaths = mergedAppends.values.flatMap { f -> f.map { it.path } }
@@ -2062,35 +2070,36 @@ class CommitService(
      * [table] inside [namespaceId]. Used to distinguish a real table
      * recreation from an append-token caller probing an ungranted table name.
      */
-    private fun wasDroppedTableIncarnation(
+    private fun findDroppedTableIncarnation(
         h: Handle,
         catalogId: Long,
         namespaceId: Long,
         table: String,
-        expectedUuid: UUID,
-    ): Boolean =
-        h.createQuery(
-            """
-            SELECT 1
-              FROM hog_table t
-              JOIN hog_table_version tv
-                ON tv.catalog_id = t.catalog_id AND tv.table_id = t.table_id
-             WHERE t.catalog_id = :catalogId
-               AND t.table_uuid = :expected
-               AND t.dropped_snapshot IS NOT NULL
-               AND tv.namespace_id = :namespaceId
-               AND tv.end_snapshot = t.dropped_snapshot
-               AND lower(tv.name COLLATE "C") = lower(CAST(:table AS text) COLLATE "C")
-             LIMIT 1
-            """,
-        )
-            .bind("catalogId", catalogId)
-            .bind("expected", expectedUuid)
-            .bind("namespaceId", namespaceId)
-            .bind("table", table)
-            .mapTo(Int::class.javaObjectType)
-            .findFirst()
-            .isPresent
+        expectedUuids: List<UUID>,
+    ): UUID? {
+        val dropped =
+            h.createQuery(
+                """
+                SELECT DISTINCT t.table_uuid
+                  FROM hog_table t
+                  JOIN hog_table_version tv
+                    ON tv.catalog_id = t.catalog_id AND tv.table_id = t.table_id
+                 WHERE t.catalog_id = :catalogId
+                   AND t.table_uuid = ANY(CAST(:expected AS uuid[]))
+                   AND t.dropped_snapshot IS NOT NULL
+                   AND tv.namespace_id = :namespaceId
+                   AND tv.end_snapshot = t.dropped_snapshot
+                   AND lower(tv.name COLLATE "C") = lower(CAST(:table AS text) COLLATE "C")
+                """,
+            )
+                .bind("catalogId", catalogId)
+                .bindArray("expected", UUID::class.java, expectedUuids)
+                .bind("namespaceId", namespaceId)
+                .bind("table", table)
+                .mapTo(UUID::class.java)
+                .set()
+        return expectedUuids.firstOrNull { it in dropped }
+    }
 
     /**
      * The read's object-prefix layout for one resolved table, or null when

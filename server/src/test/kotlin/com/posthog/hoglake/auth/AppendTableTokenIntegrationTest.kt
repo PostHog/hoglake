@@ -256,6 +256,8 @@ class AppendTableTokenIntegrationTest {
             assertThat(headSnapshot()).isEqualTo(snapAfterDv)
 
             // 4. Per-table prefix refusal on unmarked namespace -> 422, snapshot unchanged.
+            //    A path pointing at another contained namespace must fail with the append-prefix
+            //    422 instead of a namespace-containment error naming that other namespace.
             val wrongPrefix =
                 call(
                     port,
@@ -265,6 +267,23 @@ class AppendTableTokenIntegrationTest {
                     appendBody("main", "events", eventsUuid, "$dataPath/data/main/other/hijack.parquet"),
                 )
             assertThat(wrongPrefix.statusCode()).describedAs(wrongPrefix.body()).isEqualTo(422)
+            assertThat(wrongPrefix.body()).contains("outside table prefix")
+            val otherContained =
+                call(
+                    port,
+                    token,
+                    "POST",
+                    "/commit",
+                    appendBody(
+                        "main",
+                        "events",
+                        eventsUuid,
+                        "$dataPath/org_id=$org/team_id=9400/org_events/hijack.parquet",
+                    ),
+                )
+            assertThat(otherContained.statusCode()).describedAs(otherContained.body()).isEqualTo(422)
+            assertThat(otherContained.body()).contains("outside table prefix")
+            assertThat(otherContained.body()).doesNotContain("team_9400")
             assertThat(headSnapshot()).isEqualTo(snapAfterDv)
 
             // 5. Org-marked contained namespace: containment-aware table root succeeds; wrong org or table -> 422.
