@@ -120,6 +120,16 @@ open class RemovalStore private constructor(
         commitLockTimeoutMs = config.commitLockTimeoutMs,
     )
 
+    internal constructor(s3: S3Client) : this(
+        endpoint = null,
+        region = "us-east-1",
+        pathStyle = true,
+        provider = StorageCredentialProviders.staticOrAmbient("test", "test"),
+        commitLockTimeoutMs = com.posthog.hoglake.commit.CommitService.DEFAULT_COMMIT_LOCK_TIMEOUT_MS,
+        shared = s3,
+        credentials = null,
+    )
+
     /** See [callBoundFor]: the bound this instance's calls actually run under. */
     val apiCallTimeout: Duration = callBoundFor(commitLockTimeoutMs)
 
@@ -233,8 +243,23 @@ open class RemovalStore private constructor(
      * [deleteBatch].
      */
     open fun deleteIfExists(pathUri: String): Outcome {
-        if (!exists(pathUri)) return Outcome.MISSING
         val loc = ObjectStore.parse(pathUri)
+        val found =
+            try {
+                exists(pathUri)
+            } catch (e: S3Exception) {
+                // Without s3:ListBucket, S3 returns 403 to HeadObject on a
+                // missing key. Fall through to DeleteObject: a real permission
+                // denial (missing s3:DeleteObject or wrong prefix) still fails
+                // with 403, while an absent object succeeds idempotently so
+                // compaction_staging tickets drain cleanly.
+                if (e.statusCode() == 403) {
+                    s3.deleteObject(DeleteObjectRequest.builder().bucket(loc.bucket).key(loc.key).scoped().build())
+                    return Outcome.MISSING
+                }
+                throw e
+            }
+        if (!found) return Outcome.MISSING
         s3.deleteObject(DeleteObjectRequest.builder().bucket(loc.bucket).key(loc.key).scoped().build())
         return Outcome.REMOVED
     }
