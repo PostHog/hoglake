@@ -2790,6 +2790,17 @@ sealed class HoglakeException(message: String) : RuntimeException(message) {
 
     class PartitionLookupInvalidRequest(detail: String) : HoglakeException(detail)
 
+    /**
+     * A paged scan's `page_token` that is malformed, or that belongs to a
+     * different request -> 400 `bad_request`. [reason] is `malformed` or
+     * `mismatch`, for the refusal counter; the client's recovery is the
+     * same for both: plan again from the first page.
+     */
+    class ScanPageTokenInvalid(
+        val reason: String,
+        detail: String,
+    ) : HoglakeException(detail)
+
     class PartitionLookupUnavailable(val reason: String, detail: String) : HoglakeException(detail)
 
     class NotFound(what: String) : HoglakeException(what)

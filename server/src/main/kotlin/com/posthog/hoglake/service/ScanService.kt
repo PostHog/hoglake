@@ -1,5 +1,6 @@
 package com.posthog.hoglake.service
 
+import com.posthog.hoglake.model.CatalogInfo
 import com.posthog.hoglake.model.DataFile
 import com.posthog.hoglake.model.DeleteFile
 import com.posthog.hoglake.model.HoglakeException
@@ -9,11 +10,13 @@ import com.posthog.hoglake.persistence.CatalogRepo
 import com.posthog.hoglake.persistence.FileRepo
 import com.posthog.hoglake.persistence.NamespaceRepo
 import com.posthog.hoglake.persistence.TableRepo
+import com.posthog.hoglake.persistence.TableRow
 import com.posthog.hoglake.persistence.TimeTravelRepo
 import com.posthog.hoglake.persistence.getBigintListOrNull
 import org.jdbi.v3.core.Handle
 import org.jdbi.v3.core.Jdbi
 import org.jdbi.v3.core.kotlin.withHandleUnchecked
+import java.sql.ResultSet
 import java.time.Instant
 
 /**
@@ -167,51 +170,10 @@ class ScanService(private val jdbi: Jdbi) {
         splitOffsets: Boolean = false,
     ): List<ScanFile> =
         jdbi.withHandleUnchecked { h ->
-            val cat =
-                CatalogRepo.findByName(h, catalog)
-                    ?: throw HoglakeException.NotFound("catalog '$catalog'")
-            // Same read-target rules as CatalogService.getTable/listFiles:
-            // at most one of snapshot / at_timestamp; explicit targets below
-            // the expiry floor are Expired (410); head reads never are.
-            if (snapshot != null && atTimestamp != null) {
-                throw HoglakeException.Validation(
-                    "snapshot and at_timestamp are mutually exclusive; supply at most one",
-                )
-            }
-            val at: Long
-            if (atTimestamp != null) {
-                at =
-                    TimeTravelRepo.resolveTimestamp(
-                        h, cat.catalogId, TimeTravelRepo.earliestSnapshotId(h, cat.catalogId), atTimestamp,
-                    )
-            } else {
-                at = snapshot ?: cat.headSnapshotId
-                if (at < 0 || at > cat.headSnapshotId) {
-                    throw HoglakeException.Validation(
-                        "snapshot $at out of range [0, ${cat.headSnapshotId}] for catalog '${cat.name}'",
-                    )
-                }
-                if (snapshot != null) {
-                    val floor = TimeTravelRepo.expiryFloor(h, cat.catalogId)
-                    if (at < floor.earliestSnapshotId) {
-                        throw HoglakeException.Expired(
-                            "snapshot $at is below the expiry floor (earliest retained " +
-                                "snapshot is ${floor.earliestSnapshotId}" +
-                                "${floor.reachedAtSuffix()}) for catalog '${cat.name}'",
-                        )
-                    }
-                }
-            }
-            // A pinned plan resolves the namespace incarnation alive at the
-            // pin, as CatalogService's pinned reads do.
-            val pinned = snapshot != null || atTimestamp != null
-            val ns = NamespaceRepo.requireForRead(h, cat, namespace, at, pinned)
-            val t =
-                TableRepo.findAt(h, cat.catalogId, ns.namespaceId, table, at)
-                    ?: throw HoglakeException.NotFound(
-                        "table '$namespace.$table' in catalog '$catalog' at snapshot $at",
-                    )
-
+            val target = resolve(h, catalog, namespace, table, snapshot, atTimestamp)
+            val cat = target.cat
+            val at = target.at
+            val t = target.t
             h.createQuery(
                 """
             SELECT df.data_file_id, df.table_id, df.path, df.file_format,
@@ -244,46 +206,7 @@ class ScanService(private val jdbi: Jdbi) {
                 .bind("tableId", t.tableId)
                 .bind("snapshot", at)
                 .bind("splitOffsets", splitOffsets)
-                .map { rs, _ ->
-                    val specId = rs.getLong("spec_id").let { if (rs.wasNull()) null else it }
-                    val values =
-                        rs.getArray("partition_values")?.let { arr ->
-                            (arr.array as Array<*>).map { it as String? }
-                        }
-                    val dataFile =
-                        DataFile(
-                            dataFileId = rs.getLong("data_file_id"),
-                            tableId = rs.getLong("table_id"),
-                            path = rs.getString("path"),
-                            fileFormat = rs.getString("file_format"),
-                            recordCount = rs.getLong("record_count"),
-                            fileSizeBytes = rs.getLong("file_size_bytes"),
-                            footerSize = rs.getLong("footer_size").let { if (rs.wasNull()) null else it },
-                            rowIdStart = rs.getLong("row_id_start"),
-                            statsState = StatsState.fromWire(rs.getString("stats_state")),
-                            beginSnapshot = rs.getLong("begin_snapshot"),
-                            specId = specId,
-                            partitionValues = values,
-                            explicitRowIds = rs.getBoolean("explicit_row_ids"),
-                            splitOffsets = rs.getBigintListOrNull("split_offsets"),
-                        )
-                    val dvId = rs.getLong("dv_id")
-                    val deleteFile =
-                        if (rs.wasNull()) {
-                            null
-                        } else {
-                            DeleteFile(
-                                deleteFileId = dvId,
-                                dataFileId = dataFile.dataFileId,
-                                path = rs.getString("dv_path"),
-                                fileFormat = rs.getString("dv_format"),
-                                deleteCount = rs.getLong("dv_delete_count"),
-                                fileSizeBytes = rs.getLong("dv_file_size_bytes"),
-                                beginSnapshot = rs.getLong("dv_begin_snapshot"),
-                            )
-                        }
-                    ScanFile(dataFile, deleteFile)
-                }
+                .map { rs, _ -> scanFile(rs) }
                 .list()
                 .let { files ->
                     if (columnStats == null) {
@@ -300,6 +223,113 @@ class ScanService(private val jdbi: Jdbi) {
                     }
                 }
         }
+
+    /** A plan's resolved read target: the catalog, the snapshot read at, and the table alive at it. */
+    private data class ScanTarget(
+        val cat: CatalogInfo,
+        val at: Long,
+        val t: TableRow,
+    )
+
+    /**
+     * Resolve [catalog] and the read target, then the namespace and table
+     * alive at it. Same read-target rules as CatalogService.getTable and
+     * listFiles: at most one of [snapshot] / [atTimestamp]; an explicit
+     * target below the expiry floor is Expired (410); a head read never is.
+     */
+    private fun resolve(
+        h: Handle,
+        catalog: String,
+        namespace: String,
+        table: String,
+        snapshot: Long?,
+        atTimestamp: Instant?,
+    ): ScanTarget {
+        val cat =
+            CatalogRepo.findByName(h, catalog)
+                ?: throw HoglakeException.NotFound("catalog '$catalog'")
+        if (snapshot != null && atTimestamp != null) {
+            throw HoglakeException.Validation(
+                "snapshot and at_timestamp are mutually exclusive; supply at most one",
+            )
+        }
+        val at: Long
+        if (atTimestamp != null) {
+            at =
+                TimeTravelRepo.resolveTimestamp(
+                    h, cat.catalogId, TimeTravelRepo.earliestSnapshotId(h, cat.catalogId), atTimestamp,
+                )
+        } else {
+            at = snapshot ?: cat.headSnapshotId
+            if (at < 0 || at > cat.headSnapshotId) {
+                throw HoglakeException.Validation(
+                    "snapshot $at out of range [0, ${cat.headSnapshotId}] for catalog '${cat.name}'",
+                )
+            }
+            if (snapshot != null) {
+                val floor = TimeTravelRepo.expiryFloor(h, cat.catalogId)
+                if (at < floor.earliestSnapshotId) {
+                    throw HoglakeException.Expired(
+                        "snapshot $at is below the expiry floor (earliest retained " +
+                            "snapshot is ${floor.earliestSnapshotId}" +
+                            "${floor.reachedAtSuffix()}) for catalog '${cat.name}'",
+                    )
+                }
+            }
+        }
+        // A pinned plan resolves the namespace incarnation alive at the
+        // pin, as CatalogService's pinned reads do.
+        val pinned = snapshot != null || atTimestamp != null
+        val ns = NamespaceRepo.requireForRead(h, cat, namespace, at, pinned)
+        val t =
+            TableRepo.findAt(h, cat.catalogId, ns.namespaceId, table, at)
+                ?: throw HoglakeException.NotFound(
+                    "table '$namespace.$table' in catalog '$catalog' at snapshot $at",
+                )
+        return ScanTarget(cat, at, t)
+    }
+
+    /** One row of the plan's file+DV statement as a [ScanFile]. */
+    private fun scanFile(rs: ResultSet): ScanFile {
+        val specId = rs.getLong("spec_id").let { if (rs.wasNull()) null else it }
+        val values =
+            rs.getArray("partition_values")?.let { arr ->
+                (arr.array as Array<*>).map { it as String? }
+            }
+        val dataFile =
+            DataFile(
+                dataFileId = rs.getLong("data_file_id"),
+                tableId = rs.getLong("table_id"),
+                path = rs.getString("path"),
+                fileFormat = rs.getString("file_format"),
+                recordCount = rs.getLong("record_count"),
+                fileSizeBytes = rs.getLong("file_size_bytes"),
+                footerSize = rs.getLong("footer_size").let { if (rs.wasNull()) null else it },
+                rowIdStart = rs.getLong("row_id_start"),
+                statsState = StatsState.fromWire(rs.getString("stats_state")),
+                beginSnapshot = rs.getLong("begin_snapshot"),
+                specId = specId,
+                partitionValues = values,
+                explicitRowIds = rs.getBoolean("explicit_row_ids"),
+                splitOffsets = rs.getBigintListOrNull("split_offsets"),
+            )
+        val dvId = rs.getLong("dv_id")
+        val deleteFile =
+            if (rs.wasNull()) {
+                null
+            } else {
+                DeleteFile(
+                    deleteFileId = dvId,
+                    dataFileId = dataFile.dataFileId,
+                    path = rs.getString("dv_path"),
+                    fileFormat = rs.getString("dv_format"),
+                    deleteCount = rs.getLong("dv_delete_count"),
+                    fileSizeBytes = rs.getLong("dv_file_size_bytes"),
+                    beginSnapshot = rs.getLong("dv_begin_snapshot"),
+                )
+            }
+        return ScanFile(dataFile, deleteFile)
+    }
 
     /**
      * Attach each `provided` file's stats rows, resolved against the

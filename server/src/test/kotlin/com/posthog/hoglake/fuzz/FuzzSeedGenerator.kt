@@ -14,6 +14,8 @@ import com.posthog.hoglake.model.SortFieldDef
 import com.posthog.hoglake.model.TableAppend
 import com.posthog.hoglake.model.Transform
 import com.posthog.hoglake.service.ReplacementTarget
+import com.posthog.hoglake.service.ScanPageLimits
+import com.posthog.hoglake.service.ScanPageToken
 import com.posthog.hoglake.service.TableCreationDefinition
 import com.posthog.hoglake.service.TableCreationDefinitionCodec
 import com.posthog.hoglake.wireObjectMapper
@@ -453,7 +455,7 @@ object FuzzSeedGenerator {
                        "expected_table_uuid":"123e4567-e89b-12d3-a456-426614174009",
                        "files":[{"data_file_id":0,"data_file_path":"s3://b/g.parquet",
                        "path":"s3://b/g.dv","delete_count":1,"file_size_bytes":20}]}]}""",
-            ) + scanStatsSamples()
+            ) + scanStatsSamples() + scanPageTokenSamples()
         for ((name, value) in samples) {
             write(out, name, value.trimIndent().toByteArray(Charsets.UTF_8))
         }
@@ -497,6 +499,46 @@ object FuzzSeedGenerator {
             "scan_stats_fields_empty_entry" to "column_stats${nul}1,,2",
             "scan_stats_fields_int64" to "column_stats$nul-9223372036854775808,9223372036854775807",
             "scan_stats_fields_over_cap" to "column_stats$nul" + (1..10_001).joinToString(","),
+        )
+    }
+
+    /**
+     * GET .../scan/pages' `page_token` ([ScanPageToken.parse]), which the
+     * DTO target parses from the whole input and checks against its
+     * reference grammar: a valid token at each extreme, and each refusal
+     * of the grammar once.
+     */
+    private fun scanPageTokenSamples(): Map<String, String> {
+        val hash = "0123456789abcdef".repeat(4)
+
+        fun token(payload: String) =
+            java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(payload.toByteArray(Charsets.US_ASCII))
+        return mapOf(
+            "scan_page_token_first" to ScanPageToken(0, -1, -1, 1, hash).encode(),
+            "scan_page_token_max" to
+                ScanPageToken(
+                    Long.MAX_VALUE,
+                    Long.MAX_VALUE,
+                    Long.MAX_VALUE,
+                    ScanPageLimits.MAX_PAGE_SIZE_CEILING,
+                    hash,
+                ).encode(),
+            "scan_page_token_version" to token("2|r|1|0|0|10|$hash"),
+            "scan_page_token_order" to token("1|f|1|0|0|10|$hash"),
+            "scan_page_token_page_size_zero" to token("1|r|1|0|0|0|$hash"),
+            "scan_page_token_page_size_over" to token("1|r|1|0|0|50001|$hash"),
+            "scan_page_token_noncanonical" to token("1|r|01|0|0|10|$hash"),
+            "scan_page_token_scope" to token("1|r|1|0|0|10|${hash.uppercase()}"),
+            "scan_page_token_padded" to ScanPageToken(1, 0, 0, 10, hash).encode() + "=",
+            "scan_page_token_snapshot_negative" to token("1|r|-1|0|0|10|$hash"),
+            "scan_page_token_after_below" to token("1|r|1|-2|0|10|$hash"),
+            "scan_page_token_after_id_below" to token("1|r|1|0|-2|10|$hash"),
+            "scan_page_token_six_parts" to token("1|r|1|0|0|10"),
+            "scan_page_token_eight_parts" to token("1|r|1|0|0|10|$hash|x"),
+            "scan_page_token_scope_long" to token("1|r|1|0|0|10|${hash}0"),
+            "scan_page_token_scope_nonhex" to token("1|r|1|0|0|10|${hash.dropLast(1)}g"),
+            "scan_page_token_trailing_bits" to
+                ScanPageToken(2, 3, 10, 100, hash).encode().let { it.dropLast(1) + (it.last() + 1) },
         )
     }
 

@@ -135,6 +135,7 @@ internal fun errorBody(cause: HoglakeException): Pair<HttpStatusCode, ApiErrorDt
         is HoglakeException.BackendQueryTimeout ->
             HttpStatusCode.UnprocessableEntity to apiError("backend_query_timeout", cause)
         is PartitionLookupInvalidRequest -> HttpStatusCode.BadRequest to apiError("bad_request", cause)
+        is HoglakeException.ScanPageTokenInvalid -> HttpStatusCode.BadRequest to apiError("bad_request", cause)
         is PartitionLookupUnavailable ->
             HttpStatusCode.ServiceUnavailable to
                 apiError("partition_lookup_unavailable", cause).copy(reason = cause.reason)
