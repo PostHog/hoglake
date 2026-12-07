@@ -3719,10 +3719,15 @@ class HogliteCatalogStore(
         catalog: String,
         request: CommitRequest,
         userAgent: String?,
-    ): CommitResult =
-        catalogOperation(catalog) {
+        appendTableRestricted: Boolean,
+    ): CommitResult {
+        if (appendTableRestricted) {
+            throw HoglakeException.Forbidden("append-only table tokens are not supported on hoglite")
+        }
+        return catalogOperation(catalog) {
             HogliteCommit.commit(this, catalog, request)
         }
+    }
 
     override fun receipt(
         catalog: String,

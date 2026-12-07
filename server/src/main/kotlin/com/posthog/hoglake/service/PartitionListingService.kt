@@ -140,6 +140,7 @@ class PartitionListingService(
             total = matching.size,
             staleSpecGroups = matching.count { it.specId != read.spec?.specId },
             partitions = ordered.drop(offset).take(cappedLimit).map { it.group },
+            tableUuid = read.tableUuid,
         )
     }
 
@@ -152,6 +153,7 @@ class PartitionListingService(
      */
     private class Read(
         val tableId: Long,
+        val tableUuid: java.util.UUID,
         val spec: PartitionSpecSummary?,
         val labels: Map<Pair<Long, Long>, List<PartitionFieldLabels.Field>>,
         val sampledAt: java.time.Instant?,
@@ -211,6 +213,7 @@ class PartitionListingService(
         if (published == null) {
             return Read(
                 tableId = t.tableId,
+                tableUuid = t.tableUuid,
                 spec = spec,
                 labels = labels,
                 sampledAt = null,
@@ -241,6 +244,7 @@ class PartitionListingService(
         }
         return Read(
             tableId = t.tableId,
+            tableUuid = t.tableUuid,
             spec = spec,
             labels = labels,
             sampledAt = published.sampledAt,

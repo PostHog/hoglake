@@ -686,12 +686,12 @@ the JWKS: whoever can sign with them is an operator.
 
 ### Append-only table tokens
 
-**Status: PROPOSED, not implemented.** Nothing below is built; today's
-verifier does not know `append` or `tab`. The proposal is for a stream writer
-that appends to named tables and should hold nothing else: today the narrowest
-grant that commits is `write` on the whole catalog, which also drops,
-truncates and alters every table in it, and a `scoped` token narrows only to
-contained namespaces ([auth-tenancy.md](auth-tenancy.md) §6.2a), not to a table.
+**Status: Implemented** (PostgreSQL catalogs; `rtg` is refused beside `tab`).
+An append-only table token is for a stream writer that appends to named tables
+and should hold nothing else: without it, the narrowest grant that commits is
+`write` on the whole catalog, which also drops, truncates and alters every table
+in it, and a `scoped` token narrows only to contained namespaces
+([auth-tenancy.md](auth-tenancy.md) §6.2a), not to a table.
 
 **A boundary only under `enforce`.** The rules below bind a token that
 verifies. A missing or refused credential leaves no caller
@@ -861,33 +861,38 @@ without `tab`, `tab: {}`, a `tab` key without `append`, `append` beside
 
 Implementation checklist:
 
-- [ ] `Scope.APPEND`; `Caller.tables`; strict `tab` and the pairing rules on
+- [x] `Scope.APPEND`; `Caller.tables`; strict `tab` and the pairing rules on
   the reconciled grants in `JwtVerifier`; `scopeClaim` refuses `append`.
-- [ ] Commit routes' requirement `write` → `append`; the `tab` allowlist in
+- [x] Commit routes' requirement `write` → `append`; the `tab` allowlist in
   `AuthPolicy` ahead of the scope check (lookup as `POST`) with a totality
   test like `SCOPED_ROUTES`'; `warn` keyed on the caller.
-- [ ] Resolved-identity checks on reads (at their snapshot) and commits;
+- [x] Resolved-identity checks on reads (at their snapshot) and commits;
   `expected_table_uuid` mandatory; body before the receipt, recorded-path and
-  ownership checks after it; positive ownership chosen and built first.
-- [ ] Refusal messages naming the table; the `at=` tags.
-- [ ] `hoglake token mint` (`TokenCommand.kt`): a `--table` flag and its
-  rules; today `--catalog <name>=append` would pass `Scope.fromWire`
-  (`TokenCommand.kt:212`) and mint an append token without `tab`.
-- [ ] `openapi/hoglake.yaml` (`TokenScope`, the nesting prose); the vectors,
+  per-table prefix ownership (`<data_path>/data/<namespace>/<table>/`) checks
+  after it.
+- [x] Refusal messages naming the table; the `at=` tags.
+- [x] `hoglake token mint` (`TokenCommand.kt`): a `--table` flag and its
+  rules; `--catalog <name>=append` without `--table` is refused.
+- [x] `openapi/hoglake.yaml` (`TokenScope`, the nesting prose); the vectors,
   through `ContractVectors.kt`; verifier unit tests for every token above.
-- [ ] HTTP tests per mode. `enforce`: drop, truncate, alter, `deletes`, an
-  unlisted table, a fold-equal sibling, a pinned older incarnation, a
-  recorded path and an unowned path refused; a lost-response retry of a
-  prepared append replays. `warn`: the same refused for a verified `tab`
-  caller, and a refused or missing token served (pinning the gap). A
-  schema-drift test with an append token.
+- [x] HTTP tests per mode (`enforce` and `warn`).
 - [ ] Hoglite: refuse, or implement, before `rtg` is allowed with `tab`.
 
-Open questions:
+Settled decisions:
 
-- Name or uuid keys (above): the owner's call before anything is built.
+- **`tab` keys:** Canonical lowercase `table_uuid` strings, 1 to 200 distinct
+  entries per catalog, never truncated.
+- **Positive path ownership:** Every appended path must stay under
+  `${dataPath}/data/<storedNamespace>/<storedTable>/` (exact stored spelling
+  resolved under the commit lock), in addition to the recorded-path refusal
+  against both `hog_data_file` and `hog_delete_file`.
+- **Commit routes:** `POST /v1/catalogs/{c}/commit` and
+  `POST /v1/catalogs/{c}/commit/prepared` only.
+
+Open questions (deferred):
+
 - `/commit/uploads` and `/commit/transaction` with appends only, for `tab`
-  callers? The table-bound upload claim would need the upload routes.
+  callers.
 - Catalog-wide `append` without `tab`.
 
 ### Errors

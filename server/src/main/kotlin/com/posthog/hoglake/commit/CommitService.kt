@@ -231,6 +231,8 @@ class CommitService(
          * the "same key, same request" check.
          */
         userAgent: String? = null,
+        /** True when the caller is an append-only table token (`tab`). */
+        appendTableRestricted: Boolean = false,
     ): CommitResult {
         val files = request.appends.sumOf { it.files.size }
         val deletes = request.deletes.sumOf { it.files.size }
@@ -263,7 +265,7 @@ class CommitService(
                 // see the fallback in [doCommit].
                 val fingerprint = requestJson?.let { commitFingerprintDigest(it) }
                 jdbi.inTransaction<CommitResult, RuntimeException> { handle ->
-                    doCommit(handle, catalog, request, requestJson, fingerprint, userAgent)
+                    doCommit(handle, catalog, request, requestJson, fingerprint, userAgent, appendTableRestricted)
                 }
             } catch (e: HoglakeException) {
                 Metrics.commitFailureResult(e)?.let { Metrics.commitRecorded(catalog, it) }
@@ -535,6 +537,7 @@ class CommitService(
         requestJson: String?,
         fingerprint: ByteArray?,
         userAgent: String? = null,
+        appendTableRestricted: Boolean = false,
     ): CommitResult {
         // Resolve only the catalog before checking receipts. Replays must not
         // depend on current table, snapshot, or data-path validation.
@@ -544,7 +547,8 @@ class CommitService(
                 .map { rs, _ -> rs.getLong(1) to rs.getString(2) }
                 .findOne()
                 .orElseThrow { HoglakeException.NotFound("catalog '$catalogName'") }
-        if (req.idempotencyKey == null) validatePathsUnderDataPath(dataPath, req)
+        val pathAuditAt = if (appendTableRestricted) "append_path" else null
+        if (req.idempotencyKey == null) validatePathsUnderDataPath(dataPath, req, pathAuditAt)
 
         // 2. Merge duplicate (namespace, table) appends/deletes, preserving
         // request order (first occurrence for tables, concatenation for
@@ -649,7 +653,7 @@ class CommitService(
         // outlive any payload a client may still replay).
         read.receipt?.let { return replayedReceipt(h, catalogId, catalogName, it, requestJson, fingerprint, req) }
 
-        if (req.idempotencyKey != null) validatePathsUnderDataPath(dataPath, req)
+        if (req.idempotencyKey != null) validatePathsUnderDataPath(dataPath, req, pathAuditAt)
 
         val catalogHead =
             CatalogHead(
@@ -1005,6 +1009,52 @@ class CommitService(
         // After containment (4a'), as on hoglite: an appended path outside the
         // namespace it is registered in is refused first, so this answer never
         // depends on what is recorded elsewhere in the catalog.
+        if (appendTableRestricted && mergedAppends.isNotEmpty()) {
+            // Positive ownership: every appended path must stay under the
+            // resolved table's own prefix using exact stored spelling.
+            for (append in resolvedAppends) {
+                val tablePrefix = "${dataPath.trimEnd('/')}/data/${append.namespace}/${append.table}/"
+                val offending = append.files.map { it.path }.filter { !pathStaysUnder(it, tablePrefix) }.distinct()
+                if (offending.isNotEmpty()) {
+                    throw HoglakeException.Validation(
+                        "table '${append.namespace}.${append.table}': append path(s) outside table prefix " +
+                            "'$tablePrefix': " +
+                            offending.sorted().take(5).joinToString(", ") +
+                            (if (offending.size > 5) " (+${offending.size - 1} more)" else ""),
+                        auditAt = "append_path",
+                    )
+                }
+            }
+            // Recorded-path refusal: an append-only token cannot re-register any
+            // path already recorded as a data file or deletion vector.
+            val allPaths = mergedAppends.values.flatMap { f -> f.map { it.path } }
+            val reused =
+                h.createQuery(
+                    """
+                    SELECT path FROM hog_data_file
+                     WHERE catalog_id = :catalogId AND path = ANY(CAST(:paths AS text[]))
+                    UNION ALL
+                    SELECT path FROM hog_delete_file
+                     WHERE catalog_id = :catalogId AND path = ANY(CAST(:paths AS text[]))
+                     LIMIT 1
+                    """,
+                )
+                    .bind("catalogId", catalogId)
+                    .bindArray("paths", String::class.java, allPaths)
+                    .mapTo(String::class.java)
+                    .findFirst()
+            if (reused.isPresent) {
+                val path = reused.get()
+                val tableName =
+                    resolvedAppends.firstOrNull { a -> a.files.any { it.path == path } }
+                        ?.let { "${it.namespace}.${it.table}" }
+                val label = if (tableName != null) "table '$tableName': " else ""
+                throw HoglakeException.Validation(
+                    "${label}cannot register path already recorded in catalog: $path",
+                    auditAt = "append_path",
+                )
+            }
+        }
         if (resolvedEnds.isNotEmpty() && mergedAppends.isNotEmpty()) {
             val reused =
                 h.createQuery(
@@ -1534,6 +1584,7 @@ class CommitService(
     private fun validatePathsUnderDataPath(
         dataPath: String,
         req: CommitRequest,
+        auditAt: String? = null,
     ) {
         val prefix = dataPath.trimEnd('/') + "/"
         val offending =
@@ -1550,6 +1601,7 @@ class CommitService(
                     (if (offending.size > 5) " (+${offending.size - 5} more)" else "") +
                     "; registered files must live under the catalog's data_path, " +
                     "with no whitespace, backslash, dot (literal or %2E), %2F, or empty path segments",
+                auditAt = auditAt,
             )
         }
     }

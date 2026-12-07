@@ -582,6 +582,9 @@ class JwtVerifier(
             ReadWriteOperator.validate(claims)
             return Caller(subject, null, Caller.Kind.OPERATOR_READ_WRITE, emptyMap(), tokenId, clientName)
         }
+        if (claims.has("tab") && claims.has("rtg")) {
+            throw JwtViolation(JwtViolation.MALFORMED, "a token carrying 'tab' must not carry 'rtg'")
+        }
         val routing = routing(claims)
         // routing() is null with an `rtg` present only when it was ignored as unknown.
         val routingIgnored = routing == null && claims.has("rtg")
@@ -613,6 +616,9 @@ class JwtVerifier(
                 // bound to the catalog it places.
                 if (claims.has("scope")) {
                     throw JwtViolation(JwtViolation.MALFORMED, "an operator token must not carry 'scope'")
+                }
+                if (claims.has("tab")) {
+                    throw JwtViolation(JwtViolation.MALFORMED, "an operator token must not carry 'tab'")
                 }
                 val bound =
                     claims.get("cat")?.let { cat ->
@@ -660,6 +666,7 @@ class JwtVerifier(
                     )
                 val delegates = delegates(claims)
                 val profile = SessionProfile.validate(claims, sessionProfile, kindText)
+                val tables = appendTables(claims, scopes, profile != null)
                 Caller(
                     subject = subject,
                     orgId = orgId,
@@ -671,6 +678,7 @@ class JwtVerifier(
                     routing = routing,
                     remoteSchemas = profile?.remoteSchemas ?: emptySet(),
                     remoteSchemaFamilies = profile?.remoteSchemaFamilies ?: emptySet(),
+                    tables = tables,
                 )
             }
 
@@ -790,6 +798,12 @@ class JwtVerifier(
                         "a scoped token's scope for '$catalog' may be only 'read' or 'write'",
                     )
                 } else {
+                    if (word == Scope.APPEND.wire) {
+                        throw JwtViolation(
+                            JwtViolation.MALFORMED,
+                            "scope value '$value' may not grant 'append'",
+                        )
+                    }
                     Scope.fromWire(word)
                 }
             if (scope != null) grants.getOrPut(catalog) { LinkedHashSet() }.add(scope)
@@ -894,6 +908,9 @@ class JwtVerifier(
         routingIgnored: Boolean,
         readSession: SessionProfile.Grant? = null,
     ): Caller {
+        if (claims.has("tab")) {
+            throw JwtViolation(JwtViolation.MALFORMED, "a scoped token must not carry 'tab'")
+        }
         if (predicateFields.isEmpty()) {
             throw JwtViolation(JwtViolation.INVALID_PREDICATE, "this instance accepts no scoped tokens")
         }
@@ -978,9 +995,111 @@ class JwtVerifier(
         }
     }
 
+    /**
+     * Parse and validate `tab` on reconciled tenant grants.
+     *
+     * Every catalog in an append token must grant `append` alone, with a
+     * matching `tab` entry of 1 to [MAX_TABLE_ENTRIES] distinct canonical
+     * lowercase UUIDs.
+     */
+    private fun appendTables(
+        claims: JsonNode,
+        scopes: Map<String, Set<Scope>>,
+        hasSessionProfile: Boolean,
+    ): Map<String, Set<String>> {
+        val hasAppend = scopes.values.any { Scope.APPEND in it }
+        val hasTab = claims.has("tab")
+        if (!hasAppend && !hasTab) return emptyMap()
+        if (claims.has("scope")) {
+            throw JwtViolation(JwtViolation.MALFORMED, "an append token must not carry 'scope'")
+        }
+        if (claims.has("rtg")) {
+            throw JwtViolation(JwtViolation.MALFORMED, "an append token must not carry 'rtg'")
+        }
+        if (claims.has("prd")) {
+            throw JwtViolation(JwtViolation.MALFORMED, "an append token must not carry 'prd'")
+        }
+        if (hasSessionProfile) {
+            throw JwtViolation(JwtViolation.MALFORMED, "an append token must not carry the session profile")
+        }
+        scopes.forEach { (catalog, granted) ->
+            if (granted != setOf(Scope.APPEND)) {
+                throw JwtViolation(
+                    JwtViolation.MALFORMED,
+                    "an append token must grant only 'append' on '$catalog', got ${granted.map(Scope::wire)}",
+                )
+            }
+        }
+        val tab =
+            claims.get("tab")
+                ?: throw JwtViolation(JwtViolation.MALFORMED, "an append token must carry 'tab'")
+        if (!tab.isObject || tab.isEmpty) {
+            throw JwtViolation(JwtViolation.MALFORMED, "claim 'tab' must be a non-empty object")
+        }
+        val parsed = LinkedHashMap<String, Set<String>>()
+        tab.properties().forEach { (catalog, value) ->
+            if (!value.isArray || value.isEmpty) {
+                throw JwtViolation(JwtViolation.MALFORMED, "tab['$catalog'] must be a non-empty array")
+            }
+            if (value.size() > MAX_TABLE_ENTRIES) {
+                throw JwtViolation(
+                    JwtViolation.MALFORMED,
+                    "tab['$catalog'] holds ${value.size()} entries; at most $MAX_TABLE_ENTRIES",
+                )
+            }
+            val uuids = LinkedHashSet<String>()
+            value.forEach { entry ->
+                val text =
+                    entry.takeIf { it.isTextual }?.asText()
+                        ?: throw JwtViolation(
+                            JwtViolation.MALFORMED,
+                            "tab['$catalog'] entries must be canonical lowercase UUID strings",
+                        )
+                val uuid =
+                    try {
+                        UUID.fromString(text)
+                    } catch (_: IllegalArgumentException) {
+                        throw JwtViolation(
+                            JwtViolation.MALFORMED,
+                            "tab['$catalog'] entry '$text' is not a canonical lowercase UUID",
+                        )
+                    }
+                if (uuid.toString() != text) {
+                    throw JwtViolation(
+                        JwtViolation.MALFORMED,
+                        "tab['$catalog'] entry '$text' is not a canonical lowercase UUID",
+                    )
+                }
+                if (!uuids.add(text)) {
+                    throw JwtViolation(
+                        JwtViolation.MALFORMED,
+                        "tab['$catalog'] contains duplicate table uuid '$text'",
+                    )
+                }
+            }
+            parsed[catalog] = uuids
+        }
+        if (parsed.keys != scopes.keys) {
+            throw JwtViolation(JwtViolation.MALFORMED, "claim 'tab' must name the same catalogs as 'cat'")
+        }
+        val iat =
+            claims.get("iat")?.takeIf { it.isIntegralNumber }?.asLong()
+                ?: throw JwtViolation(JwtViolation.MISSING_CLAIM, "an append token must carry an integer 'iat'")
+        if (Jwt.seconds(claims, "exp") - iat > scopedMaxLifetimeSeconds) {
+            throw JwtViolation(
+                JwtViolation.MALFORMED,
+                "an append token may live at most ${scopedMaxLifetimeSeconds}s",
+            )
+        }
+        return parsed
+    }
+
     companion object {
         /** The most values one predicate field may enumerate. */
         const val MAX_PREDICATE_VALUES = 200
+
+        /** The most table UUIDs one catalog entry in `tab` may enumerate. */
+        const val MAX_TABLE_ENTRIES = 200
 
         /**
          * Default `exp - iat` ceiling for a scoped token, 15 minutes; an issuer

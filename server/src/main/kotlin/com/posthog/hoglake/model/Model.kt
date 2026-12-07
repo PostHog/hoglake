@@ -2886,6 +2886,7 @@ sealed class HoglakeException(message: String) : RuntimeException(message) {
         detail: String,
         val overlaps: String? = null,
         val redacted: String? = null,
+        val auditAt: String? = null,
     ) : HoglakeException(detail)
 
     /**
