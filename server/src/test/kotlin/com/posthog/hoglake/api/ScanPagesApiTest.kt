@@ -277,6 +277,22 @@ class ScanPagesApiTest {
         }
     }
 
+    @Test
+    fun `HOGLAKE_SCAN_UNPAGED_MAX_FILES refuses a larger unpaged plan and names the paged one`() {
+        val capped = App.build(Config(hydratorIntervalMs = 0, scanUnpagedMaxFiles = 4), db.jdbi)
+        testApplication {
+            application { capped.module(this) }
+            val refused = client.get("$tablesUrl/small/scan")
+            assertThat(refused.status).isEqualTo(HttpStatusCode.UnprocessableEntity)
+            assertThat(refused.bodyAsText())
+                .contains("exceeds maximum 4 files")
+                .contains("HOGLAKE_SCAN_UNPAGED_MAX_FILES")
+                .contains("GET .../scan/pages")
+            val pages = client.pages("small", "page_size=50")
+            assertThat(pages.single()["files"].size()).isEqualTo(5)
+        }
+    }
+
     private fun floor(): Long =
         db.jdbi.withHandleUnchecked { h ->
             h.createQuery("SELECT earliest_snapshot_id FROM hog_catalog WHERE name = :n")

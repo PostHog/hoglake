@@ -13,12 +13,14 @@ import com.posthog.hoglake.model.FileRegistration
 import com.posthog.hoglake.model.NamespaceContainment
 import com.posthog.hoglake.model.TableAppend
 import com.posthog.hoglake.model.TableDeletes
+import com.posthog.hoglake.observability.Metrics
 import com.posthog.hoglake.service.CatalogService
 import com.posthog.hoglake.testing.PgTestSupport
 import com.posthog.hoglake.wireObjectMapper
 import io.ktor.server.engine.connector
 import io.ktor.server.engine.embeddedServer
 import io.ktor.server.netty.Netty
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry
 import kotlinx.coroutines.runBlocking
 import org.assertj.core.api.Assertions.assertThat
 import org.junit.jupiter.api.AfterAll
@@ -204,6 +206,8 @@ abstract class ServedReadSessionCases(authMode: String) {
                 servedNamespacesFile = served.toString(),
                 readSessionProfile = "example.aws-session",
                 readSessionRemoteTargets = "remote:events,remote:imports",
+                // One file per unpaged plan: team 42's events table holds one, team 47's (one test) two.
+                scanUnpagedMaxFiles = 1,
             )
         app = App.build(cfg, db.jdbi)
         api = embeddedServer(Netty, configure = { configureApiListener(cfg) }) { app.module(this) }
@@ -333,6 +337,53 @@ abstract class ServedReadSessionCases(authMode: String) {
             assertThat(files.map { it["data_file"]["path"].asText() }).containsExactly(filePath)
             assertThat(files[0]["delete_file"]["path"].asText()).endsWith("/dv/a.dv")
             assertThat(scan.headers().firstValue("Cache-Control")).hasValue("no-store")
+        }
+    }
+
+    @Test
+    fun `a read session's plan is counted as its own mode and refused past the unpaged cap`() {
+        val prefix = "$source/org_id=$orgA/team_id=47/"
+        catalogs.createNamespace(source, "team_47")
+        catalogs.setNamespaceContainment(source, "team_47", NamespaceContainment("team_id", 47, orgA))
+        catalogs.createTable(source, "team_47", "events", listOf(ColumnDef("v", ColType.LONG)))
+        val files =
+            (1..2).map {
+                FileRegistration(
+                    "s3://bucket/${prefix}events/b$it.parquet",
+                    10,
+                    1_000,
+                    20,
+                    null,
+                    null,
+                )
+            }
+        commits.commit(source, CommitRequest(appends = listOf(TableAppend("team_47", "events", files))))
+        val registry = SimpleMeterRegistry().also { Metrics.bind(it) }
+
+        fun served() =
+            registry.find("hoglake_scan_requests_total").tag("mode", "read_session").counter()?.count() ?: 0.0
+
+        fun planned() = registry.find("hoglake_scan_files").tag("mode", "read_session").summary()?.totalAmount() ?: 0.0
+        try {
+            val port = ports.first()
+            val ok = send(port, scanPath(), session())
+            assertThat(ok.statusCode()).describedAs(ok.body()).isEqualTo(200)
+            assertThat(served() to planned()).isEqualTo(1.0 to 1.0)
+            val uuid = catalogs.getTable(source, "team_47", "events").tableUuid
+            val refused =
+                send(
+                    port,
+                    "/v1/catalogs/$cust/namespaces/team_47/tables/events/scan?snapshot=${head()}&table_uuid=$uuid",
+                    session(team = 47, imports = prefix),
+                )
+            assertThat(refused.statusCode()).describedAs(refused.body()).isEqualTo(422)
+            assertThat(refused.body())
+                .contains("exceeds maximum 1 files")
+                .contains("HOGLAKE_SCAN_UNPAGED_MAX_FILES")
+                .contains("raise the cap")
+            assertThat(served()).isEqualTo(1.0)
+        } finally {
+            Metrics.clear()
         }
     }
 

@@ -11,6 +11,8 @@ import com.posthog.hoglake.testing.PgTestSupport
 import org.assertj.core.api.Assertions.assertThat
 import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.jdbi.v3.core.Jdbi
+import org.jdbi.v3.core.statement.SqlLogger
+import org.jdbi.v3.core.statement.StatementContext
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
@@ -221,5 +223,50 @@ class ScanServiceIntegrationTest {
             .isInstanceOf(HoglakeException.NotFound::class.java)
         assertThatThrownBy { scan.planScan("cat", "ns", "events", snapshot = 99) }
             .isInstanceOf(HoglakeException.Validation::class.java)
+    }
+
+    @Test
+    fun `an unpaged cap refuses a plan past it and leaves smaller plans and paging alone`() {
+        seedHistory()
+        val atCap = ScanService(db.jdbi, unpagedMaxFiles = 2)
+        assertThat(atCap.planScan("cat", "ns", "events")).isEqualTo(scan.planScan("cat", "ns", "events"))
+        val capped = ScanService(db.jdbi, unpagedMaxFiles = 1)
+        assertThatThrownBy { capped.planScan("cat", "ns", "events") }
+            .isInstanceOf(HoglakeException.Validation::class.java)
+            .hasMessageContaining("exceeds maximum 1 files")
+            .hasMessageContaining("HOGLAKE_SCAN_UNPAGED_MAX_FILES")
+            .hasMessageContaining("GET .../scan/pages")
+        assertThatThrownBy { capped.planScan("cat", "ns", "events", columnStats = ScanService.ColumnStatsRequest()) }
+            .isInstanceOf(HoglakeException.Validation::class.java)
+            .hasMessageContaining("exceeds maximum 1 files")
+        // the largest cap boot accepts still reads, and refuses nothing
+        assertThat(ScanService(db.jdbi, unpagedMaxFiles = Int.MAX_VALUE.toLong()).planScan("cat", "ns", "events"))
+            .hasSize(2)
+        assertThat(capped.planScan("cat", "ns", "plain")).hasSize(1)
+        assertThat(capped.planScan("cat", "ns", "events", snapshot = 0)).isEmpty()
+        // the paged plan is not capped
+        val page = capped.planScanPage("cat", "ns", "events", null, null, null, false, ScanPaging(null, null))
+        assertThat(page.files).isEqualTo(scan.planScan("cat", "ns", "events"))
+        assertThat(page.nextPageToken).isNull()
+    }
+
+    @Test
+    fun `a capped plan is read with a limit of one past the cap, not whole`() {
+        seedHistory()
+        val sent = mutableListOf<String>()
+        db.jdbi.setSqlLogger(
+            object : SqlLogger {
+                override fun logBeforeExecution(context: StatementContext) {
+                    sent += (context.renderedSql ?: context.rawSql ?: "")
+                }
+            },
+        )
+        try {
+            runCatching { ScanService(db.jdbi, unpagedMaxFiles = 1).planScan("cat", "ns", "events") }
+        } finally {
+            db.jdbi.setSqlLogger(SqlLogger.NOP_SQL_LOGGER)
+        }
+        val plan = sent.single { "FROM hog_data_file df" in it && "ORDER BY df.row_id_start, df.data_file_id" in it }
+        assertThat(plan).containsPattern("LIMIT 2\\s*$")
     }
 }

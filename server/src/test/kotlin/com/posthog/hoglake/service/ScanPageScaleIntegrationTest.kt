@@ -110,6 +110,10 @@ class ScanPageScaleIntegrationTest {
         assertThatThrownBy { scans.planScan("scale", "ns", "t", snapshot, null, stats) }
             .isInstanceOf(HoglakeException.Validation::class.java)
             .hasMessageContaining("column_stats would carry up to 5400000 entries")
+        // HOGLAKE_SCAN_UNPAGED_MAX_FILES at 1,000,000: refused after reading one file past it
+        assertThatThrownBy { ScanService(db.jdbi, unpagedMaxFiles = 1_000_000).planScan("scale", "ns", "t", snapshot) }
+            .isInstanceOf(HoglakeException.Validation::class.java)
+            .hasMessageContaining("exceeds maximum 1000000 files")
 
         val visible = FILES - FILES / 10
         var token: ScanPageToken? = null

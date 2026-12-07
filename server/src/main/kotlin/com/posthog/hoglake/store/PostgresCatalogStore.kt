@@ -48,7 +48,7 @@ class PostgresCatalogStore(
     constructor(jdbi: () -> Jdbi, cfg: Config) : this(
         { CatalogService(jdbi(), com.posthog.hoglake.service.CollidingNames(cfg.refuseCollidingNames)) },
         { CommitService(jdbi(), cfg.commitLockTimeoutMs, cfg.refuseBlindPartitionedAppends) },
-        { ScanService(jdbi(), cfg.scanPageLimits) },
+        { ScanService(jdbi(), cfg.scanPageLimits, cfg.scanUnpagedMaxFiles) },
     )
 
     private val catalogs by lazy(catalogProvider)

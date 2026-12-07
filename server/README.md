@@ -569,7 +569,8 @@ it:
 - **the plan's file list is uncapped**, deliberately and unchanged: a
   scan returning some of a table's files would be a wrong answer, where
   one returning all of them without bounds is a slow one. Only the
-  statistics are bounded;
+  statistics are bounded, unless `HOGLAKE_SCAN_UNPAGED_MAX_FILES`
+  (below) is set, which refuses a plan past it whole, never truncated;
 - **the counts and bounds are pre-deletion-vector.** The plan hands
   you the file's live DV alongside and nothing subtracts it. Pruning
   stays sound (deletions only shrink the live set); answering
@@ -642,9 +643,20 @@ before Guests, since a Host without the route answers 401 or 403 when it
 enforces auth, which the Guest relays as its caller's own refusal, and
 otherwise a 404 that the Guest reports as an invalid answer. Metrics:
 `hoglake_scan_requests_total{mode}` and `hoglake_scan_files{mode}`
-(`unpaged`, `first`, `continuation`), and
+(`unpaged`, `first`, `continuation`, `read_session`), and
 `hoglake_scan_page_token_refusals_total{reason}` (`malformed`,
 `mismatch`, `expired`).
+
+`HOGLAKE_SCAN_UNPAGED_MAX_FILES` caps an unpaged PostgreSQL plan: past
+it, `/scan` is a 422 naming `/scan/pages`, decided after reading one
+file past the cap (the statement takes `LIMIT cap + 1`) rather than the
+whole plan. The default, 0, is no cap, and it ships off; the most it
+takes is 2,147,483,647. A read session's served plan and a served
+import table's are capped too; a stream table's scoped plan is bounded
+by `HOGLAKE_MOUNT_SCAN_FILE_BUDGET` instead. A read session cannot page,
+so set the cap only once `hoglake_scan_files{mode="unpaged"}` and
+`hoglake_scan_files{mode="read_session"}` show no caller that still
+needs a larger plan. Hoglite keeps its own fixed caps.
 
 ### Partitioning
 

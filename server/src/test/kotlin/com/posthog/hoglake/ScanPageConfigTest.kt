@@ -10,6 +10,7 @@ import org.junit.jupiter.api.Test
 class ScanPageConfigTest {
     @Test
     fun `the defaults are the paged scan's documented limits`() {
+        assertThat(Config().scanUnpagedMaxFiles).describedAs("the unpaged cap ships off").isZero()
         val limits = Config().scanPageLimits
         assertThat(limits.maxPageSize).isEqualTo(50_000)
         assertThat(limits.pageStatsEntries).isEqualTo(250_000)
@@ -42,6 +43,8 @@ class ScanPageConfigTest {
                 "HOGLAKE_SCAN_PAGE_TARGET_BYTES" to { Config(scanPageTargetBytes = 0) },
                 "HOGLAKE_SCAN_PAGE_SKIP_ALLOWANCE" to { Config(scanPageSkipAllowance = -1) },
                 "HOGLAKE_SCAN_PAGE_INLINE_SPLIT_OFFSETS" to { Config(scanPageInlineSplitOffsets = -1) },
+                "HOGLAKE_SCAN_UNPAGED_MAX_FILES" to { Config(scanUnpagedMaxFiles = -1) },
+                "HOGLAKE_SCAN_UNPAGED_MAX_FILES" to { Config(scanUnpagedMaxFiles = Int.MAX_VALUE + 1L) },
             )
         for ((name, build) in refusals) {
             assertThatThrownBy { build() }
@@ -57,8 +60,10 @@ class ScanPageConfigTest {
                 scanPageTargetBytes = 1,
                 scanPageSkipAllowance = 0,
                 scanPageInlineSplitOffsets = 0,
+                scanUnpagedMaxFiles = 0,
             )
             Config(scanPageMaxSize = ScanPageLimits.MAX_PAGE_SIZE_CEILING)
+            Config(scanUnpagedMaxFiles = Int.MAX_VALUE.toLong())
         }.doesNotThrowAnyException()
     }
 }

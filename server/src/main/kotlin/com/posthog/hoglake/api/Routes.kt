@@ -1751,6 +1751,7 @@ private suspend fun handleServedReadSessionScan(
             throw HoglakeException.Forbidden("access denied")
         }
     }
+    Metrics.scanServed("read_session", files.size)
     call.respond(files.map { it.toDto() })
 }
 

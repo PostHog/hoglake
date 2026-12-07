@@ -139,6 +139,16 @@ data class Config(
     val scanPageInlineSplitOffsets: Int =
         env("HOGLAKE_SCAN_PAGE_INLINE_SPLIT_OFFSETS", "${ScanPageLimits.DEFAULT.inlineSplitOffsets}").toInt(),
     /**
+     * PostgreSQL: most files an unpaged plan (GET .../scan) may return, past
+     * which it is 422 naming GET .../scan/pages; 0, the default, is no cap,
+     * and at most Int.MAX_VALUE. A read session's served plan and a served
+     * import table's are capped too (a stream table's scoped plan is bounded
+     * by HOGLAKE_MOUNT_SCAN_FILE_BUDGET instead), and a read session cannot
+     * page: set it only once `hoglake_scan_files{mode="unpaged"}` and
+     * `{mode="read_session"}` show no caller that needs a larger plan.
+     */
+    val scanUnpagedMaxFiles: Long = env("HOGLAKE_SCAN_UNPAGED_MAX_FILES", "0").toLong(),
+    /**
      * Client mode (plan row 1.3c). Optional JSON file naming the remote
      * hosts this server relays remote schemas to, and which namespace names each one
      * serves:
@@ -1878,6 +1888,9 @@ data class Config(
         }
         require(scanPageInlineSplitOffsets >= 0) {
             "HOGLAKE_SCAN_PAGE_INLINE_SPLIT_OFFSETS must be >= 0, got $scanPageInlineSplitOffsets"
+        }
+        require(scanUnpagedMaxFiles in 0..Int.MAX_VALUE) {
+            "HOGLAKE_SCAN_UNPAGED_MAX_FILES must be between 0 (no cap) and ${Int.MAX_VALUE}, got $scanUnpagedMaxFiles"
         }
         if (mountHosts.isNotEmpty()) {
             require(authMode.trim().lowercase() in setOf("warn", "enforce", "local")) {

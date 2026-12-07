@@ -1106,6 +1106,10 @@ paths:
             of response, or 64 MiB of requested statistics and split
             offsets; plan such a table with GET .../scan/pages.
 
+            On PostgreSQL, where the operator set
+            HOGLAKE_SCAN_UNPAGED_MAX_FILES, also a plan of more files than
+            that; plan such a table with GET .../scan/pages.
+
             The ceiling is on what the plan COULD carry, counted from
             the file and column metadata before any statistics row is
             read, so it is an upper bound: a request is refused on the

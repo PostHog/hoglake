@@ -1099,8 +1099,10 @@ object Metrics {
      * hoglake_scan_requests_total{mode} and the hoglake_scan_files summary
      * {mode}: one count per scan plan or page served, and the files it
      * returned. `mode` is `unpaged` (GET .../scan), `first` or
-     * `continuation` (GET .../scan/pages). The unpaged series shows how
-     * close the fleet is to a cap on unpaged scans before one is turned on.
+     * `continuation` (GET .../scan/pages), or `read_session` (a read
+     * session's served plan on GET .../scan, a caller that cannot page).
+     * The unpaged and read-session series show how close the fleet is to
+     * HOGLAKE_SCAN_UNPAGED_MAX_FILES before it is turned on.
      * No catalog or table label.
      */
     fun scanServed(

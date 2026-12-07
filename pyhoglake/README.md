@@ -109,7 +109,8 @@ Calling `info()` or passing `snapshot=None` does not clear the DDL snapshot.
 A new handle from `ns.table(name)` has no DDL snapshot and reads the current head.
 
 A Hoglite catalog refuses `scan_plan()` with 422 past 1M files or 512 MiB;
-PostgreSQL answers it, as one very large response. A table too large for
+PostgreSQL answers it, as one very large response, unless the operator
+capped unpaged plans (`HOGLAKE_SCAN_UNPAGED_MAX_FILES`). A table too large for
 `scan_plan()` is planned page by page:
 
 ```python

@@ -59,6 +59,15 @@ class ScanService(
     private val jdbi: Jdbi,
     /** HOGLAKE_SCAN_PAGE_*: the bounds of one page of [planScanPage]. */
     private val pageLimits: ScanPageLimits = ScanPageLimits.DEFAULT,
+    /**
+     * HOGLAKE_SCAN_UNPAGED_MAX_FILES: most files [planScan] returns; 0 is no
+     * cap. Set, the plan statement takes `LIMIT cap + 1`, which turns its
+     * plan from a parallel seq scan and an external sort into a key-order
+     * walk of `hog_data_file_maintenance_scan`. Measured on 1.2M files
+     * (1.08M visible): uncapped 4.73 s, a 1M cap refused in 4.66 s, a 2M
+     * cap served in 4.78 s.
+     */
+    private val unpagedMaxFiles: Long = 0,
 ) {
     companion object {
         /**
@@ -94,9 +103,11 @@ class ScanService(
          * under a per-page bound, and the refusal says so.
          *
          * This bounds the STATISTICS only. The plan's file list is
-         * uncapped and stays that way: a scan that returned some of a
-         * table's files would be a wrong answer, where a scan that
-         * returns them without bounds is a slow one.
+         * never truncated: a scan that returned some of a table's files
+         * would be a wrong answer, where a scan that returns them
+         * without bounds is a slow one. It is uncapped unless
+         * HOGLAKE_SCAN_UNPAGED_MAX_FILES is set, which refuses the whole
+         * plan past that many files ([planScan]).
          *
          * Sibling of `FILES_MAX_LIMIT` in api/Routes.kt; it lives here
          * rather than there because the count is only knowable once the
@@ -272,6 +283,7 @@ class ScanService(
              WHERE df.catalog_id = :catalogId AND df.table_id = :tableId
                AND ${FileRepo.visibleAt("df")}
              ORDER BY df.row_id_start, df.data_file_id
+            ${if (unpagedMaxFiles > 0) "LIMIT ${unpagedMaxFiles + 1}" else ""}
             """,
             )
                 .bind("catalogId", cat.catalogId)
@@ -281,6 +293,14 @@ class ScanService(
                 .map { rs, _ -> scanFile(rs) }
                 .list()
                 .let { files ->
+                    // Read one past the cap, so a plan past it is refused without reading the rest.
+                    if (unpagedMaxFiles > 0 && files.size > unpagedMaxFiles) {
+                        throw HoglakeException.Validation(
+                            "scan plan exceeds maximum $unpagedMaxFiles files for an unpaged scan " +
+                                "(HOGLAKE_SCAN_UNPAGED_MAX_FILES); plan it page by page with GET .../scan/pages, " +
+                                "or, for a caller that cannot page (a read session), raise the cap",
+                        )
+                    }
                     if (columnStats == null) {
                         files
                     } else {
