@@ -289,6 +289,7 @@ interface CatalogStore {
         catalog: String,
         request: CommitRequest,
         userAgent: String? = null,
+        allowedAppendTableUuids: Set<String>? = null,
     ): CommitResult
 
     fun receipt(

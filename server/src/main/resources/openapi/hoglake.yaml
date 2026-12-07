@@ -22,9 +22,13 @@ info:
     caller's kind (`ten`), org (`org`), and — for a tenant — a `cat`
     map from catalog name to the scopes held on it. The contract is
     docs/auth.md. Scopes are
-    PER-CATALOG, not global: `read`, `write`, `maintenance`, `admin`,
-    nested so that `admin` implies all of them and `maintenance`
-    implies `write`. The same grants may instead be carried in the
+    PER-CATALOG, not global: `read`, `append`, `write`, `maintenance`, `admin`,
+    nested so that `read < append < write < maintenance < admin`: `admin`
+    implies all of them, `maintenance` implies `write`, `write` implies
+    `append`, and `append` implies `read`. The `append` scope is valid only on
+    a tenant token paired with a `tab` claim listing 1 to 200 canonical
+    lowercase table UUIDs per catalog, and is refused in the OAuth `scope`
+    claim. Other grants may instead be carried in the
     standard OAuth `scope` claim as space-separated
     `hoglake:<catalog>:<scope>` values; a token carrying both must
     have them agree.
@@ -8356,3 +8360,10 @@ components:
         consumers:
           type: array
           items: { $ref: "#/components/schemas/ConsumerSummary" }
+
+    TokenScope:
+      type: string
+      enum: [read, append, write, maintenance, admin]
+      description: >-
+        Per-catalog token scope, ordered read < append < write < maintenance < admin.
+        The append scope requires a matching tab claim of canonical lowercase table UUIDs.

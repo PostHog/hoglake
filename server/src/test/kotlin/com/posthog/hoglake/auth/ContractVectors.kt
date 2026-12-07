@@ -49,6 +49,8 @@ object ContractVectors {
     const val VERIFY_AT = ISSUED_AT + 60
     const val PREDICATE_FIELD = "team_id"
     const val BACKEND_ID = "7c9e2a14-3f51-4b8d-9e60-2d5a1f8c44aa"
+    const val TABLE_UUID = "0190c1d2-e3f4-7a5b-8c9d-0e1f2a3b4c5d"
+    private const val TABLE_UUID_2 = "0190c1d2-e3f4-7a5b-8c9d-0e1f2a3b4c5e"
 
     /** Where the generator writes, relative to the server project (Gradle's test working directory). */
     const val PATH = "src/test/resources/oauth/contract-vectors.json"
@@ -907,8 +909,209 @@ object ContractVectors {
                 backendExpect = backendRefuse(403),
                 body = routedReaderBody() + ("prd" to prd()),
             ),
+            Spec(
+                "tenant_append_table",
+                "An append-only table token paired with tab: grants append on one catalog and names its table UUID.",
+                "client",
+                appendWriter(),
+                33,
+                accept("tenant"),
+                body = appendWriterBody(),
+            ),
+            Spec(
+                "tenant_tab_beside_write",
+                "A tenant token with tab and both append and write in cat is refused as invalid_token.",
+                "client",
+                appendWriter(),
+                34,
+                refuse("invalid_token"),
+                mutation = "write is added beside append in cat",
+                body =
+                    appendWriterBody().filterNot { it.first == "cat" } +
+                        (
+                            "cat" to
+                                mapper.createObjectNode().apply {
+                                    putArray(ORG).add("append").add("write")
+                                }
+                        ),
+            ),
+            Spec(
+                "tenant_tab_without_append",
+                "A tenant token carrying tab with read scope instead of append is refused as invalid_token.",
+                "client",
+                appendWriter(),
+                35,
+                refuse("invalid_token"),
+                mutation = "cat scope is changed from append to read",
+                body = appendWriterBody().filterNot { it.first == "cat" } + ("cat" to cat("read")),
+            ),
+            Spec(
+                "tenant_append_without_tab",
+                "A tenant token granting append without a tab claim is refused as invalid_token.",
+                "client",
+                appendWriter(),
+                36,
+                refuse("invalid_token"),
+                mutation = "tab is removed",
+                body = appendWriterBody().filterNot { it.first == "tab" },
+            ),
+            Spec(
+                "tenant_tab_empty",
+                "A tenant token with append and an empty tab object is refused as invalid_token.",
+                "client",
+                appendWriter(),
+                37,
+                refuse("invalid_token"),
+                mutation = "tab is replaced with an empty object",
+                body = appendWriterBody().filterNot { it.first == "tab" } + ("tab" to mapper.createObjectNode()),
+            ),
+            Spec(
+                "tenant_tab_key_without_append",
+                "A tenant token whose tab names a catalog not granted append in cat is refused as invalid_token.",
+                "client",
+                appendWriter(),
+                38,
+                refuse("invalid_token"),
+                mutation = "extra catalog added to tab",
+                body =
+                    appendWriterBody().filterNot { it.first == "tab" } +
+                        (
+                            "tab" to
+                                mapper.createObjectNode().apply {
+                                    putArray(ORG).add(TABLE_UUID)
+                                    putArray("other").add(TABLE_UUID_2)
+                                }
+                        ),
+            ),
+            Spec(
+                "tenant_append_beside_read",
+                "A tenant token mixing append in one catalog with read in another is refused as invalid_token.",
+                "client",
+                appendWriter(),
+                39,
+                refuse("invalid_token"),
+                mutation = "second catalog with read added to cat",
+                body =
+                    appendWriterBody().filterNot { it.first == "cat" } +
+                        (
+                            "cat" to
+                                mapper.createObjectNode().apply {
+                                    putArray(ORG).add("append")
+                                    putArray("other").add("read")
+                                }
+                        ),
+            ),
+            Spec(
+                "scoped_with_tab",
+                "A scoped token carrying tab is refused as invalid_token.",
+                "client",
+                tenantInput("hlc_scoped", "scoped-client", "write", false).apply {
+                    set<JsonNode>("teams", teams())
+                },
+                40,
+                refuse("invalid_token"),
+                mutation = "tab is added to a scoped token",
+                body =
+                    listOf(
+                        "sub" to text("hlc_scoped"),
+                        "ten" to text("scoped"),
+                        "org" to text(ORG),
+                        "cat" to cat("write"),
+                        "tab" to tab(TABLE_UUID),
+                        "cli" to text("scoped-client"),
+                        "prd" to prd(),
+                    ),
+            ),
+            Spec(
+                "tenant_tab_with_rtg",
+                "An append-only table token carrying rtg is refused as invalid_token.",
+                "client",
+                appendWriter(),
+                41,
+                refuse("invalid_token"),
+                mutation = "rtg is added",
+                body = appendWriterBody() + ("rtg" to rtg()),
+            ),
+            Spec(
+                "tenant_tab_with_scope",
+                "An append-only table token carrying scope is refused as invalid_token.",
+                "client",
+                appendWriter(),
+                42,
+                refuse("invalid_token"),
+                mutation = "scope openid is added",
+                body = appendWriterBody() + ("scope" to text("openid")),
+            ),
+            Spec(
+                "tenant_tab_malformed_uuid",
+                "An append-only table token with a non-UUID entry in tab is refused as invalid_token.",
+                "client",
+                appendWriter(),
+                43,
+                refuse("invalid_token"),
+                mutation = "tab entry replaced with non-UUID string",
+                body = appendWriterBody().filterNot { it.first == "tab" } + ("tab" to tab("not-a-uuid")),
+            ),
+            Spec(
+                "tenant_tab_too_many_entries",
+                "An append-only table token with 201 entries in tab is refused as invalid_token.",
+                "client",
+                appendWriter(),
+                44,
+                refuse("invalid_token"),
+                mutation = "tab populated with 201 distinct UUIDs",
+                body =
+                    appendWriterBody().filterNot { it.first == "tab" } +
+                        (
+                            "tab" to
+                                mapper.createObjectNode().apply {
+                                    val arr = putArray(ORG)
+                                    for (idx in 1..201) {
+                                        arr.add("0190c1d2-e3f4-7a5b-8c9d-%012x".format(idx))
+                                    }
+                                }
+                        ),
+            ),
+            Spec(
+                "tenant_scope_append",
+                "An OAuth scope claim granting hoglake:lake:append is refused as invalid_token.",
+                "client",
+                appendWriter(),
+                45,
+                refuse("invalid_token"),
+                mutation = "cat and tab replaced with OAuth scope hoglake:lake:append",
+                body =
+                    listOf(
+                        "sub" to text("hlc_append0123456789abcdef"),
+                        "ten" to text("tenant"),
+                        "org" to text(ORG),
+                        "scope" to text("hoglake:lake:append"),
+                        "cli" to text("stream-writer"),
+                    ),
+            ),
         )
     }
+
+    private fun tab(vararg uuids: String): ObjectNode =
+        mapper.createObjectNode().apply {
+            val arr = putArray(ORG)
+            uuids.forEach { arr.add(it) }
+        }
+
+    private fun appendWriter(): ObjectNode =
+        tenantInput("hlc_append0123456789abcdef", "stream-writer", "append", false).apply {
+            set<JsonNode>("tables", tab(TABLE_UUID))
+        }
+
+    private fun appendWriterBody(): List<Pair<String, JsonNode>> =
+        listOf(
+            "sub" to mapper.valueToTree("hlc_append0123456789abcdef"),
+            "ten" to mapper.valueToTree("tenant"),
+            "org" to mapper.valueToTree(ORG),
+            "cat" to cat("append"),
+            "tab" to tab(TABLE_UUID),
+            "cli" to mapper.valueToTree("stream-writer"),
+        )
 
     private fun routedReader(): ObjectNode =
         tenantInput("hlc_0123456789abcdef01234567", "pyhoglake-reader", "read", false).apply {

@@ -22,5 +22,6 @@ interface PartitionListingBackend {
         limit: Int = PartitionListingService.DEFAULT_LIMIT,
         offset: Int = 0,
         filters: List<PartitionListingService.Filter> = emptyList(),
+        allowedTableUuids: Set<String>? = null,
     ): PartitionListing
 }

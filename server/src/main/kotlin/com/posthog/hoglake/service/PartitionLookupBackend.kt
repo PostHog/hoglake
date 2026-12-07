@@ -20,5 +20,6 @@ interface PartitionLookupBackend {
         snapshot: Long? = null,
         limit: Int? = null,
         cursor: String? = null,
+        allowedTableUuids: Set<String>? = null,
     ): PartitionLookup
 }

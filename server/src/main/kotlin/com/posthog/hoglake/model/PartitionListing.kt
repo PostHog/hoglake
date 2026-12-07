@@ -1,6 +1,7 @@
 package com.posthog.hoglake.model
 
 import java.time.Instant
+import java.util.UUID
 
 /**
  * One partition key/value pair of a listed partition, in key_index
@@ -119,4 +120,5 @@ data class PartitionListing(
      */
     val staleSpecGroups: Int,
     val partitions: List<PartitionGroup>,
+    val tableUuid: UUID? = null,
 )
