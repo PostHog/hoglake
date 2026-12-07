@@ -42,7 +42,7 @@ class RemovalStoreTest {
                 ),
             )
 
-        assertEquals(RemovalStore.Outcome.MISSING, store.deleteIfExists("s3://bucket/data/missing.parquet"))
+        assertEquals(RemovalStore.Outcome.REMOVED, store.deleteIfExists("s3://bucket/data/missing.parquet"))
         assertEquals("data/missing.parquet", deletedKey)
     }
 

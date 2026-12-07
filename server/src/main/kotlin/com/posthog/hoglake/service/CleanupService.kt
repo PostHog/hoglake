@@ -255,7 +255,11 @@ open class RemovalStore private constructor(
                 // compaction_staging tickets drain cleanly.
                 if (e.statusCode() == 403) {
                     s3.deleteObject(DeleteObjectRequest.builder().bucket(loc.bucket).key(loc.key).scoped().build())
-                    return Outcome.MISSING
+                    // A 403 HeadObject followed by a successful DeleteObject does
+                    // not prove the object was absent (e.g. s3:GetObject may be
+                    // denied while s3:DeleteObject is allowed). Record REMOVED
+                    // rather than MISSING so 'absent' stays reserved for proven 404s.
+                    return Outcome.REMOVED
                 }
                 throw e
             }
