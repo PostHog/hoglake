@@ -514,7 +514,7 @@ val HoglakeAuth =
             // forecast refusals of callers that predate auth; a scoped token is
             // new, and letting it through would hand a team-scoped credential
             // the whole catalog.
-            val enforced = service.mode.isEnforcing || caller?.kind?.requiresEnforcement() == true
+            val enforced = service.mode.isEnforcing || caller?.requiresEnforcement() == true
             countRefusal(service, service.clientClass(call), caller, match, refusal, enforced)
             if (enforced) {
                 call.respondRefusal(refusal)

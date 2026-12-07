@@ -355,7 +355,7 @@ internal class StoreGrant private constructor(
         answer: HoglakeException = refusal,
     ) {
         val service = call.application.attributes[AuthServiceKey]
-        val enforced = service.mode.isEnforcing || caller?.kind?.requiresEnforcement() == true
+        val enforced = service.mode.isEnforcing || caller?.requiresEnforcement() == true
         if (!call.attributes.contains(RefusalCountedKey)) {
             call.attributes.put(RefusalCountedKey, Unit)
             val match = call.attributes.getOrNull(RouteMatchKey)

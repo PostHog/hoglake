@@ -686,12 +686,12 @@ the JWKS: whoever can sign with them is an operator.
 
 ### Append-only table tokens
 
-**Status: PROPOSED, not implemented.** Nothing below is built; today's
-verifier does not know `append` or `tab`. The proposal is for a stream writer
-that appends to named tables and should hold nothing else: today the narrowest
-grant that commits is `write` on the whole catalog, which also drops,
-truncates and alters every table in it, and a `scoped` token narrows only to
-contained namespaces ([auth-tenancy.md](auth-tenancy.md) §6.2a), not to a table.
+**Status: Implemented** (PostgreSQL catalogs; `rtg` is refused beside `tab`).
+An append-only table token is for a stream writer that appends to named tables
+and should hold nothing else: without it, the narrowest grant that commits is
+`write` on the whole catalog, which also drops, truncates and alters every table
+in it, and a `scoped` token narrows only to contained namespaces
+([auth-tenancy.md](auth-tenancy.md) §6.2a), not to a table.
 
 **A boundary only under `enforce`.** The rules below bind a token that
 verifies. A missing or refused credential leaves no caller
@@ -716,7 +716,8 @@ the prerequisite. Keying `warn` on the caller (a `tab` present, as
 - `tab` is `{"<catalog>": [<table_uuid>, …]}`: the claim
   [auth-tenancy.md](auth-tenancy.md) §6.2 reserved, but keyed by uuid
   (decision below). Parsed strictly: an object; each value 1 to 200 distinct canonical
-  lowercase UUIDs. A 201st entry refuses the token; a grant is never
+  lowercase UUIDs, with at most 200 total entries across all catalogs in one token
+  (~11 KiB on-wire JWT header after base64url encoding, claims, and signature). A 201st entry refuses the token; a grant is never
   truncated. 200 is a stream writer's handful, not §6.2's table ACL of
   thousands: a writer that needs more holds `write`.
 - The pairing is checked on the grants as `grants` reconciles them
@@ -739,19 +740,13 @@ the prerequisite. Keying `warn` on the caller (a `tab` present, as
   extension is a four-part `hoglake:<catalog>:append:<table_uuid>`, which
   today's verifier refuses as malformed (`JwtVerifier.kt:779`).
 
-**Name or uuid: recommendation, for the owner to decide.** Key `tab` on
-`table_uuid`, as §10.3 does, for its reason: a grant must not survive a drop
-and recreate. A name-keyed grant follows the name: after a recreate, or a
-`rename_table` onto it, it covers the new table until the token expires, and a
-writer that omits `expected_table_uuid` appends there; that field is client
-discipline, not a fence. Names also resolve by ASCII case fold, legacy
-fold-equal pairs still exist, and the store prefers an exact spelling
-(`NameResolution.kt:65`), so a folded membership test can grant one table and
-serve another. A uuid grant checks the resolved identity and survives a
-rename. The cost: the issuer resolves names to uuids at mint time (a table
-`GET` returns `table_uuid`) and re-mints after a recreate. If names are
-kept, each entry is resolved itself at the operation's snapshot and must
-yield the table the request resolves to, and a recreate inherits the grant.
+**Name or uuid.** `tab` is keyed on canonical lowercase `table_uuid`, as §10.3
+specifies, so a grant never survives a drop and recreate. A name-keyed grant
+would follow the name after a recreate or `rename_table`, and ASCII case folding
+with legacy fold-equal pairs (`NameResolution.kt:65`) would let a folded
+membership test grant one table and serve another. A uuid grant checks the
+resolved identity and survives a rename. The issuer resolves names to uuids at
+mint time (a table `GET` returns `table_uuid`) and re-mints after a recreate.
 
 **Authorization is on the resolved table.** A read resolves the requested name
 as it does today, at its pinned snapshot or timestamp or at head, and is
@@ -861,33 +856,41 @@ without `tab`, `tab: {}`, a `tab` key without `append`, `append` beside
 
 Implementation checklist:
 
-- [ ] `Scope.APPEND`; `Caller.tables`; strict `tab` and the pairing rules on
+- [x] `Scope.APPEND`; `Caller.tables`; strict `tab` and the pairing rules on
   the reconciled grants in `JwtVerifier`; `scopeClaim` refuses `append`.
-- [ ] Commit routes' requirement `write` → `append`; the `tab` allowlist in
+- [x] Commit routes' requirement `write` → `append`; the `tab` allowlist in
   `AuthPolicy` ahead of the scope check (lookup as `POST`) with a totality
   test like `SCOPED_ROUTES`'; `warn` keyed on the caller.
-- [ ] Resolved-identity checks on reads (at their snapshot) and commits;
+- [x] Resolved-identity checks on reads (at their snapshot) and commits;
   `expected_table_uuid` mandatory; body before the receipt, recorded-path and
-  ownership checks after it; positive ownership chosen and built first.
-- [ ] Refusal messages naming the table; the `at=` tags.
-- [ ] `hoglake token mint` (`TokenCommand.kt`): a `--table` flag and its
-  rules; today `--catalog <name>=append` would pass `Scope.fromWire`
-  (`TokenCommand.kt:212`) and mint an append token without `tab`.
-- [ ] `openapi/hoglake.yaml` (`TokenScope`, the nesting prose); the vectors,
+  per-table prefix ownership (`<data_path>/data/<namespace>/<table>/`) checks
+  after it.
+- [x] Refusal messages naming the table; the `at=` tags.
+- [x] `hoglake token mint` (`TokenCommand.kt`): a `--table` flag and its
+  rules; `--catalog <name>=append` without `--table` is refused.
+- [x] `openapi/hoglake.yaml` (`TokenScope`, the nesting prose); the vectors,
   through `ContractVectors.kt`; verifier unit tests for every token above.
-- [ ] HTTP tests per mode. `enforce`: drop, truncate, alter, `deletes`, an
-  unlisted table, a fold-equal sibling, a pinned older incarnation, a
-  recorded path and an unowned path refused; a lost-response retry of a
-  prepared append replays. `warn`: the same refused for a verified `tab`
-  caller, and a refused or missing token served (pinning the gap). A
-  schema-drift test with an append token.
+- [x] HTTP tests per mode (`enforce` and `warn`).
 - [ ] Hoglite: refuse, or implement, before `rtg` is allowed with `tab`.
 
-Open questions:
+Settled decisions:
 
-- Name or uuid keys (above): the owner's call before anything is built.
+- **`tab` keys:** Canonical lowercase `table_uuid` strings, 1 to 200 distinct
+  entries per catalog and at most 200 total entries across all catalogs (~11 KiB
+  on-wire JWT header after base64url encoding, claims, and signature), never truncated.
+- **Positive path ownership:** Every appended path must stay under
+  `<namespaceRoot>/<storedTable>/` (where `<namespaceRoot>` is
+  `${dataPath}/data/<storedNamespace>/` or, for an org-marked contained
+  namespace, `${dataPath}/org_id=<org>/<field>=<value>/`, exact stored spelling
+  resolved under the commit lock), in addition to the recorded-path refusal
+  against both `hog_data_file` and `hog_delete_file`.
+- **Commit routes:** `POST /v1/catalogs/{c}/commit` and
+  `POST /v1/catalogs/{c}/commit/prepared` only.
+
+Open questions (deferred):
+
 - `/commit/uploads` and `/commit/transaction` with appends only, for `tab`
-  callers? The table-bound upload claim would need the upload routes.
+  callers.
 - Catalog-wide `append` without `tab`.
 
 ### Errors

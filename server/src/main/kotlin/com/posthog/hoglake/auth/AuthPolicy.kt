@@ -33,6 +33,7 @@ enum class Requirement {
     OPERATOR,
 
     READ,
+    APPEND,
     WRITE,
     MAINTENANCE,
     ADMIN,
@@ -41,6 +42,7 @@ enum class Requirement {
     fun scopeOrNull(): Scope? =
         when (this) {
             READ -> Scope.READ
+            APPEND -> Scope.APPEND
             WRITE -> Scope.WRITE
             MAINTENANCE -> Scope.MAINTENANCE
             ADMIN -> Scope.ADMIN
@@ -282,8 +284,8 @@ object AuthPolicy {
             ),
             Entry(HttpMethod.Post, "/v1/catalogs/$CATALOG/table-creations/{operation}/abort", Requirement.WRITE),
             // ---- commits ---------------------------------------------------
-            Entry(HttpMethod.Post, "/v1/catalogs/$CATALOG/commit", Requirement.WRITE),
-            Entry(HttpMethod.Post, "/v1/catalogs/$CATALOG/commit/prepared", Requirement.WRITE),
+            Entry(HttpMethod.Post, "/v1/catalogs/$CATALOG/commit", Requirement.APPEND),
+            Entry(HttpMethod.Post, "/v1/catalogs/$CATALOG/commit/prepared", Requirement.APPEND),
             Entry(HttpMethod.Post, "/v1/catalogs/$CATALOG/commit/replacements/prepared", Requirement.WRITE),
             Entry(HttpMethod.Post, "/v1/catalogs/$CATALOG/commit/deletes/prepared", Requirement.WRITE),
             Entry(HttpMethod.Post, "/v1/catalogs/$CATALOG/commit/mutations/prepared", Requirement.WRITE),
@@ -475,6 +477,21 @@ object AuthPolicy {
 
         if (caller == null) return AuthDecision.Unauthenticated("a bearer token is required")
 
+        // An append-only table caller is restricted to TAB_ROUTES ahead of the
+        // scope check, because `append` satisfies `read` and `AUTHENTICATED`.
+        if (caller.isAppendTableRestricted) {
+            if (match.catalog != null && !caller.knowsCatalog(match.catalog)) {
+                return AuthDecision.UnknownCatalog(match.catalog)
+            }
+            val route = match.method?.let { it to match.pattern }
+            if (route == null || route !in TAB_ROUTES) {
+                return AuthDecision.InsufficientScope(
+                    match.catalog ?: match.pattern,
+                    match.requirement.scopeOrNull() ?: Scope.WRITE,
+                )
+            }
+        }
+
         // No PUBLIC arm: it returned above. Restating it here would be a second
         // spelling of the same rule, which is how the two drift apart.
         return when (match.requirement) {
@@ -613,6 +630,28 @@ object AuthPolicy {
             HttpMethod.Post to "/v1/catalogs/$CATALOG/table-creations/{operation}/commit/uploads",
             HttpMethod.Post to "/v1/catalogs/$CATALOG/table-creations/{operation}/abort",
             HttpMethod.Put to "/v1/catalogs/$CATALOG/uploads/{upload}",
+        )
+
+    /**
+     * The routes an append-only table caller (`tab`) may use.
+     *
+     * Checked before the scope test, because `append` satisfies `read` and
+     * `AUTHENTICATED`. Every unlisted route answers 403 `forbidden`.
+     */
+    internal val TAB_ROUTES: Set<Pair<HttpMethod, String>> =
+        setOf(
+            HttpMethod.Get to "/v1/catalogs",
+            HttpMethod.Get to "/v1/catalogs/$CATALOG",
+            HttpMethod.Get to "/v1/catalogs/$CATALOG/namespaces/{namespace}/tables/{table}",
+            HttpMethod.Get to "/v1/catalogs/$CATALOG/namespaces/{namespace}/tables/{table}/scan",
+            HttpMethod.Get to "/v1/catalogs/$CATALOG/namespaces/{namespace}/tables/{table}/files",
+            HttpMethod.Get to "/v1/catalogs/$CATALOG/namespaces/{namespace}/tables/{table}/files/{fileId}/stats",
+            HttpMethod.Get to "/v1/catalogs/$CATALOG/namespaces/{namespace}/tables/{table}/partitions",
+            HttpMethod.Get to "/v1/catalogs/$CATALOG/namespaces/{namespace}/tables/{table}/partitions/values",
+            HttpMethod.Post to "/v1/catalogs/$CATALOG/namespaces/{namespace}/tables/{table}/partitions/lookup",
+            HttpMethod.Get to "/v1/catalogs/$CATALOG/namespaces/{namespace}/tables/{table}/changes",
+            HttpMethod.Post to "/v1/catalogs/$CATALOG/commit",
+            HttpMethod.Post to "/v1/catalogs/$CATALOG/commit/prepared",
         )
 
     private fun authorizeScoped(
