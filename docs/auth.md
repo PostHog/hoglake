@@ -740,19 +740,13 @@ the prerequisite. Keying `warn` on the caller (a `tab` present, as
   extension is a four-part `hoglake:<catalog>:append:<table_uuid>`, which
   today's verifier refuses as malformed (`JwtVerifier.kt:779`).
 
-**Name or uuid: recommendation, for the owner to decide.** Key `tab` on
-`table_uuid`, as §10.3 does, for its reason: a grant must not survive a drop
-and recreate. A name-keyed grant follows the name: after a recreate, or a
-`rename_table` onto it, it covers the new table until the token expires, and a
-writer that omits `expected_table_uuid` appends there; that field is client
-discipline, not a fence. Names also resolve by ASCII case fold, legacy
-fold-equal pairs still exist, and the store prefers an exact spelling
-(`NameResolution.kt:65`), so a folded membership test can grant one table and
-serve another. A uuid grant checks the resolved identity and survives a
-rename. The cost: the issuer resolves names to uuids at mint time (a table
-`GET` returns `table_uuid`) and re-mints after a recreate. If names are
-kept, each entry is resolved itself at the operation's snapshot and must
-yield the table the request resolves to, and a recreate inherits the grant.
+**Name or uuid.** `tab` is keyed on canonical lowercase `table_uuid`, as §10.3
+specifies, so a grant never survives a drop and recreate. A name-keyed grant
+would follow the name after a recreate or `rename_table`, and ASCII case folding
+with legacy fold-equal pairs (`NameResolution.kt:65`) would let a folded
+membership test grant one table and serve another. A uuid grant checks the
+resolved identity and survives a rename. The issuer resolves names to uuids at
+mint time (a table `GET` returns `table_uuid`) and re-mints after a recreate.
 
 **Authorization is on the resolved table.** A read resolves the requested name
 as it does today, at its pinned snapshot or timestamp or at head, and is

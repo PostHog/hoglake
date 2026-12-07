@@ -191,7 +191,7 @@ class AppendTableTokenIntegrationTest {
             assertThat(replay.body()).isEqualTo(first.body())
             assertThat(headSnapshot()).isEqualTo(snapAfterFirst)
 
-            // 1b. Unknown receipt fingerprint version fails closed (422) for append-only table tokens.
+            // 1b. Unknown receipt fingerprint version fails closed with retryable 503 for append-only table tokens.
             val unknownVerKey = UUID.randomUUID()
             val unknownVerBody =
                 appendBody("main", "events", eventsUuid, "$dataPath/data/main/events/part-ver.parquet", unknownVerKey)
@@ -205,12 +205,22 @@ class AppendTableTokenIntegrationTest {
                 ).bind("key", unknownVerKey).execute()
             }
             val unverifiedReplay = call(port, token, "POST", "/commit/prepared", unknownVerBody)
-            assertThat(unverifiedReplay.statusCode()).describedAs(unverifiedReplay.body()).isEqualTo(422)
+            assertThat(unverifiedReplay.statusCode()).describedAs(unverifiedReplay.body()).isEqualTo(503)
             assertThat(headSnapshot()).isEqualTo(snapAfterSeeded)
 
-            // 2. Re-registering an already-recorded hog_data_file path returns 422 and leaves snapshot unchanged.
+            // 2. Re-registering an already-recorded hog_data_file path (raw or percent-encoded)
+            //    returns 422 and leaves snapshot unchanged.
             val dupData = call(port, token, "POST", "/commit", appendBody("main", "events", eventsUuid, dataFilePath))
             assertThat(dupData.statusCode()).describedAs(dupData.body()).isEqualTo(422)
+            val pctAlias =
+                call(
+                    port,
+                    token,
+                    "POST",
+                    "/commit",
+                    appendBody("main", "events", eventsUuid, "$dataPath/data/main/events/part-%31.parquet"),
+                )
+            assertThat(pctAlias.statusCode()).describedAs(pctAlias.body()).isEqualTo(422)
             assertThat(headSnapshot()).isEqualTo(snapAfterSeeded)
 
             // 2b. Duplicate path within the same append request returns 422 and leaves snapshot unchanged.

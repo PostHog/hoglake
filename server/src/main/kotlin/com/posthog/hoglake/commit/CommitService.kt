@@ -1071,6 +1071,18 @@ class CommitService(
                         auditAt = "append_path",
                     )
                 }
+                // Reject percent-encoding in append-token paths so readers that
+                // percent-decode object URIs cannot alias a recorded path via
+                // an alternate encoding that slips past raw path equality.
+                val encoded = append.files.map { it.path }.filter { '%' in it }.distinct()
+                if (encoded.isNotEmpty()) {
+                    throw HoglakeException.Validation(
+                        "table '${append.namespace}.${append.table}': append path(s) must not contain '%': " +
+                            encoded.sorted().take(5).joinToString(", ") +
+                            (if (encoded.size > 5) " (+${encoded.size - 5} more)" else ""),
+                        auditAt = "append_path",
+                    )
+                }
             }
         }
         // 4a'. Namespace containment (V33), on every registered path, data
@@ -1541,10 +1553,16 @@ class CommitService(
                     // standing nonzero rate means a version bump is being
                     // answered by this arm and the operator should know how
                     // many replays it covers.
-                    // Append-only table tokens fail closed: never return
-                    // stored receipt metadata without a verified payload match.
+                    // Append-only table tokens fail closed with retryable 503
+                    // so mixed-version rollouts retry cleanly instead of
+                    // returning unverified receipt metadata or failing 422.
                     Metrics.commitReceiptUnknownDigestVersion(catalogName)
-                    !appendTableRestricted
+                    if (appendTableRestricted) {
+                        throw HoglakeException.BackendUnavailable(
+                            "cannot verify idempotency_key receipt digest version on this replica; retry",
+                        )
+                    }
+                    true
                 }
                 else ->
                     // THE V24 PATH: 33 bytes against 33 bytes, deciding
