@@ -68,6 +68,7 @@ struct HoglakeAuthOptions {
 //!   400/422 -> InvalidInputException     (never retryable)
 //!   401/403 -> PermissionException       (credential missing, refused or under-scoped)
 //!   404     -> CatalogException          (or nullptr on Try* methods)
+//!   422 ambiguous_name -> CatalogException (a name lookup, never a travel refusal)
 //!   409     -> TransactionException      (commit conflicts; retryable upstream)
 //!   410     -> InvalidInputException     (below the expiry floor)
 //!   503     -> IOException               (commit_queue_timeout backpressure)
@@ -105,13 +106,27 @@ public:
 
 	// -- tables ------------------------------------------------------------
 	vector<HoglakeTableSummary> ListTables(const string &ns);
-	//! nullptr on 404
-	unique_ptr<HoglakeTableInfo> TryGetTable(const string &ns, const string &table, const HoglakeTravel &travel);
+	//! nullptr on 404. The server resolves `table` by its rule (exact
+	//! spelling, else the one fold-equal name; docs/identifier-case.md) when
+	//! it advertises case-insensitive-names-v1, and the answer's `name` is
+	//! the stored spelling. Its 422 `ambiguous_name` is a CatalogException,
+	//! or, given `ambiguous`, sets it and returns nullptr.
+	unique_ptr<HoglakeTableInfo> TryGetTable(const string &ns, const string &table, const HoglakeTravel &travel,
+	                                         bool *ambiguous = nullptr);
+	//! The stored name GET .../tables/{table} answers at `travel`, empty on
+	//! 404. Reads only the answer's `name`, so a table whose metadata this
+	//! client cannot represent still holds its name. 422 `ambiguous_name`
+	//! sets `ambiguous` and returns empty.
+	string TryResolveTableName(const string &ns, const string &table, const HoglakeTravel &travel,
+	                           bool &ambiguous);
 	HoglakeTableInfo CreateTable(const string &ns, const string &name, const vector<HoglakeColumnDef> &columns);
-	HoglakeCommitResult DropTable(const string &ns, const string &table);
+	//! `expected_table_uuid` (when not empty) guards the incarnation: a table
+	//! of another uuid under the name is 409 `table_recreated`
+	HoglakeCommitResult DropTable(const string &ns, const string &table, const string &expected_table_uuid);
 	//! One atomic DDL commit applying ops in order; returns the table
 	//! after evolution.
-	HoglakeTableInfo AlterTable(const string &ns, const string &table, const vector<HoglakeAlterOp> &ops);
+	HoglakeTableInfo AlterTable(const string &ns, const string &table, const vector<HoglakeAlterOp> &ops,
+	                            const string &expected_table_uuid);
 
 	// -- views -------------------------------------------------------------
 	vector<HoglakeViewInfo> ListViews(const string &ns);

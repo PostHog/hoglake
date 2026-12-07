@@ -150,6 +150,44 @@ class TokenCommandTest {
     }
 
     @Test
+    fun `operator scope write mints only the distinct read-write profile`() {
+        val signing = keygen()
+        val missing = run("mint", "--operator", "--scope", "write", env = signing)
+        assertThat(missing.exit).isEqualTo(2)
+        assertThat(missing.out).isEmpty()
+        assertThat(missing.err).contains(ReadWriteOperator.AUDIENCE_ENV)
+
+        val colliding =
+            signing +
+                (ReadOnlyOperator.AUDIENCE_ENV to TestTokens.CONSOLE_AUDIENCE) +
+                (ReadWriteOperator.AUDIENCE_ENV to TestTokens.CONSOLE_AUDIENCE)
+        assertThat(run("mint", "--operator", "--scope", "write", env = colliding).exit).isEqualTo(2)
+
+        val env =
+            signing +
+                (ReadOnlyOperator.AUDIENCE_ENV to TestTokens.CONSOLE_AUDIENCE) +
+                (ReadWriteOperator.AUDIENCE_ENV to TestTokens.CONSOLE_RW_AUDIENCE)
+        val minted = run("mint", "--operator", "--scope", "write", env = env)
+        assertThat(minted.exit).describedAs(minted.err).isZero()
+        val server =
+            AuthService.fromConfig(
+                Config(
+                    authMode = "local",
+                    authSigningKey = SecretString(env.getValue("HOGLAKE_AUTH_SIGNING_KEY")),
+                    authReadOnlyOperatorAudience = TestTokens.CONSOLE_AUDIENCE,
+                    authReadWriteOperatorAudience = TestTokens.CONSOLE_RW_AUDIENCE,
+                ),
+            )
+        val caller = server.verifier!!.verify(minted.out.trim())
+        assertThat(caller.kind).isEqualTo(Caller.Kind.OPERATOR_READ_WRITE)
+        assertThat(claims(minted.out.trim())["aud"].asText()).isEqualTo(TestTokens.CONSOLE_RW_AUDIENCE)
+        assertThat(caller.visibleCatalogs()).isNull()
+        assertThat(Scope.entries.filter { caller.holds("any", it) }).containsExactlyElementsOf(Scope.entries)
+        assertThat(run("mint", "--operator", "--scope", "write", "--catalog", "one", env = env).exit).isEqualTo(2)
+        assertThat(run("mint", "--operator", "--scope", "write", "--org", "one", env = env).exit).isEqualTo(2)
+    }
+
+    @Test
     fun `an operator token, fleet-wide or bound to one catalog`() {
         val env = keygen()
         val server =
@@ -217,5 +255,72 @@ class TokenCommandTest {
                 TokenCommand.parseDuration(bad)
             }.describedAs(bad).isInstanceOf(IllegalArgumentException::class.java)
         }
+    }
+
+    @Test
+    fun `minting an append-only table token requires --table and pairs it with append`() {
+        val env = keygen()
+        val server =
+            AuthService.fromConfig(
+                Config(authMode = "local", authSigningKey = SecretString(env.getValue("HOGLAKE_AUTH_SIGNING_KEY"))),
+            )
+        val t1 = "0190c1d2-e3f4-7a5b-8c9d-0e1f2a3b4c5d"
+        val t2 = "0190c1d2-e3f4-7a5b-8c9d-0e1f2a3b4c5e"
+
+        val ok = run("mint", "--catalog", "lake=append", "--table", t1, env = env)
+        assertThat(ok.exit).isEqualTo(0)
+        val caller = server.verifier!!.verify(ok.out.trim())
+        assertThat(caller.catalogScopes).isEqualTo(mapOf("lake" to setOf(Scope.APPEND)))
+        assertThat(caller.tables).isEqualTo(mapOf("lake" to setOf(t1)))
+
+        // Multiple catalogs require <catalog>=<uuid>.
+        val multi =
+            run(
+                "mint",
+                "--catalog",
+                "lake=append",
+                "--catalog",
+                "other=append",
+                "--table",
+                "lake=$t1",
+                "--table",
+                "other=$t2",
+                env = env,
+            )
+        assertThat(multi.exit).isEqualTo(0)
+        val multiCaller = server.verifier.verify(multi.out.trim())
+        assertThat(multiCaller.tables).isEqualTo(mapOf("lake" to setOf(t1), "other" to setOf(t2)))
+
+        // Refused combinations.
+        for (bad in listOf(
+            listOf("mint", "--catalog", "lake=append"),
+            listOf("mint", "--catalog", "lake", "--scope", "append"),
+            listOf("mint", "--catalog", "lake=write", "--table", t1),
+            listOf("mint", "--operator", "--table", t1),
+            listOf("mint", "--operator", "--catalog", "lake=append"),
+            listOf("mint", "--operator", "--scope", "append"),
+            listOf("mint", "--catalog", "lake=append", "--table", "not-a-uuid"),
+            listOf("mint", "--catalog", "lake=append", "--catalog", "other=append", "--table", t1),
+            listOf("mint", "--catalog", "lake=append", "--table", t1, "--ttl", "16m"),
+        )) {
+            val r = run(*bad.toTypedArray(), env = env)
+            assertThat(r.exit).describedAs(bad.toString()).isEqualTo(2)
+            assertThat(r.out).describedAs(bad.toString()).isEmpty()
+        }
+
+        // Custom HOGLAKE_AUTH_SCOPED_MAX_LIFETIME_SECONDS sets both default and ceiling.
+        val shortEnv = env + ("HOGLAKE_AUTH_SCOPED_MAX_LIFETIME_SECONDS" to "120")
+        val shortOk = run("mint", "--catalog", "lake=append", "--table", t1, env = shortEnv)
+        assertThat(shortOk.exit).isEqualTo(0)
+        val shortClaims = claims(shortOk.out.trim())
+        assertThat(shortClaims["exp"].asLong() - shortClaims["iat"].asLong()).isEqualTo(120L)
+        val shortTooLong = run("mint", "--catalog", "lake=append", "--table", t1, "--ttl", "3m", env = shortEnv)
+        assertThat(shortTooLong.exit).isEqualTo(2)
+        assertThat(shortTooLong.err).contains("HOGLAKE_AUTH_SCOPED_MAX_LIFETIME_SECONDS")
+
+        // Malformed HOGLAKE_AUTH_SCOPED_MAX_LIFETIME_SECONDS does not break ordinary tenant or operator mints.
+        val badMaxEnv = env + ("HOGLAKE_AUTH_SCOPED_MAX_LIFETIME_SECONDS" to "not-a-number")
+        assertThat(run("mint", "--catalog", "lake=write", env = badMaxEnv).exit).isEqualTo(0)
+        assertThat(run("mint", "--operator", env = badMaxEnv).exit).isEqualTo(0)
     }
 }

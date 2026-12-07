@@ -157,6 +157,79 @@ store bug, never a client error. Tenants have no migrations, so a schema
 change (this one included) means dropping and recreating every
 development tenant.
 
+Every hoglite write is one engine transaction under a fresh txid, and
+one whose answer is lost after it may have applied surfaces as 503
+`commit_outcome_unknown` (`HogliteClient` KDoc, "Retry taxonomy"). The
+server itself retries that txid exactly-once within its budget; an API
+caller's retry is a new transaction, so whether the 503 invites one with
+`Retry-After` is decided per write at its `runTx` call (`WriteReplay`,
+#682). The rule: a write is replay-safe by default, and names itself
+replay-unsafe when a blind replay would not converge. The replay runs
+after the original applied AND after whatever another writer did in
+between, so it converges only when it is a no-op against both.
+Replay-unsafe, so no `Retry-After` and a detail that says to read before
+deciding: a commit WITHOUT an `idempotency_key` (duplicate paths are
+legal, so a replay registers the same files a second time; the detail
+says to send a key next time); a write that sets a value without a guard
+on the one it replaces, whose replay undoes a later write or is refused
+by it: an options patch (a patch that disabled `consumer_floor`
+disables the floor another operator re-enabled in between), a
+containment mark or clear (a clear clears a mark set in between), an
+offset commit (behind an offset another worker committed in between it
+answers 409 `offset_regression` for a write that applied); and every
+DDL, whose replay applies a second time (a truncate ends the files
+committed in between, a sort-order change re-applies, a catalog drop
+deletes the catalog another operator recreated under the name after the
+drop finished: the request names the catalog, not the incarnation) or is
+refused as already applied (a create 409, a drop 404, an add-column 422
+"already exists"): a catalog create and drop, namespace, table and view
+create and drop, truncate, alter. A catalog drop's failure after its
+fence applied (the release or the tenant delete, whatever it answered
+short of an authority refusal) is the fence's unknown outcome too. An
+authority refusal there (a token that expired inside the drop, #680)
+keeps its 401 or 403, and its detail says the catalog is fenced, unless
+a tenant DELETE whose answer was lost (a timeout or 504 the client
+retried) came before it: that DELETE may have removed the tenant, so the
+refusal is the unknown outcome too (as is a DELETE answered 500 or 502,
+an engine or proxy failure that may follow the delete), and its detail
+says a GET that answers 404 means the drop finished, and that otherwise
+a namespace
+create (POST, a write that reaches the catalog's fence) tells the two
+apart: only a 404 whose detail says "being dropped" means this catalog,
+still fenced, and DELETE again finishes the drop. Any other answer (a
+201, or a 409 because the namespace already exists) means a replacement:
+do not DELETE the catalog, and drop the probe namespace only if the
+probe answered 201. No other write tells: both catalogs are empty, so a
+table- or namespace-scoped write answers 404 on either, and a placement
+template gives a replacement the same `data_path`. The probe and the
+DELETE are not atomic: if another request finishes the drop and creates
+a replacement in between, the DELETE refuses it only if it is not empty
+(409 `catalog_not_empty`); the drop checks the name and emptiness, not
+which catalog it is. A read of the catalog does not show the fence, so
+every such detail names what does: a namespace create (a write that
+reaches the catalog's fence) answers 404 "being dropped", and DELETE
+again finishes that drop. Everything else keeps the header: a commit under its
+`idempotency_key` (the receipt is replayed), an upload claim (keyed by
+its upload id), renewal, abandonment or sweep, a table creation's
+prepare, publish or abort (keyed by its operation id), and the
+maintenance tasks, whose replay runs the NEXT batch (an expiry with
+`batch=1` plans from the floor the lost run advanced; a
+`schedule-expired` with `limit=1` fences the next eligible claim): work
+the next run would do anyway. A renewal's replay is likewise a fresh
+renewal, not a repeat: it extends the owner's claims that are active
+when it runs by 24 hours from then, including claims made since the
+lost one, which is what the owner's next renewal would do. Every DDL reads its answer IN its transaction (an
+alter's totals and a catalog create's meta row included), as
+PostgreSQL's `AlterService` does: a read after the commit could spend
+its retry budget and answer `backend_unavailable` with `Retry-After` for
+a DDL that applied. PostgreSQL's lost acknowledgement is a 500 and
+invites nothing either. Neither backend accepts an idempotency key on a
+DDL route, so this is part of #682, not all of it: withholding the
+header protects only a client that honours it, and a truncate whose
+outcome is unknown still cannot be retried exactly-once. The optional
+key on the DDL and offset routes that the issue also asks for stays
+open under #682 itself.
+
 ## Feature walkthroughs
 
 ### Commits and concurrency control
@@ -2760,18 +2833,33 @@ path, which is the canonical lowercase `team_<id>` only (the lookup in
 the source catalog behind it folds), and a remote schema whose host
 runs an older build.
 
-**Uniqueness, staged.** Among live siblings no two names may be
+**Uniqueness, refused by default.** Among live siblings no two names may be
 fold-equal: the namespaces of a catalog, the tables AND views of a
 namespace (one scope, so a table and a view cannot share a name, even
 spelled the same), the columns under one parent at every depth. The
 `_hog` column prefix is reserved in any case. A rename that changes only
 the case of the object itself is allowed, and a dropped name may be
 reused in another case. Exact duplicates are refused as they always
-were. What the fold adds is staged behind
-**`HOGLAKE_REFUSE_COLLIDING_NAMES`** (default **false**), as every new
-refusal on a deployed writer's path is:
+were. What the fold adds is governed by
+**`HOGLAKE_REFUSE_COLLIDING_NAMES`** (default **true** since 2026-12-02;
+it was staged off, as every new refusal on a deployed writer's path is,
+and the release that introduced the fold made the refusal its default).
+`false` is an escape hatch while the flag exists, and the flag is to be
+removed. The reason not to leave it off: with `Events` live, a create of
+`events` is accepted, and from then on a client that sends lowercased
+names (Trino) resolves `events` to the new table, because the exact
+spelling wins, with no error (read from the resolver, not run through
+Trino).
 
-- off: the request is accepted, counted, and logged at WARN once per
+- on (the default): the refusal, in the words an exact duplicate has
+  always had, naming the stored spelling that holds the name (against a
+  legacy pair, the exact spelling first, then the first by bytes):
+  `namespace '<s>' already exists` and `table '<s>' already exists in
+  namespace '<ns>'` / `view '<s>' already exists in namespace '<ns>'`
+  are 409 `already_exists`; `column '<s>'[ of struct '<parent>'] already
+  exists` is 422 `validation`. A deployed writer that got 201 for such a
+  request before gets this instead;
+- `false`: the request is accepted, counted, and logged at WARN once per
   catalog, kind and parent per pod, the parent named by its kind and
   id (`catalog` for a namespace, `namespace` for a table or view, and
   for a column `table`, or `namespace` while the table is being
@@ -2779,14 +2867,7 @@ refusal on a deployed writer's path is:
   keys, then one WARN saying so, and the counter keeps counting),
   quoting the refusal it will get: `colliding <kind> name accepted in
   catalog '<catalog>': <refusal>. This request is refused once HOGLAKE_REFUSE_COLLIDING_NAMES
-  is on`;
-- on: the refusal, in the words an exact duplicate has always had, naming
-  the stored spelling that holds the name (against a legacy pair, the
-  exact spelling first, then the first by bytes):
-  `namespace '<s>' already exists` and `table '<s>' already exists in
-  namespace '<ns>'` / `view '<s>' already exists in namespace '<ns>'`
-  are 409 `already_exists`; `column '<s>'[ of struct '<parent>'] already
-  exists` is 422 `validation`.
+  is on`.
 
 An exact duplicate of the same kind is refused whatever the flag says
 and is not counted. A table and a view with the SAME spelling are a new
@@ -2796,14 +2877,14 @@ collision, not an exact duplicate, so they are staged like the rest
 **Atomic table creation** (`/table-creations`) treats its target two
 ways. A plain creation is taking the name, so only the exact spelling is
 an existing target (`rejected`/`target_exists`); a fold-equal table or
-view is its own collision, staged as above (with the flag on, the
+view is its own collision, handled as above (with the flag on, the
 receipt is `rejected`/`target_exists` and names no relation), and it
 never answers `ambiguous_name`. A replacement names what the caller
 read, so its target resolves by fold at prepare and again at publish,
 and it stores the spelling it was asked for: replacing `Events` as
 `events` retires `Events` and creates `events`. A table or view other
 than its target that holds a fold-equal name is a staged collision for
-a replacement too: counted with the flag off, and with it on the
+a replacement too: counted always, and with the flag on the
 receipt is `rejected`/`target_exists` and the target is left as it was.
 A namespace or target
 that turned ambiguous after prepare is a durable `rejected` with
@@ -2852,8 +2933,8 @@ A Hoglite read session's scoped reads are resolved by hoglited, which
 matches names exactly until its own scoped queries fold.
 
 **Hoglite resolves a commit's names when it plans.** The write
-transaction guards the resolved table by id, not by name, so while
-`HOGLAKE_REFUSE_COLLIDING_NAMES` is off a commit to `events` that planned
+transaction guards the resolved table by id, not by name, so where
+`HOGLAKE_REFUSE_COLLIDING_NAMES` is set off a commit to `events` that planned
 while only `Events` was live registers its files to `Events` even if
 `events` is created before the commit is written. PostgreSQL resolves
 under the commit lock and would register them to `events`. With the
@@ -2894,9 +2975,20 @@ spelling at prepare), so an upgraded replica publishes it unchanged.
    listing does not show from the server's answer (#762) in every build
    that writes. The id-less binding by fold-equal name (#763) needs no
    flag and can ship first.
-3. **Deploy and watch the counter.** A request that would create a
-   colliding name is still accepted. Find the writer behind each series
-   of `hoglake_colliding_names_total` from the WARN, and have it stop.
+3. **Deploy; the refusal is on.** A request that would create a
+   colliding name is refused (above) and counted. There is no manual
+   flip: the refusal is the default of the release that ships the fold.
+   A writer that got 201 for such a request now gets 409 or 422; find
+   it from its own logs, since the WARN is only logged where the request
+   is accepted. During the rolling deploy a replica of the previous
+   build still accepts: a build from before the fold has no check and
+   does not read the flag (on the compose stack it answered 201 to a
+   table that a refusing replica had just refused with 409, which made a
+   new pair), and a `main` build from #765 up to the default's change
+   reads the flag with its old default, off. The same holds for a
+   rollback to either. Pairs from before stay addressable by their exact
+   spelling; their owners rename one of each (an `ambiguous_name` in
+   client logs is the reminder).
    pyhoglake takes stored names from responses from this release on.
    The counter counts ATTEMPTS, not names: a request that rolls back and
    is retried counts again, an atomic creation counts its column
@@ -2905,15 +2997,11 @@ spelling at prepare), so an upgraded replica publishes it unchanged.
    a `table_view`), and a guarded replacement of one member of a legacy
    pair counts on every replacement, so a pair still being replaced
    keeps the counter above zero until one of it is renamed or dropped.
-4. **Refuse.** Set `HOGLAKE_REFUSE_COLLIDING_NAMES=true` once the counter
-   has stayed at zero and no replica that takes writes runs a build
-   from before this release. Such a build has no check and does not
-   read the flag: on the compose stack it answered 201 to a table that
-   a replica with the flag on had just refused with 409, which made a
-   new pair. The same holds for a rollback to such a build while the
-   flag is on. Pairs from before stay addressable by their exact
-   spelling; their owners rename one of each (an `ambiguous_name` in
-   client logs is the reminder).
+4. **Escape hatch.** `HOGLAKE_REFUSE_COLLIDING_NAMES=false` on one
+   environment accepts such requests again, counted and logged at WARN
+   as above, while its writers are fixed. It allows the Trino case
+   above, so set it back once the counter is quiet. The flag is to be
+   removed in a later release.
 5. **Database enforcement** is a later migration that makes the folded
    indexes unique. It needs the flag on and three audits empty in every
    environment: case-only pairs, tables and views sharing a name, and

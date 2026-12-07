@@ -50,6 +50,7 @@ class AuthService(
      */
     val localJwks: String? = null,
     internal val readOnlyOperatorAudience: String? = verifier?.readOnlyOperatorAudience,
+    internal val readWriteOperatorAudience: String? = verifier?.readWriteOperatorAudience,
 ) {
     /** This request's `client` label: [clientClass] with this deployment's extra classes. */
     fun clientClass(call: ApplicationCall): String = clientClass(call, clientClasses)
@@ -94,6 +95,7 @@ class AuthService(
                     null,
                     clientClasses = cfg.authClientClasses,
                     readOnlyOperatorAudience = cfg.authReadOnlyOperatorAudience.trim().ifEmpty { null },
+                    readWriteOperatorAudience = cfg.authReadWriteOperatorAudience.trim().ifEmpty { null },
                 )
             }
             if (mode == AuthMode.LOCAL) return local(cfg)
@@ -126,6 +128,7 @@ class AuthService(
                         sessionProfile = cfg.authSessionProfileEnabled,
                         ignoreUnknownScopedRouting = cfg.servedFamilies.isNotEmpty(),
                         readOnlyOperatorAudience = cfg.authReadOnlyOperatorAudience.trim().ifEmpty { null },
+                        readWriteOperatorAudience = cfg.authReadWriteOperatorAudience.trim().ifEmpty { null },
                     ),
             )
         }
@@ -166,6 +169,7 @@ class AuthService(
                         sessionProfile = cfg.authSessionProfileEnabled,
                         ignoreUnknownScopedRouting = cfg.servedFamilies.isNotEmpty(),
                         readOnlyOperatorAudience = cfg.authReadOnlyOperatorAudience.trim().ifEmpty { null },
+                        readWriteOperatorAudience = cfg.authReadWriteOperatorAudience.trim().ifEmpty { null },
                     ),
             )
         }
@@ -296,7 +300,7 @@ internal fun resolveActor(
     // and backfill work by an operator IS. Their own identity is the default so
     // an unattributed operator action still lands as `operator:…` rather than
     // `anonymous`.
-    if (caller.kind.isOperator()) return claimed ?: caller.actor
+    if (caller.kind.hasOperatorWriteAccess()) return claimed ?: caller.actor
     if (claimed != null && claimed != caller.actor) {
         // A delegating client (a query engine) names the end user it runs for.
         // The token's own actor is kept beside the claim, so the record says
@@ -356,11 +360,15 @@ val HoglakeAuth =
             if (profiles != null ||
                 authorization.orEmpty().any { header ->
                     bearerToken(header)?.let {
-                        Jwt.declaresReadOnlyOperator(it, service.readOnlyOperatorAudience)
+                        Jwt.declaresConsoleOperator(
+                            it,
+                            service.readOnlyOperatorAudience,
+                            service.readWriteOperatorAudience,
+                        )
                     } == true
                 }
             ) {
-                enforceReadOnlyOperator(call, service, profiles, authorization)
+                enforceConsoleOperator(call, service, profiles, authorization)
                 return@onCall
             }
 
@@ -421,7 +429,7 @@ val HoglakeAuth =
             // is anonymous from here on. A PUBLIC route still answers; every
             // other one refuses it as it would any bad token.
             val kind = caller?.kind
-            if (service.tenantOnly && (kind?.isOperator() == true || kind == Caller.Kind.OPERATOR_READ_ONLY)) {
+            if (service.tenantOnly && (kind?.isOperator() == true || kind?.isConsoleOperator() == true)) {
                 AuthLog.warn { "operator token presented on the public listener for ${call.request.path()}; refused" }
                 caller = null
                 failure = HoglakeException.Unauthenticated(JwtViolation.MALFORMED, "token refused")
@@ -506,7 +514,7 @@ val HoglakeAuth =
             // forecast refusals of callers that predate auth; a scoped token is
             // new, and letting it through would hand a team-scoped credential
             // the whole catalog.
-            val enforced = service.mode.isEnforcing || caller?.kind?.requiresEnforcement() == true
+            val enforced = service.mode.isEnforcing || caller?.requiresEnforcement() == true
             countRefusal(service, service.clientClass(call), caller, match, refusal, enforced)
             if (enforced) {
                 call.respondRefusal(refusal)
@@ -523,42 +531,73 @@ val HoglakeAuth =
  * The request header identifies the profile even if the token is missing or malformed.
  * Neither the header nor the unverified payload confers authority.
  */
-private suspend fun enforceReadOnlyOperator(
+private suspend fun enforceConsoleOperator(
     call: ApplicationCall,
     service: AuthService,
     profiles: List<String>?,
     authorization: List<String>?,
 ) {
-    val match = AuthPolicy.match(call.request.httpMethod, call.request.path())
+    val path = call.request.path()
+    val match = AuthPolicy.match(call.request.httpMethod, path)
     val token = readOnlyOperatorBearer(authorization)
     val verifier = service.verifier
     val caller =
         try {
-            if (profiles != null && profiles.singleOrNull() != ReadOnlyOperator.KIND) {
-                throw JwtViolation(JwtViolation.MALFORMED, "invalid authentication profile header")
-            }
+            val requestedProfile =
+                if (profiles != null) {
+                    profiles.singleOrNull()?.takeIf {
+                        it == ReadOnlyOperator.KIND || it == ReadWriteOperator.KIND
+                    } ?: throw JwtViolation(JwtViolation.MALFORMED, "invalid authentication profile header")
+                } else {
+                    null
+                }
             if (authorization == null) throw JwtViolation(JwtViolation.NO_TOKEN, "a bearer token is required")
             if (token == null || token.length > ReadOnlyOperator.MAX_TOKEN_LENGTH ||
                 verifier == null || !service.mode.resolvesCallers || service.tenantOnly
             ) {
-                throw JwtViolation(JwtViolation.MALFORMED, "read-only operator token refused")
+                throw JwtViolation(JwtViolation.MALFORMED, "console operator token refused")
             }
-            verifier.verify(token).takeIf { it.kind == Caller.Kind.OPERATOR_READ_ONLY }
-                ?: throw JwtViolation(JwtViolation.MALFORMED, "a read-only operator token is required")
+            val verified = verifier.verify(token)
+            val expectedKind =
+                when (requestedProfile) {
+                    ReadOnlyOperator.KIND -> Caller.Kind.OPERATOR_READ_ONLY
+                    ReadWriteOperator.KIND -> Caller.Kind.OPERATOR_READ_WRITE
+                    else -> null
+                }
+            if (expectedKind != null) {
+                if (verified.kind != expectedKind) {
+                    throw JwtViolation(JwtViolation.MALFORMED, "token kind does not match authentication profile")
+                }
+            } else if (!verified.kind.isConsoleOperator()) {
+                throw JwtViolation(JwtViolation.MALFORMED, "a console operator token is required")
+            }
+            verified
         } catch (v: JwtViolation) {
             val refusal = HoglakeException.Unauthenticated(v.reason, "token refused")
             countRefusal(service, service.clientClass(call), null, match, refusal, enforced = true)
             call.respondRefusal(refusal)
             return
         }
+    if (caller.kind == Caller.Kind.OPERATOR_READ_WRITE && match == null) {
+        val allowed = AuthPolicy.allowedMethods(path)
+        if (allowed.isNotEmpty()) {
+            call.respondMethodNotAllowed(allowed)
+            return
+        }
+    }
     if (AuthPolicy.authorize(caller, match) !is AuthDecision.Allow) {
-        val refusal = ReadOnlyOperator.refusal("a read-only operator token cannot use this route")
+        val refusal =
+            if (caller.kind == Caller.Kind.OPERATOR_READ_ONLY) {
+                ReadOnlyOperator.refusal("a read-only operator token cannot use this route")
+            } else {
+                ReadWriteOperator.refusal("a read-write operator token cannot use this route")
+            }
         countRefusal(service, service.clientClass(call), caller, match, refusal, enforced = true)
         call.respondRefusal(refusal)
         return
     }
     match?.let { call.attributes.put(RouteMatchKey, it) }
-    // This profile never supplies downstream authority.
+    // Console operator profiles never supply downstream authority.
     call.attributes.put(AuthStateKey, AuthState.Authenticated(caller))
     Metrics.authRequest(service.mode.wire, service.listener, "ok", service.clientClass(call))
 }

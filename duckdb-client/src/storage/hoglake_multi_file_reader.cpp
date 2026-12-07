@@ -5,9 +5,9 @@
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
+#include "common/hoglake_parquet_footer.hpp"
 #include "common/hoglake_types.hpp"
 #include "storage/hoglake_delete_filter.hpp"
-#include "parquet_reader.hpp"
 #include "storage/hoglake_multi_file_list.hpp"
 #include "storage/hoglake_table_entry.hpp"
 #include "storage/hoglake_transaction.hpp"
@@ -27,7 +27,7 @@ unique_ptr<MultiFileReader> HoglakeMultiFileReader::Copy() const {
 	return make_uniq<HoglakeMultiFileReader>(read_info);
 }
 
-unique_ptr<MultiFileReader> HoglakeMultiFileReader::CreateInstance(const TableFunction &table_function) {
+unique_ptr<MultiFileReader> HoglakeMultiFileReader::CreateInstance(const BoundTableFunction &table_function) {
 	auto &function_info = table_function.function_info->Cast<HoglakeFunctionInfo>();
 	return make_uniq<HoglakeMultiFileReader>(function_info);
 }
@@ -48,7 +48,7 @@ bool HoglakeMultiFileReader::Bind(MultiFileOptions &options, MultiFileList &file
 	for (auto &col : columns) {
 		MultiFileColumnDefinition column(col.name, HoglakeTypes::ToDuckDBType(col));
 		// columns added after a file was written read as NULL from it
-		column.default_expression = make_uniq<ConstantExpression>(Value(column.type));
+		column.default_expression = ConstantExpression::FromValue(Value(column.type));
 		column.identifier = Value::INTEGER(NumericCast<int32_t>(col.field_id));
 		bind_data.schema.push_back(std::move(column));
 	}
@@ -105,42 +105,21 @@ ReaderInitializeType HoglakeMultiFileReader::InitializeReader(MultiFileReaderDat
 //! reader's columns. The parquet reader renames a field whose name equals an
 //! earlier sibling's ignoring case (`USERID` beside `UserId` reads as
 //! `USERID_1`), and that pair is exactly what the fold below has to see, so
-//! the names come from the reader's parsed footer (data members only: no
-//! parquet-extension symbol is linked). `fixed16` says the field is a
-//! FIXED_LEN_BYTE_ARRAY of 16 bytes, which DuckDB reads as BLOB unless it
-//! carries the UUID annotation.
-struct FooterField {
-	string name;
-	bool fixed16;
-};
-
-static vector<FooterField> FooterFields(const string &file, BaseFileReader &reader) {
+//! the names come from the file's footer. The extension decodes the footer
+//! itself (HoglakeParquetFooter): on DuckDB 2.0 the reader a scan hands over
+//! wraps the parquet scan and keeps its parsed footer private, and no
+//! parquet-extension symbol links into a loadable extension.
+static vector<HoglakeFooterField> FooterFields(ClientContext &context, const OpenFileInfo &file,
+                                               BaseFileReader &reader) {
 	if (reader.GetReaderType() != "Parquet") {
-		throw IOException("hoglake: data file \"%s\" is read by a %s reader, not parquet", file,
+		throw IOException("hoglake: data file \"%s\" is read by a %s reader, not parquet", file.path,
 		                  reader.GetReaderType());
 	}
-	// the field tree, flattened depth first under one root
-	auto &schema = static_cast<ParquetReader &>(reader).metadata->metadata->schema;
-	vector<FooterField> names;
-	idx_t next = 1;
-	while (next < schema.size() && names.size() < NumericCast<idx_t>(schema[0].num_children)) {
-		auto &top = schema[next];
-		names.push_back({top.name, !top.__isset.num_children && top.__isset.type &&
-		                               top.type == duckdb_parquet::Type::FIXED_LEN_BYTE_ARRAY &&
-		                               top.__isset.type_length && top.type_length == 16});
-		idx_t pending = 1;
-		while (pending > 0 && next < schema.size()) {
-			auto &element = schema[next++];
-			pending--;
-			if (element.__isset.num_children) {
-				pending += NumericCast<idx_t>(element.num_children);
-			}
-		}
-	}
+	auto names = HoglakeParquetFooter::ReadTopLevelFields(context, file);
 	if (names.size() != reader.columns.size()) {
 		throw IOException("hoglake: data file \"%s\": its footer has %llu top-level fields but the reader has %llu "
 		                  "columns, so its fields cannot be matched to the table's columns by name",
-		                  file, names.size(), reader.columns.size());
+		                  file.path, names.size(), reader.columns.size());
 	}
 	return names;
 }
@@ -209,7 +188,7 @@ static bool IdlessFieldFits(const LogicalType &field, bool fixed16, const Logica
 //! (Two columns fold-equal to one field cannot occur here: a table with
 //! fold-equal columns is refused when it is bound, CacheTableInternal.)
 static void BindIdlessFields(const string &file, vector<MultiFileColumnDefinition> &local_columns,
-                             const vector<FooterField> &fields,
+                             const vector<HoglakeFooterField> &fields,
                              const vector<MultiFileColumnDefinition> &global_columns) {
 	unordered_set<int32_t> carried;
 	vector<idx_t> idless;
@@ -282,8 +261,8 @@ ReaderInitializeType HoglakeMultiFileReader::CreateMapping(
 	bool idless = std::any_of(reader.columns.begin(), reader.columns.end(),
 	                          [](const MultiFileColumnDefinition &column) { return column.identifier.IsNull(); });
 	if (idless) {
-		auto &file = reader_data.file_to_be_opened.path;
-		BindIdlessFields(file, reader.columns, FooterFields(file, reader), global_columns);
+		auto &file = reader_data.file_to_be_opened;
+		BindIdlessFields(file.path, reader.columns, FooterFields(context, file, reader), global_columns);
 	}
 	return MultiFileReader::CreateMapping(context, reader_data, global_columns, global_column_ids, filters,
 	                                      multi_file_list, bind_data, virtual_columns);

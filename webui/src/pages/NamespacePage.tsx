@@ -3,12 +3,12 @@ import { Link, useParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { createTable, listTables } from "../api/client";
 import { SCALAR_COLUMN_TYPES, type ColumnType, type TableSummary } from "../api/types";
+import { useProxySession } from "../components/Auth";
 import { ClampedText } from "../components/ClampedText";
 import { ErrorBox } from "../components/ErrorBox";
 import { SkeletonRows } from "../components/Skeleton";
 import { SnapshotId } from "../components/SnapshotId";
 import { RemoteBadge, RemoteLine } from "../components/badges";
-import { proxyAuthEnabled } from "../lib/auth";
 import { formatBytes, formatCount } from "../lib/format";
 import { columnNameError, identifierError } from "../lib/names";
 import { useSchemaKind } from "../lib/remote";
@@ -210,6 +210,7 @@ function CreateTableForm({
 
 export function NamespacePage() {
   const { catalog, namespace } = useParams();
+  const { canWrite } = useProxySession();
   const enabled = Boolean(catalog && namespace);
   const { data, isPending, isError, error } = useQuery({
     queryKey: ["tables", catalog, namespace],
@@ -341,7 +342,7 @@ export function NamespacePage() {
           )}
         </table>
       )}
-      {!proxyAuthEnabled() && kind.local && <CreateTableForm catalog={catalog} namespace={namespace} />}
+      {canWrite && kind.local && <CreateTableForm catalog={catalog} namespace={namespace} />}
     </section>
   );
 }

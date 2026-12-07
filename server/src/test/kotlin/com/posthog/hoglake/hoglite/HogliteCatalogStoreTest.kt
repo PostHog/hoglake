@@ -10,6 +10,7 @@ import com.posthog.hoglake.model.HoglakeException
 import com.posthog.hoglake.model.MaintenanceTask
 import com.posthog.hoglake.model.MaintenanceTrigger
 import com.posthog.hoglake.model.NamespaceContainment
+import com.posthog.hoglake.model.WriteReplay
 import com.posthog.hoglake.service.Identifiers
 import com.posthog.hoglake.service.NameResolution
 import com.sun.net.httpserver.HttpExchange
@@ -21,6 +22,7 @@ import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertTimeoutPreemptively
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.params.ParameterizedTest
+import org.junit.jupiter.params.provider.CsvSource
 import org.junit.jupiter.params.provider.ValueSource
 import java.net.InetSocketAddress
 import java.time.Duration
@@ -111,6 +113,16 @@ class HogliteCatalogStoreTest {
     private var scanAnswer: Pair<Int, Map<String, Any?>>? = null
     private var authorityRefusal: Pair<String, Int>? = null
 
+    /**
+     * The statuses the next tenant DELETEs answer, in order, before the
+     * fake serves them normally: a 504 deletes the tenant and loses the
+     * answer (`outcome_unknown`), a 500 or 502 deletes it and then
+     * fails (an engine or proxy after the delete), a [RESET] deletes it
+     * and drops the connection after the request arrived, any other
+     * status refuses.
+     */
+    private val deleteScript = ArrayDeque<Int>()
+
     /** When set, every /query-batch item answers with this (status, body): a per-tenant failure the list retries. */
     private var batchItemAnswer: Pair<Int, Map<String, Any?>>? = null
 
@@ -161,10 +173,27 @@ class HogliteCatalogStoreTest {
                     tenants.putIfAbsent(tenantId, Tenant())
                     200 to mapOf("ok" to true)
                 }
-                ex.requestMethod == "DELETE" -> {
-                    tenants.remove(tenantId)
-                    200 to mapOf("ok" to true)
-                }
+                ex.requestMethod == "DELETE" ->
+                    when (val scripted = deleteScript.removeFirstOrNull()) {
+                        null -> {
+                            tenants.remove(tenantId)
+                            200 to mapOf("ok" to true)
+                        }
+                        504 -> {
+                            tenants.remove(tenantId)
+                            504 to mapOf("code" to "outcome_unknown", "error" to "answer lost")
+                        }
+                        500, 502 -> {
+                            tenants.remove(tenantId)
+                            scripted to mapOf("error" to "failed after the delete")
+                        }
+                        RESET -> {
+                            tenants.remove(tenantId)
+                            // HttpServer closes the connection on a handler's exception.
+                            throw IllegalStateException("scripted connection reset")
+                        }
+                        else -> scripted to mapOf("code" to "refused", "error" to "authority refused")
+                    }
                 path == "/v1/query-batch" -> 200 to mapOf("results" to body!!["queries"].map { batchItem(it) })
                 path.endsWith("/release") -> 200 to mapOf("ok" to true)
                 tenants[tenantId] == null -> 404 to mapOf("error" to "tenant does not exist")
@@ -334,7 +363,13 @@ class HogliteCatalogStoreTest {
                 }
             }
         }
-        return 200 to mapOf("results" to statements.map { result() })
+        // A create reads its meta row back in the transaction (#682).
+        val results =
+            statements.map {
+                val sql = it["sql"].asText()
+                if (sql == store.metaSql && t.name != null) result(metaRow(t)) else result()
+            }
+        return 200 to mapOf("results" to results)
     }
 
     private fun seed(
@@ -367,11 +402,14 @@ class HogliteCatalogStoreTest {
         // Snapshot 0 is stamped by the engine's clock in the transaction, not
         // a time this pod bound (#672): author and message are the only
         // parameters.
-        assertThat(txStatements.single().last()).isEqualTo(
+        val boot = txStatements.single()
+        assertThat(boot[boot.size - 2]).isEqualTo(
             "INSERT INTO snapshots(id, ts, author, message, schema_version) " +
                 "VALUES (0, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), ?, ?, 0)",
         )
-        // The read-back of the new catalog reuses the operation's binding.
+        // The new catalog is read back in the transaction, not after it (#682).
+        assertThat(boot.last()).isEqualTo(store.metaSql)
+        assertThat(requests).hasSize(3)
         assertThat(resolved.get()).isEqualTo(1)
     }
 
@@ -893,32 +931,34 @@ class HogliteCatalogStoreTest {
     }
 
     @Test
-    fun `a create that has committed its boot transaction is not refused the read after it`() {
+    fun `a create that has probed its tenant is not refused its boot transaction`() {
         // The operation-level hold of `catalogOperation` (#679): with a
-        // rival queued for the one permit while the boot transaction is
-        // in flight, the create's post-commit `getCatalog` runs under the
-        // permit the create took before its first call. Were the permit
-        // per call, the fair semaphore would hand it to the rival the
-        // moment the boot transaction returned it; the rival's read is
-        // parked, so the create would wait 200 ms and be refused with a
-        // catalog already committed.
+        // rival queued for the one permit while the foreign-keys probe is
+        // in flight, the create's boot transaction runs under the permit
+        // the create took before its first call. Were the permit per
+        // call, the fair semaphore would hand it to the rival the moment
+        // the probe returned it; the rival's read is parked, so the create
+        // would wait 200 ms and be refused before it bootstrapped. The
+        // create reads its answer in the boot transaction (#682), so no
+        // call follows that one.
         //
         // MUTATION: make `catalogOperation` run its body bare (no
         // `underRequestPermit`) and the create fails BackendUnavailable
-        // after the boot transaction.
+        // after the probe.
         seed("t-rival-1", "rival")
         val engine = concurrentServer()
         try {
             val (gated, gatedStore) = gatedStore(engine)
             val (created, failure) =
-                heldAcross(gated, gatedStore, parkedCall = "POST /v1/t/t-wh-1/tx") {
+                heldAcross(gated, gatedStore, parkedCall = "POST /v1/t/t-wh-1/query") {
                     gatedStore.createCatalog("wh", "s3://bucket/wh", "me", null)
                 }
             assertThat(failure).isNull()
             assertThat(created!!.name).isEqualTo("wh")
             assertThat(requests.count { it == "POST /v1/t/t-wh-1/query" })
-                .describedAs("the enforcement probe and the post-commit read both reached the engine")
-                .isEqualTo(2)
+                .describedAs("the enforcement probe only: the answer is read in the boot transaction")
+                .isEqualTo(1)
+            assertThat(requests.last { !it.contains("t-rival-1") }).startsWith("POST /v1/t/t-wh-1/tx :: ")
         } finally {
             engine.stop(0)
         }
@@ -1208,9 +1248,14 @@ class HogliteCatalogStoreTest {
 
     // ---- namespace containment -------------------------------------------
 
+    /**
+     * An authority refusal after the fence keeps its status, but its
+     * detail names the fence it leaves behind (#680: a token can expire
+     * inside the release/delete loop).
+     */
     @ParameterizedTest
     @ValueSource(ints = [401, 403])
-    fun `release authority refusal retains its definite API type`(status: Int) {
+    fun `release authority refusal retains its definite API type and names the fence`(status: Int) {
         seed("t-wh-1", "wh")
         authorityRefusal = "/v1/t/t-wh-1/release" to status
         val expected =
@@ -1219,13 +1264,24 @@ class HogliteCatalogStoreTest {
             } else {
                 HoglakeException.Forbidden::class.java
             }
-        assertThat(catchThrowable { store.dropCatalog("wh", null, null) }).isExactlyInstanceOf(expected)
+        val failure = catchThrowable { store.dropCatalog("wh", null, null) }
+        assertThat(failure).isExactlyInstanceOf(expected)
+        assertThat(failure).hasMessageContaining("the catalog is fenced")
+        assertThat(failure).hasMessageContaining("sending DELETE again with valid authority finishes the drop")
+        assertThat(failure.cause).isExactlyInstanceOf(expected)
+        assertThat(tenants["t-wh-1"]!!.dropping).isTrue()
         assertThat(requests.none { it.startsWith("DELETE") }).isTrue()
     }
 
+    /**
+     * The fence has applied by the time the release runs, so any other
+     * refusal of it (a proxy's 502 included) is the fence's unknown
+     * outcome (#682), not a raw [HogliteRejected] that answers 500. A 409
+     * is "not owned here", and the delete goes ahead.
+     */
     @ParameterizedTest
-    @ValueSource(ints = [404, 409, 413])
-    fun `release preserves existing non-authentication refusal semantics`(status: Int) {
+    @ValueSource(ints = [404, 409, 413, 502])
+    fun `a release refusal after the fence is the fence's unknown outcome`(status: Int) {
         seed("t-wh-1", "wh")
         authorityRefusal = "/v1/t/t-wh-1/release" to status
         val failure = catchThrowable { store.dropCatalog("wh", null, null) }
@@ -1233,10 +1289,141 @@ class HogliteCatalogStoreTest {
             assertThat(failure).isNull()
             assertThat(requests.any { it.startsWith("DELETE") }).isTrue()
         } else {
-            assertThat(failure).isExactlyInstanceOf(HogliteRejected::class.java)
-            assertThat((failure as HogliteRejected).status).isEqualTo(status)
+            assertThat(failure).isInstanceOf(HoglakeException.CommitOutcomeUnknown::class.java)
+            val unknown = failure as HoglakeException.CommitOutcomeUnknown
+            assertThat(unknown.txid).startsWith("drop-fence:")
+            assertThat(unknown.replay).isEqualTo(WriteReplay.DDL)
+            assertThat(unknown.cause).isNotInstanceOf(HogliteRejected::class.java)
+            assertThat(tenants["t-wh-1"]!!.dropping).isTrue()
             assertThat(requests.none { it.startsWith("DELETE") }).isTrue()
         }
+    }
+
+    /**
+     * A DELETE that removed the tenant but lost its answer (a 504, or a
+     * connection reset after it was sent) is retried, and a 401 or 403 on
+     * the retry cannot say the catalog is still fenced: it may be gone,
+     * and a DELETE with fresh authority may drop a replacement under the
+     * name. The outcome is unknown, with no Retry-After, and the detail
+     * tells the original from a replacement by a namespace create, not
+     * by data_path. Both through the shared client, where the 401 reaches
+     * the store as a refusal, and a request-bound one, where the client
+     * makes it the fence's partly applied outcome (#680).
+     *
+     * MUTATION: in HogliteClient's transport arm, only flag a tx
+     * (`if (txid != null && !neverSent(e))`) and the reset rows red: the
+     * 401 or 403 keeps its type and says "with valid authority".
+     */
+    @ParameterizedTest
+    @CsvSource(
+        "504,401,false",
+        "504,403,false",
+        "504,401,true",
+        "504,403,true",
+        "$RESET,401,false",
+        "$RESET,403,false",
+        "$RESET,401,true",
+        "$RESET,403,true",
+    )
+    fun `an authority refusal after a lost DELETE answer is an unknown outcome, not a fence`(
+        lost: Int,
+        status: Int,
+        bound: Boolean,
+    ) {
+        seed("t-wh-1", "wh")
+        deleteScript += listOf(lost, status)
+        val dropper = if (bound) HogliteCatalogStore(client.forRequest(null), { "t-wh-1" }) else store
+        val failure = catchThrowable { dropper.dropCatalog("wh", null, null) }
+
+        assertThat(failure).isExactlyInstanceOf(HoglakeException.CommitOutcomeUnknown::class.java)
+        val unknown = failure as HoglakeException.CommitOutcomeUnknown
+        assertThat(unknown.txid).startsWith("drop-fence:")
+        assertThat(unknown.replay).isEqualTo(WriteReplay.DDL)
+        assertThat(unknown.replaySafe).isFalse()
+        assertThat(unknown.applied).isTrue()
+        assertThat(unknown.tokenLapsed).isEqualTo(status == 401)
+        assertThat(unknown.cause).isInstanceOf(HogliteDeleteOutcomeUnknown::class.java)
+        assertThat(unknown.message)
+            .contains(
+                "may have applied",
+                "answers 404 the drop finished",
+                "POST a namespace create",
+                "only a 404 whose detail says 'being dropped' means it is this catalog",
+                "Any other answer (a 201, or a 409 because the namespace already exists)",
+                "means it is a replacement created since: do not send DELETE for the catalog",
+                "drop the probe namespace only if the probe answered 201",
+                "not atomic",
+            ).doesNotContain("with valid authority", "while it stays fenced", "data_path", "a 201 means")
+        assertThat(tenants).doesNotContainKey("t-wh-1")
+        assertThat(requests.count { it.startsWith("DELETE") }).isEqualTo(2)
+    }
+
+    /**
+     * An initial 500 or 502 on the tenant DELETE (an engine or a proxy
+     * failing after the delete took effect) is not retried and cannot
+     * say the catalog is still fenced: it is the same unknown outcome as
+     * a lost answer, with the namespace-create probe in its detail.
+     *
+     * MUTATION: in HogliteClient.deleteTenant, drop the `500, 502` arm
+     * and both rows red: the drop's cause is the bare status, and its
+     * detail says "while it stays fenced".
+     */
+    @ParameterizedTest
+    @ValueSource(ints = [500, 502])
+    fun `an initial 500 or 502 on the tenant DELETE is an unknown outcome, not a fence`(status: Int) {
+        seed("t-wh-1", "wh")
+        deleteScript += status
+        val failure = catchThrowable { store.dropCatalog("wh", null, null) }
+
+        assertThat(failure).isExactlyInstanceOf(HoglakeException.CommitOutcomeUnknown::class.java)
+        val unknown = failure as HoglakeException.CommitOutcomeUnknown
+        assertThat(unknown.txid).startsWith("drop-fence:")
+        assertThat(unknown.replay).isEqualTo(WriteReplay.DDL)
+        assertThat(unknown.replaySafe).isFalse()
+        assertThat(unknown.applied).isTrue()
+        assertThat(unknown.tokenLapsed).isFalse()
+        assertThat(unknown.cause).isInstanceOf(HogliteDeleteOutcomeUnknown::class.java)
+        assertThat((unknown.cause as HogliteDeleteOutcomeUnknown).failure)
+            .isInstanceOf(HogliteRejected::class.java)
+            .extracting { (it as HogliteRejected).status }
+            .isEqualTo(status)
+        assertThat(unknown.message)
+            .contains(
+                "may have applied",
+                "answers 404 the drop finished",
+                "POST a namespace create",
+                "only a 404 whose detail says 'being dropped' means it is this catalog",
+                "means it is a replacement created since: do not send DELETE for the catalog",
+            ).doesNotContain("while it stays fenced", "with valid authority")
+        assertThat(requests.count { it.startsWith("DELETE") }).isEqualTo(1)
+    }
+
+    /** A 401 or 403 on a DELETE with no lost answer before it: the tenant is there, fenced. */
+    @ParameterizedTest
+    @ValueSource(ints = [401, 403])
+    fun `a DELETE authority refusal with no lost answer before it keeps its type and names the fence`(status: Int) {
+        seed("t-wh-1", "wh")
+        deleteScript += status
+        val failure = catchThrowable { store.dropCatalog("wh", null, null) }
+        val expected =
+            if (status == 401) {
+                HoglakeException.BackendRefusedAuthority::class.java
+            } else {
+                HoglakeException.Forbidden::class.java
+            }
+        assertThat(failure).isExactlyInstanceOf(expected)
+        assertThat(failure).hasMessageContaining("sending DELETE again with valid authority finishes the drop")
+        assertThat(tenants["t-wh-1"]!!.dropping).isTrue()
+    }
+
+    /** A lost DELETE answer alone settles on the retry: the tenant is gone (404) or deleted now. */
+    @Test
+    fun `a DELETE retried after a lost answer finishes the drop`() {
+        seed("t-wh-1", "wh")
+        deleteScript += 504
+        assertThat(store.dropCatalog("wh", null, null).name).isEqualTo("wh")
+        assertThat(tenants).isEmpty()
+        assertThat(requests.count { it.startsWith("DELETE") }).isEqualTo(2)
     }
 
     @Test
@@ -1579,5 +1766,10 @@ class HogliteCatalogStoreTest {
 
         assertThat(failure).isInstanceOf(HoglakeException.NotFound::class.java).hasMessageContaining("being dropped")
         assertThat(tenants["t-wh-1"]!!.namespaces).isEmpty()
+    }
+
+    private companion object {
+        /** A [deleteScript] entry: delete the tenant, then drop the connection unanswered. */
+        const val RESET = 0
     }
 }

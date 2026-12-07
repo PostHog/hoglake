@@ -88,6 +88,7 @@ class HogliteJwtIntegrationTest {
                         StaticSigningKeys(TestTokens.KID, pair.public as ECPublicKey),
                         backends = cfg.backendKinds,
                         readOnlyOperatorAudience = TestTokens.CONSOLE_AUDIENCE,
+                        readWriteOperatorAudience = TestTokens.CONSOLE_RW_AUDIENCE,
                     ),
                 )
             val now = Instant.now().epochSecond
@@ -109,6 +110,7 @@ class HogliteJwtIntegrationTest {
             val reader = token("tenant", "read")
             val writer = token("tenant", "write")
             val readOnlyOperator = TestTokens.mint(pair, TestTokens.readOnlyOperatorClaims())
+            val readWriteOperator = TestTokens.mint(pair, TestTokens.readWriteOperatorClaims())
             testApplication {
                 App.build(cfg).use { app ->
                     application { app.module(this, auth) }
@@ -137,6 +139,29 @@ class HogliteJwtIntegrationTest {
                         }
                     assertThat(readOnlyWrite.status).isEqualTo(HttpStatusCode.Forbidden)
                     assertThat(readOnlyWrite.bodyAsText()).contains("insufficient_scope")
+                    val readWriteList =
+                        client.get("/v1/catalogs") {
+                            header("X-Hoglake-Auth-Profile", "operator_read_write")
+                            header(HttpHeaders.Authorization, "Bearer $readWriteOperator")
+                        }
+                    assertThat(readWriteList.status).isEqualTo(HttpStatusCode.OK)
+                    assertThat(readWriteList.bodyAsText()).isEqualTo("[]")
+                    val readWriteDetail =
+                        client.get("/v1/catalogs/lake") {
+                            header("X-Hoglake-Auth-Profile", "operator_read_write")
+                            header(HttpHeaders.Authorization, "Bearer $readWriteOperator")
+                        }
+                    assertThat(readWriteDetail.status).isEqualTo(HttpStatusCode.Forbidden)
+                    assertThat(readWriteDetail.bodyAsText()).contains("insufficient_scope", "requires PostgreSQL")
+                    val readWriteCreate =
+                        client.post("/v1/catalogs") {
+                            header("X-Hoglake-Auth-Profile", "operator_read_write")
+                            header(HttpHeaders.Authorization, "Bearer $readWriteOperator")
+                            contentType(ContentType.Application.Json)
+                            setBody("""{"name":"rw-lake","data_path":"s3://hoglake-it/rw-lake"}""")
+                        }
+                    assertThat(readWriteCreate.status).isEqualTo(HttpStatusCode.Forbidden)
+                    assertThat(readWriteCreate.bodyAsText()).contains("insufficient_scope", "requires PostgreSQL")
                     // The provisioning operator is bound to the catalog its rtg places
                     // (#667), as hoglite binds it to the tenant: another catalog is one
                     // it does not know, on the provisioning route (the body's name) and

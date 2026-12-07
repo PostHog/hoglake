@@ -4,25 +4,57 @@ map ${HOGLAKE_UI_AUTH_VALUE} $signed_identity {
     "~^[^,[:space:]]+$" ${HOGLAKE_UI_AUTH_VALUE};
 }
 
-map "$request_method:$request_uri" $browser_route {
+# Profile defaults to operator_read_only when omitted; any other value (including case variants) fails closed.
+map $auth_profile $effective_profile {
+    default "";
+    "" operator_read_only;
+    "~^operator_read_only$" operator_read_only;
+    "~^operator_read_write$" operator_read_write;
+}
+
+map $effective_profile $ui_access {
+    default "read_only";
+    "operator_read_write" "read_write";
+}
+
+# Restrict display identifier to safe JSON-string characters; anything else maps to empty.
+map $auth_user $ui_user {
+    default "";
+    "~^[A-Za-z0-9._@+:-]{1,254}$" $auth_user;
+}
+
+map "$request_method:$request_uri" $read_only_route {
     default @method_not_allowed;
     ~^(GET|HEAD): $read_route;
     # Only canonical identifiers can reach the read-only POST route.
     "~^POST:/v1/catalogs/[a-z0-9][a-z0-9_-]*/namespaces/[A-Za-z_][A-Za-z0-9_-]*/tables/[A-Za-z_][A-Za-z0-9_-]*/partitions/lookup(?:\?.*)?$" @api;
 }
 
+map "$request_method:$uri" $read_write_route {
+    default @method_not_allowed;
+    ~^(GET|HEAD): $read_route;
+    ~^(POST|PUT|PATCH|DELETE):/v1/ @api;
+}
+
 map $uri $read_route {
     default @static;
     /health @not_found;
+    /__hoglake_ui_session @session;
     /index.html @index;
     ~^(/v1/|/(healthz|metrics|openapi\.yaml)$) @api;
 }
 
-# auth_request accepts any 2xx. Require an exact 204 and a single Bearer value
-# before the request can reach either the API or the static files.
-map "$auth_status:$auth_bearer" $authenticated_route {
+map $effective_profile $profile_route {
     default @auth_contract_error;
-    "~^204:Bearer [A-Za-z0-9._~+/-]+=*$" $browser_route;
+    "operator_read_only" $read_only_route;
+    "operator_read_write" $read_write_route;
+}
+
+# auth_request accepts any 2xx. Require an exact 204, a valid profile, and a
+# single Bearer value before the request can reach the API, session, or static files.
+map "$auth_status:$effective_profile:$auth_bearer" $authenticated_route {
+    default @auth_contract_error;
+    "~^204:(operator_read_only|operator_read_write):Bearer [A-Za-z0-9._~+/-]+=*$" $profile_route;
 }
 
 server {
@@ -37,10 +69,14 @@ server {
     # Do not log upstream headers. Upstream parser errors can contain credentials.
     error_log /dev/stderr crit;
 
+${HOGLAKE_UI_LOGOUT_BLOCK}
+
     location / {
         auth_request /__hoglake_ui_auth;
         auth_request_set $auth_status $upstream_status;
         auth_request_set $auth_bearer $upstream_http_authorization;
+        auth_request_set $auth_profile $upstream_http_x_hoglake_auth_profile;
+        auth_request_set $auth_user $upstream_http_x_hoglake_ui_user;
         # try_files runs after auth_request. The empty file candidate cannot
         # match the document root directory. Dispatch only to named locations.
         try_files "" $authenticated_route;
@@ -67,10 +103,18 @@ server {
         proxy_pass $hoglake_auth_endpoint;
     }
 
+    location @session {
+        default_type application/json;
+        if ($ui_user != "") {
+            return 200 '{"user":"$ui_user","access":"$ui_access","logout_url":${HOGLAKE_UI_LOGOUT_JSON}}';
+        }
+        return 200 '{"user":null,"access":"$ui_access","logout_url":${HOGLAKE_UI_LOGOUT_JSON}}';
+    }
+
     location @api {
         proxy_pass_request_headers off;
         proxy_set_header Authorization $auth_bearer;
-        proxy_set_header X-Hoglake-Auth-Profile operator_read_only;
+        proxy_set_header X-Hoglake-Auth-Profile $effective_profile;
         proxy_set_header Accept $http_accept;
         proxy_set_header Content-Type $http_content_type;
         proxy_hide_header Authorization;

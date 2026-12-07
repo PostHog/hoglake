@@ -69,6 +69,7 @@ internal class HoglitePartitionLookup(
         snapshot: Long?,
         limit: Int?,
         cursor: String?,
+        allowedTableUuids: Set<String>?,
     ): PartitionLookup {
         val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs.toLong())
         if (specId <= 0) throw PartitionLookupInvalidRequest("spec_id must be positive")
@@ -94,7 +95,18 @@ internal class HoglitePartitionLookup(
                 busy()
             }
             try {
-                lookupBound(catalog, namespace, table, specId, values, snapshot, continuation, effectiveLimit, deadline)
+                lookupBound(
+                    catalog,
+                    namespace,
+                    table,
+                    specId,
+                    values,
+                    snapshot,
+                    continuation,
+                    effectiveLimit,
+                    deadline,
+                    allowedTableUuids,
+                )
             } finally {
                 admission.release(tenant)
             }
@@ -111,6 +123,7 @@ internal class HoglitePartitionLookup(
         continuation: PartitionLookupCursor?,
         effectiveLimit: Int,
         deadline: Long,
+        allowedTableUuids: Set<String>?,
     ): PartitionLookup {
         remainingMillis(deadline)
         val m = store.meta(catalog)
@@ -133,6 +146,9 @@ internal class HoglitePartitionLookup(
             } catch (_: HoglakeException.NotFound) {
                 throw HoglakeException.NotFound("table '$namespace.$table' at snapshot $at")
             }
+        if (allowedTableUuids != null && resolved.tableUuid.toString() !in allowedTableUuids) {
+            throw HoglakeException.NotFound("table '$namespace.$table' in catalog '$catalog'", auditAt = "append_table")
+        }
         val upper =
             continuation?.upper
                 ?: store.queryCatalog(catalog, "SELECT next_file_id FROM meta WHERE id = 1").firstRow()!![0].asLong()

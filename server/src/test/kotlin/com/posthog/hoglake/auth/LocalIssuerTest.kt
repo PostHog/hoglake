@@ -54,6 +54,7 @@ class LocalIssuerTest {
         predicateFields,
         backends = backends,
         readOnlyOperatorAudience = ContractVectors.READ_ONLY_OPERATOR_AUDIENCE,
+        readWriteOperatorAudience = ContractVectors.READ_WRITE_OPERATOR_AUDIENCE,
     ) { now }
 
     private val now = 2_000_000_000L
@@ -63,7 +64,7 @@ class LocalIssuerTest {
 
     @Test
     fun `a tenant token verifies at every scope`() {
-        for (scope in Scope.entries) {
+        for (scope in Scope.entries - Scope.APPEND) {
             val token =
                 local.tenant(
                     "alice",
@@ -169,6 +170,16 @@ class LocalIssuerTest {
                     jti = jti,
                 )
             }
+            if (op["read_write"]?.asBoolean() == true) {
+                return issuer.readWriteOperatorClaims(
+                    subject = op["subject"].asText(),
+                    clientName = op["client"].asText(),
+                    ttlSeconds = 60,
+                    audience = audience,
+                    issuedAt = issuedAt,
+                    jti = jti,
+                )
+            }
             return issuer.operatorClaims(
                 subject = op["subject"].asText(),
                 clientName = op["client"].asText(),
@@ -193,6 +204,10 @@ class LocalIssuerTest {
                     },
                 )
             }
+        val tables =
+            c["tables"]?.properties()?.associate { (catalog, arr) ->
+                catalog to arr.map { it.asText() }
+            } ?: emptyMap()
         return issuer.tenantClaims(
             subject = c["credential_id"].asText(),
             org = c["org"].asText(),
@@ -206,6 +221,7 @@ class LocalIssuerTest {
             audience = audience,
             issuedAt = issuedAt,
             jti = jti,
+            tables = tables,
         )
     }
 
@@ -245,6 +261,8 @@ class LocalIssuerTest {
         assertThat(mutated).containsExactlyInAnyOrder(
             "operator_read_only_with_scope",
             "operator_read_only_with_cat",
+            "operator_read_write_with_scope",
+            "operator_read_write_with_cat",
             "tenant_without_ten",
             "scoped_without_ten",
             "operator_without_ten",
@@ -271,6 +289,19 @@ class LocalIssuerTest {
             "tenant_routed_with_scope",
             "tenant_routed_with_usr",
             "tenant_routed_with_prd",
+            // Invalid append-only table tokens (docs/auth.md): this issuer refuses to mint them.
+            "tenant_tab_beside_write",
+            "tenant_tab_without_append",
+            "tenant_append_without_tab",
+            "tenant_tab_empty",
+            "tenant_tab_key_without_append",
+            "tenant_append_beside_read",
+            "scoped_with_tab",
+            "tenant_tab_with_rtg",
+            "tenant_tab_with_scope",
+            "tenant_tab_malformed_uuid",
+            "tenant_tab_too_many_entries",
+            "tenant_scope_append",
         )
     }
 }

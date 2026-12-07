@@ -27,6 +27,9 @@ enum class Scope(
     /** Plan, list, read metadata, fetch statistics. Never mutates. */
     READ("read"),
 
+    /** Append to named tables listed in `tab` and read those tables. */
+    APPEND("append"),
+
     /** Commit, upload, DDL, truncate, consumer offsets. */
     WRITE("write"),
 

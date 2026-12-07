@@ -20,7 +20,7 @@ namespace duckdb {
 HoglakeTableEntry::HoglakeTableEntry(Catalog &catalog, SchemaCatalogEntry &schema, CreateTableInfo &info,
                                      HoglakeTableInfo table_info_p, HoglakeTravel read_travel_p,
                                      bool writes_refused_p)
-    : TableCatalogEntry(catalog, schema, info), table_info(std::move(table_info_p)),
+    : TableCatalogEntry(catalog, schema, info), columns(std::move(info.columns)), table_info(std::move(table_info_p)),
       read_travel(std::move(read_travel_p)), writes_refused(writes_refused_p),
       remote(schema.Cast<HoglakeSchemaEntry>().IsRemote()) {
 }
@@ -31,6 +31,10 @@ void HoglakeTableEntry::RequireLocal(const char *what) const {
 		                      "by another Hoglake",
 		                      what, schema.name.GetIdentifierName(), table_info.name, schema.name.GetIdentifierName());
 	}
+}
+
+const ColumnList &HoglakeTableEntry::GetColumns() const {
+	return columns;
 }
 
 unique_ptr<BaseStatistics> HoglakeTableEntry::GetStatistics(ClientContext &context, column_t column_id) {

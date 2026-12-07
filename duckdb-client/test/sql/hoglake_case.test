@@ -1,10 +1,11 @@
 # name: test/sql/hoglake_case.test
 # description: identifier case policy — DuckDB identifiers are
-#   case-insensitive and case-preserving; the server matches names
-#   case-sensitively. Every lookup/DDL resolves the typed identifier to
-#   the server's exact name through the listing, cold cache included
-#   (each autocommit statement is a fresh transaction, so these tests
-#   exercise cold resolution by construction).
+#   case-insensitive and case-preserving, and so are hoglake's
+#   (docs/identifier-case.md). Every lookup/DDL resolves the typed
+#   identifier to the server's stored name, by one request for the name
+#   on a server that resolves case, cold cache included (each autocommit
+#   statement is a fresh transaction, so these tests exercise cold
+#   resolution by construction).
 # group: [hoglake]
 
 require hoglake
@@ -145,29 +146,43 @@ DROP TABLE lake.ns1.ci_target_b
 statement ok
 DETACH lake
 
-# ---- case-colliding pairs created by OTHER clients (fixture): the
-# extension reports ambiguity and keeps the rest of the catalog
-# browsable ----
+# ---- case-only pairs (legacy, or made where the server runs with
+# HOGLAKE_REFUSE_COLLIDING_NAMES=false; the proxy fakes the second half):
+# resolved by the server's rule — the exact spelling, else ambiguous —
+# and both halves list ----
 
 statement ok
 ATTACH 'hoglake:duckext-read' AS lakef (ENDPOINT '{HOGLAKE_URL}')
 
+# each half by its exact spelling
+query I
+SELECT count(*) FROM lakef.ns1.ambig_t
+----
+0
+
+query I
+SELECT count(*) FROM lakef.ns1."Ambig_T"
+----
+0
+
+# a spelling that is neither
 statement error
-SELECT * FROM lakef.ns1.ambig_t
+SELECT * FROM lakef.ns1.AMBIG_T
 ----
 <REGEX>:.*ambiguous.*differ only by case.*
 
 statement error
-SELECT * FROM lakef.ns1."Ambig_T"
+SELECT * FROM lakef.AMBIGNS.anything
 ----
 <REGEX>:.*ambiguous.*
 
+# the exact namespace spelling resolves; it holds no such table
 statement error
 SELECT * FROM lakef.ambigns.anything
 ----
-<REGEX>:.*namespace identifier.*ambiguous.*
+<REGEX>:.*does not exist.*
 
-# the ambiguous pair is skipped; every other table still lists
+# both halves list, and every other table still does
 query I
 SELECT count(*) >= 8 FROM duckdb_tables() WHERE database_name = 'lakef'
 ----
@@ -176,7 +191,12 @@ true
 query I
 SELECT count(*) FROM duckdb_tables() WHERE database_name = 'lakef' AND lower(table_name) = 'ambig_t'
 ----
-0
+2
+
+query I
+SELECT count(*) FROM duckdb_schemas() WHERE database_name = 'lakef' AND lower(schema_name) = 'ambigns'
+----
+2
 
 statement ok
 DETACH lakef

@@ -21,6 +21,7 @@ object TestTokens {
     const val ISSUER = "https://hoglake.test"
     const val AUDIENCE = "hoglake"
     const val CONSOLE_AUDIENCE = "hoglake-console-test"
+    const val CONSOLE_RW_AUDIENCE = "hoglake-console-rw-test"
 
     fun readOnlyOperatorClaims(
         exp: Long = 4_000_000_000L,
@@ -28,6 +29,13 @@ object TestTokens {
     ): String =
         """{"iss":"$ISSUER","aud":"$audience","ten":"operator_read_only",""" +
             """"sub":"user:123","jti":"read-only","exp":$exp}"""
+
+    fun readWriteOperatorClaims(
+        exp: Long = 4_000_000_000L,
+        audience: String = CONSOLE_RW_AUDIENCE,
+    ): String =
+        """{"iss":"$ISSUER","aud":"$audience","ten":"operator_read_write",""" +
+            """"sub":"user:123","jti":"read-write","exp":$exp}"""
 
     fun keyPair(): KeyPair =
         KeyPairGenerator.getInstance("EC").run {

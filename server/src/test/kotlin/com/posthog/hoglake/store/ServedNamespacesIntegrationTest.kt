@@ -16,6 +16,7 @@ import com.posthog.hoglake.model.NamespaceContainment
 import com.posthog.hoglake.model.TableAppend
 import com.posthog.hoglake.observability.Audit
 import com.posthog.hoglake.service.CatalogService
+import com.posthog.hoglake.service.CollidingNames
 import com.posthog.hoglake.testing.PgTestSupport
 import com.posthog.hoglake.wireObjectMapper
 import io.ktor.server.engine.embeddedServer
@@ -43,7 +44,9 @@ import java.nio.file.Files
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 class ServedNamespacesIntegrationTest {
     private val db = PgTestSupport.freshDatabase()
-    private val catalogs = CatalogService(db.jdbi)
+
+    // HOGLAKE_REFUSE_COLLIDING_NAMES off: the fixture holds the legacy pair `team_42` / `Team_42`, made through the API.
+    private val catalogs = CatalogService(db.jdbi, CollidingNames.ACCEPT)
     private val commits = CommitService(db.jdbi)
     private val pair = TestTokens.keyPair()
     private val keyFile =

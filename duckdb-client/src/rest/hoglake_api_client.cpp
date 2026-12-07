@@ -68,6 +68,17 @@ void AddDDLMetadata(JsonMutDoc &body, yyjson_mut_val *root, const string &messag
 	yyjson_mut_obj_add_strcpy(body.doc, root, "message", message.c_str());
 }
 
+//! The incarnation guard of a DDL request on an existing table: the server
+//! resolves the name again at head (by fold), so without it a DROP or ALTER
+//! of the table this transaction bound could reach another one that holds
+//! the name by then; with it, that is a 409 `table_recreated`
+string ExpectedTableQuery(const string &expected_table_uuid, const char *separator) {
+	if (expected_table_uuid.empty()) {
+		return string();
+	}
+	return separator + string("expected_table_uuid=") + HoglakeApiClient::EncodeSegment(expected_table_uuid);
+}
+
 string DDLMetadataQuery(const string &message, bool claim_author) {
 	return string(claim_author ? "?author=duckdb-client&" : "?") +
 	       "message=" + HoglakeApiClient::EncodeSegment(message);
@@ -82,6 +93,31 @@ string GetString(yyjson_val *obj, const char *key, const string &default_value =
 		throw InvalidInputException("hoglake: expected string for field \"%s\" in server response", key);
 	}
 	return string(yyjson_get_str(val), yyjson_get_len(val));
+}
+
+//! The server's 422 for a name that matches two fold-equal names and
+//! neither exactly (docs/identifier-case.md "Resolution")
+bool IsAmbiguousName(int status, const string &body) {
+	if (status != 422) {
+		return false;
+	}
+	JsonDoc doc(body);
+	auto root = doc.Root();
+	auto error = root && yyjson_is_obj(root) ? yyjson_obj_get(root, "error") : nullptr;
+	return error && yyjson_is_str(error) && string(yyjson_get_str(error)) == "ambiguous_name";
+}
+
+//! A server that resolves case answers the STORED spelling, and the caller
+//! builds paths and commit names from it (DESIGN.md "Identifier case").
+//! Adopt it only when it is the name asked for after folding ASCII case
+//! (CIEquals is exactly that fold); anything else is some other table,
+//! never something to read or write
+void RequireFoldEqualAnswer(const string &ns, const string &table, const string &answered) {
+	if (!StringUtil::CIEquals(answered, table)) {
+		throw IOException("hoglake: GET table \"%s.%s\" answered table \"%s\", which is not the requested name "
+		                  "ignoring case; refusing to use it",
+		                  ns, table, answered);
+	}
 }
 
 //! EXCEPTION TAXONOMY for wire input (load-bearing for the catalog
@@ -590,6 +626,15 @@ void HoglakeApiClient::ThrowFor(const Response &response, const string &what, bo
 		}
 	}
 	auto message = StringUtil::Format("hoglake: %s failed: %s%s%s", what, error, detail.empty() ? "" : " — ", detail);
+	if (response.status == 422 && error == "ambiguous_name") {
+		// a lookup by name found two names that differ only by case and
+		// neither spelled as asked (docs/identifier-case.md "Resolution").
+		// Scoped to that one name, so it is a CatalogException even on a
+		// request that carried a snapshot: never the travel refusal below
+		throw CatalogException("%s (names that differ only by case, none spelled as typed: type one exactly as "
+		                       "stored)",
+		                       message);
+	}
 	// REQUEST-SCOPED refusals apply to every object of the catalog and
 	// must propagate past the per-table containment boundaries (a
 	// contained one makes a listing report an EMPTY schema — the
@@ -647,6 +692,18 @@ void HoglakeApiClient::ThrowFor(const Response &response, const string &what, bo
 		                           "snapshot can no longer be read — start a new transaction)",
 		                           message);
 	case 503:
+		// The server says whether a 503 invites a retry: Retry-After
+		// rides the definite ones and the unknown outcomes whose replay
+		// converges, and is withheld from a commit_outcome_unknown whose
+		// blind replay would apply twice, undo a later write or be refused
+		// as already applied (a DDL, an options patch, a containment
+		// change, an offset commit). Every ThrowFor caller is outside the
+		// commit loop (hoglake_transaction.cpp decides for itself), so that
+		// one gets the same exception with a message that does not call it
+		// retryable.
+		if (error == "commit_outcome_unknown" && response.retry_after_seconds == 0) {
+			throw IOException("%s (the operation may have been applied; read the object before retrying)", message);
+		}
 		throw IOException("%s (retryable commit backpressure)", message);
 	default:
 		throw IOException("%s", message);
@@ -771,18 +828,48 @@ vector<HoglakeTableSummary> HoglakeApiClient::ListTables(const string &ns) {
 }
 
 unique_ptr<HoglakeTableInfo> HoglakeApiClient::TryGetTable(const string &ns, const string &table,
-                                                           const HoglakeTravel &travel) {
+                                                           const HoglakeTravel &travel, bool *ambiguous) {
 	auto path = CatalogPath("/namespaces/" + EncodeSegment(ns) + "/tables/" + EncodeSegment(table)) +
 	            TravelQuery(travel);
 	auto response = Request("GET", path, string());
 	if (response.status == 404) {
 		return nullptr;
 	}
+	if (ambiguous && IsAmbiguousName(response.status, response.body)) {
+		*ambiguous = true;
+		return nullptr;
+	}
 	if (response.status != 200) {
 		ThrowFor(response, "GET table \"" + ns + "." + table + "\"", !travel.IsHead());
 	}
 	JsonDoc doc(response.body);
-	return make_uniq<HoglakeTableInfo>(ParseTableInfo(ParseObjectResponse(doc, "GET table")));
+	auto info = make_uniq<HoglakeTableInfo>(ParseTableInfo(ParseObjectResponse(doc, "GET table")));
+	RequireFoldEqualAnswer(ns, table, info->name);
+	return info;
+}
+
+string HoglakeApiClient::TryResolveTableName(const string &ns, const string &table, const HoglakeTravel &travel,
+                                             bool &ambiguous) {
+	ambiguous = false;
+	// totals=false: the identity read, which reads no file metadata
+	auto query = TravelQuery(travel);
+	auto path = CatalogPath("/namespaces/" + EncodeSegment(ns) + "/tables/" + EncodeSegment(table)) + query +
+	            (query.empty() ? "?" : "&") + "totals=false";
+	auto response = Request("GET", path, string());
+	if (response.status == 404) {
+		return string();
+	}
+	if (IsAmbiguousName(response.status, response.body)) {
+		ambiguous = true;
+		return string();
+	}
+	if (response.status != 200) {
+		ThrowFor(response, "GET table \"" + ns + "." + table + "\"", !travel.IsHead());
+	}
+	JsonDoc doc(response.body);
+	auto name = GetString(ParseObjectResponse(doc, "GET table"), "name");
+	RequireFoldEqualAnswer(ns, table, name);
+	return name;
 }
 
 HoglakeTableInfo HoglakeApiClient::CreateTable(const string &ns, const string &name,
@@ -812,10 +899,12 @@ HoglakeTableInfo HoglakeApiClient::CreateTable(const string &ns, const string &n
 	return ParseTableInfo(ParseObjectResponse(doc, "create table"));
 }
 
-HoglakeCommitResult HoglakeApiClient::DropTable(const string &ns, const string &table) {
+HoglakeCommitResult HoglakeApiClient::DropTable(const string &ns, const string &table,
+                                                const string &expected_table_uuid) {
 	auto response = Request("DELETE",
 	                        CatalogPath("/namespaces/" + EncodeSegment(ns) + "/tables/" + EncodeSegment(table)) +
-	                            DDLMetadataQuery("DROP TABLE " + ns + "." + table, !Authenticated()),
+	                            DDLMetadataQuery("DROP TABLE " + ns + "." + table, !Authenticated()) +
+	                            ExpectedTableQuery(expected_table_uuid, "&"),
 	                        string());
 	if (response.status != 200) {
 		ThrowFor(response, "drop table \"" + ns + "." + table + "\"");
@@ -1013,7 +1102,7 @@ HoglakeCommitOutcome HoglakeApiClient::TryCommit(const HoglakeCommitRequest &req
 
 
 HoglakeTableInfo HoglakeApiClient::AlterTable(const string &ns, const string &table,
-                                              const vector<HoglakeAlterOp> &ops) {
+                                              const vector<HoglakeAlterOp> &ops, const string &expected_table_uuid) {
 	JsonMutDoc body;
 	auto root = yyjson_mut_obj(body.doc);
 	yyjson_mut_doc_set_root(body.doc, root);
@@ -1065,7 +1154,9 @@ HoglakeTableInfo HoglakeApiClient::AlterTable(const string &ns, const string &ta
 		}
 	}
 	auto response = Request(
-	    "POST", CatalogPath("/namespaces/" + EncodeSegment(ns) + "/tables/" + EncodeSegment(table) + "/alter"),
+	    "POST",
+	    CatalogPath("/namespaces/" + EncodeSegment(ns) + "/tables/" + EncodeSegment(table) + "/alter") +
+	        ExpectedTableQuery(expected_table_uuid, "?"),
 	    body.Write());
 	if (response.status != 200) {
 		ThrowFor(response, "alter table \"" + ns + "." + table + "\"");

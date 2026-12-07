@@ -54,7 +54,9 @@ internal class HogliteUploads(
             // The path is a fresh random UUID, so this races nothing;
             // INSERT OR IGNORE makes a retry of the SAME upload_id
             // idempotent, and the identity check below rejects a reuse
-            // that changed the definition.
+            // that changed the definition. Claim, renew and abandon are
+            // replay-safe (runTx's default): each sets a state its replay
+            // re-sets, so an unknown outcome keeps its Retry-After.
             store.runTx(
                 catalog,
                 HogliteCatalogStore.freshTxid("upload-claim"),
@@ -95,6 +97,9 @@ internal class HogliteUploads(
                     expires,
                     owner.toString(),
                 )
+            // Replay-safe as a FRESH renewal (#682), not a repeat: a retry
+            // after a lost answer extends the claims active then, from
+            // then, those made since included, as the next renewal would.
             return store.runTx(catalog, HogliteCatalogStore.freshTxid("upload-renew"), null, tx)[idx]
                 .affected.toInt()
         }

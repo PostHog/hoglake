@@ -5,7 +5,9 @@ catalog's head is 5, and the remote schema team_42 answers its tables at
 their own pins (events 9001, orders 7001; each unpinned fetch bumps the
 pin, as a later transaction sees a later head). The stub records every
 request line, and the built `duckdb` binary runs against it. No S3 and
-no live Hoglake: every scan plan is empty.
+no live Hoglake: every scan plan is empty. In "folds" mode the stub is a
+server that resolves case (DESIGN.md "Identifier case"), and
+FoldingServer pins the request lines of a lookup by name.
 
     python3 test/fixtures/verify_remote_pin.py
 
@@ -35,20 +37,39 @@ COLUMNS = [
 ]
 UUIDS = {
     ("ns1", "t"): "00000000-0000-4000-8000-000000000001",
+    ("ns1", "PAIR"): "00000000-0000-4000-8000-000000000002",
+    ("ns1", "Pair"): "00000000-0000-4000-8000-000000000003",
     ("team_42", "events"): "00000000-0000-4000-8000-000000000042",
     ("team_42", "orders"): "00000000-0000-4000-8000-000000000043",
 }
 REMOTE_ENTRY = {"name": "team_42", "remote": True}
 
 
+CASE_CAPABILITY = "case-insensitive-names-v1"
+
+
+def resolve(names, typed):
+    """The server's rule (docs/identifier-case.md "Resolution"): the exact
+    spelling, else the one fold-equal name; (name, ambiguous)."""
+    if typed in names:
+        return typed, False
+    folded = [name for name in names if name.lower() == typed.lower()]
+    return (folded[0] if len(folded) == 1 else None), len(folded) > 1
+
+
 class Stub:
     """mode: "listed" (the listing names team_42), "star" (a `*` token:
     it does not), "r7" (ns1.t answers remote), "nopin" (team_42.events
-    answers without read_snapshot_id)."""
+    answers without read_snapshot_id), "folds" (a server that resolves
+    case: it advertises case-insensitive-names-v1, resolves names by the
+    server's rule, except a remote schema's, which matches exactly, holds
+    the legacy pair ns1.PAIR / ns1.Pair, and drops a table: a read at a
+    snapshot still sees it, the head and the listing do not)."""
 
     def __init__(self, mode="listed"):
         self.mode = mode
         self.lines = []
+        self.dropped = set()
         self.pins = {"events": 9001, "orders": 7001}
         self.lock = threading.Lock()
         owner = self
@@ -114,17 +135,46 @@ class Stub:
         path, query = url.path, parse_qs(url.query)
         if method == "POST" and path == PREFIX + "/namespaces":
             return 201, {"name": "ns2", "namespace_id": 2}
+        folds = self.mode == "folds"
+        if folds and method == "DELETE" and path.startswith(PREFIX + "/namespaces/ns1/tables/"):
+            table = path.rsplit("/", 1)[1]
+            expected = query.get("expected_table_uuid", [None])[0]
+            if expected is not None and expected != UUIDS.get(("ns1", table)):
+                return 409, {"error": "table_recreated", "detail": "another incarnation"}
+            self.dropped.add(table)
+            return 200, {"snapshot_id": HEAD + 1, "schema_version": 2}
         if method != "GET" or not path.startswith(PREFIX):
             return 403, {"error": "read_only", "detail": "the stub serves reads only"}
         parts = path[len(PREFIX) :].strip("/").split("/") if path != PREFIX else []
-        namespaces = {"ns1": ["t"], "team_42": ["events", "orders"]}
+        # a read at a snapshot predates the stub's drops; head does not
+        pinned = "snapshot" in query
+        namespaces = {
+            "ns1": [t for t in ["t"] + (["PAIR", "Pair"] if folds else []) if pinned or t not in self.dropped],
+            "team_42": ["events", "orders"],
+        }
         if parts == []:
             return 200, {
                 "name": CATALOG,
                 "data_path": "s3://stub/",
                 "head_snapshot_id": HEAD,
                 "schema_version": 1,
+                "capabilities": [CASE_CAPABILITY] if folds else [],
             }
+        ambiguous = {"error": "ambiguous_name", "detail": "names differ only by case"}
+        if folds and len(parts) >= 2 and parts[0] == "namespaces":
+            # a remote schema's route matches its name exactly
+            local = [ns for ns in namespaces if ns != "team_42"] + [n for n in ["team_42"] if parts[1] == n]
+            parts[1], twins = resolve(local, parts[1])
+            if twins:
+                return 422, ambiguous
+            if parts[1] and len(parts) >= 4 and parts[2] == "tables":
+                parts[3], twins = resolve(namespaces[parts[1]], parts[3])
+                if twins:
+                    return 422, ambiguous
+                if parts[3] is None:
+                    return 404, {"error": "not_found", "detail": "no such table"}
+            if parts[1] is None:
+                return 404, {"error": "not_found", "detail": "no such namespace"}
         if parts == ["namespaces"]:
             listing = [{"name": "ns1", "namespace_id": 1}]
             return 200, listing + ([REMOTE_ENTRY] if self.mode != "star" else [])
@@ -170,7 +220,8 @@ class RemotePinTest(unittest.TestCase):
             LOAD '{BUILD / "extension/hoglake/hoglake.duckdb_extension"}';
             ATTACH 'hoglake:{CATALOG}' AS lake (ENDPOINT '{self.stub.url}'{attach});
         """
-        command = [str(BUILD / "duckdb"), "-unsigned", "-batch"]
+        # -no-agent: plain-text errors even when AI_AGENT is set (DuckDB 2.0)
+        command = [str(BUILD / "duckdb"), "-no-agent", "-unsigned", "-batch"]
         if bail:
             command += ["-bail", "-no-stdin", "-c", setup + sql]
         # without bail, one statement per line on stdin: the shell goes on
@@ -352,6 +403,83 @@ class StarToken(RemotePinTest):
             [line for line in sent if "/team_99" in line],
             [f"GET {PREFIX}/namespaces/team_99"],
         )
+
+
+class FoldingServer(RemotePinTest):
+    """A server that resolves case: one request per typed name, at head for
+    a namespace and at the pin for a table, and never a table listing for
+    a lookup. Every later request uses the stored spelling."""
+
+    mode = "folds"
+
+    def test_12_lookup_by_name_without_a_listing(self):
+        self.run_sql("SELECT count(*) FROM lake.NS1.T;")
+        self.assertEqual(
+            self.requests(),
+            ["GET ", "GET /namespaces/NS1", "GET "]
+            + ["GET /namespaces/ns1/tables/T?snapshot=5"]
+            + ["GET /namespaces/ns1/tables/t/scan?snapshot=5"],
+        )
+
+    def test_13_pair_exact_spelling_wins_else_ambiguous(self):
+        self.run_sql('SELECT count(*) FROM lake.ns1."PAIR"; SELECT count(*) FROM lake.ns1."Pair";')
+        self.assertIn("GET /namespaces/ns1/tables/PAIR/scan?snapshot=5", self.requests())
+        self.assertIn("GET /namespaces/ns1/tables/Pair/scan?snapshot=5", self.requests())
+        # a third spelling: the server's 422 at the pin is the name's
+        # ambiguity, not a refusal of the snapshot
+        sent = self.refused("SELECT * FROM lake.ns1.pair;", "ambiguous_name", "differ only by case")
+        self.assertEqual([line for line in sent if "/scan" in line], [])
+        result = self.run_sql("SELECT * FROM lake.ns1.pair;", succeeds=False)
+        self.assertNotIn("cannot be served", result.stderr)
+
+    def test_14_remote_schema_resolves_through_its_listing(self):
+        self.run_sql("SELECT count(*) FROM lake.team_42.events;")
+        self.assertEqual(
+            self.requests("/team_42"),
+            ["GET /namespaces/team_42", T42]
+            + [f"{T42}/events", f"{T42}/events/scan?snapshot=9001"],
+        )
+
+    def test_16_a_twin_survives_this_transactions_drop_of_the_other(self):
+        # the pin still holds both halves, so after dropping "PAIR" the
+        # server's answer at the pin names it (or cannot choose); the
+        # listing at head, where the drop is, decides: the survivor
+        self.run_sql(
+            'BEGIN; SELECT count(*) FROM lake.ns1."PAIR"; DROP TABLE lake.ns1."PAIR";'
+            ' SELECT count(*) FROM lake.ns1.pair; SELECT count(*) FROM lake.ns1."PAIR"; COMMIT;'
+        )
+        lines = self.requests()
+        # the drop names the incarnation the transaction bound
+        drops = [line for line in lines if line.startswith("DELETE ")]
+        self.assertEqual(len(drops), 1, lines)
+        self.assertIn("expected_table_uuid=" + UUIDS[("ns1", "PAIR")], drops[0])
+        self.assertEqual(lines.count("GET /namespaces/ns1/tables/Pair/scan?snapshot=5"), 2, lines)
+
+    def test_17_remote_schema_in_another_case_resolves_through_the_listing(self):
+        # its route matches exactly, so the typed name misses; the listing
+        # resolves it, and every later request uses the stored spelling
+        self.run_sql("SELECT count(*) FROM lake.TEAM_42.events;")
+        self.assertEqual(
+            self.requests("/namespaces"),
+            ["GET /namespaces/TEAM_42", "GET /namespaces", T42]
+            + [f"{T42}/events", f"{T42}/events/scan?snapshot=9001"],
+        )
+
+    def test_18_plain_create_schema_of_a_twin_is_refused_before_posting(self):
+        # the server's own refusal can be off (HOGLAKE_REFUSE_COLLIDING_NAMES
+        # =false), so a server that resolves case is asked first
+        sent = self.refused("CREATE SCHEMA lake.NS1;", "already exists")
+        self.assertEqual([line for line in sent if line.startswith("POST")], [])
+        self.assertIn(f"GET {PREFIX}/namespaces/NS1", sent)
+
+    def test_15_listings_still_list_every_table(self):
+        result = self.run_sql(
+            "SELECT schema_name || '.' || table_name FROM duckdb_tables()"
+            " WHERE database_name = 'lake' ORDER BY ALL;"
+        )
+        for name in ["ns1.PAIR", "ns1.Pair", "ns1.t", "team_42.events"]:
+            self.assertIn(name, result.stdout)
+        self.assertIn("GET /namespaces/ns1/tables", self.requests())
 
 
 class CrossChecks(RemotePinTest):

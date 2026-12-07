@@ -19,7 +19,6 @@ from conftest import S3_ACCESS_KEY, S3_ENDPOINT, S3_SECRET_KEY
 
 from pyhoglake import (
     AlreadyExistsError,
-    AmbiguousNameError,
     CatalogHasLiveNamespacesError,
     DroppedCatalog,
     HoglakeClient,
@@ -964,23 +963,33 @@ def test_names_resolve_by_fold_and_answer_the_stored_spelling(catalog):
         ns.table("Events")
 
 
-def test_a_fold_equal_pair_resolves_exactly_and_is_ambiguous_otherwise(catalog):
-    # A pair that differs only by case: the server accepts the second
-    # create while HOGLAKE_REFUSE_COLLIDING_NAMES is off (its default,
-    # and what the live stack runs), as it accepted every legacy pair.
+def test_a_fold_equal_name_is_refused_by_default(catalog):
+    # HOGLAKE_REFUSE_COLLIDING_NAMES is on by default, and the live stack
+    # does not set it, so this is the end-to-end check of that default: a
+    # name that differs from a live sibling only by case is refused with
+    # the 409 an exact duplicate gets, naming the stored spelling, and the
+    # name keeps resolving to the table that holds it. A legacy pair, and
+    # the 422 `ambiguous_name` it answers, are covered with the flag off
+    # by the server's suite and by test_client.py's mapping test.
     ns = catalog.create_namespace("PairNs")
     schema = pa.schema([pa.field("x", pa.int64())])
     ns.create_table("Dup", schema)
-    ns.create_table("DUP", schema)
 
-    assert ns.table("Dup").name == "Dup"
-    assert ns.table("DUP").name == "DUP"
-    with pytest.raises(AmbiguousNameError) as err:
-        ns.table("dup")
-    assert err.value.status_code == 422
+    with pytest.raises(AlreadyExistsError) as err:
+        ns.create_table("DUP", schema)
+    assert err.value.status_code == 409
     assert "'Dup'" in (err.value.detail or "")
-    assert "'DUP'" in (err.value.detail or "")
-    assert {"Dup", "DUP"} <= {t.name for t in ns.list_tables()}
+
+    with pytest.raises(AlreadyExistsError) as err:
+        ns.create_view("dup", "SELECT 1")
+    assert "'Dup'" in (err.value.detail or "")
+
+    with pytest.raises(AlreadyExistsError):
+        catalog.create_namespace("PAIRNS")
+
+    assert ns.table("dup").name == "Dup"
+    assert ns.table("DUP").name == "Dup"
+    assert [t.name for t in ns.list_tables() if t.name.lower() == "dup"] == ["Dup"]
 
 
 def test_expire_and_cleanup(client):

@@ -6,6 +6,7 @@
 #   HOGLAKE_URL          default http://localhost:8080
 #   DUCKEXT_S3_ENDPOINT  default localhost:9000 (host:port, no scheme)
 #   PYHOGLAKE_DIR        default ~/src/hoglake/pyhoglake
+#   TEST_RUNNER_SCRIPT   default /nonexistent: serial (the Makefile's default)
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")/.." && pwd)"

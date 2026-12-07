@@ -136,7 +136,7 @@ The core, which every issuer must emit:
 | --- | --- | --- |
 | `iss`, `aud`, `sub`, `exp` | yes | as above; `sub` becomes the audit actor |
 | `jti` | yes, by decision | token id, for correlating a request with a token. Required because the access log names each request's token by it, and an audit line written while a request is handled reaches the token through its `request_id`; an identity provider that does not emit one is fronted by a small issuer that does (every provider named in this document emits it) |
-| `ten` | no; absent means `tenant` | the token kind: `tenant`, `scoped`, `operator`, or [`operator_read_only`](#read-only-operators). A token without `ten` that carries `prd` is refused rather than read as a tenant token |
+| `ten` | no; absent means `tenant` | the token kind: `tenant`, `scoped`, `operator`, [`operator_read_only`](#read-only-operators), or [`operator_read_write`](#read-write-console-operators). A token without `ten` that carries `prd` is refused rather than read as a tenant token |
 | `org` | tenant and scoped, today; optional on a catalog-bound operator; forbidden on an unbound one | the tenant the token belongs to, for the audit log. On a scoped token hoglake also compares it with a namespace's org mark and refuses a namespace marked for another org as if it did not exist ([auth-tenancy.md](auth-tenancy.md) §6.2b). Required by the verifier today on tenant and scoped tokens; making it optional is tracked. On an operator token it is the binding's: a catalog-bound operator may carry it or not, and an operator token carrying `org` with no `cat` is refused as malformed, never read as fleet-wide with its org dropped |
 | `cat`, or `scope` | tenant and scoped, one or both; `cat` alone on an operator, where it binds it | `cat` is `{"<catalog>": ["read", "write", …]}`: the catalogs the token may use and the scopes on each. On a tenant token an unknown scope word is dropped, not refused; a scoped token is stricter, below. `scope` is the standard form, next paragraph. On an `operator` token `cat` is the binding: the token is an operator on the catalogs it names and nothing elsewhere (below). Every bound catalog must carry `admin`, or the token is refused as malformed; a binding that names no catalog is refused. An operator token carries no `scope`; hoglake refuses one, as hoglite does |
 
@@ -227,6 +227,26 @@ Before any server rollback, disable issuance and the proxy route. Drain the cons
 
 For local tests, set `HOGLAKE_AUTH_READ_ONLY_OPERATOR_AUDIENCE` in both the server and mint command environments.
 Use `hoglake token mint --operator --scope read --ttl 60s`.
+Do not specify `--catalog` or `--org` for this token.
+
+### Read-write console operators
+
+Use `ten: "operator_read_write"` for an interactive console operator with approved read and write access to all local PostgreSQL catalogs.
+This is a separate token kind from `operator` and `operator_read_only`.
+Set `HOGLAKE_AUTH_READ_WRITE_OPERATOR_AUDIENCE` only on the intended API target.
+The default is unset, which disables this token kind even in `warn`.
+The configured audience must differ from `HOGLAKE_AUTH_AUDIENCE`, `HOGLAKE_STORAGE_BROKER_AUDIENCE`, `HOGLAKE_AUTH_READ_ONLY_OPERATOR_AUDIENCE`, and the reserved service audiences.
+A read-only token never verifies against the read-write audience, and a read-write token never verifies against the read-only audience.
+It applies the same strict claim allowlist (`iss`, `aud`, `sub`, `jti`, `ten`, `cli`, `iat`, `exp`, `nbf`), single textual `aud`, and 8,192-byte token length cap as `operator_read_only`.
+
+The token permits local PostgreSQL catalog reads, writes, maintenance, and admin routes, as well as operator endpoints (`/metrics`, `/v1/database/health`, `/v1/maintenance/status`, `/v1/maintenance/runs`).
+Like `operator_read_only`, it never supplies downstream authority, omits Hoglite catalogs from listings, and refuses catalog access with 403 `insufficient_scope` on an instance without PostgreSQL.
+Set `X-Hoglake-Auth-Profile: operator_read_write` in the console proxy on requests carrying this token kind.
+The header enforces strict verification in every server auth mode, including `warn`, and refuses missing, invalid, or mismatched-kind tokens with 401.
+The public listener and `off` mode refuse this profile.
+
+For local tests, set `HOGLAKE_AUTH_READ_WRITE_OPERATOR_AUDIENCE` in both the server and mint command environments.
+Use `hoglake token mint --operator --scope write --ttl 60s`.
 Do not specify `--catalog` or `--org` for this token.
 
 ### Backends that verify the token themselves
@@ -663,6 +683,215 @@ the binding hoglite enforces (an unbound operator is one with neither `cat`
 nor `org`; a routed operator's `cat` must say `admin`), enforced in hoglake
 too. Operator tokens are therefore only as safe as the keys in
 the JWKS: whoever can sign with them is an operator.
+
+### Append-only table tokens
+
+**Status: Implemented** (PostgreSQL catalogs; `rtg` is refused beside `tab`).
+An append-only table token is for a stream writer that appends to named tables
+and should hold nothing else: without it, the narrowest grant that commits is
+`write` on the whole catalog, which also drops, truncates and alters every table
+in it, and a `scoped` token narrows only to contained namespaces
+([auth-tenancy.md](auth-tenancy.md) §6.2a), not to a table.
+
+**A boundary only under `enforce`.** The rules below bind a token that
+verifies. A missing or refused credential leaves no caller
+(`AuthPlugin.kt:425`); under `warn` the request is then served anonymously,
+with the body's `author` taken as given, and under `off` no caller is
+resolved at all. So under `warn` or `off` there is no boundary whatever the
+token says: a writer that sends a refused token, or none, can drop the table.
+`enforce` (or `local`) on every listener and replica serving the catalog is
+the prerequisite. Keying `warn` on the caller (a `tab` present, as
+`requiresEnforcement` does for `SCOPED`, `Caller.kt:107`) buys only that a
+*verified* `tab` caller is refused in `warn` as in `enforce`.
+
+**Claims.** A `tenant` token (`ten` absent or `tenant`) may carry:
+
+```jsonc
+"cat": { "lake": ["append"] },
+"tab": { "lake": ["<table_uuid>", "…"] }
+```
+
+- `append` is a scope word ordered `read < append < write`: it satisfies
+  `read`, and `write`, `maintenance` and `admin` satisfy it.
+- `tab` is `{"<catalog>": [<table_uuid>, …]}`: the claim
+  [auth-tenancy.md](auth-tenancy.md) §6.2 reserved, but keyed by uuid
+  (decision below). Parsed strictly: an object; each value 1 to 200 distinct canonical
+  lowercase UUIDs, with at most 200 total entries across all catalogs in one token
+  (~11 KiB on-wire JWT header after base64url encoding, claims, and signature). A 201st entry refuses the token; a grant is never
+  truncated. 200 is a stream writer's handful, not §6.2's table ACL of
+  thousands: a writer that needs more holds `write`.
+- The pairing is checked on the grants as `grants` reconciles them
+  (`JwtVerifier.kt:809`), not on `cat` alone: a token with `tab` or `append`
+  anywhere must hold `append`, alone, in **every** catalog it grants, and a
+  `tab` entry for exactly those catalogs. So `tab: {}`, `append` without a
+  `tab` entry, a `tab` key for a catalog without `append`, and `append` in one
+  catalog beside `read` in another all refuse the token (`invalid_token`), as
+  does `tab` on a `scoped`, `operator` or console-operator token, or beside
+  `scope`, `rtg`, `prd` or the session profile. `dlg`, `cli` and `org` apply
+  unchanged.
+- An integer `iat`, and `exp − iat` at most `HOGLAKE_AUTH_SCOPED_MAX_LIFETIME_SECONDS`.
+- Not via the OAuth `scope` claim. `scopeClaim` reads a tenant's words with
+  `Scope.fromWire` (`JwtVerifier.kt:793`), so adding `Scope.APPEND` alone
+  would make `hoglake:lake:append` a catalog-wide grant. It refuses `append`
+  as malformed instead, and the pairing rule runs on the reconciled grants.
+  So an issuer that can emit only a `scope` string (most hosted identity
+  providers) cannot mint these tokens; accepting `tab` beside a `scope` grant
+  would not help it, as it cannot emit `tab` either. If one must, the
+  extension is a four-part `hoglake:<catalog>:append:<table_uuid>`, which
+  today's verifier refuses as malformed (`JwtVerifier.kt:779`).
+
+**Name or uuid.** `tab` is keyed on canonical lowercase `table_uuid`, as §10.3
+specifies, so a grant never survives a drop and recreate. A name-keyed grant
+would follow the name after a recreate or `rename_table`, and ASCII case folding
+with legacy fold-equal pairs (`NameResolution.kt:65`) would let a folded
+membership test grant one table and serve another. A uuid grant checks the
+resolved identity and survives a rename. The issuer resolves names to uuids at
+mint time (a table `GET` returns `table_uuid`) and re-mints after a recreate.
+
+**Authorization is on the resolved table.** A read resolves the requested name
+as it does today, at its pinned snapshot or timestamp or at head, and is
+allowed only when the resolved `table_uuid` is in `tab`, else 404 worded as a
+missing table; so a pinned read of an older incarnation, or of a fold-equal
+sibling, is refused. A commit is checked in step 3 below.
+
+**Routes.** A `tab` caller is decided by an allowlist like
+`AuthPolicy.SCOPED_ROUTES` (`AuthPolicy.kt:566`), run before the scope check,
+which `append` passes on every `read` route and an `AUTHENTICATED` one
+(`AuthPolicy.kt:481`). An unlisted route, one added later included, answers
+403 `forbidden` (`InsufficientScope` maps to `HoglakeException.Forbidden`,
+`ErrorMapping.kt:217`; `insufficient_scope` is the read-only operator's).
+
+| route | answer |
+| --- | --- |
+| `GET /v1/catalogs`, `GET /v1/catalogs/{c}` | allowed (filtered by `cat`; `CatalogDto` names no tables) |
+| `GET …/namespaces/{ns}/tables/{t}` and its `scan`, `files`, `files/{id}/stats`, `partitions`, `partitions/values`, `changes` | allowed on a resolved table in `tab`; otherwise 404 |
+| `POST …/tables/{t}/partitions/lookup` | the same; a read-only `POST` (`AuthPolicy.kt:245`) |
+| `POST …/commit`, `POST …/commit/prepared` | allowed after the commit check below |
+| every other route (listings, snapshots, export, DDL, views, options, table creations, uploads, other commit routes, receipts, consumers, publications, maintenance) | 403 `forbidden` |
+
+The two commit routes' requirement drops from `write` to `append`
+(`AuthPolicy.kt:285-286`); otherwise the plugin, and then the store
+entitlement (`forCatalog` → `storeRefusal`, `StoreEntitlement.kt:125`),
+refuse every append commit with 403 before the body is read. `write` and
+above satisfy `append`, so no other caller changes.
+
+**The commit check.** Both routes parse `CommitRequestDto` (`Dto.kt:547`)
+strictly (`WireJson.kt:84`): `appends`, `deletes`, `read_snapshot`, `author`,
+`message`, `idempotency_key`, and `expected_table_uuid` per entry; no schema,
+spec, `file_ends` (`Routes.kt:712`) or compaction marker. For a `tab` caller,
+in order:
+
+1. **Body, before any read** (`receiveCommit`, beside
+   `requireScopedNamespaces`, `Routes.kt:1286`): `deletes` empty, else 403
+   `forbidden`; every `appends[]` entry carries an `expected_table_uuid` in
+   `tab`, else 404. A token cannot replay a receipt for a body it could not send.
+2. **Receipt** (`CommitService.kt:650`, under the lock): a matching receipt
+   replays as today. Its first call recorded every path in the payload, so a
+   path check before this would refuse a legitimate retry.
+3. **A new commit only**, after resolution at head under the lock: the
+   resolved table must be the entry's uuid, else today's 409
+   `table_recreated` (the caller held that uuid, so its loss discloses
+   nothing); then the path checks below, before anything is written.
+
+**What a commit can register.** Verified: a plain append may register any
+path under `data_path` (`CommitService.kt:1534`), one another table's row
+names included ("duplicate paths … stay legal", `CommitService.kt:1035`);
+only a replacement refuses a recorded path (`CommitService.kt:1008`). A
+recorded-path refusal (422, as replacements answer) stops an append token
+publishing another table's files into its own, but a row lookup does not
+prove an object is this table's: one no row names (another writer's
+uncommitted upload, an orphan) can still be registered, and is queued for
+deletion when this table's row ends. So **positive ownership is a
+prerequisite**, one of:
+
+- a writer-owned prefix per table, enforced by the object store's own
+  permissions, the commit refusing a `tab` caller's path outside it; or
+- a table-bound upload claim: an active `hog_upload` claim made for this
+  table by this subject, settled by the commit, which also gives the path the
+  serializer against a removal-queue insert a claimless path lacks
+  (`CommitService.kt:197`).
+
+The recorded-path refusal stays beside either, in step 3.
+
+**Older verifiers, verified.** Today `Scope.parseAll` drops an unknown word
+(`Scope.kt:67`), `tenantCat` drops a catalog left with none
+(`JwtVerifier.kt:691`), a tenant token left with no catalog is refused
+`missing_claim` (`JwtVerifier.kt:825`), and `tab` is ignored. Because every
+catalog on a `tab` token is `append` and `scope` is forbidden beside it, an
+older replica refuses the token. A mixed token (`append` on `lake`, `read`
+on `other`) would verify there as an `other` reader that skips the allowlist
+even under `enforce`, so it is refused here and never minted. The rules:
+
+1. A claim that narrows authority must never be readable by an older
+   verifier as the authority it narrows: `tab` rides only on `append`, in
+   every catalog of its token, and a verifier that knows `tab` refuses one it
+   cannot fully parse. §6.2's "without a version bump" holds only so.
+2. No token shape makes an older replica a boundary, `crit` included
+   (refused, `Jwt.kt:204`, and served anonymously under `warn`). Every replica
+   serving the catalog runs the new verifier, in `enforce`, before the first
+   append token is minted, and a rollback waits until the latest issued `exp`
+   plus the largest configured skew (`exp + skewSeconds`, `JwtVerifier.kt:488`,
+   up to 600 s), not the lifetime cap alone.
+3. A hoglite backend verifies tokens itself; whether it drops `append` is
+   to verify, which is why `rtg` is refused beside `tab` here.
+
+**Schema evolution.** The token cannot alter (403); stats naming an unknown
+field id are a 422 (`CommitService.kt:2181`); extra footer columns in a
+deferred-stats file are to verify. A `write` credential adds columns first;
+the writer holds the batch meanwhile.
+
+**Errors and audit.** No new reasons. The `auth_refused` line
+(`countRefusal`, `AuthPlugin.kt:821`) records the exception's message, route
+and listener, which name no table today; the new refusals' messages name the
+requested `namespace.table` or uuid (and `deletes`, when that is why) and pass
+an `at=` (`append_body`, `append_table`, `append_path`) as `StoreEntitlement`
+does. A verifier refusal stays `token refused`.
+
+**Vectors** in `contract-vectors.json`, generated by `ContractVectors.kt`
+(`just server contract-vectors`): `tenant_append_table` (accept); refused
+`invalid_token`: `tab` beside `write`, `tab` without `append`, `append`
+without `tab`, `tab: {}`, a `tab` key without `append`, `append` beside
+`read` in another catalog, `tab` on a `scoped` token, `tab` with `rtg` or
+`scope`, a malformed or 201-entry `tab`, `hoglake:lake:append` in `scope`.
+
+Implementation checklist:
+
+- [x] `Scope.APPEND`; `Caller.tables`; strict `tab` and the pairing rules on
+  the reconciled grants in `JwtVerifier`; `scopeClaim` refuses `append`.
+- [x] Commit routes' requirement `write` → `append`; the `tab` allowlist in
+  `AuthPolicy` ahead of the scope check (lookup as `POST`) with a totality
+  test like `SCOPED_ROUTES`'; `warn` keyed on the caller.
+- [x] Resolved-identity checks on reads (at their snapshot) and commits;
+  `expected_table_uuid` mandatory; body before the receipt, recorded-path and
+  per-table prefix ownership (`<data_path>/data/<namespace>/<table>/`) checks
+  after it.
+- [x] Refusal messages naming the table; the `at=` tags.
+- [x] `hoglake token mint` (`TokenCommand.kt`): a `--table` flag and its
+  rules; `--catalog <name>=append` without `--table` is refused.
+- [x] `openapi/hoglake.yaml` (`TokenScope`, the nesting prose); the vectors,
+  through `ContractVectors.kt`; verifier unit tests for every token above.
+- [x] HTTP tests per mode (`enforce` and `warn`).
+- [ ] Hoglite: refuse, or implement, before `rtg` is allowed with `tab`.
+
+Settled decisions:
+
+- **`tab` keys:** Canonical lowercase `table_uuid` strings, 1 to 200 distinct
+  entries per catalog and at most 200 total entries across all catalogs (~11 KiB
+  on-wire JWT header after base64url encoding, claims, and signature), never truncated.
+- **Positive path ownership:** Every appended path must stay under
+  `<namespaceRoot>/<storedTable>/` (where `<namespaceRoot>` is
+  `${dataPath}/data/<storedNamespace>/` or, for an org-marked contained
+  namespace, `${dataPath}/org_id=<org>/<field>=<value>/`, exact stored spelling
+  resolved under the commit lock), in addition to the recorded-path refusal
+  against both `hog_data_file` and `hog_delete_file`.
+- **Commit routes:** `POST /v1/catalogs/{c}/commit` and
+  `POST /v1/catalogs/{c}/commit/prepared` only.
+
+Open questions (deferred):
+
+- `/commit/uploads` and `/commit/transaction` with appends only, for `tab`
+  callers.
+- Catalog-wide `append` without `tab`.
 
 ### Errors
 

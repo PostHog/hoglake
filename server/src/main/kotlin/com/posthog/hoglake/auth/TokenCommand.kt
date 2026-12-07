@@ -17,6 +17,7 @@ package com.posthog.hoglake.auth
  */
 object TokenCommand {
     const val DEFAULT_TTL = "24h"
+    const val DEFAULT_APPEND_TTL = "15m"
     private const val USAGE_EXIT = 2
     private const val FAILURE_EXIT = 1
 
@@ -24,22 +25,26 @@ object TokenCommand {
         """
         usage: hoglake token keygen
                hoglake token mint --catalog <name>[=<scope>] [--catalog …] [--scope <scope>]
+                                  [--table [<catalog>=]<uuid>] [--table …]
                                   [--org <id>] [--sub <name>] [--client <name>] [--ttl <duration>]
                hoglake token mint --operator [--catalog <name> --org <id>] [--sub <name>] [--client <name>] [--ttl <duration>]
                hoglake token mint --operator --scope read [--sub <name>] [--client <name>] [--ttl <duration>]
+               hoglake token mint --operator --scope write [--sub <name>] [--client <name>] [--ttl <duration>]
 
         keygen  prints a fresh HOGLAKE_AUTH_SIGNING_KEY=<value> line: export it where the server
                 (HOGLAKE_AUTH_MODE=local) and this command both read it.
         mint    prints a token signed with HOGLAKE_AUTH_SIGNING_KEY, for a client's fixed-token setting.
                 --catalog   a catalog the token may use, repeatable; <name>=<scope> sets that catalog's scope
-                --scope     the scope for catalogs given without one: read (default), write, maintenance, admin
+                --scope     the scope for catalogs given without one: read (default), append, write, maintenance, admin
+                --table     a canonical lowercase table UUID for append tokens, repeatable (<catalog>=<uuid> with multiple catalogs)
                 --operator  an operator token instead of a tenant one: fleet-wide, or bound to one --catalog
                 --org       the org recorded in the audit log (default: local)
                 --sub       the subject recorded in the audit log (default: local)
                 --client    the client name recorded in the audit log (default: hoglake-token)
-                --ttl       lifetime, e.g. 15m, 24h (default), 7d, or seconds
+                --ttl       lifetime, e.g. 15m (default for --table), 24h (default), 7d, or seconds
                 HOGLAKE_AUTH_ISSUER and HOGLAKE_AUTH_AUDIENCE are honoured when set (defaults: hoglake, hoglake).
                 --operator --scope read requires HOGLAKE_AUTH_READ_ONLY_OPERATOR_AUDIENCE.
+                --operator --scope write requires HOGLAKE_AUTH_READ_WRITE_OPERATOR_AUDIENCE.
         """.trimIndent()
 
     /** Run with [args] (after `token`), returning the process exit code. */
@@ -80,12 +85,13 @@ object TokenCommand {
 
     private class MintArgs(
         val catalogs: LinkedHashMap<String, Scope?> = LinkedHashMap(),
+        val tables: MutableList<Pair<String?, String>> = mutableListOf(),
         var scope: Scope? = null,
         var operator: Boolean = false,
         var org: String? = null,
         var subject: String = "local",
         var client: String = "hoglake-token",
-        var ttlSeconds: Long = parseDuration(DEFAULT_TTL),
+        var ttlSeconds: Long? = null,
     )
 
     private fun mint(
@@ -113,8 +119,43 @@ object TokenCommand {
         val issuer = env("HOGLAKE_AUTH_ISSUER")?.trim()?.takeIf { it.isNotEmpty() } ?: LocalIssuer.DEFAULT_LOCAL_ISSUER
         val audience = env("HOGLAKE_AUTH_AUDIENCE")?.trim()?.takeIf { it.isNotEmpty() } ?: LocalIssuer.DEFAULT_AUDIENCE
         val local = LocalIssuer(key, issuer, audience, clock = now)
+        val isAppendMint =
+            !parsed.operator &&
+                (
+                    parsed.tables.isNotEmpty() ||
+                        parsed.scope == Scope.APPEND ||
+                        parsed.catalogs.values.any { it == Scope.APPEND }
+                )
+        val maxAppendTtlSeconds =
+            if (isAppendMint) {
+                env("HOGLAKE_AUTH_SCOPED_MAX_LIFETIME_SECONDS")?.trim()?.takeIf { it.isNotEmpty() }?.let { raw ->
+                    raw.toLongOrNull()?.takeIf { it > 0 }
+                        ?: run {
+                            err.appendLine(
+                                "hoglake token mint: HOGLAKE_AUTH_SCOPED_MAX_LIFETIME_SECONDS must be positive: $raw",
+                            )
+                            return USAGE_EXIT
+                        }
+                } ?: JwtVerifier.DEFAULT_SCOPED_MAX_LIFETIME_SECONDS
+            } else {
+                null
+            }
+        val ttlSeconds =
+            parsed.ttlSeconds ?: maxAppendTtlSeconds ?: parseDuration(DEFAULT_TTL)
         val token =
             try {
+                if (parsed.operator) {
+                    require(parsed.tables.isEmpty()) { "an operator token does not take --table" }
+                    require(parsed.scope != Scope.APPEND && parsed.catalogs.values.none { it == Scope.APPEND }) {
+                        "an operator token does not grant append scope"
+                    }
+                }
+                if (maxAppendTtlSeconds != null) {
+                    require(ttlSeconds <= maxAppendTtlSeconds) {
+                        "--ttl (${ttlSeconds}s) exceeds the append token lifetime limit " +
+                            "(${maxAppendTtlSeconds}s; HOGLAKE_AUTH_SCOPED_MAX_LIFETIME_SECONDS)"
+                    }
+                }
                 if (parsed.operator && parsed.scope == Scope.READ) {
                     require(parsed.catalogs.isEmpty() && parsed.org == null) {
                         "a read-only operator token does not take --catalog or --org"
@@ -125,30 +166,52 @@ object TokenCommand {
                                 env(ReadOnlyOperator.AUDIENCE_ENV).orEmpty(),
                                 audience,
                                 env("HOGLAKE_STORAGE_BROKER_AUDIENCE") ?: LocalIssuer.DEFAULT_AUDIENCE,
+                                env(ReadWriteOperator.AUDIENCE_ENV),
                             ),
                         ) { "${ReadOnlyOperator.AUDIENCE_ENV} is required for --operator --scope read" }
-                    local.readOnlyOperator(parsed.subject, parsed.client, parsed.ttlSeconds, dedicated)
+                    local.readOnlyOperator(parsed.subject, parsed.client, ttlSeconds, dedicated)
+                } else if (parsed.operator && parsed.scope == Scope.WRITE) {
+                    require(parsed.catalogs.isEmpty() && parsed.org == null) {
+                        "a read-write operator token does not take --catalog or --org"
+                    }
+                    val dedicated =
+                        requireNotNull(
+                            ReadWriteOperator.configuredAudience(
+                                env(ReadWriteOperator.AUDIENCE_ENV).orEmpty(),
+                                audience,
+                                env("HOGLAKE_STORAGE_BROKER_AUDIENCE") ?: LocalIssuer.DEFAULT_AUDIENCE,
+                                env(ReadOnlyOperator.AUDIENCE_ENV),
+                            ),
+                        ) { "${ReadWriteOperator.AUDIENCE_ENV} is required for --operator --scope write" }
+                    local.readWriteOperator(parsed.subject, parsed.client, ttlSeconds, dedicated)
                 } else if (parsed.operator) {
                     require(parsed.scope == null || parsed.scope == Scope.ADMIN) {
-                        "an operator token takes --scope read or --scope admin"
+                        "an operator token takes --scope read, --scope write, or --scope admin"
                     }
                     val catalog = parsed.catalogs.keys.singleOrNull()
                     require(parsed.catalogs.size <= 1) { "an operator token is bound to at most one --catalog" }
                     local.operator(
                         subject = parsed.subject,
                         clientName = parsed.client,
-                        ttlSeconds = parsed.ttlSeconds,
+                        ttlSeconds = ttlSeconds,
                         org = if (catalog == null) null else parsed.org ?: "local",
                         catalog = catalog,
                     )
                 } else {
                     require(parsed.catalogs.isNotEmpty()) { "--catalog is required for a tenant token" }
+                    val defaultScope = if (parsed.tables.isNotEmpty()) Scope.APPEND else Scope.READ
+                    val catalogs = parsed.catalogs.mapValues { (_, s) -> s ?: parsed.scope ?: defaultScope }
+                    val tables = resolveTables(parsed.tables, catalogs)
+                    if (catalogs.values.any { it == Scope.APPEND }) {
+                        require(tables.isNotEmpty()) { "--table is required when granting append scope" }
+                    }
                     local.tenant(
                         subject = parsed.subject,
                         org = parsed.org ?: "local",
-                        catalogs = parsed.catalogs.mapValues { (_, s) -> s ?: parsed.scope ?: Scope.READ },
+                        catalogs = catalogs,
                         clientName = parsed.client,
-                        ttlSeconds = parsed.ttlSeconds,
+                        ttlSeconds = ttlSeconds,
+                        tables = tables,
                     )
                 }
             } catch (e: IllegalArgumentException) {
@@ -179,6 +242,20 @@ object TokenCommand {
                     m.catalogs[name] = scope
                 }
                 "--scope" -> m.scope = parseScope(value(a))
+                "--table" -> {
+                    val v = value(a)
+                    if ('=' in v) {
+                        val catalog = v.substringBefore('=')
+                        val uuid = v.substringAfter('=')
+                        require(catalog.isNotBlank() && uuid.isNotBlank()) {
+                            "--table must be <uuid> or <catalog>=<uuid>"
+                        }
+                        m.tables += catalog to uuid
+                    } else {
+                        require(v.isNotBlank()) { "--table needs a table UUID" }
+                        m.tables += null to v
+                    }
+                }
                 "--operator" -> m.operator = true
                 "--org" -> m.org = value(a).also { require(it.isNotBlank()) { "--org needs a value" } }
                 "--sub" -> m.subject = value(a).also { require(it.isNotBlank()) { "--sub needs a value" } }
@@ -189,6 +266,25 @@ object TokenCommand {
             i += 1
         }
         return m
+    }
+
+    private fun resolveTables(
+        entries: List<Pair<String?, String>>,
+        catalogs: Map<String, Scope>,
+    ): Map<String, List<String>> {
+        if (entries.isEmpty()) return emptyMap()
+        val singleCatalog = catalogs.keys.singleOrNull()
+        val result = LinkedHashMap<String, MutableList<String>>()
+        for ((explicitCatalog, uuid) in entries) {
+            val catalog =
+                explicitCatalog ?: singleCatalog
+                    ?: throw IllegalArgumentException(
+                        "--table must specify <catalog>=<uuid> when multiple --catalog flags are set",
+                    )
+            require(catalog in catalogs) { "--table names unknown catalog '$catalog'" }
+            result.getOrPut(catalog) { mutableListOf() }.add(uuid)
+        }
+        return result
     }
 
     private fun parseScope(raw: String): Scope =

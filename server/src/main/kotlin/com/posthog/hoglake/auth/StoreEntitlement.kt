@@ -35,7 +35,7 @@ internal fun ApplicationCall.requireCatalogEntitlement(catalog: String) {
     val refusal = storeRefusal(caller, catalog, match) ?: return
 
     val service = application.attributes[AuthServiceKey]
-    val enforced = service.mode.isEnforcing || caller?.kind?.requiresEnforcement() == true
+    val enforced = service.mode.isEnforcing || caller?.requiresEnforcement() == true
     if (!attributes.contains(RefusalCountedKey)) {
         attributes.put(RefusalCountedKey, Unit)
         val client = service.clientClass(this)
@@ -60,7 +60,7 @@ internal fun ApplicationCall.refuseTokenAtStore(
     if (auth is AuthState.Off) return
     val caller = auth.callerOrNull
     val service = application.attributes[AuthServiceKey]
-    val enforced = service.mode.isEnforcing || caller?.kind?.requiresEnforcement() == true
+    val enforced = service.mode.isEnforcing || caller?.requiresEnforcement() == true
     if (!attributes.contains(RefusalCountedKey)) {
         attributes.put(RefusalCountedKey, Unit)
         val match = attributes.getOrNull(RouteMatchKey)
@@ -123,7 +123,7 @@ private fun storeRefusal(
         return ReadOnlyOperator.refusal("a read-only operator token cannot use this catalog operation")
     }
     val required = match?.requirement?.scopeOrNull() ?: return null
-    if (caller.kind.isOperator() || caller.catalogClaimAllows(catalog, required)) return null
+    if (caller.kind.hasOperatorWriteAccess() || caller.catalogClaimAllows(catalog, required)) return null
     return insufficientScope(catalog, required, match)
 }
 

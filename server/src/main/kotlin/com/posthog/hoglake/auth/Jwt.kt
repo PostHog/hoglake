@@ -162,6 +162,13 @@ internal object Jwt {
     fun declaresReadOnlyOperator(
         token: String,
         dedicatedAudience: String?,
+    ): Boolean = declaresConsoleOperator(token, dedicatedAudience, null)
+
+    /** Inspect a bounded payload for refusal only. This check does not verify a token. */
+    fun declaresConsoleOperator(
+        token: String,
+        readOnlyAudience: String?,
+        readWriteAudience: String?,
     ): Boolean {
         val start = token.indexOf('.') + 1
         if (start !in 2..65_536) return false
@@ -170,10 +177,12 @@ internal object Jwt {
         if (end - start !in 1..65_536) return false
         return try {
             val claims = readJson(decodeSegment(token.substring(start, end), "payload"), "payload")
-            if (claims.get("ten")?.textValue() == ReadOnlyOperator.KIND) return true
-            if (dedicatedAudience == null) return false
+            val ten = claims.get("ten")?.textValue()
+            if (ten == ReadOnlyOperator.KIND || ten == ReadWriteOperator.KIND) return true
+            val dedicated = setOfNotNull(readOnlyAudience, readWriteAudience)
+            if (dedicated.isEmpty()) return false
             val aud = claims.get("aud") ?: return false
-            aud.textValue() == dedicatedAudience || (aud.isArray && aud.any { it.textValue() == dedicatedAudience })
+            aud.textValue() in dedicated || (aud.isArray && aud.any { it.textValue() in dedicated })
         } catch (_: JwtViolation) {
             false
         }

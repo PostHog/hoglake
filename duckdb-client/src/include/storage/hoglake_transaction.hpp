@@ -16,6 +16,8 @@
 #include "duckdb/transaction/transaction.hpp"
 #include "duckdb/common/case_insensitive_map.hpp"
 #include "duckdb/common/set.hpp"
+#include "duckdb/common/unordered_map.hpp"
+#include "duckdb/common/unordered_set.hpp"
 #include "rest/hoglake_api_client.hpp"
 #include "duckdb/planner/tableref/bound_at_clause.hpp"
 
@@ -114,8 +116,12 @@ public:
 	static constexpr idx_t MIN_COMMIT_ATTEMPT_MS = 35000;
 
 	// -- catalog entry cache ----------------------------------------------
-	//! A name the listing does not hold is asked of the server once per
-	//! transaction (`probe`), and the answer says whether it is remote.
+	//! The namespace a typed name resolves to (DESIGN.md "Identifier
+	//! case"). A server that resolves case is asked for the typed name,
+	//! once per transaction and spelling; against an older one the listing
+	//! resolves it, and a name the listing does not hold is asked of the
+	//! server (`probe`). The answer says whether the schema is remote.
+	//! Without `probe` only what this transaction already holds is used.
 	optional_ptr<HoglakeSchemaEntry> GetSchema(const string &name, bool probe = true);
 	void ScanSchemas(const std::function<void(HoglakeSchemaEntry &)> &callback);
 	//! Register a schema entry created inside this transaction (eager DDL).
@@ -124,6 +130,8 @@ public:
 private:
 	//! caller must hold transaction_lock
 	void LoadSchemas();
+	//! The entry for a stored namespace name, made on first use
+	HoglakeSchemaEntry &SchemaEntryFor(const string &stored, bool remote);
 	idx_t GetSnapshotInternal();
 
 private:
@@ -133,22 +141,26 @@ private:
 	//! pinned snapshot; invalid until first use
 	optional_idx pinned_snapshot;
 	bool schemas_loaded = false;
-	case_insensitive_map_t<unique_ptr<HoglakeSchemaEntry>> schemas;
-	//! CI-colliding namespace groups: lookups throw ambiguity; listings
-	//! skip them (same policy as tables)
-	case_insensitive_map_t<vector<string>> ambiguous_schemas;
-	//! get-namespace answers for names the listing does not hold (null =
-	//! 404); kept out of `schemas`, so ScanSchemas lists only the listing
-	case_insensitive_map_t<unique_ptr<HoglakeSchemaEntry>> probed_schemas;
+	//! every schema entry of this transaction, one per STORED name,
+	//! compared exactly: two namespaces that differ only by case are two
+	//! entries. Entries are never destroyed while the transaction lives.
+	unordered_map<string, unique_ptr<HoglakeSchemaEntry>> schema_entries;
+	//! the listing's names (all ScanSchemas shows) and their
+	//! case-insensitive index: a name -> the listed names fold-equal to it
+	vector<string> listed_schemas;
+	case_insensitive_map_t<vector<string>> listed_schema_index;
+	//! typed spelling (exact) -> the stored name the server answered for
+	//! it, "" for a 404
+	unordered_map<string, string> schema_lookups;
 	//! buffered appends, one entry per (namespace, table)
 	vector<HoglakeTableAppend> buffered_appends;
 	optional_idx append_read_snapshot;
 	//! buffered deletes, one entry per (namespace, table); at most one
 	//! file registration per data_file_id
 	vector<HoglakeTableDeletes> buffered_deletes;
-	//! tables this transaction ran eager ALTERs on ("ns.table" keys;
-	//! renames record both names)
-	case_insensitive_map_t<bool> altered_tables;
+	//! tables this transaction ran eager ALTERs on ("ns.table" of the
+	//! stored names, compared exactly; renames record both names)
+	unordered_set<string> altered_tables;
 };
 
 } // namespace duckdb
