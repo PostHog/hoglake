@@ -68,6 +68,7 @@ from .models import (
     PartitionField,
     PartitionSpec,
     ScanFile,
+    ScanPage,
     Snapshot,
     SnapshotResolution,
     SortField,
@@ -1943,6 +1944,76 @@ class Table:
             ),
         )
         return [ScanFile.from_wire(f) for f in body]
+
+    def scan_pages(
+        self,
+        snapshot: int | None = None,
+        at_timestamp: datetime | str | None = None,
+        *,
+        page_size: int = 10_000,
+    ) -> Iterator[ScanPage]:
+        """The scan plan one page at a time (``GET .../scan/pages``).
+
+        The same files as :meth:`scan_plan`, in ``(row_id_start,
+        data_file_id)`` order, every page read at the snapshot the first
+        page pins (``ScanPage.snapshot_id``). Travel resolves as in
+        :meth:`scan_plan`. A page holds at most ``page_size`` files
+        (1..50,000; a server serves at most its configured maximum), and
+        may hold fewer, or none, and still not be the last: iteration ends
+        when ``next_page_token`` is None.
+
+        A paged scan must finish within the catalog's snapshot retention.
+        When the pinned snapshot expires between pages the next request
+        raises :class:`ExpiredError`; discard the pages read and iterate
+        again. Arguments are checked when this is called, requests are
+        made as the iterator is consumed. Needs a server with the route:
+        an older one refuses the first page with 401 or 403 when it
+        enforces auth (the route is not on its allow list), else 404.
+        """
+        if (
+            isinstance(page_size, bool)
+            or not isinstance(page_size, int)
+            or not 1 <= page_size <= 50_000
+        ):
+            raise ValueError(
+                f"page_size must be an integer in 1..50000, got {page_size!r}"
+            )
+        first = {
+            "page_size": page_size,
+            **_travel_params(self._read_snapshot(snapshot, at_timestamp), at_timestamp),
+        }
+        return self._scan_pages(first)
+
+    def _scan_pages(self, first: dict[str, Any]) -> Iterator[ScanPage]:
+        client = self._namespace._catalog._client
+        params = first
+        while True:
+            page = ScanPage.from_wire(
+                client._request("GET", self._path("/scan/pages"), params=params)
+            )
+            if page.next_page_token is not None and page.next_page_token == params.get(
+                "page_token"
+            ):
+                # The same token again would ask for the same page forever.
+                raise MalformedResponseError(
+                    "ScanPage: next_page_token repeats the token of the page it answered"
+                )
+            yield page
+            if page.next_page_token is None:
+                return
+            # The token carries the snapshot and the page size; repeating them is optional.
+            params = {"page_token": page.next_page_token}
+
+    def scan_files(
+        self,
+        snapshot: int | None = None,
+        at_timestamp: datetime | str | None = None,
+        *,
+        page_size: int = 10_000,
+    ) -> Iterator[ScanFile]:
+        """:meth:`scan_pages` flattened: each file of the plan, page by page."""
+        pages = self.scan_pages(snapshot, at_timestamp, page_size=page_size)
+        return (f for page in pages for f in page.files)
 
     def changes(
         self, from_snapshot: int, to_snapshot: int | None = None
