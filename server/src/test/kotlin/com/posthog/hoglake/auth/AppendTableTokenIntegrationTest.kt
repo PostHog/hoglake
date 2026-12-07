@@ -67,11 +67,11 @@ class AppendTableTokenIntegrationTest {
 
         // Dropped table (never recreated).
         droppedOnlyUuid = catalogs.createTable(cat, "main", "dropped_only", columns).tableUuid
-        catalogs.dropTable(cat, "main", "dropped_only")
+        catalogs.dropTable(cat, "main", "dropped_only", author = "test", message = "setup")
 
         // Dropped-then-recreated table: old UUID is dropped, new UUID is live.
         recreatedOldUuid = catalogs.createTable(cat, "main", "recreated", columns).tableUuid
-        catalogs.dropTable(cat, "main", "recreated")
+        catalogs.dropTable(cat, "main", "recreated", author = "test", message = "setup")
         recreatedNewUuid = catalogs.createTable(cat, "main", "recreated", columns).tableUuid
 
         // Org-marked contained namespace: layout is org_id=<org>/team_id=9400/<table>/.
@@ -112,7 +112,7 @@ class AppendTableTokenIntegrationTest {
     private fun writeToken(): String =
         TestTokens.mint(pair, TestTokens.tenantClaims(catalogs = mapOf(cat to listOf("write"))))
 
-    private fun <T> withServer(block: (port: Int) -> T): T {
+    private fun withServer(block: (port: Int) -> Unit) {
         val cfg =
             Config(port = 0, hydratorIntervalMs = 0).copy(
                 authMode = AuthMode.ENFORCE.wire,
@@ -123,7 +123,7 @@ class AppendTableTokenIntegrationTest {
         val server = embeddedServer(Netty, configure = { configureApiListener(cfg) }) { app.module(this) }
         try {
             server.start(wait = false)
-            return block(runBlocking { server.engine.resolvedConnectors().first().port })
+            block(runBlocking { server.engine.resolvedConnectors().first().port })
         } finally {
             server.stop(0, 1000)
             app.close()
@@ -234,6 +234,7 @@ class AppendTableTokenIntegrationTest {
                     "/commit",
                     """
                     {
+                        "read_snapshot": $snapAfterFirst,
                         "deletes": [{
                             "namespace": "main",
                             "table": "events",

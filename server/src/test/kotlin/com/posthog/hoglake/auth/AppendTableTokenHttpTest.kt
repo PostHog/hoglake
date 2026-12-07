@@ -102,7 +102,7 @@ class AppendTableTokenHttpTest {
     private inner class FakeState {
         val recordedPaths = linkedSetOf<String>()
         val receipts = linkedMapOf<UUID, CommitResult>()
-        val totalsRequestedFor = mutableListOf<String>()
+        val totalsRequestedFor = mutableListOf<Pair<String, Long?>>()
         var nextSnapshot = 3L
 
         private val idCol =
@@ -191,9 +191,10 @@ class AppendTableTokenHttpTest {
                     "getCatalog" -> CatalogInfo(1, args!![0] as String, dataPath, 2, 1)
                     "getTable" -> {
                         val table = args!![2] as String
+                        val snapshot = args[3] as Long?
                         val totals = args[5] as Boolean
-                        if (totals) totalsRequestedFor += table
-                        tableInfo(args[1] as String, table, args[3] as Long?)
+                        if (totals) totalsRequestedFor += table to snapshot
+                        tableInfo(args[1] as String, table, snapshot)
                     }
                     "planScan" -> emptyList<Any>()
                     "listFiles" -> emptyList<Any>()
@@ -462,8 +463,9 @@ class AppendTableTokenHttpTest {
                     setBody("""["2026-01-01"]""")
                 }
             assertThat(lookupOther.status).isEqualTo(HttpStatusCode.NotFound)
-            // Table totals are never computed for ungranted or non-current tables.
-            assertThat(state.totalsRequestedFor).containsOnly("events")
+            // Table totals are never computed for ungranted or non-current tables,
+            // and unpinned table reads stay unpinned (snapshot=null) for fast sampled totals.
+            assertThat(state.totalsRequestedFor).containsOnly("events" to null)
 
             // Drop, truncate, alter, and listings are refused with 403.
             assertThat(

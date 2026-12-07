@@ -513,12 +513,17 @@ fun Application.installApiRoutes(
                                                         reqSnapshot,
                                                         reqAt,
                                                     )
+                                                // Keep unpinned reads unpinned so PostgreSQL uses fast
+                                                // sampled totals instead of full time-travel aggregation;
+                                                // requireAppendTableUuid below re-checks the returned UUID.
+                                                val totalsSnapshot =
+                                                    if (reqSnapshot == null && reqAt == null) null else pinned
                                                 call.appendTableRead(catalog, namespace, table) {
                                                     binding.store.getTable(
                                                         catalog,
                                                         namespace,
                                                         table,
-                                                        pinned,
+                                                        totalsSnapshot,
                                                         null,
                                                         totals = true,
                                                     )
