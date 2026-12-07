@@ -9,6 +9,7 @@ import com.posthog.hoglake.model.HoglakeException
 import com.posthog.hoglake.model.MaintenanceTrigger
 import com.posthog.hoglake.model.ScanPage
 import com.posthog.hoglake.model.TableAppend
+import com.posthog.hoglake.persistence.TableRepo
 import com.posthog.hoglake.store.PostgresCatalogStore
 import com.posthog.hoglake.testing.PgTestSupport
 import org.assertj.core.api.Assertions.assertThat
@@ -189,6 +190,54 @@ class ScanPagingExpiryRaceIntegrationTest {
         assertThat(store.getCatalog(cat).earliestSnapshotId).isEqualTo(head)
         assertThat(rowsOf("s3://race/$cat/a")).isZero()
         assertThat(result.exceptionOrNull())
+            .isInstanceOf(HoglakeException.Expired::class.java)
+            .hasMessageContaining("plan again")
+    }
+
+    @Test
+    fun `a table dropped after the pin whose version expiry purges mid-request is a 410, not a 404`() {
+        // a continuation, and a first page pinned to the snapshot, take the same path
+        for (continuation in listOf(true, false)) droppedAndPurgedMidRequest(continuation)
+    }
+
+    private fun droppedAndPurgedMidRequest(continuation: Boolean) {
+        val (cat, pin) = fixture()
+        val token = if (continuation) ScanPageToken.parse(page(cat, pin, null).nextPageToken!!) else null
+        store.dropTable(cat, "ns", "t", author = "test", message = "drop")
+        val head = store.getCatalog(cat).headSnapshotId
+        var fired = false
+        // After the continuation's floor check passed, before the table is resolved at the pin:
+        // the sweep raises the floor past the drop and purges the version row the pin resolves.
+        db.jdbi.setSqlLogger(
+            object : SqlLogger {
+                override fun logBeforeExecution(context: StatementContext) {
+                    if (!fired && context.rawSql == TableRepo.FIND_AT_SQL) {
+                        fired = true
+                        ageBelow(cat, head)
+                        expiry.runOnce(cat, 1_000)
+                    }
+                }
+            },
+        )
+        val result =
+            try {
+                runCatching { page(cat, pin, token) }
+            } finally {
+                db.jdbi.setSqlLogger(SqlLogger.NOP_SQL_LOGGER)
+            }
+        assertThat(fired).describedAs("continuation=$continuation").isTrue()
+        assertThat(store.getCatalog(cat).earliestSnapshotId).isEqualTo(head)
+        // the version row the pin resolved is gone, so the table is not found at the pin
+        assertThat(
+            db.jdbi.withHandleUnchecked { h ->
+                h.createQuery(
+                    "SELECT count(*) FROM hog_table_version WHERE catalog_id = " +
+                        "(SELECT catalog_id FROM hog_catalog WHERE name = :c) AND name = 't'",
+                ).bind("c", cat).mapTo(Long::class.java).one()
+            },
+        ).isZero()
+        assertThat(result.exceptionOrNull())
+            .describedAs("continuation=$continuation")
             .isInstanceOf(HoglakeException.Expired::class.java)
             .hasMessageContaining("plan again")
     }

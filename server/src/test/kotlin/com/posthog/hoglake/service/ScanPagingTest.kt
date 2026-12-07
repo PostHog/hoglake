@@ -9,6 +9,7 @@ import com.posthog.hoglake.model.FileColumnStats
 import com.posthog.hoglake.model.HoglakeException
 import com.posthog.hoglake.model.ScanFile
 import com.posthog.hoglake.model.StatsState
+import com.posthog.hoglake.persistence.FileRepo
 import com.posthog.hoglake.stats.IcebergSingleValue
 import com.posthog.hoglake.wireObjectMapper
 import org.assertj.core.api.Assertions.assertThat
@@ -279,10 +280,23 @@ class ScanPagingTest {
         for (entry in stats) {
             val one = file(columnStats = listOf(entry))
             val two = file(columnStats = listOf(entry, entry))
-            assertThat(ScanPageBudget.estimate(two) - ScanPageBudget.estimate(one))
+            val charged = ScanPageBudget.estimate(two) - ScanPageBudget.estimate(one)
+            assertThat(charged)
                 .`as`("${entry.type} entry")
                 .isGreaterThanOrEqualTo(rendered(two) - rendered(one))
+            // The floor a page measures before reading the bounds never exceeds
+            // the charge, so a file it refuses the estimate would refuse; it is
+            // the charge itself but for a string's escapes.
+            val floor = ScanPageBudget.entryFloor(entry.type, sizeOf(entry))
+            assertThat(floor).`as`("${entry.type} floor").isLessThanOrEqualTo(charged)
+            if (entry.type != ColType.STRING && entry.type != ColType.JSON) {
+                assertThat(floor).`as`("${entry.type} floor").isEqualTo(charged)
+            }
         }
+        // A string without escapes is measured exactly: a bound of N bytes, N + 2 rendered.
+        val plain = stat(ColType.STRING, "a".repeat(5_000).toByteArray(), null)
+        assertThat(ScanPageBudget.entryFloor(ColType.STRING, sizeOf(plain)))
+            .isEqualTo(ScanPageBudget.estimate(file(columnStats = listOf(plain))) - ScanPageBudget.estimate(file()))
         // Each partition value alone, the same way: null, empty, plain, and
         // each escape.
         for (value in listOf(null, "", "abc", "\\".repeat(8), "\"".repeat(8), "\u0001".repeat(8), emoji, lone)) {
@@ -337,6 +351,16 @@ class ScanPagingTest {
             assertThat(ScanPageBudget.estimate(build("\uD800")) - ScanPageBudget.estimate(build("a"))).isEqualTo(5L)
         }
     }
+
+    private fun sizeOf(entry: FileColumnStats) =
+        FileRepo.ColumnStatsSize(
+            entry.fieldId,
+            entry.stats.valueCount,
+            entry.stats.nullCount,
+            entry.stats.nanCount,
+            entry.stats.lowerBound?.size?.toLong(),
+            entry.stats.upperBound?.size?.toLong(),
+        )
 
     private fun file(
         path: String = "s3://b/t/f.parquet",

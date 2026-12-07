@@ -144,8 +144,9 @@ data class Config(
      * and at most Int.MAX_VALUE. A read session's served plan and a served
      * import table's are capped too (a stream table's scoped plan is bounded
      * by HOGLAKE_MOUNT_SCAN_FILE_BUDGET instead), and a read session cannot
-     * page: set it only once `hoglake_scan_files{mode="unpaged"}` and
-     * `{mode="read_session"}` show no caller that needs a larger plan.
+     * page: set it only once `hoglake_scan_files_max{mode="unpaged"}` and
+     * `{mode="read_session"}`, over a window, show no caller that needs a
+     * larger plan (server/README.md has the query).
      */
     val scanUnpagedMaxFiles: Long = env("HOGLAKE_SCAN_UNPAGED_MAX_FILES", "0").toLong(),
     /**

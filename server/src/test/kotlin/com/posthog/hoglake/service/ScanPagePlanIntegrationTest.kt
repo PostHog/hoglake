@@ -6,6 +6,7 @@ import com.posthog.hoglake.model.ColumnDef
 import com.posthog.hoglake.testing.PgTestSupport
 import com.posthog.hoglake.wireObjectMapper
 import org.assertj.core.api.Assertions.assertThat
+import org.assertj.core.api.Assertions.within
 import org.jdbi.v3.core.kotlin.useHandleUnchecked
 import org.jdbi.v3.core.kotlin.withHandleUnchecked
 import org.junit.jupiter.api.AfterAll
@@ -32,12 +33,12 @@ class ScanPagePlanIntegrationTest {
 
         /**
          * Shared buffers per page row: its read-back by primary key, its DV
-         * probe and its partition-value probe. Measured 11.0 on this fixture
-         * (4 + 2 + 5, two partition keys): 6,122 buffers for a page of 1,000
-         * reading back the 550 visible rows of an 1,100-entry window, about
-         * 6 ms (11 µs per file returned); 1,161 at a page of 100, about 3 ms.
+         * probe and its partition-value probe. Measured 12.0 on this fixture
+         * (4 + 3 + 5, two partition keys, [DV_HISTORY] superseded versions
+         * behind each DV): 6,672 buffers for a page of 1,000 reading back the
+         * 550 visible rows of an 1,100-entry window.
          */
-        const val BUFFERS_PER_PAGE_ROW = 12
+        const val BUFFERS_PER_PAGE_ROW = 13
 
         /**
          * Shared buffers of the window's index range and heap visibility
@@ -46,6 +47,9 @@ class ScanPagePlanIntegrationTest {
          * committed out of key order.
          */
         const val WINDOW_BUFFERS = 120
+
+        /** Superseded versions of each DV, every one begun before the snapshot. */
+        const val DV_HISTORY = 40
     }
 
     private val db = PgTestSupport.freshDatabase(productionSession = true)
@@ -75,8 +79,10 @@ class ScanPagePlanIntegrationTest {
                     .toMap()
             tableId = tables.getValue("t")
             snapshot = db.head("plan")
+            assertThat(snapshot).isGreaterThanOrEqualTo(1L)
             // Half the subject's rows ended at the snapshot (not visible), interleaved;
-            // a neighbour table of the same size; a DV on every 41st file.
+            // a neighbour table of the same size; a DV on every 41st file, live from
+            // snapshot 1, over DV_HISTORY superseded versions of it ended there.
             h.createUpdate(
                 """
                 INSERT INTO hog_data_file (catalog_id, data_file_id, table_id, begin_snapshot, end_snapshot,
@@ -92,8 +98,19 @@ class ScanPagePlanIntegrationTest {
                 """
                 INSERT INTO hog_delete_file (catalog_id, delete_file_id, table_id, data_file_id,
                     begin_snapshot, path, delete_count, file_size_bytes)
-                SELECT catalog_id, data_file_id, table_id, data_file_id, 0, 's3://plan/dv/' || data_file_id, 1, 1
+                SELECT catalog_id, data_file_id, table_id, data_file_id, 1, 's3://plan/dv/' || data_file_id, 1, 1
                 FROM hog_data_file WHERE catalog_id = ? AND data_file_id % 41 = 0
+                """,
+                catalogId,
+            )
+            h.execute(
+                """
+                INSERT INTO hog_delete_file (catalog_id, delete_file_id, table_id, data_file_id,
+                    begin_snapshot, end_snapshot, path, delete_count, file_size_bytes)
+                SELECT catalog_id, $FILES + data_file_id * $DV_HISTORY + k, table_id, data_file_id, 0, 1,
+                    's3://plan/dv/' || data_file_id || '-' || k, 1, 1
+                FROM hog_data_file CROSS JOIN generate_series(0, $DV_HISTORY - 1) k
+                WHERE catalog_id = ? AND data_file_id % 41 = 0
                 """,
                 catalogId,
             )
@@ -129,6 +146,27 @@ class ScanPagePlanIntegrationTest {
                 """,
             ).bind("s", snapshot).bind("c", catalogId).bind("t", tableId).bind("r", afterRow).bind("i", afterId)
                 .bind("n", EXAMINE).mapTo(Long::class.java).one()
+        }
+
+    /** The DV-bearing files among the first [limit] visible rows of the window, counted apart from the statement. */
+    private fun dvFilesInPage(
+        afterRow: Long,
+        afterId: Long,
+        limit: Int,
+    ): Long =
+        db.jdbi.withHandleUnchecked { h ->
+            h.createQuery(
+                """
+                SELECT count(*) FILTER (WHERE data_file_id % 41 = 0)
+                  FROM (SELECT data_file_id FROM (
+                          SELECT data_file_id, row_id_start, begin_snapshot, end_snapshot FROM hog_data_file
+                           WHERE catalog_id = :c AND table_id = :t AND (row_id_start, data_file_id) > (:r, :i)
+                           ORDER BY row_id_start, data_file_id LIMIT :n) w
+                         WHERE begin_snapshot <= :s AND (end_snapshot IS NULL OR :s < end_snapshot)
+                         ORDER BY row_id_start, data_file_id LIMIT :limit) v
+                """,
+            ).bind("s", snapshot).bind("c", catalogId).bind("t", tableId).bind("r", afterRow).bind("i", afterId)
+                .bind("n", EXAMINE).bind("limit", limit).mapTo(Long::class.java).one()
         }
 
     private fun plan(
@@ -225,6 +263,21 @@ class ScanPagePlanIntegrationTest {
                     val probed = setOf("hog_delete_file", "hog_file_partition_value")
                     val probes = all.filter { it["Relation Name"]?.asText() in probed }
                     assertThat(probes.map { it["Relation Name"].asText() }.toSet()).describedAs(label).isEqualTo(probed)
+                    // The DV probe seeks the newest version begun at the snapshot and reads
+                    // that one: none of the file's superseded history is examined.
+                    val dv = probes.single { it["Relation Name"].asText() == "hog_delete_file" }
+                    assertThat(
+                        dv["Index Name"].asText(),
+                    ).describedAs(label).isEqualTo("hog_delete_file_snapshot_lookup")
+                    assertThat(dv["Rows Removed by Filter"]?.asLong() ?: 0L).describedAs(label).isZero()
+                    // One row per DV-bearing file in total, never a version of its history: the
+                    // per-loop average is reported to two decimals, hence the rounding allowance.
+                    val dvRows = dv["Actual Rows"].asDouble() * dv["Actual Loops"].asLong()
+                    val dvFiles = dvFilesInPage(afterRow, afterId, limit)
+                    // past the table's end the page holds no file, so no DV either
+                    if (expected > 0) assertThat(dvFiles).describedAs(label).isPositive()
+                    assertThat(dvRows).describedAs(label)
+                        .isCloseTo(dvFiles.toDouble(), within(0.005 * dv["Actual Loops"].asLong() + 0.01))
                     for (probe in readBack + probes) {
                         val what = "$label ${probe["Relation Name"]}"
                         assertThat(probe["Node Type"].asText()).describedAs(what).doesNotContain("Seq Scan")

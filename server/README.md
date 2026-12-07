@@ -642,8 +642,9 @@ only, and a remote schema relays the request to its host: upgrade Hosts
 before Guests, since a Host without the route answers 401 or 403 when it
 enforces auth, which the Guest relays as its caller's own refusal, and
 otherwise a 404 that the Guest reports as an invalid answer. Metrics:
-`hoglake_scan_requests_total{mode}` and `hoglake_scan_files{mode}`
-(`unpaged`, `first`, `continuation`, `read_session`), and
+`hoglake_scan_requests_total{mode}` and the summary
+`hoglake_scan_files{mode}`, exported as `hoglake_scan_files_count`,
+`_sum` and `_max` (`unpaged`, `first`, `continuation`, `read_session`), and
 `hoglake_scan_page_token_refusals_total{reason}` (`malformed`,
 `mismatch`, `expired`).
 
@@ -654,9 +655,20 @@ whole plan. The default, 0, is no cap, and it ships off; the most it
 takes is 2,147,483,647. A read session's served plan and a served
 import table's are capped too; a stream table's scoped plan is bounded
 by `HOGLAKE_MOUNT_SCAN_FILE_BUDGET` instead. A read session cannot page,
-so set the cap only once `hoglake_scan_files{mode="unpaged"}` and
-`hoglake_scan_files{mode="read_session"}` show no caller that still
-needs a larger plan. Hoglite keeps its own fixed caps.
+so set the cap only above the largest plan served over an observation
+window that covers every caller's cycle, across replicas:
+
+```promql
+max(max_over_time(hoglake_scan_files_max{mode=~"unpaged|read_session"}[7d]))
+```
+
+and only when
+`sum(increase(hoglake_scan_requests_total{mode=~"unpaged|read_session"}[7d]))`
+shows such plans were served in that window: no data does not show the
+cap is safe. `_max` holds a plan for two to three minutes (Micrometer
+rotates one of its three buckets every one-minute `PrometheusConfig.DEFAULT`
+step), so the check sees every peak only when scraped at least every two
+minutes. Hoglite keeps its own fixed caps.
 
 ### Partitioning
 

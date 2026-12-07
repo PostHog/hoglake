@@ -1,6 +1,7 @@
 package com.posthog.hoglake.service
 
 import com.posthog.hoglake.model.CatalogInfo
+import com.posthog.hoglake.model.Column
 import com.posthog.hoglake.model.DataFile
 import com.posthog.hoglake.model.DeleteFile
 import com.posthog.hoglake.model.HoglakeException
@@ -128,10 +129,15 @@ class ScanService(
          * whether the snapshot sees it. Only the first `:limit` visible rows
          * of the window (the most the page can return) read their payload
          * back by primary key and probe their DV and partition values, each
-         * a LATERAL by the row's key (`OFFSET 0` keeps the probe from being
-         * flattened into a join, so the planner cannot hash the catalog's
-         * deletion vectors); the other rows cost their index entry and heap
-         * visibility check, nothing more. A split-offset array longer than
+         * a LATERAL by the row's key (`OFFSET 0`, and the DV probe's
+         * `LIMIT 1`, keep a probe from being flattened into a join, so the
+         * planner cannot hash the catalog's deletion vectors); the other rows
+         * cost their index entry and heap visibility check, nothing more. The
+         * DV probe seeks the newest version begun at or before the snapshot
+         * on `hog_delete_file_snapshot_lookup` and checks its end outside the
+         * limit, as PartitionLookupRepo's totals do: the one DV visible at
+         * the snapshot, if any, is that version, and the probe reads one row
+         * however much of the file's DV history is retained. A split-offset array longer than
          * `:inlineOffsets` is left out and counted instead.
          */
         internal fun pageSql(): String =
@@ -167,13 +173,18 @@ class ScanService(
                     OFFSET 0
                    ) f ON true
               LEFT JOIN LATERAL (
-                    SELECT d.delete_file_id, d.path, d.file_format, d.delete_count,
-                           d.file_size_bytes, d.begin_snapshot
-                      FROM hog_delete_file d
-                     WHERE r.visible AND r.visible_rank <= :limit AND d.catalog_id = :catalogId
-                       AND d.data_file_id = r.data_file_id
-                       AND ${FileRepo.visibleAt("d")}
-                    OFFSET 0
+                    SELECT d.* FROM (
+                        SELECT d.delete_file_id, d.path, d.file_format, d.delete_count,
+                               d.file_size_bytes, d.begin_snapshot, d.end_snapshot
+                          FROM hog_delete_file d
+                         WHERE r.visible AND r.visible_rank <= :limit AND d.catalog_id = :catalogId
+                           AND d.data_file_id = r.data_file_id AND d.begin_snapshot <= :snapshot
+                         ORDER BY d.begin_snapshot DESC, d.delete_file_id DESC
+                         LIMIT 1
+                    ) d
+                     -- Defensive: a DV ends only when its successor begins or its data
+                     -- file ends at the same snapshot, so for a visible file it never fires.
+                     WHERE d.end_snapshot IS NULL OR :snapshot < d.end_snapshot
                    ) dv ON true
               LEFT JOIN LATERAL (
                     SELECT array_agg(v.value ORDER BY v.key_index) AS partition_values
@@ -331,14 +342,16 @@ class ScanService(
      * visible rows read their payload, DV and partition values, so what the
      * statement returns scales with the page, not with the window; inline
      * split offsets are capped so those rows' arrays fit the byte target.
-     * Statistics are read by id for the page's provided files, long split
-     * offsets by id for the files it returns. Measured
+     * Statistics of the requested visible leaves are measured by id for
+     * the provided files read back, then read for those the byte target can
+     * hold ([withPageStats]); long split offsets by id for the files the
+     * page returns. Measured
      * (ScanPagePlanIntegrationTest, 120,000 files over two tables, half of
-     * the subject's not visible): about 11 shared buffers per file read
-     * back (primary key 4, DV probe 2, two partition values 5) plus the
-     * window's index range and visibility checks, 59 buffers for 1,100
-     * entries in key order; 6,122 buffers and about 6 ms (11 µs per file)
-     * for a page of 1,000 that reads back 550 files.
+     * the subject's not visible, 40 superseded versions behind each DV):
+     * about 12 shared buffers per file read back (primary key 4, DV probe 3,
+     * two partition values 5) plus the window's index range and visibility
+     * checks, 59 buffers for 1,100 entries in key order; 6,672 buffers for a
+     * page of 1,000 that reads back 550 files.
      *
      * The page closes at its file count or when [ScanPageBudget] refuses a
      * file; the next token resumes after the last row CONSUMED.
@@ -348,7 +361,12 @@ class ScanService(
      * and which the floor never undoes (ExpiryService), so a floor read
      * after the page's statements that is still at or below the snapshot
      * proves no row of the page was missing when they ran; above it, the
-     * page is [HoglakeException.Expired] and the client plans again.
+     * page is [HoglakeException.Expired] and the client plans again. The
+     * same holds for the namespace and table rows the page resolves after
+     * the snapshot, so the floor is read however the page ends, as
+     * CatalogService's pinned reads read it: a table renamed or dropped
+     * after the pin whose version row expiry purged mid-request is a 410,
+     * not a 404.
      */
     fun planScanPage(
         catalog: String,
@@ -361,127 +379,211 @@ class ScanService(
         paging: ScanPaging,
     ): ScanPage =
         jdbi.withHandleUnchecked { h ->
-            val target = paging.resolving { resolve(h, catalog, namespace, table, snapshot, atTimestamp) }
-            val cat = target.cat
-            val at = target.at
-            val t = target.t
-            val pageSize = paging.requestedPageSize(pageLimits)
-            val scope =
-                ScanPageToken.scopeOf(
-                    cat.catalogId,
-                    t.tableId,
-                    t.tableUuid,
-                    at,
-                    pageSize,
-                    columnStats,
-                    splitOffsets,
-                )
-            paging.requireScope(scope)
-            val byFieldId = columnStats?.let { columnsByFieldId(TableRepo.columnsAt(h, cat.catalogId, t.tableId, at)) }
-            val leafIds = byFieldId?.filterValues { (_, column) -> column.children.isEmpty() }?.keys.orEmpty()
-            val limit = pageLimits.effectivePageSize(pageSize, columnStats, leafIds)
-            val examine = limit.toLong() + pageLimits.skipAllowance
-            // The page's inline arrays stay under its byte target: at most `limit`
-            // rows select theirs, 8 bytes an entry. A longer one is read by id,
-            // charged the same 20 bytes an entry, so the page closes where it would.
-            val inlineOffsets = minOf(pageLimits.inlineSplitOffsets.toLong(), pageLimits.pageTargetBytes / (8L * limit))
-            val rows =
-                h.createQuery(pageSql())
-                    .bind("catalogId", cat.catalogId)
-                    .bind("tableId", t.tableId)
-                    .bind("snapshot", at)
-                    .bind("splitOffsets", splitOffsets)
-                    .bind("inlineOffsets", inlineOffsets)
-                    .bind("afterRow", paging.token?.afterRow ?: -1L)
-                    .bind("afterId", paging.token?.afterId ?: -1L)
-                    .bind("examine", examine)
-                    .bind("limit", limit)
-                    .map { rs, _ ->
-                        PageRow(
-                            rowIdStart = rs.getLong("row_id_start"),
-                            dataFileId = rs.getLong("data_file_id"),
-                            visible = rs.getBoolean("visible"),
-                            // `path` is NOT NULL: null here is a row the statement did not read back.
-                            file = if (rs.getString("path") == null) null else scanFile(rs),
-                            splitOffsetCount = rs.getLong("split_offset_count").let { if (rs.wasNull()) 0L else it },
-                        )
-                    }
-                    .list()
-            // Statistics for the visible rows the page could return (the
-            // statement selected at most `limit`), read before the budget
-            // decides, which charges each file whole.
-            var candidates = rows.mapNotNull { it.file }
-            if (byFieldId != null) {
-                val provided = candidates.filter { it.dataFile.statsState == StatsState.PROVIDED }
-                val statsByFile =
-                    FileRepo.providedColumnStatsOf(
-                        h,
-                        cat.catalogId,
-                        t.tableId,
-                        provided.map { it.dataFile.dataFileId },
-                        columnStats.fieldIds,
-                    )
-                candidates =
-                    candidates.map { file ->
-                        if (file.dataFile.statsState != StatsState.PROVIDED) return@map file
-                        val stats = resolveColumnStats(statsByFile[file.dataFile.dataFileId].orEmpty(), byFieldId)
-                        file.copy(dataFile = file.dataFile.copy(columnStats = stats))
-                    }
-            }
-            val byId = candidates.associateBy { it.dataFile.dataFileId }
-            val budget = ScanPageBudget(pageLimits.pageTargetBytes)
-            val accepted = mutableListOf<ScanFile>()
-            val longOffsets = mutableMapOf<Long, Long>()
-            var last: PageRow? = null
-            var stopped = false
-            for (row in rows) {
-                if (row.visible) {
-                    if (accepted.size == limit) {
-                        stopped = true
-                        break
-                    }
-                    val file = byId.getValue(row.dataFileId)
-                    // An array past the inline length is read below; its 20 bytes
-                    // per entry are charged from its length now.
-                    val alone = splitOffsets && row.splitOffsetCount > inlineOffsets
-                    val extra = if (alone) 20L * row.splitOffsetCount else 0L
-                    if (!budget.tryAdd(ScanPageBudget.estimate(file) + extra)) {
-                        stopped = true
-                        break
-                    }
-                    accepted += file
-                    if (alone) longOffsets[row.dataFileId] = row.splitOffsetCount
-                }
-                last = row
-            }
-            val files =
-                if (longOffsets.isEmpty()) {
-                    accepted
-                } else {
-                    withLongSplitOffsets(
-                        h,
-                        cat.catalogId,
-                        accepted,
-                        longOffsets,
+            val (cat, at) = paging.resolving { resolveAt(h, catalog, snapshot, atTimestamp) }
+            // The floor is read last whatever the page ends in: a table resolved at
+            // a snapshot expiry has since passed can be missing (its version row
+            // purged), and that is the 410, not a 404.
+            try {
+                val t = resolveTable(h, catalog, cat, namespace, table, at, snapshot, atTimestamp)
+                page(h, cat, at, t, columnStats, splitOffsets, paging)
+            } finally {
+                val floor = TimeTravelRepo.expiryFloor(h, cat.catalogId)
+                if (at < floor.earliestSnapshotId) {
+                    throw HoglakeException.Expired(
+                        "snapshot $at expired while the scan was paged (earliest retained snapshot is " +
+                            "${floor.earliestSnapshotId}${floor.reachedAtSuffix()}) for catalog '${cat.name}'; " +
+                            "plan again from the first page",
                     )
                 }
-            val floor = TimeTravelRepo.expiryFloor(h, cat.catalogId)
-            if (at < floor.earliestSnapshotId) {
-                throw HoglakeException.Expired(
-                    "snapshot $at expired while the scan was paged (earliest retained snapshot is " +
-                        "${floor.earliestSnapshotId}${floor.reachedAtSuffix()}) for catalog '${cat.name}'; " +
-                        "plan again from the first page",
-                )
             }
-            val next =
-                if (!stopped && rows.size < examine) {
-                    null
-                } else {
-                    val key = checkNotNull(last) { "a page that is not the last consumed no row" }
-                    ScanPageToken(at, key.rowIdStart, key.dataFileId, pageSize, scope).encode()
-                }
-            ScanPage(at, t.tableUuid, files, next)
         }
+
+    /** [planScanPage]'s page of [t] at [at], before the floor is read. */
+    private fun page(
+        h: Handle,
+        cat: CatalogInfo,
+        at: Long,
+        t: TableRow,
+        columnStats: ColumnStatsRequest?,
+        splitOffsets: Boolean,
+        paging: ScanPaging,
+    ): ScanPage {
+        val pageSize = paging.requestedPageSize(pageLimits)
+        val scope =
+            ScanPageToken.scopeOf(
+                cat.catalogId,
+                t.tableId,
+                t.tableUuid,
+                at,
+                pageSize,
+                columnStats,
+                splitOffsets,
+            )
+        paging.requireScope(scope)
+        val byFieldId = columnStats?.let { columnsByFieldId(TableRepo.columnsAt(h, cat.catalogId, t.tableId, at)) }
+        val leafIds = byFieldId?.filterValues { (_, column) -> column.children.isEmpty() }?.keys.orEmpty()
+        val limit = pageLimits.effectivePageSize(pageSize, columnStats, leafIds)
+        val examine = limit.toLong() + pageLimits.skipAllowance
+        // The page's inline arrays stay under its byte target: at most `limit`
+        // rows select theirs, 8 bytes an entry. A longer one is read by id,
+        // charged the same 20 bytes an entry, so the page closes where it would.
+        val inlineOffsets = minOf(pageLimits.inlineSplitOffsets.toLong(), pageLimits.pageTargetBytes / (8L * limit))
+        val rows =
+            h.createQuery(pageSql())
+                .bind("catalogId", cat.catalogId)
+                .bind("tableId", t.tableId)
+                .bind("snapshot", at)
+                .bind("splitOffsets", splitOffsets)
+                .bind("inlineOffsets", inlineOffsets)
+                .bind("afterRow", paging.token?.afterRow ?: -1L)
+                .bind("afterId", paging.token?.afterId ?: -1L)
+                .bind("examine", examine)
+                .bind("limit", limit)
+                .map { rs, _ ->
+                    PageRow(
+                        rowIdStart = rs.getLong("row_id_start"),
+                        dataFileId = rs.getLong("data_file_id"),
+                        visible = rs.getBoolean("visible"),
+                        // `path` is NOT NULL: null here is a row the statement did not read back.
+                        file = if (rs.getString("path") == null) null else scanFile(rs),
+                        splitOffsetCount = rs.getLong("split_offset_count").let { if (rs.wasNull()) 0L else it },
+                    )
+                }
+                .list()
+
+        // An array past the inline length is read below; its 20 bytes per
+        // entry are charged from its length.
+        fun alone(row: PageRow) = splitOffsets && row.splitOffsetCount > inlineOffsets
+
+        fun extra(row: PageRow) = if (alone(row)) 20L * row.splitOffsetCount else 0L
+        val readBack = rows.filter { it.file != null }
+        val candidates =
+            if (byFieldId == null) {
+                readBack.associate { it.dataFileId to it.file!! }
+            } else {
+                // Only the visible leaves have statistics to return, and the clamp counted only them.
+                val wanted = columnStats.fieldIds?.intersect(leafIds) ?: leafIds
+                withPageStats(h, cat.catalogId, t.tableId, readBack, wanted, byFieldId, ::extra)
+            }
+        val budget = ScanPageBudget(pageLimits.pageTargetBytes)
+        val accepted = mutableListOf<ScanFile>()
+        val longOffsets = mutableMapOf<Long, Long>()
+        var last: PageRow? = null
+        var stopped = false
+        for (row in rows) {
+            if (row.visible) {
+                if (accepted.size == limit) {
+                    stopped = true
+                    break
+                }
+                // Not a candidate: past the files the budget can hold, so it starts the next page.
+                val file = candidates[row.dataFileId]
+                if (file == null || !budget.tryAdd(ScanPageBudget.estimate(file) + extra(row))) {
+                    stopped = true
+                    break
+                }
+                accepted += file
+                if (alone(row)) longOffsets[row.dataFileId] = row.splitOffsetCount
+            }
+            last = row
+        }
+        val files =
+            if (longOffsets.isEmpty()) {
+                accepted
+            } else {
+                withLongSplitOffsets(
+                    h,
+                    cat.catalogId,
+                    accepted,
+                    longOffsets,
+                )
+            }
+        val next =
+            if (!stopped && rows.size < examine) {
+                null
+            } else {
+                val key = checkNotNull(last) { "a page that is not the last consumed no row" }
+                ScanPageToken(at, key.rowIdStart, key.dataFileId, pageSize, scope).encode()
+            }
+        return ScanPage(at, t.tableUuid, files, next)
+    }
+
+    /**
+     * The page's candidates, [readBack] in key order up to the last the
+     * budget can hold, with their statistics of [wanted]. Each file's
+     * statistics are measured first, bounds by length only
+     * ([FileRepo.providedColumnStatsSizesOf]), at the least
+     * [ScanPageBudget.estimate] can charge them ([ScanPageBudget.entryFloor]);
+     * the candidates end before the first file whose floor takes the
+     * running total past the byte target, which the estimate would refuse,
+     * and only the candidates' statistics are read. So the bounds a page
+     * reads are bounded by its byte target (or by its one file over it),
+     * not by its file count, and a continuation reads again only what the
+     * floor admitted of the files it did not take.
+     *
+     * Two statements, as [planScan]'s two-statement argument: statistics
+     * that change between them (removed by expiry, widened by a type
+     * promotion) only close the page earlier, because [ScanPageBudget.tryAdd]
+     * still charges what was read: a shorter page, never a wrong one. The
+     * sizes statement has the bounds statement's plan and cost (measured on
+     * 2,000 files x 30 columns: 4,255 shared buffers each), so a page with
+     * statistics pays that read about twice for the files it returns; the
+     * 1.08M-file walk of ScanPageScaleIntegrationTest measured 5 to 15%
+     * slower for it.
+     */
+    private fun withPageStats(
+        h: Handle,
+        catalogId: Long,
+        tableId: Long,
+        readBack: List<PageRow>,
+        wanted: Set<Long>,
+        byFieldId: Map<Long, Pair<String, Column>>,
+        extra: (PageRow) -> Long,
+    ): Map<Long, ScanFile> {
+        fun provided(row: PageRow) = row.file!!.dataFile.statsState == StatsState.PROVIDED
+        val sizes =
+            FileRepo.providedColumnStatsSizesOf(
+                h,
+                catalogId,
+                tableId,
+                readBack.filter(::provided).map { it.dataFileId },
+                wanted,
+            )
+        val candidates = mutableListOf<PageRow>()
+        var floor = 0L
+        for (row in readBack) {
+            val measured =
+                ScanPageBudget.estimate(row.file!!) + extra(row) +
+                    sizes[row.dataFileId].orEmpty().sumOf {
+                        ScanPageBudget.entryFloor(byFieldId.getValue(it.fieldId).second.def.type, it)
+                    }
+            if (candidates.isNotEmpty() && floor + measured > pageLimits.pageTargetBytes) break
+            floor += measured
+            candidates += row
+        }
+        val statsByFile =
+            if (wanted.isEmpty()) {
+                emptyMap()
+            } else {
+                FileRepo.providedColumnStatsOf(
+                    h,
+                    catalogId,
+                    tableId,
+                    candidates.filter(::provided).map { it.dataFileId },
+                    wanted,
+                )
+            }
+        return candidates.associate { row ->
+            val file = row.file!!
+            row.dataFileId to
+                if (!provided(row)) {
+                    file
+                } else {
+                    val stats = resolveColumnStats(statsByFile[row.dataFileId].orEmpty(), byFieldId)
+                    file.copy(dataFile = file.dataFile.copy(columnStats = stats))
+                }
+        }
+    }
 
     /**
      * One row of [pageSql]: its key, whether the snapshot sees it, and the
@@ -542,12 +644,7 @@ class ScanService(
         val t: TableRow,
     )
 
-    /**
-     * Resolve [catalog] and the read target, then the namespace and table
-     * alive at it. Same read-target rules as CatalogService.getTable and
-     * listFiles: at most one of [snapshot] / [atTimestamp]; an explicit
-     * target below the expiry floor is Expired (410); a head read never is.
-     */
+    /** [resolveAt], then [resolveTable]. */
     private fun resolve(
         h: Handle,
         catalog: String,
@@ -556,6 +653,22 @@ class ScanService(
         snapshot: Long?,
         atTimestamp: Instant?,
     ): ScanTarget {
+        val (cat, at) = resolveAt(h, catalog, snapshot, atTimestamp)
+        return ScanTarget(cat, at, resolveTable(h, catalog, cat, namespace, table, at, snapshot, atTimestamp))
+    }
+
+    /**
+     * Resolve [catalog] and the read target. Same read-target rules as
+     * CatalogService.getTable and listFiles: at most one of [snapshot] /
+     * [atTimestamp]; an explicit target below the expiry floor is Expired
+     * (410); a head read never is.
+     */
+    private fun resolveAt(
+        h: Handle,
+        catalog: String,
+        snapshot: Long?,
+        atTimestamp: Instant?,
+    ): Pair<CatalogInfo, Long> {
         val cat =
             CatalogRepo.findByName(h, catalog)
                 ?: throw HoglakeException.NotFound("catalog '$catalog'")
@@ -588,16 +701,28 @@ class ScanService(
                 }
             }
         }
+        return cat to at
+    }
+
+    /** The namespace and table alive at [at], which [resolveAt] resolved. */
+    private fun resolveTable(
+        h: Handle,
+        catalog: String,
+        cat: CatalogInfo,
+        namespace: String,
+        table: String,
+        at: Long,
+        snapshot: Long?,
+        atTimestamp: Instant?,
+    ): TableRow {
         // A pinned plan resolves the namespace incarnation alive at the
         // pin, as CatalogService's pinned reads do.
         val pinned = snapshot != null || atTimestamp != null
         val ns = NamespaceRepo.requireForRead(h, cat, namespace, at, pinned)
-        val t =
-            TableRepo.findAt(h, cat.catalogId, ns.namespaceId, table, at)
-                ?: throw HoglakeException.NotFound(
-                    "table '$namespace.$table' in catalog '$catalog' at snapshot $at",
-                )
-        return ScanTarget(cat, at, t)
+        return TableRepo.findAt(h, cat.catalogId, ns.namespaceId, table, at)
+            ?: throw HoglakeException.NotFound(
+                "table '$namespace.$table' in catalog '$catalog' at snapshot $at",
+            )
     }
 
     /** One row of the plan's file+DV statement as a [ScanFile]. */

@@ -1,6 +1,7 @@
 package com.posthog.hoglake.hoglite
 
 import com.posthog.hoglake.commit.CommitService
+import com.posthog.hoglake.model.AlterOp
 import com.posthog.hoglake.model.ColType
 import com.posthog.hoglake.model.ColumnDef
 import com.posthog.hoglake.model.ColumnStats
@@ -11,6 +12,7 @@ import com.posthog.hoglake.model.HoglakeException
 import com.posthog.hoglake.model.ScanPage
 import com.posthog.hoglake.model.TableAppend
 import com.posthog.hoglake.model.TableDeletes
+import com.posthog.hoglake.service.AlterService
 import com.posthog.hoglake.service.CatalogService
 import com.posthog.hoglake.service.ScanPageBudget
 import com.posthog.hoglake.service.ScanPageLimits
@@ -189,12 +191,13 @@ class ScanPagesParityIntegrationTest {
         snapshot: Long? = null,
         columnStats: ScanService.ColumnStatsRequest? = ScanService.ColumnStatsRequest(),
         between: (Int) -> Unit = {},
+        table: String = "t",
     ): List<ScanPage> {
         val out = mutableListOf<ScanPage>()
         var token: ScanPageToken? = null
         do {
             check(out.size < 10_000) { "the scan does not end" }
-            val p = page(store, cat, ScanPaging(pageSize, token), snapshot, columnStats)
+            val p = page(store, cat, ScanPaging(pageSize, token), snapshot, columnStats, table = table)
             out += p
             between(out.size)
             token = p.nextPageToken?.let(ScanPageToken::parse)
@@ -256,6 +259,13 @@ class ScanPagesParityIntegrationTest {
         val exact = pages(store, cat, 28)
         assertThat(exact.map { it.files.size }).containsExactly(28)
         assertThat(exact.single().nextPageToken).isNull()
+        // at head, after the supersession: a12's newest DV, not the one it ended, and a20's first
+        val head = exact.single().files
+        assertThat(head).isEqualTo(store.planScan(cat, "ns", "t", null, null, ScanService.ColumnStatsRequest(), true))
+        assertThat(head.filter { it.deleteFile != null }.associate { it.dataFile.dataFileId to it.deleteFile!!.path })
+            .hasSize(2)
+            .hasEntrySatisfying(dvTarget.dataFile.dataFileId) { assertThat(it).endsWith("/dv2.puffin") }
+            .hasEntrySatisfying(later.dataFile.dataFileId) { assertThat(it).endsWith("/dv3.puffin") }
     }
 
     @ParameterizedTest(name = "{displayName} [{index}] {0}")
@@ -525,6 +535,122 @@ class ScanPagesParityIntegrationTest {
         assertThat(paged.flatMap { it.files }).isEqualTo(
             store.planScan(cat, "ns", "t", null, null, ScanService.ColumnStatsRequest(), splitOffsets = true),
         )
+    }
+
+    /**
+     * [block]'s result, and the id arrays each statistics statement PostgreSQL
+     * ran for it was bound to, in order: (sizes?, file ids, field ids), read
+     * from the executed statement's rendering.
+     */
+    private fun <T> statsReads(block: () -> T): Pair<T, List<Triple<Boolean, List<Long>, List<Long>>>> {
+        val reads = mutableListOf<Triple<Boolean, List<Long>, List<Long>>>()
+        pg?.jdbi?.setSqlLogger(
+            object : SqlLogger {
+                override fun logAfterExecution(context: StatementContext) {
+                    if ("FROM hog_file_column_stats s" !in context.renderedSql) return
+                    val arrays =
+                        Regex("""'\{([0-9",]*)\}'""").findAll(context.statement.toString()).map { m ->
+                            m.groupValues[1].split(',').filter { it.isNotEmpty() }.map { it.trim('"').toLong() }
+                        }.toList()
+                    check(arrays.size == 2) { "expected file and field id arrays in ${context.statement}" }
+                    // A sizes read selects the bounds' lengths and never the bounds themselves.
+                    val lengthsOnly = context.renderedSql.replace(Regex("""octet_length\([^)]*\)"""), "")
+                    val sizes =
+                        "octet_length" in context.renderedSql &&
+                            "lower_bound" !in lengthsOnly && "upper_bound" !in lengthsOnly && '*' !in lengthsOnly
+                    reads += Triple(sizes, arrays[0], arrays[1])
+                }
+            },
+        )
+        return try {
+            block() to reads
+        } finally {
+            pg?.jdbi?.setSqlLogger(SqlLogger.NOP_SQL_LOGGER)
+        }
+    }
+
+    @Test
+    fun `on PostgreSQL a page reads the bounds of only the files it can hold`() {
+        // Large valid string bounds close each page at five files of twelve, exactly
+        // at the byte target; the statistics of a file past that are measured, never read.
+        val (store, cat) = fixture(Backend.POSTGRES)
+        store.createTable(cat, "ns", "s", listOf(ColumnDef("c1", ColType.STRING)))
+        val bound = IcebergSingleValue.encodeString("b".repeat(32 * 1024))
+        store.commit(
+            cat,
+            CommitRequest(
+                appends =
+                    listOf(
+                        TableAppend(
+                            "ns",
+                            "s",
+                            (1..12).map {
+                                FileRegistration(
+                                    "s3://hoglake-it/$cat/s${"%02d".format(it)}.parquet",
+                                    10,
+                                    1_000_000,
+                                    50,
+                                    columnStats = listOf(ColumnStats(1, 1, 0, null, null, bound, bound)),
+                                    // Read by id at this page size and charged from its length (80 KB, more
+                                    // than the bounds), so a floor without that charge reads past the page.
+                                    splitOffsets = (1..4_000L).map { o -> o * 100 },
+                                )
+                            },
+                        ),
+                    ),
+            ),
+        )
+        val unpaged = store.planScan(cat, "ns", "s", null, null, ScanService.ColumnStatsRequest(), true)
+        val each = unpaged.map { ScanPageBudget.estimate(it) }.distinct().single()
+        val target = each * 5
+        val (paged, reads) =
+            statsReads {
+                pages(
+                    PostgresCatalogStore(
+                        CatalogService(pg!!.jdbi),
+                        CommitService(pg!!.jdbi),
+                        ScanService(pg!!.jdbi, ScanPageLimits(pageTargetBytes = target)),
+                    ),
+                    cat,
+                    null,
+                    table = "s",
+                )
+            }
+        assertThat(paged.map { it.files.size }).containsExactly(5, 5, 2)
+        assertThat(paged.flatMap { it.files }).isEqualTo(unpaged)
+        // per page: the read-back files measured, then only the page's own read
+        val read = reads.filter { !it.first }.map { it.second }
+        assertThat(read).isEqualTo(paged.map { p -> p.files.map { it.dataFile.dataFileId } })
+        assertThat(reads.filter { it.first }.map { it.second.size }).containsExactly(12, 7, 2)
+    }
+
+    @Test
+    fun `on PostgreSQL a page reads statistics of visible leaf columns only`() {
+        val (store, cat) = fixture(Backend.POSTGRES)
+        append(store, cat, (1..3).map { "f$it" })
+        AlterService(pg!!.jdbi).alterTable(cat, "ns", "t", listOf(AlterOp.DropColumn("c3")))
+        val (paged, reads) = statsReads { pages(store, cat, null) }
+        assertThat(paged.flatMap { it.files }).isEqualTo(
+            store.planScan(cat, "ns", "t", null, null, ScanService.ColumnStatsRequest(), splitOffsets = true),
+        )
+        assertThat(paged.single().files).allSatisfy { f ->
+            assertThat(f.dataFile.columnStats!!.map { it.fieldId }).containsExactly(1L, 2L)
+        }
+        // both statements, unnarrowed: the visible leaves, never the dropped column's stored rows
+        assertThat(reads).hasSize(2)
+        assertThat(reads).allSatisfy { assertThat(it.third).containsExactlyInAnyOrder(1L, 2L) }
+        // narrowed to a dropped and a visible column: the visible one alone
+        val (narrowedPages, narrowed) =
+            statsReads { pages(store, cat, null, columnStats = ScanService.ColumnStatsRequest(setOf(1, 3))) }
+        assertThat(narrowed).hasSize(2).allSatisfy { assertThat(it.third).containsExactly(1L) }
+        assertThat(narrowedPages.single().files).hasSize(3).allSatisfy { f ->
+            assertThat(f.dataFile.columnStats!!.map { it.fieldId }).containsExactly(1L)
+        }
+        // narrowed to the dropped column alone: no statistics statement
+        val (onlyDropped, none) =
+            statsReads { pages(store, cat, null, columnStats = ScanService.ColumnStatsRequest(setOf(3))) }
+        assertThat(none).isEmpty()
+        assertThat(onlyDropped.single().files).allSatisfy { assertThat(it.dataFile.columnStats).isEmpty() }
     }
 
     @Test

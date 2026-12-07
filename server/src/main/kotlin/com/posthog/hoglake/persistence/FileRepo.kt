@@ -379,10 +379,13 @@ object FileRepo {
      * `stats_state = 'provided'` stays in the statement, for the reason
      * [providedColumnStatsAt] gives.
      */
-    internal fun scopedColumnStatsSql(filtered: Boolean): String =
+    internal fun scopedColumnStatsSql(
+        filtered: Boolean,
+        sizes: Boolean = false,
+    ): String =
         """
         SELECT s.data_file_id, s.field_id, s.value_count, s.null_count, s.nan_count,
-               s.lower_bound, s.upper_bound
+               ${if (sizes) "octet_length(s.lower_bound) AS lower_bytes, octet_length(s.upper_bound) AS upper_bytes" else "s.lower_bound, s.upper_bound"}
           FROM hog_file_column_stats s
           JOIN hog_data_file df
             ON df.catalog_id = s.catalog_id
@@ -416,6 +419,50 @@ object FileRepo {
         if (fieldIds != null) query.bindArray("fieldIds", Long::class.javaObjectType, fieldIds.toList())
         return query
             .map { rs, ctx -> rs.getLong("data_file_id") to scanColumnStatsMapper.map(rs, ctx) }
+            .list()
+            .groupBy({ it.first }, { it.second })
+    }
+
+    /** One stats row of [providedColumnStatsSizesOf]: its bounds' lengths in place of the bounds. */
+    data class ColumnStatsSize(
+        val fieldId: Long,
+        val valueCount: Long,
+        val nullCount: Long,
+        val nanCount: Long?,
+        val lowerBytes: Long?,
+        val upperBytes: Long?,
+    )
+
+    /**
+     * [providedColumnStatsOf]'s rows of [fieldIds], each with its bounds'
+     * lengths and not the bounds ([scopedColumnStatsSql] with `sizes`):
+     * `octet_length` of a stored `bytea` reads its length from the header,
+     * so a large bound is measured without being read.
+     */
+    fun providedColumnStatsSizesOf(
+        handle: Handle,
+        catalogId: Long,
+        tableId: Long,
+        dataFileIds: Collection<Long>,
+        fieldIds: Set<Long>,
+    ): Map<Long, List<ColumnStatsSize>> {
+        if (dataFileIds.isEmpty() || fieldIds.isEmpty()) return emptyMap()
+        return handle.createQuery(scopedColumnStatsSql(filtered = true, sizes = true))
+            .bind("catalogId", catalogId)
+            .bind("tableId", tableId)
+            .bindArray("fileIds", Long::class.javaObjectType, dataFileIds.toList())
+            .bindArray("fieldIds", Long::class.javaObjectType, fieldIds.toList())
+            .map { rs, _ ->
+                rs.getLong("data_file_id") to
+                    ColumnStatsSize(
+                        fieldId = rs.getLong("field_id"),
+                        valueCount = rs.getLong("value_count"),
+                        nullCount = rs.getLong("null_count"),
+                        nanCount = rs.getObject("nan_count")?.let { (it as Number).toLong() },
+                        lowerBytes = rs.getObject("lower_bytes")?.let { (it as Number).toLong() },
+                        upperBytes = rs.getObject("upper_bytes")?.let { (it as Number).toLong() },
+                    )
+            }
             .list()
             .groupBy({ it.first }, { it.second })
     }

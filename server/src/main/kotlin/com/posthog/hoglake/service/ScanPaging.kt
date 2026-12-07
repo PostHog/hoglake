@@ -3,6 +3,7 @@ package com.posthog.hoglake.service
 import com.posthog.hoglake.model.ColType
 import com.posthog.hoglake.model.HoglakeException
 import com.posthog.hoglake.model.ScanFile
+import com.posthog.hoglake.persistence.FileRepo
 
 /**
  * The bounds of ONE page of a paged scan plan, shared by both backends.
@@ -195,6 +196,22 @@ class ScanPageBudget(
             return bytes
         }
 
+        /**
+         * The least [estimate] charges the statistics entry [size] describes
+         * for a column of [type], known before its bounds are read: exact,
+         * but for a string or JSON bound's escapes, which it counts as one
+         * byte each. A page measures its candidates with this, so a file it
+         * already knows cannot fit is never read ([ScanService.planScanPage]).
+         */
+        fun entryFloor(
+            type: ColType,
+            size: FileRepo.ColumnStatsSize,
+        ): Long =
+            STATS_ENTRY_KEYS + digits(size.fieldId) + digits(size.valueCount) + digits(size.nullCount) +
+                (size.nanCount?.let { NAN_COUNT_KEY + digits(it) } ?: 0L) +
+                (size.lowerBytes?.let { boundOf(type, it) { it } } ?: 4L) +
+                (size.upperBytes?.let { boundOf(type, it) { it } } ?: 4L)
+
         /** `ScanFileDto` and `DataFileDto` keys, ten int64s, the format, state and team id. */
         private const val FILE_OVERHEAD = 512L
 
@@ -227,13 +244,22 @@ class ScanPageBudget(
         private fun bound(
             type: ColType,
             bytes: ByteArray?,
-        ): Long {
-            if (bytes == null) return 4
-            return when (type) {
+        ): Long = if (bytes == null) 4 else boundOf(type, bytes.size.toLong()) { escaped(bytes) }
+
+        /**
+         * [bound] of a present bound [length] bytes long, [escaped] its
+         * JSON-escaped length, asked only for a string or JSON bound.
+         */
+        private inline fun boundOf(
+            type: ColType,
+            length: Long,
+            escaped: () -> Long,
+        ): Long =
+            when (type) {
                 // An invalid UTF-8 bound renders `null`, which can be longer than its bytes.
-                ColType.STRING, ColType.JSON -> maxOf(4L, 2 + escaped(bytes))
+                ColType.STRING, ColType.JSON -> maxOf(4L, 2 + escaped())
                 // `type_params` the renderer cannot read (a bad `scale`) render `null` for any type.
-                ColType.BINARY -> maxOf(4L, 2 + 4L * ((bytes.size + 2) / 3))
+                ColType.BINARY -> maxOf(4L, 2 + 4L * ((length + 2) / 3))
                 ColType.BOOLEAN -> 5
                 ColType.INT8, ColType.INT16, ColType.UINT8, ColType.UINT16, ColType.INT -> 11
                 ColType.UINT32, ColType.LONG -> 20
@@ -246,7 +272,6 @@ class ScanPageBudget(
                 ColType.UUID_T -> 38
                 ColType.VARIANT, ColType.LIST, ColType.STRUCT, ColType.MAP -> 4
             }
-        }
 
         /**
          * A Kotlin string's JSON-escaped UTF-8 length, counted by char: a
