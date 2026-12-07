@@ -202,12 +202,30 @@ class AppendTableTokenHttpTest {
                     "dropTable" -> CommitResult(nextSnapshot++, 1)
                     "commit" -> {
                         val req = args!![1] as CommitRequest
-                        val appendRestricted = args[3] as Boolean
+
+                        @Suppress("UNCHECKED_CAST")
+                        val allowedUuids = args[3] as Set<String>?
+                        val appendRestricted = allowedUuids != null
                         req.idempotencyKey?.let { key ->
                             receipts[key]?.let { return@newProxyInstance it }
                         }
                         for (append in req.appends) {
                             val live = tableInfo(append.namespace, append.table, null)
+                            if (allowedUuids != null && live.tableUuid.toString() !in allowedUuids) {
+                                if (append.table == "recreated" && append.expectedTableUuid == recreatedUuid) {
+                                    throw HoglakeException.TableRecreated(
+                                        "table '${append.namespace}.${append.table}' was recreated; " +
+                                            "expected ${append.expectedTableUuid} is no longer live",
+                                        table = "${append.namespace}.${append.table}",
+                                        expectedTableUuid = append.expectedTableUuid,
+                                        currentTableUuid = live.tableUuid,
+                                    )
+                                }
+                                throw HoglakeException.NotFound(
+                                    "table '${append.namespace}.${append.table}' in catalog 'lake'",
+                                    auditAt = "append_table",
+                                )
+                            }
                             if (append.expectedTableUuid != null && append.expectedTableUuid != live.tableUuid) {
                                 throw HoglakeException.TableRecreated(
                                     "table '${live.namespace}.${live.name}' recreated",
@@ -258,8 +276,15 @@ class AppendTableTokenHttpTest {
                     limit: Int,
                     offset: Int,
                     filters: List<PartitionListingService.Filter>,
+                    allowedTableUuids: Set<String>?,
                 ): PartitionListing {
                     val info = tableInfo(namespace, table, null)
+                    if (allowedTableUuids != null && info.tableUuid.toString() !in allowedTableUuids) {
+                        throw HoglakeException.NotFound(
+                            "table '$namespace.$table' in catalog '$catalog'",
+                            auditAt = "append_table",
+                        )
+                    }
                     return PartitionListing(
                         sampledAt = null,
                         sampleStarted = null,
@@ -284,8 +309,15 @@ class AppendTableTokenHttpTest {
                     snapshot: Long?,
                     limit: Int?,
                     cursor: String?,
+                    allowedTableUuids: Set<String>?,
                 ): PartitionLookup {
                     val info = tableInfo(namespace, table, snapshot)
+                    if (allowedTableUuids != null && info.tableUuid.toString() !in allowedTableUuids) {
+                        throw HoglakeException.NotFound(
+                            "table '$namespace.$table' in catalog '$catalog'",
+                            auditAt = "append_table",
+                        )
+                    }
                     return PartitionLookup(
                         snapshotId = info.readSnapshotId,
                         tableUuid = info.tableUuid,

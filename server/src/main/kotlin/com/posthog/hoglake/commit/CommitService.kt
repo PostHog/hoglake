@@ -231,8 +231,8 @@ class CommitService(
          * the "same key, same request" check.
          */
         userAgent: String? = null,
-        /** True when the caller is an append-only table token (`tab`). */
-        appendTableRestricted: Boolean = false,
+        /** Non-null when the caller is an append-only table token (`tab`); holds granted lowercase UUIDs. */
+        allowedAppendTableUuids: Set<String>? = null,
     ): CommitResult {
         val files = request.appends.sumOf { it.files.size }
         val deletes = request.deletes.sumOf { it.files.size }
@@ -265,7 +265,7 @@ class CommitService(
                 // see the fallback in [doCommit].
                 val fingerprint = requestJson?.let { commitFingerprintDigest(it) }
                 jdbi.inTransaction<CommitResult, RuntimeException> { handle ->
-                    doCommit(handle, catalog, request, requestJson, fingerprint, userAgent, appendTableRestricted)
+                    doCommit(handle, catalog, request, requestJson, fingerprint, userAgent, allowedAppendTableUuids)
                 }
             } catch (e: HoglakeException) {
                 Metrics.commitFailureResult(e)?.let { Metrics.commitRecorded(catalog, it) }
@@ -537,7 +537,7 @@ class CommitService(
         requestJson: String?,
         fingerprint: ByteArray?,
         userAgent: String? = null,
-        appendTableRestricted: Boolean = false,
+        allowedAppendTableUuids: Set<String>? = null,
     ): CommitResult {
         // Resolve only the catalog before checking receipts. Replays must not
         // depend on current table, snapshot, or data-path validation.
@@ -547,6 +547,7 @@ class CommitService(
                 .map { rs, _ -> rs.getLong(1) to rs.getString(2) }
                 .findOne()
                 .orElseThrow { HoglakeException.NotFound("catalog '$catalogName'") }
+        val appendTableRestricted = allowedAppendTableUuids != null
         val pathAuditAt = if (appendTableRestricted) "append_path" else null
         if (req.idempotencyKey == null) validatePathsUnderDataPath(dataPath, req, pathAuditAt)
 
@@ -698,32 +699,76 @@ class CommitService(
             resolutions.getOrPut(key) {
                 val (namespace, table) = key
                 val ord = ordOf.getValue(key)
+
+                fun missingAppendTable(): Nothing =
+                    throw HoglakeException.NotFound(
+                        "table '$namespace.$table' in catalog '$catalogName'",
+                        auditAt = "append_table",
+                    )
                 val ns =
-                    NameResolution.resolve("namespace", namespace, read.namespaces[ord].orEmpty()) { it.name }
-                        // The miss path, and only the miss path, asks WHY:
-                        // a name that never existed is still the 422 it was,
-                        // while a name whose table was dropped is a typed
-                        // 409 naming the drop snapshot. Before #193 a drop
-                        // also end-snapshotted the files, so a writer that
-                        // kept committing into a dropped table got
-                        // "unknown table" and had no way to tell a typo
-                        // from a table pulled out from under it. Now that
-                        // the table row is the ONLY thing that says a
-                        // dropped table's rows are unreachable, the refusal
-                        // says so too.
-                        ?: throw droppedTableRefusal(h, catalogId, null, namespace, table)
+                    try {
+                        NameResolution.resolve("namespace", namespace, read.namespaces[ord].orEmpty()) { it.name }
+                    } catch (e: HoglakeException.AmbiguousName) {
+                        if (allowedAppendTableUuids != null) missingAppendTable()
+                        throw e
+                    }
+                        ?: if (allowedAppendTableUuids != null) {
+                            missingAppendTable()
+                        } else {
+                            // The miss path, and only the miss path, asks WHY:
+                            // a name that never existed is still the 422 it was,
+                            // while a name whose table was dropped is a typed
+                            // 409 naming the drop snapshot. Before #193 a drop
+                            // also end-snapshotted the files, so a writer that
+                            // kept committing into a dropped table got
+                            // "unknown table" and had no way to tell a typo
+                            // from a table pulled out from under it. Now that
+                            // the table row is the ONLY thing that says a
+                            // dropped table's rows are unreachable, the refusal
+                            // says so too.
+                            throw droppedTableRefusal(h, catalogId, null, namespace, table)
+                        }
                 val candidates = read.tables[ord].orEmpty().filter { it.namespaceId == ns.namespaceId }
                 check(candidates.filter { it.name == table }.distinctBy { it.tableId }.size <= 1) {
                     "more than one live table resolves '${ns.name}.$table' in catalog_id=$catalogId"
                 }
                 val live =
-                    NameResolution.resolve(
-                        "table",
-                        table,
-                        candidates.distinctBy { it.tableId },
-                        NameResolution.inNamespace(ns.name),
-                    ) { it.name }
-                        ?: throw droppedTableRefusal(h, catalogId, ns, namespace, table)
+                    try {
+                        NameResolution.resolve(
+                            "table",
+                            table,
+                            candidates.distinctBy { it.tableId },
+                            NameResolution.inNamespace(ns.name),
+                        ) { it.name }
+                    } catch (e: HoglakeException.AmbiguousName) {
+                        if (allowedAppendTableUuids != null) missingAppendTable()
+                        throw e
+                    }
+                        ?: if (allowedAppendTableUuids != null) {
+                            missingAppendTable()
+                        } else {
+                            throw droppedTableRefusal(h, catalogId, ns, namespace, table)
+                        }
+                if (allowedAppendTableUuids != null && live.tableUuid.toString() !in allowedAppendTableUuids) {
+                    // Authorize before revealing any conflict about an ungranted table.
+                    // Preserve a redacted 409 table_recreated only when the caller's
+                    // expected_table_uuid was a prior dropped incarnation of this target.
+                    val staleExpected =
+                        expectedUuids[key].orEmpty().firstOrNull { expected ->
+                            expected.toString() in allowedAppendTableUuids &&
+                                wasDroppedTableIncarnation(h, catalogId, ns.namespaceId, table, expected)
+                        }
+                    if (staleExpected != null) {
+                        throw HoglakeException.TableRecreated(
+                            "table '$namespace.$table' was recreated; expected $staleExpected is no longer live; " +
+                                "re-prepare against the current incarnation, replaying this request cannot succeed",
+                            table = "$namespace.$table",
+                            expectedTableUuid = staleExpected,
+                            currentTableUuid = live.tableUuid,
+                        )
+                    }
+                    missingAppendTable()
+                }
                 val qualified = "${ns.name}.${live.name}"
                 for (expected in expectedUuids[key].orEmpty()) {
                     // The atomic incarnation guard: the name resolved, but to a
@@ -1011,9 +1056,13 @@ class CommitService(
         // depends on what is recorded elsewhere in the catalog.
         if (appendTableRestricted && mergedAppends.isNotEmpty()) {
             // Positive ownership: every appended path must stay under the
-            // resolved table's own prefix using exact stored spelling.
+            // resolved table's own prefix using exact stored spelling and
+            // containment-aware namespace root (handles org-marked namespaces).
             for (append in resolvedAppends) {
-                val tablePrefix = "${dataPath.trimEnd('/')}/data/${append.namespace}/${append.table}/"
+                val nsRoot =
+                    read.contained[append.namespace]?.let { Containment.namespaceRoot(dataPath, append.namespace, it) }
+                        ?: "${dataPath.trimEnd('/')}/data/${append.namespace}/"
+                val tablePrefix = "$nsRoot${append.table}/"
                 val offending = append.files.map { it.path }.filter { !pathStaysUnder(it, tablePrefix) }.distinct()
                 if (offending.isNotEmpty()) {
                     throw HoglakeException.Validation(
@@ -1995,6 +2044,41 @@ class CommitService(
                 "no longer part of the catalog and are being retired",
         )
     }
+
+    /**
+     * Returns true when [expectedUuid] belongs to a dropped incarnation of
+     * [table] inside [namespaceId]. Used to distinguish a real table
+     * recreation from an append-token caller probing an ungranted table name.
+     */
+    private fun wasDroppedTableIncarnation(
+        h: Handle,
+        catalogId: Long,
+        namespaceId: Long,
+        table: String,
+        expectedUuid: UUID,
+    ): Boolean =
+        h.createQuery(
+            """
+            SELECT 1
+              FROM hog_table t
+              JOIN hog_table_version tv
+                ON tv.catalog_id = t.catalog_id AND tv.table_id = t.table_id
+             WHERE t.catalog_id = :catalogId
+               AND t.table_uuid = :expected
+               AND t.dropped_snapshot IS NOT NULL
+               AND tv.namespace_id = :namespaceId
+               AND tv.end_snapshot = t.dropped_snapshot
+               AND lower(tv.name COLLATE "C") = lower(CAST(:table AS text) COLLATE "C")
+             LIMIT 1
+            """,
+        )
+            .bind("catalogId", catalogId)
+            .bind("expected", expectedUuid)
+            .bind("namespaceId", namespaceId)
+            .bind("table", table)
+            .mapTo(Int::class.javaObjectType)
+            .findFirst()
+            .isPresent
 
     /**
      * The read's object-prefix layout for one resolved table, or null when

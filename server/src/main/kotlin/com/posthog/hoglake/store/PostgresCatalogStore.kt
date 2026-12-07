@@ -231,8 +231,8 @@ class PostgresCatalogStore(
         catalog: String,
         request: CommitRequest,
         userAgent: String?,
-        appendTableRestricted: Boolean,
-    ): CommitResult = commits.commit(catalog, request, userAgent, appendTableRestricted)
+        allowedAppendTableUuids: Set<String>?,
+    ): CommitResult = commits.commit(catalog, request, userAgent, allowedAppendTableUuids)
 
     override fun receipt(
         catalog: String,

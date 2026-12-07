@@ -12,6 +12,15 @@ internal val ApplicationCall.isAppendTableCaller: Boolean
     get() = hoglakeAuth.callerOrNull?.isAppendTableRestricted == true
 
 /**
+ * Allowed lowercase table UUIDs for [catalog] when this request carries a
+ * verified append-only table token (`tab`), or null for unrestricted callers.
+ */
+internal fun ApplicationCall.appendAllowedTables(catalog: String): Set<String>? {
+    val caller = hoglakeAuth.callerOrNull?.takeIf { it.isAppendTableRestricted } ?: return null
+    return caller.tables[catalog].orEmpty()
+}
+
+/**
  * Record an append-token refusal in metrics and audit once per request.
  *
  * Verified `tab` callers are enforced in every auth mode, `warn` included.
@@ -80,10 +89,10 @@ internal fun ApplicationCall.requireAppendTableUuid(
     catalog: String,
     namespace: String,
     table: String,
-    tableUuid: UUID,
+    tableUuid: UUID?,
 ) {
     val caller = hoglakeAuth.callerOrNull?.takeIf { it.isAppendTableRestricted } ?: return
-    if (!caller.allowsTable(catalog, tableUuid)) {
+    if (tableUuid == null || !caller.allowsTable(catalog, tableUuid)) {
         val refusal = HoglakeException.NotFound("table '$namespace.$table' in catalog '$catalog'")
         auditAppendRefusal(refusal, catalog, at = "append_table")
         throw refusal
@@ -92,7 +101,8 @@ internal fun ApplicationCall.requireAppendTableUuid(
 
 /**
  * Run a table read for a `tab` caller, turning [HoglakeException.AmbiguousName]
- * into a 404 missing-table refusal so fold-equal sibling names are not disclosed.
+ * into a 404 missing-table refusal so fold-equal sibling names are not disclosed,
+ * and auditing any backend-raised append-table [HoglakeException.NotFound].
  */
 internal inline fun <T> ApplicationCall.appendTableRead(
     catalog: String,
@@ -107,6 +117,9 @@ internal inline fun <T> ApplicationCall.appendTableRead(
         val refusal = HoglakeException.NotFound("table '$namespace.$table' in catalog '$catalog'")
         auditAppendRefusal(refusal, catalog, at = "append_table")
         throw refusal
+    } catch (e: HoglakeException.NotFound) {
+        e.auditAt?.let { auditAppendRefusal(e, catalog, at = it) }
+        throw e
     }
 }
 

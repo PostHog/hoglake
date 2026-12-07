@@ -3,6 +3,7 @@ package com.posthog.hoglake.api
 import com.fasterxml.jackson.annotation.JsonInclude
 import com.fasterxml.jackson.core.JacksonException
 import com.fasterxml.jackson.databind.DeserializationFeature
+import com.posthog.hoglake.auth.appendAllowedTables
 import com.posthog.hoglake.auth.appendTableRead
 import com.posthog.hoglake.auth.requireAppendTableUuid
 import com.posthog.hoglake.model.PartitionLookup
@@ -82,8 +83,10 @@ fun Application.installPartitionLookupRoutes(
                             snapshot,
                             limit,
                             call.lookupScalar("cursor"),
+                            allowedTableUuids = call.appendAllowedTables(catalog),
                         )
                     }
+                // Fail closed if a backend returned an unlisted UUID.
                 call.requireAppendTableUuid(catalog, namespace, table, result.tableUuid)
                 call.respond(result.toDto())
             }

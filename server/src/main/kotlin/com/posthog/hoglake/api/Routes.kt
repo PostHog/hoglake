@@ -10,6 +10,7 @@ import com.posthog.hoglake.auth.RouteMatch
 import com.posthog.hoglake.auth.RouteMatchKey
 import com.posthog.hoglake.auth.Scope
 import com.posthog.hoglake.auth.actorOrRefuse
+import com.posthog.hoglake.auth.appendAllowedTables
 import com.posthog.hoglake.auth.appendTableRead
 import com.posthog.hoglake.auth.auditAppendRefusal
 import com.posthog.hoglake.auth.countRefusal
@@ -771,7 +772,7 @@ fun Application.installApiRoutes(
                                 catalog,
                                 req.toModel(),
                                 call.request.userAgent(),
-                                appendTableRestricted = call.isAppendTableCaller,
+                                allowedAppendTableUuids = call.appendAllowedTables(catalog),
                             )
                         }
                     call.respond(res.toDto())
@@ -911,7 +912,7 @@ fun Application.installApiRoutes(
                                 catalog,
                                 req.toModel(),
                                 call.request.userAgent(),
-                                appendTableRestricted = call.isAppendTableCaller,
+                                allowedAppendTableUuids = call.appendAllowedTables(catalog),
                             )
                         }
                     call.respond(res.toDto())
@@ -1387,6 +1388,9 @@ private inline fun <T> ApplicationCall.auditAppendValidation(
     try {
         block()
     } catch (e: HoglakeException.Validation) {
+        e.auditAt?.let { auditAppendRefusal(e, catalog, it) }
+        throw e
+    } catch (e: HoglakeException.NotFound) {
         e.auditAt?.let { auditAppendRefusal(e, catalog, it) }
         throw e
     }

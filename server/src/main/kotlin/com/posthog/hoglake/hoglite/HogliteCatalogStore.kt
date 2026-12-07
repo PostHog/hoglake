@@ -3719,9 +3719,9 @@ class HogliteCatalogStore(
         catalog: String,
         request: CommitRequest,
         userAgent: String?,
-        appendTableRestricted: Boolean,
+        allowedAppendTableUuids: Set<String>?,
     ): CommitResult {
-        if (appendTableRestricted) {
+        if (allowedAppendTableUuids != null) {
             throw HoglakeException.Forbidden("append-only table tokens are not supported on hoglite")
         }
         return catalogOperation(catalog) {

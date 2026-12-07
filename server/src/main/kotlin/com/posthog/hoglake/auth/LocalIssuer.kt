@@ -176,6 +176,10 @@ class LocalIssuer(
             require(tables.keys == catalogs.keys) {
                 "an append token requires tables for every granted catalog"
             }
+            val totalTables = tables.values.sumOf { it.size }
+            require(totalTables <= JwtVerifier.MAX_TOTAL_TABLE_ENTRIES) {
+                "an append token may list at most ${JwtVerifier.MAX_TOTAL_TABLE_ENTRIES} total table UUIDs"
+            }
             tables.forEach { (catalog, uuids) ->
                 require(uuids.isNotEmpty() && uuids.size <= JwtVerifier.MAX_TABLE_ENTRIES) {
                     "tables for '$catalog' must contain 1 to ${JwtVerifier.MAX_TABLE_ENTRIES} UUIDs"

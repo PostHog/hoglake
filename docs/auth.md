@@ -716,7 +716,8 @@ the prerequisite. Keying `warn` on the caller (a `tab` present, as
 - `tab` is `{"<catalog>": [<table_uuid>, …]}`: the claim
   [auth-tenancy.md](auth-tenancy.md) §6.2 reserved, but keyed by uuid
   (decision below). Parsed strictly: an object; each value 1 to 200 distinct canonical
-  lowercase UUIDs. A 201st entry refuses the token; a grant is never
+  lowercase UUIDs, with at most 200 total entries across all catalogs in one token
+  (~8 KB on-wire header budget). A 201st entry refuses the token; a grant is never
   truncated. 200 is a stream writer's handful, not §6.2's table ACL of
   thousands: a writer that needs more holds `write`.
 - The pairing is checked on the grants as `grants` reconciles them
@@ -881,9 +882,12 @@ Implementation checklist:
 Settled decisions:
 
 - **`tab` keys:** Canonical lowercase `table_uuid` strings, 1 to 200 distinct
-  entries per catalog, never truncated.
+  entries per catalog and at most 200 total entries across all catalogs (~8 KB
+  header budget), never truncated.
 - **Positive path ownership:** Every appended path must stay under
-  `${dataPath}/data/<storedNamespace>/<storedTable>/` (exact stored spelling
+  `<namespaceRoot>/<storedTable>/` (where `<namespaceRoot>` is
+  `${dataPath}/data/<storedNamespace>/` or, for an org-marked contained
+  namespace, `${dataPath}/org_id=<org>/<field>=<value>/`, exact stored spelling
   resolved under the commit lock), in addition to the recorded-path refusal
   against both `hog_data_file` and `hog_delete_file`.
 - **Commit routes:** `POST /v1/catalogs/{c}/commit` and

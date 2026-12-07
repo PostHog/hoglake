@@ -721,6 +721,12 @@ class JwtVerifier(
      */
     private fun operatorBinding(grants: Map<String, Set<Scope>>): Map<String, Set<Scope>> {
         grants.forEach { (catalog, scopes) ->
+            if (Scope.APPEND in scopes) {
+                throw JwtViolation(
+                    JwtViolation.MALFORMED,
+                    "an operator token must not grant 'append' on '$catalog'",
+                )
+            }
             if (Scope.ADMIN !in scopes) {
                 throw JwtViolation(
                     JwtViolation.MALFORMED,
@@ -916,15 +922,7 @@ class JwtVerifier(
         }
         // A scoped token is short-lived by contract: its predicate is a
         // snapshot of the holder's access, and exp - iat bounds how stale it gets.
-        val iat =
-            claims.get("iat")?.takeIf { it.isIntegralNumber }?.asLong()
-                ?: throw JwtViolation(JwtViolation.MISSING_CLAIM, "a scoped token must carry an integer 'iat'")
-        if (Jwt.seconds(claims, "exp") - iat > scopedMaxLifetimeSeconds) {
-            throw JwtViolation(
-                JwtViolation.MALFORMED,
-                "a scoped token may live at most ${scopedMaxLifetimeSeconds}s",
-            )
-        }
+        checkLifetimeCap(claims, "scoped")
         val orgId = Jwt.text(claims, "org")
         val scopes =
             grants(
@@ -1037,6 +1035,7 @@ class JwtVerifier(
             throw JwtViolation(JwtViolation.MALFORMED, "claim 'tab' must be a non-empty object")
         }
         val parsed = LinkedHashMap<String, Set<String>>()
+        var totalEntries = 0
         tab.properties().forEach { (catalog, value) ->
             if (!value.isArray || value.isEmpty) {
                 throw JwtViolation(JwtViolation.MALFORMED, "tab['$catalog'] must be a non-empty array")
@@ -1045,6 +1044,13 @@ class JwtVerifier(
                 throw JwtViolation(
                     JwtViolation.MALFORMED,
                     "tab['$catalog'] holds ${value.size()} entries; at most $MAX_TABLE_ENTRIES",
+                )
+            }
+            totalEntries += value.size()
+            if (totalEntries > MAX_TOTAL_TABLE_ENTRIES) {
+                throw JwtViolation(
+                    JwtViolation.MALFORMED,
+                    "claim 'tab' holds more than $MAX_TOTAL_TABLE_ENTRIES total entries across catalogs",
                 )
             }
             val uuids = LinkedHashSet<String>()
@@ -1082,16 +1088,39 @@ class JwtVerifier(
         if (parsed.keys != scopes.keys) {
             throw JwtViolation(JwtViolation.MALFORMED, "claim 'tab' must name the same catalogs as 'cat'")
         }
-        val iat =
-            claims.get("iat")?.takeIf { it.isIntegralNumber }?.asLong()
-                ?: throw JwtViolation(JwtViolation.MISSING_CLAIM, "an append token must carry an integer 'iat'")
-        if (Jwt.seconds(claims, "exp") - iat > scopedMaxLifetimeSeconds) {
+        checkLifetimeCap(claims, "append")
+        return parsed
+    }
+
+    /**
+     * Check that `iat` and `exp` are 64-bit JSON integers and that `exp - iat`
+     * does not exceed [scopedMaxLifetimeSeconds], without signed 64-bit overflow.
+     */
+    private fun checkLifetimeCap(
+        claims: JsonNode,
+        kind: String,
+    ) {
+        val iatNode = claims.get("iat")
+        if (iatNode == null || !iatNode.isIntegralNumber) {
+            throw JwtViolation(JwtViolation.MISSING_CLAIM, "a $kind token must carry an integer 'iat'")
+        }
+        if (!iatNode.canConvertToLong()) {
+            throw JwtViolation(JwtViolation.MALFORMED, "claim 'iat' is out of range")
+        }
+        val expNode = claims.get("exp")
+        if (expNode == null || !expNode.isIntegralNumber) {
+            throw JwtViolation(JwtViolation.MISSING_CLAIM, "claim 'exp' is missing or not an integer")
+        }
+        if (!expNode.canConvertToLong()) {
+            throw JwtViolation(JwtViolation.MALFORMED, "claim 'exp' is out of range")
+        }
+        val lifetime = expNode.bigIntegerValue().subtract(iatNode.bigIntegerValue())
+        if (lifetime > java.math.BigInteger.valueOf(scopedMaxLifetimeSeconds)) {
             throw JwtViolation(
                 JwtViolation.MALFORMED,
-                "an append token may live at most ${scopedMaxLifetimeSeconds}s",
+                "a $kind token may live at most ${scopedMaxLifetimeSeconds}s",
             )
         }
-        return parsed
     }
 
     companion object {
@@ -1100,6 +1129,9 @@ class JwtVerifier(
 
         /** The most table UUIDs one catalog entry in `tab` may enumerate. */
         const val MAX_TABLE_ENTRIES = 200
+
+        /** The most table UUIDs a single `tab` claim may enumerate across all catalogs. */
+        const val MAX_TOTAL_TABLE_ENTRIES = 200
 
         /**
          * Default `exp - iat` ceiling for a scoped token, 15 minutes; an issuer

@@ -119,14 +119,38 @@ object TokenCommand {
         val issuer = env("HOGLAKE_AUTH_ISSUER")?.trim()?.takeIf { it.isNotEmpty() } ?: LocalIssuer.DEFAULT_LOCAL_ISSUER
         val audience = env("HOGLAKE_AUTH_AUDIENCE")?.trim()?.takeIf { it.isNotEmpty() } ?: LocalIssuer.DEFAULT_AUDIENCE
         val local = LocalIssuer(key, issuer, audience, clock = now)
+        val maxAppendTtlSeconds =
+            env("HOGLAKE_AUTH_SCOPED_MAX_LIFETIME_SECONDS")?.trim()?.takeIf { it.isNotEmpty() }?.let { raw ->
+                raw.toLongOrNull()?.takeIf { it > 0 }
+                    ?: run {
+                        err.appendLine(
+                            "hoglake token mint: HOGLAKE_AUTH_SCOPED_MAX_LIFETIME_SECONDS must be positive: $raw",
+                        )
+                        return USAGE_EXIT
+                    }
+            } ?: JwtVerifier.DEFAULT_SCOPED_MAX_LIFETIME_SECONDS
+        val isAppendMint =
+            !parsed.operator &&
+                (
+                    parsed.tables.isNotEmpty() ||
+                        parsed.scope == Scope.APPEND ||
+                        parsed.catalogs.values.any { it == Scope.APPEND }
+                )
         val ttlSeconds =
-            parsed.ttlSeconds ?: parseDuration(
-                if (parsed.tables.isNotEmpty()) DEFAULT_APPEND_TTL else DEFAULT_TTL,
-            )
+            parsed.ttlSeconds ?: if (isAppendMint) maxAppendTtlSeconds else parseDuration(DEFAULT_TTL)
         val token =
             try {
                 if (parsed.operator) {
                     require(parsed.tables.isEmpty()) { "an operator token does not take --table" }
+                    require(parsed.scope != Scope.APPEND && parsed.catalogs.values.none { it == Scope.APPEND }) {
+                        "an operator token does not grant append scope"
+                    }
+                }
+                if (isAppendMint) {
+                    require(ttlSeconds <= maxAppendTtlSeconds) {
+                        "--ttl (${ttlSeconds}s) exceeds the append token lifetime limit " +
+                            "(${maxAppendTtlSeconds}s; HOGLAKE_AUTH_SCOPED_MAX_LIFETIME_SECONDS)"
+                    }
                 }
                 if (parsed.operator && parsed.scope == Scope.READ) {
                     require(parsed.catalogs.isEmpty() && parsed.org == null) {

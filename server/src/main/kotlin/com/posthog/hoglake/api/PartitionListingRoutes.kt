@@ -1,8 +1,8 @@
 package com.posthog.hoglake.api
 
 import com.fasterxml.jackson.annotation.JsonInclude
+import com.posthog.hoglake.auth.appendAllowedTables
 import com.posthog.hoglake.auth.appendTableRead
-import com.posthog.hoglake.auth.isAppendTableCaller
 import com.posthog.hoglake.auth.requireAppendTableUuid
 import com.posthog.hoglake.model.PartitionGroup
 import com.posthog.hoglake.model.PartitionListing
@@ -69,19 +69,11 @@ fun Application.installPartitionListingRoutes(
                         limit = call.partitionLimit(),
                         offset = call.partitionOffset(),
                         filters = call.partitionFilters(),
+                        allowedTableUuids = call.appendAllowedTables(catalog),
                     )
                 }
-            if (call.isAppendTableCaller) {
-                val resolvedUuid =
-                    listing.tableUuid ?: selector?.forCatalog(call, catalog)?.let { store ->
-                        call.appendTableRead(catalog, namespace, table) {
-                            store.getTable(catalog, namespace, table, totals = false).tableUuid
-                        }
-                    }
-                if (resolvedUuid != null) {
-                    call.requireAppendTableUuid(catalog, namespace, table, resolvedUuid)
-                }
-            }
+            // Fail closed if a backend returned no tableUuid or an unlisted UUID.
+            call.requireAppendTableUuid(catalog, namespace, table, listing.tableUuid)
             call.respond(listing.toDto())
         }
     }

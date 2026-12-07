@@ -229,9 +229,10 @@ internal class BoundPartitionListing(
         limit: Int,
         offset: Int,
         filters: List<PartitionListingService.Filter>,
+        allowedTableUuids: Set<String>?,
     ): PartitionListing {
         val stored = grant.read(catalog, namespace)
-        return inner.listPartitions(catalog, stored, table, sort, desc, limit, offset, filters)
+        return inner.listPartitions(catalog, stored, table, sort, desc, limit, offset, filters, allowedTableUuids)
     }
 }
 
@@ -248,6 +249,7 @@ internal class BoundPartitionLookup(
         snapshot: Long?,
         limit: Int?,
         cursor: String?,
+        allowedTableUuids: Set<String>?,
     ): PartitionLookup {
         // A continuation without `snapshot` is still pinned: the backend resolves the stored name at the
         // cursor's snapshot, so that is the pin the grant checks. The cursor is unsigned, so its pin is the
@@ -262,7 +264,7 @@ internal class BoundPartitionLookup(
                 }
             }
         val stored = grant.readAt(catalog, namespace, pin, null)
-        return inner.lookup(catalog, stored, table, specId, values, snapshot, limit, cursor)
+        return inner.lookup(catalog, stored, table, specId, values, snapshot, limit, cursor, allowedTableUuids)
     }
 }
 

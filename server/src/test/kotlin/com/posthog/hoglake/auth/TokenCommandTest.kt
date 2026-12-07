@@ -297,12 +297,25 @@ class TokenCommandTest {
             listOf("mint", "--catalog", "lake", "--scope", "append"),
             listOf("mint", "--catalog", "lake=write", "--table", t1),
             listOf("mint", "--operator", "--table", t1),
+            listOf("mint", "--operator", "--catalog", "lake=append"),
+            listOf("mint", "--operator", "--scope", "append"),
             listOf("mint", "--catalog", "lake=append", "--table", "not-a-uuid"),
             listOf("mint", "--catalog", "lake=append", "--catalog", "other=append", "--table", t1),
+            listOf("mint", "--catalog", "lake=append", "--table", t1, "--ttl", "16m"),
         )) {
             val r = run(*bad.toTypedArray(), env = env)
             assertThat(r.exit).describedAs(bad.toString()).isEqualTo(2)
             assertThat(r.out).describedAs(bad.toString()).isEmpty()
         }
+
+        // Custom HOGLAKE_AUTH_SCOPED_MAX_LIFETIME_SECONDS sets both default and ceiling.
+        val shortEnv = env + ("HOGLAKE_AUTH_SCOPED_MAX_LIFETIME_SECONDS" to "120")
+        val shortOk = run("mint", "--catalog", "lake=append", "--table", t1, env = shortEnv)
+        assertThat(shortOk.exit).isEqualTo(0)
+        val shortClaims = claims(shortOk.out.trim())
+        assertThat(shortClaims["exp"].asLong() - shortClaims["iat"].asLong()).isEqualTo(120L)
+        val shortTooLong = run("mint", "--catalog", "lake=append", "--table", t1, "--ttl", "3m", env = shortEnv)
+        assertThat(shortTooLong.exit).isEqualTo(2)
+        assertThat(shortTooLong.err).contains("HOGLAKE_AUTH_SCOPED_MAX_LIFETIME_SECONDS")
     }
 }

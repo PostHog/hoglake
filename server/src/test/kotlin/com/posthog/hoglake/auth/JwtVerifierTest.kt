@@ -941,8 +941,27 @@ class JwtVerifierTest {
                 "non-string entry" to appendClaims(tab = """{"lake":[123]}"""),
                 "duplicate uuid" to appendClaims(tab = """{"lake":["$uuid","$uuid"]}"""),
                 "201 entries" to appendClaims(tab = """{"lake":[$twoHundredOne]}"""),
+                "201 total entries across two catalogs" to
+                    appendClaims(
+                        cat = """{"lake":["append"],"lake2":["append"]}""",
+                        tab =
+                            """{"lake":[${
+                                (1..101).joinToString(",") { "\"0190c1d2-e3f4-7a5b-8c9d-%012x\"".format(it) }
+                            }],"lake2":[${
+                                (1..100).joinToString(",") { "\"0190c1d2-e3f4-7a5b-8c9d-%012x\"".format(it) }
+                            }]}""",
+                    ),
                 "tab not an object" to appendClaims(tab = """["$uuid"]"""),
                 "lifetime exceeds cap" to appendClaims(exp = now + 901),
+                "signed long overflow iat" to appendClaims(iat = Long.MIN_VALUE, exp = now + 100),
+                "out of range iat integer" to
+                    """{"iss":"${TestTokens.ISSUER}","aud":"${TestTokens.AUDIENCE}","sub":"hlc_stream",""" +
+                    """"jti":"jti","ten":"tenant","org":"org-1","cat":{"lake":["append"]},""" +
+                    """"tab":{"lake":["$uuid"]},"iat":-99999999999999999999999,"exp":${now + 100}}""",
+                "operator cat admin with append" to
+                    """{"iss":"${TestTokens.ISSUER}","aud":"${TestTokens.AUDIENCE}","sub":"ops",""" +
+                    """"jti":"jti","ten":"operator","org":"org-1","cat":{"lake":["admin","append"]},""" +
+                    """"iat":$now,"exp":${now + 900}}""",
                 "scope hoglake:lake:append" to
                     """{"iss":"${TestTokens.ISSUER}","aud":"${TestTokens.AUDIENCE}","sub":"hlc_stream",""" +
                     """"jti":"jti","ten":"tenant","org":"org-1","scope":"hoglake:lake:append",""" +
