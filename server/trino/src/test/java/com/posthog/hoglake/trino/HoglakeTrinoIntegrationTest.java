@@ -1046,8 +1046,8 @@ class HoglakeTrinoIntegrationTest
             throws Exception
     {
         dev.hardwood.schema.FileSchema schema = dev.hardwood.schema.FileSchema.builder("folded")
-                .addColumn("id", dev.hardwood.metadata.PhysicalType.INT64, dev.hardwood.metadata.RepetitionType.REQUIRED)
-                .addColumn("UserId", dev.hardwood.metadata.PhysicalType.INT64, dev.hardwood.metadata.RepetitionType.OPTIONAL)
+                .primitive("id", dev.hardwood.metadata.PhysicalType.INT64, dev.hardwood.metadata.RepetitionType.REQUIRED)
+                .primitive("UserId", dev.hardwood.metadata.PhysicalType.INT64, dev.hardwood.metadata.RepetitionType.OPTIONAL)
                 .build();
         java.nio.file.Path tmp = java.nio.file.Files.createTempFile("hoglake-trino-folded", ".parquet");
         try {
