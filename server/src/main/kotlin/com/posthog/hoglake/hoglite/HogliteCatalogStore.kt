@@ -4114,7 +4114,11 @@ class HogliteCatalogStore(
                     ordinal = r[2].asLong().toInt(),
                     name = r[3].asString(),
                     type = ColType.fromWire(r[4].asString()),
-                    typeParams = (r[5] as? String)?.let { json.readValue<Map<String, Any?>>(it) },
+                    typeParams =
+                        (r[5] as? String)
+                            ?.trim()
+                            ?.takeUnless { it.isEmpty() || it == "null" }
+                            ?.let { json.readValue<Map<String, Any?>>(it) },
                     nullable = r[6].asLong() != 0L,
                     comment = r[7] as? String,
                 )
