@@ -5,10 +5,12 @@ import com.posthog.hoglake.auth.ProvenTeam
 import com.posthog.hoglake.model.HoglakeException
 import com.posthog.hoglake.model.NamespaceInfo
 import com.posthog.hoglake.model.ScanFile
+import com.posthog.hoglake.model.ScanPage
 import com.posthog.hoglake.model.TableInfo
 import com.posthog.hoglake.model.TableSummaryInfo
 import com.posthog.hoglake.service.Identifiers
 import com.posthog.hoglake.service.ReservedNamespaces
+import com.posthog.hoglake.service.ScanPaging
 import com.posthog.hoglake.service.ScanService
 import com.posthog.hoglake.service.TeamNamespaces
 import java.time.Instant
@@ -232,6 +234,45 @@ class ServedNamespaceReader(
                         splitOffsets,
                     )
             half.service.streamScan(half, published, snapshot, atTimestamp, columnStats, splitOffsets)
+        }
+    }
+
+    /**
+     * One page of [scan]'s plan. An import pages through the source store;
+     * a stream table answers its whole plan as one page, and so never mints
+     * a token: a token sent for one is refused.
+     */
+    fun scanPage(
+        table: String,
+        snapshot: Long?,
+        atTimestamp: Instant?,
+        columnStats: ScanService.ColumnStatsRequest?,
+        splitOffsets: Boolean,
+        paging: ScanPaging,
+    ): ScanPage {
+        val streamed = streamFor(table)
+        // Resolved here first, so a token past head is refused as the store refuses it.
+        if (streamed == null) paging.resolving { authorizedAt(snapshot, atTimestamp) }
+        return translated(tableMissing(table)) {
+            val (half, published) =
+                streamed
+                    ?: return@translated store.planScanPage(
+                        sourceCatalog,
+                        source.name,
+                        table,
+                        snapshot,
+                        atTimestamp,
+                        columnStats,
+                        splitOffsets,
+                        paging,
+                    )
+            if (paging.token != null) {
+                throw HoglakeException.ScanPageTokenInvalid(
+                    "mismatch",
+                    "page_token does not belong to this table's scan; plan again from the first page",
+                )
+            }
+            half.service.streamScanPage(half, published, snapshot, atTimestamp, columnStats, splitOffsets)
         }
     }
 

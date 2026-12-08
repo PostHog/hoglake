@@ -1258,6 +1258,7 @@ class CatalogStoreSelector(
             retirementQueueCeiling = cfg.retirementQueueCeiling,
             retirementCursors = retirementCursors.computeIfAbsent(placement.backendId) { HogliteRetirementCursors() },
             dataPathTemplate = cfg.hogliteDataPathTemplate.ifEmpty { null },
+            scanPageLimits = cfg.scanPageLimits,
         )
 
     private fun hogliteCompactionConfig(): CompactionConfig {

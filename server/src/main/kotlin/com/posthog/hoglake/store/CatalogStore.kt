@@ -14,12 +14,14 @@ import com.posthog.hoglake.model.NamespaceContainment
 import com.posthog.hoglake.model.NamespaceInfo
 import com.posthog.hoglake.model.PartitionValues
 import com.posthog.hoglake.model.ScanFile
+import com.posthog.hoglake.model.ScanPage
 import com.posthog.hoglake.model.Snapshot
 import com.posthog.hoglake.model.SnapshotResolution
 import com.posthog.hoglake.model.StorageUsage
 import com.posthog.hoglake.model.TableInfo
 import com.posthog.hoglake.model.TableSummaryInfo
 import com.posthog.hoglake.persistence.FileRepo
+import com.posthog.hoglake.service.ScanPaging
 import com.posthog.hoglake.service.ScanService
 import java.time.Instant
 import java.util.UUID
@@ -306,6 +308,24 @@ interface CatalogStore {
         columnStats: ScanService.ColumnStatsRequest? = null,
         splitOffsets: Boolean = false,
     ): List<ScanFile>
+
+    /**
+     * One page of [planScan]'s plan (GET .../scan/pages). The first page
+     * ([ScanPaging.token] null) resolves the snapshot as [planScan] does;
+     * a continuation reads at its token's snapshot, as an explicit pin, and
+     * must repeat the request it was minted for. A snapshot that expired
+     * since the first page is [com.posthog.hoglake.model.HoglakeException.Expired].
+     */
+    fun planScanPage(
+        catalog: String,
+        namespace: String,
+        table: String,
+        snapshot: Long?,
+        atTimestamp: Instant?,
+        columnStats: ScanService.ColumnStatsRequest?,
+        splitOffsets: Boolean,
+        paging: ScanPaging,
+    ): ScanPage
 
     // ---- consumer offsets ------------------------------------------------
 

@@ -713,6 +713,30 @@ class ScopedNamespaceDispatchTest {
         }
 
     @Test
+    fun `a read session is not verified on the paged scan, which reaches no backend`() =
+        testApplication {
+            val cfg = config(withReadSession = true)
+            body = scanSuccess
+            application { harness(cfg, readFixture = true) }
+            val jwt = readVector["token"].asText()
+            // Off the read session's four paths its token is an ordinary one, for another audience.
+            for (target in listOf("$readScanPath/pages", "$readScanPath/pages?snapshot=5&table_uuid=$tableUuid")) {
+                val response = client.get(target) { header(HttpHeaders.Authorization, "Bearer $jwt") }
+                assertThat(response.status).describedAs(target).isEqualTo(HttpStatusCode.Unauthorized)
+                assertThat(response.bodyAsText()).describedAs(target).contains("invalid_audience")
+            }
+            // The local-only prefix has no paged scan.
+            val localOnly =
+                client.get(localOnly("$readScanPath/pages?snapshot=5&table_uuid=$tableUuid")) {
+                    header(HttpHeaders.Authorization, "Bearer $jwt")
+                }
+            assertThat(localOnly.status).isEqualTo(HttpStatusCode.UnprocessableEntity)
+            assertThat(localOnly.headers[LOCAL_ONLY_MARKER]).isNull()
+            assertThat(requests).isEmpty()
+            assertThat(legacy).isEmpty()
+        }
+
+    @Test
     fun `scan GET refuses out of grant data files and deletion vectors with redacted 403`() =
         testApplication {
             val cfg = config(withReadSession = true)

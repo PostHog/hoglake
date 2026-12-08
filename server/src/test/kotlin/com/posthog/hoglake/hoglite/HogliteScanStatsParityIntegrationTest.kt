@@ -297,6 +297,52 @@ class HogliteScanStatsParityIntegrationTest {
             assertThat(store.getTable(cat, "ns", "t").columns.last().def.name).isEqualTo("renamed")
         }
 
+    /**
+     * The whole-scan statistics cap counts provided files x requested
+     * visible leaf columns, whatever is stored: 1,000 files x 1,000
+     * columns is exactly the 1,000,000 maximum and served; one more file
+     * is refused with the arithmetic; `stats_fields` narrows it back under.
+     */
+    @ParameterizedTest(name = "{displayName} [{index}] {0}")
+    @EnumSource(Backend::class)
+    fun `the column_stats entry cap refuses one file past it on both backends`(backend: Backend) =
+        fixture(backend, (1..1000).map { ColumnDef("c$it", ColType.LONG) }) { store, cat ->
+            val stats = listOf(ColumnStats(1, 1, 0, null, null, null, null))
+
+            fun commit(names: List<String>) =
+                store.commit(
+                    cat,
+                    CommitRequest(
+                        appends =
+                            listOf(
+                                TableAppend(
+                                    "ns",
+                                    "t",
+                                    names.map {
+                                        FileRegistration(
+                                            "s3://hoglake-it/$cat/$it",
+                                            1,
+                                            100,
+                                            50,
+                                            columnStats = stats,
+                                        )
+                                    },
+                                ),
+                            ),
+                    ),
+                )
+            commit((1..1000).map { "f$it" })
+            assertThat(store.planScan(cat, "ns", "t", columnStats = ScanService.ColumnStatsRequest())).hasSize(1000)
+            commit(listOf("f1001"))
+            assertThatThrownBy { store.planScan(cat, "ns", "t", columnStats = ScanService.ColumnStatsRequest()) }
+                .isInstanceOf(HoglakeException.Validation::class.java)
+                .hasMessageContaining("up to 1001000 entries (1001 files with statistics x 1000 requested column(s))")
+                .hasMessageContaining("plan it page by page with GET .../scan/pages")
+            assertThat(
+                store.planScan(cat, "ns", "t", columnStats = ScanService.ColumnStatsRequest(setOf(1))),
+            ).hasSize(1001)
+        }
+
     @ParameterizedTest(name = "{displayName} [{index}] {0}")
     @EnumSource(Backend::class)
     fun `a wide table's stats are served whole and narrowed by stats_fields before any budget`(backend: Backend) =

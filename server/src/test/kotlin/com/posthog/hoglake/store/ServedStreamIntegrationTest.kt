@@ -17,6 +17,7 @@ import com.posthog.hoglake.persistence.FileRepo
 import com.posthog.hoglake.persistence.TableRepo
 import com.posthog.hoglake.service.CatalogService
 import com.posthog.hoglake.service.CollidingNames
+import com.posthog.hoglake.service.ScanPageToken
 import com.posthog.hoglake.testing.PgTestSupport
 import com.posthog.hoglake.wireObjectMapper
 import io.ktor.server.engine.embeddedServer
@@ -614,6 +615,33 @@ class ServedStreamIntegrationTest {
     }
 
     @Test
+    fun `the paged scan answers a stream table as one last page and pages an import through its store`() {
+        withHost { port, _ ->
+            val unpaged = json(get(port, "$ns/tables/events/scan", scoped()))
+            val page = json(get(port, "$ns/tables/events/scan/pages?page_size=1", scoped()))
+            assertThat(page["next_page_token"].isNull).isTrue()
+            assertThat(page["table_uuid"].asText()).isEqualTo(events.tableUuid.toString())
+            assertThat(ids(page["files"])).isEqualTo(ids(unpaged)).containsExactly(1L, 2L)
+            assertThat(teams(page["files"])).containsExactly(42L)
+
+            val import = json(get(port, "$ns/tables/pageviews/scan/pages", scoped()))
+            assertThat(import["files"].toString()).contains(importFile)
+            assertThat(import["next_page_token"].isNull).isTrue()
+            // an import's token past the source's head is a mismatch, as on a local catalog, and names no head
+            val past = ScanPageToken(import["snapshot_id"].asLong() + 5, -1, -1, 1, "0".repeat(64)).encode()
+            val forged = get(port, "$ns/tables/pageviews/scan/pages?page_token=$past", scoped())
+            assertThat(forged.statusCode()).describedAs(forged.body()).isEqualTo(400)
+            assertThat(code(forged)).isEqualTo("bad_request")
+            assertThat(forged.body()).doesNotContain("out of range")
+            // a stream table mints no token, so any well-formed one is another scan's
+            val token = ScanPageToken(page["snapshot_id"].asLong(), -1, -1, 1, "0".repeat(64)).encode()
+            val refused = get(port, "$ns/tables/events/scan/pages?page_token=$token", scoped())
+            assertThat(refused.statusCode()).isEqualTo(400)
+            assertThat(code(refused)).isEqualTo("bad_request")
+        }
+    }
+
+    @Test
     fun `a token holding two teams reads each team's stream rows in that team's schema only`() {
         val both = scoped(prd = """{"team_id":{"42":"read","43":"read"}}""")
         withHost { port, _ ->
@@ -681,6 +709,51 @@ class ServedStreamIntegrationTest {
                 .containsExactly(FileRepo.scopedColumnStatsSql(filtered = true).trim())
             assertThat(captured { json(get(port, "$ns/tables/events/scan", scoped())) })
                 .noneMatch { "hog_file_column_stats" in it }
+        }
+    }
+
+    @Test
+    fun `a stream table's scoped plan past the column_stats cap is not sent to the paged scan`() {
+        // 1,001 of team 42's provided files x 1,000 leaf columns: one file past the cap, in a namespace of its own.
+        catalogs.createNamespace(streamCatalog, "wide")
+        val wide =
+            catalogs.createTable(
+                streamCatalog,
+                "wide",
+                "events",
+                listOf(ColumnDef("team_id", ColType.LONG)) + (1..999).map { ColumnDef("c$it", ColType.LONG) },
+            )
+        val begun = streamHead()
+        db.jdbi.useHandle<Exception> { h ->
+            val catId = catalogId(h, streamCatalog)
+            layout(h, catId, wide, "team_id")
+            h.execute(
+                "INSERT INTO hog_data_file (catalog_id, data_file_id, table_id, begin_snapshot, end_snapshot, path, " +
+                    "record_count, file_size_bytes, row_id_start, spec_id, stats_state, prefix_quarantined) " +
+                    "SELECT ?, g, ?, ?, NULL, 's3://bucket/millrace/$streamCatalog/data/wide/events/team_id=42/w' " +
+                    "|| g || '.parquet', 10, 100, g * 10, 1, 'provided', false FROM generate_series(100001, 101001) g",
+                catId,
+                wide.tableId,
+                begun,
+            )
+            h.execute(
+                "INSERT INTO hog_file_partition_value (catalog_id, data_file_id, key_index, value) " +
+                    "SELECT ?, g, 0, '42' FROM generate_series(100001, 101001) g",
+                catId,
+            )
+        }
+        withHost(namespace = "wide") { port, _ ->
+            assertThat(json(get(port, "$ns/tables/events/scan", scoped())).size()).isEqualTo(1001)
+            // The stream answers whole on both routes, so the refusal names no paged scan.
+            for (route in listOf("scan", "scan/pages")) {
+                val refused = get(port, "$ns/tables/events/$route?include=column_stats", scoped())
+                assertThat(refused.statusCode()).describedAs(route).isEqualTo(422)
+                assertThat(refused.body())
+                    .describedAs(route)
+                    .contains("1001000 entries")
+                    .contains("planned without bounds")
+                    .doesNotContain("scan/pages")
+            }
         }
     }
 

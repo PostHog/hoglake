@@ -1095,6 +1095,33 @@ object Metrics {
      */
     fun reindexGaugeRefreshFailure() = increment("hoglake_reindex_gauge_refresh_failures_total", 1.0)
 
+    /**
+     * hoglake_scan_requests_total{mode} and the hoglake_scan_files summary
+     * {mode}: one count per scan plan or page served, and the files it
+     * returned. `mode` is `unpaged` (GET .../scan), `first` or
+     * `continuation` (GET .../scan/pages), or `read_session` (a read
+     * session's served plan on GET .../scan, a caller that cannot page).
+     * The unpaged and read-session series show how close the fleet is to
+     * HOGLAKE_SCAN_UNPAGED_MAX_FILES before it is turned on.
+     * No catalog or table label.
+     */
+    fun scanServed(
+        mode: String,
+        files: Int,
+    ) {
+        val r = registry ?: return
+        r.counter("hoglake_scan_requests_total", "mode", mode).increment()
+        r.summary("hoglake_scan_files", "mode", mode).record(files.toDouble())
+    }
+
+    /**
+     * hoglake_scan_page_token_refusals_total{reason}: paged scan pages
+     * refused for their token, `malformed`, `mismatch` (another request's
+     * token) or `expired` (the pinned snapshot expired since the first page).
+     */
+    fun scanPageTokenRefused(reason: String) =
+        increment("hoglake_scan_page_token_refusals_total", 1.0, "reason", reason)
+
     /** hoglake_background_loop_failures_total{loop} — iterations that threw (loop continued). */
     fun backgroundLoopFailure(loop: String) = increment("hoglake_background_loop_failures_total", 1.0, "loop", loop)
 

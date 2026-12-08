@@ -316,7 +316,7 @@ internal class HoglitePartitionLookup(
     private fun timeout(): Nothing =
         throw PartitionLookupUnavailable("timeout", "partition lookup exceeded its time budget")
 
-    private companion object {
+    internal companion object {
         /**
          * The cursor scope's catalog component: the bound TENANT, hashed,
          * so a continuation minted against one incarnation of a catalog

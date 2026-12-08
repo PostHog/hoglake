@@ -207,17 +207,38 @@ class HogliteBackendIntegrationTest {
                 true,
             ).single().dataFile.splitOffsets,
         ).containsExactly(1L)
-        // Individually legal payloads must not accumulate without a bound.
+        // Individually legal payloads must not accumulate without a bound:
+        // 1,024 of exactly 64 KiB are SCAN_MAX_METADATA_BYTES and served,
+        // so the charge is the stored payload length and nothing else; the
+        // 1,025th is refused.
         val payload = " ".repeat(HogliteCatalogStore.SCAN_MAX_ROW_JSON_BYTES - 2) + "[]"
+        assertThat(1024L * payload.length).isEqualTo(HogliteCatalogStore.SCAN_MAX_METADATA_BYTES)
         scaleWrite(cat, "UPDATE files SET stats_json = ?, split_offsets_json = NULL", payload)
-        scaleWrite(
+
+        fun copies(
+            from: Int,
+            to: Int,
+        ) = scaleWrite(
             cat,
-            """WITH RECURSIVE n(i) AS (VALUES(2) UNION ALL SELECT i + 1 FROM n WHERE i < 1025)
+            """WITH RECURSIVE n(i) AS (VALUES($from) UNION ALL SELECT i + 1 FROM n WHERE i < $to)
                 INSERT INTO files(id, table_id, path, record_count, file_size_bytes, row_id_start,
                                   stats_state, stats_json, begin_snapshot)
                 SELECT i, table_id, path || i, record_count, file_size_bytes, i,
                        stats_state, stats_json, begin_snapshot FROM n CROSS JOIN files WHERE files.id = 1""",
         )
+        copies(2, 1024)
+        assertThat(
+            store.planScan(
+                cat,
+                "ns",
+                "t",
+                null,
+                null,
+                com.posthog.hoglake.service.ScanService.ColumnStatsRequest(),
+                false,
+            ),
+        ).hasSize(1024)
+        copies(1025, 1025)
         assertThatThrownBy {
             store.planScan(
                 cat,

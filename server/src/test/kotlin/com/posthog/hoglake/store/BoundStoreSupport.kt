@@ -7,6 +7,7 @@ import com.posthog.hoglake.model.CommitRequest
 import com.posthog.hoglake.model.HoglakeException
 import com.posthog.hoglake.model.NamespaceContainment
 import com.posthog.hoglake.model.NamespaceInfo
+import com.posthog.hoglake.model.ScanPage
 import com.posthog.hoglake.model.TableAppend
 import com.posthog.hoglake.observability.Audit
 import com.posthog.hoglake.service.AlterBackend
@@ -22,6 +23,7 @@ import com.posthog.hoglake.service.PartitionLookupBackend
 import com.posthog.hoglake.service.PartitionStatsBackend
 import com.posthog.hoglake.service.PatchField
 import com.posthog.hoglake.service.RetirementBackend
+import com.posthog.hoglake.service.ScanPaging
 import com.posthog.hoglake.service.TableCreation
 import com.posthog.hoglake.service.TableCreationBackend
 import com.posthog.hoglake.service.TableCreationDefinition
@@ -153,6 +155,7 @@ internal object BoundStoreCalls {
                     "commit" to Rule.BODY,
                     "receipt" to Rule.CLOSED,
                     "planScan" to Rule.READ,
+                    "planScanPage" to Rule.READ,
                     "listConsumers" to Rule.CLOSED,
                     "listOffsets" to Rule.CLOSED,
                     "getOffset" to Rule.CLOSED,
@@ -259,6 +262,7 @@ internal object BoundStoreCalls {
             type == Set::class -> setOf(catalog)
             type == Instant::class -> Instant.ofEpochSecond(i.toLong())
             type == PatchField::class -> PatchField.Absent
+            type == ScanPaging::class -> ScanPaging(null, null)
             type.java.isEnum -> type.java.enumConstants.first()
             p.type.isMarkedNullable -> null
             else -> error("no test value for $op.${p.name}: $type")
@@ -384,6 +388,7 @@ internal class RecordingStores(
                     namespaces.mapIndexed { i, name -> NamespaceInfo(i.toLong(), name, contained[name]) }
                 method.name == "prepare" -> creation(given[1] as UUID, given[2] as TableCreationDefinition)
                 method.returnType == TableCreation::class.java -> creation(given[1] as UUID)
+                method.returnType == ScanPage::class.java -> ScanPage(0, UUID(0, 0), emptyList(), null)
                 method.returnType == List::class.java -> emptyList<Any>()
                 method.returnType == Pair::class.java -> emptyList<Any>() to false
                 method.returnType == Int::class.javaPrimitiveType -> 0

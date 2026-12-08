@@ -233,14 +233,25 @@ class CommitConflictSpecParityTest {
         // walk saw all of them.
         val types = exceptionTypes()
         assertThat(types).describedAs("the reflective walk must find the exception types").isNotEmpty
-        // The one deliberate sharer: BackendTokenNotYetValid answers its
+        // Two deliberate sharers. BackendTokenNotYetValid answers its
         // parent's `backend_unavailable` (with its own Retry-After) so a
         // client that retries that code, DuckDB's commit loop included,
         // waits and retries the same token. A code of its own would read as
         // an unknown 503 there. Metrics and audit name it separately.
-        val sharesParentCode = setOf("BackendTokenNotYetValid")
+        // ScanPageTokenInvalid answers `bad_request`, the code the spec gives
+        // every malformed request and the one partition lookup's invalid
+        // cursor answers (PartitionLookupInvalidRequest). Each sharer must
+        // exist and answer exactly the code named here.
+        val deliberateSharers =
+            mapOf("BackendTokenNotYetValid" to "backend_unavailable", "ScanPageTokenInvalid" to "bad_request")
+        assertThat(types.mapNotNull { it.simpleName }).containsAll(deliberateSharers.keys)
+        for (type in types.filter { it.simpleName in deliberateSharers }) {
+            assertThat(errorBody(instantiate(type)).second.error)
+                .describedAs(type.simpleName)
+                .isEqualTo(deliberateSharers.getValue(type.simpleName!!))
+        }
         val codeByType =
-            types.filterNot { it.simpleName in sharesParentCode }.associate { type ->
+            types.filterNot { it.simpleName in deliberateSharers }.associate { type ->
                 val cause = instantiate(type)
                 type.simpleName to (errorBody(cause).second.error)
             }

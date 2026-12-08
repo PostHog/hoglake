@@ -35,6 +35,9 @@ import com.posthog.hoglake.service.ColumnTrees
 import com.posthog.hoglake.service.Identifiers
 import com.posthog.hoglake.service.OperatorTeamNamespaces
 import com.posthog.hoglake.service.ReservedNamespaces
+import com.posthog.hoglake.service.ScanPageLimits
+import com.posthog.hoglake.service.ScanPageToken
+import com.posthog.hoglake.service.ScanPaging
 import com.posthog.hoglake.service.ScanService
 import com.posthog.hoglake.store.CatalogBinding
 import com.posthog.hoglake.store.CatalogStore
@@ -1103,9 +1106,109 @@ fun Application.installScanRoutes(selector: CatalogStoreSelector) {
                             splitOffsets = request.splitOffsets,
                         )
                 }
+            Metrics.scanServed("unpaged", files.size)
             call.respond(files.map { it.toDto() })
         }
+        // The paged plan (openapi planScanPages). A read session's token is verified
+        // only on the unpaged scan's path (ReadSessionProfile), never here.
+        get("/v1/catalogs/{catalog}/namespaces/{namespace}/tables/{table}/scan/pages") {
+            fun joined(name: String) = call.request.queryParameters.getAll(name)?.joinToString(",")
+            selector.remoteSchema(call, call.catalog())?.let { schema ->
+                return@get schema.host.schemaScanPages(call, schema, call.table())
+            }
+            val request = parseScanRequest(joined("include"), joined("stats_fields"))
+            val snapshot = call.longQuery("snapshot")
+            val atTimestamp = call.instantQuery("at_timestamp")
+            var token: ScanPageToken? = null
+            val page =
+                try {
+                    val paging =
+                        parseScanPaging(
+                            call.request.queryParameters.getAll("page_size"),
+                            call.request.queryParameters.getAll("page_token"),
+                        )
+                    token = paging.token
+                    if (token != null && atTimestamp != null) {
+                        throw BadRequestException(
+                            "at_timestamp cannot be sent with page_token; the token pins the snapshot",
+                        )
+                    }
+                    if (token != null && snapshot != null && snapshot != token.snapshot) {
+                        throw HoglakeException.ScanPageTokenInvalid(
+                            "mismatch",
+                            "snapshot $snapshot is not the snapshot of page_token; plan again from the first page",
+                        )
+                    }
+                    planPage(call, selector, token?.snapshot ?: snapshot, atTimestamp, request, paging)
+                } catch (e: HoglakeException.ScanPageTokenInvalid) {
+                    Metrics.scanPageTokenRefused(e.reason)
+                    throw e
+                } catch (e: HoglakeException.Expired) {
+                    // A continuation's 410 is the pinned snapshot expiring between pages.
+                    if (token != null) Metrics.scanPageTokenRefused("expired")
+                    throw e
+                }
+            Metrics.scanServed(if (token == null) "first" else "continuation", page.files.size)
+            call.respond(page.toDto())
+        }
     }
+}
+
+/** One page of the paged plan, from the catalog's local store or its served namespace. */
+private fun planPage(
+    call: ApplicationCall,
+    selector: CatalogStoreSelector,
+    readAt: Long?,
+    atTimestamp: Instant?,
+    request: ScanRequest,
+    paging: ScanPaging,
+) = when (val binding = selector.resolve(call, call.catalog())) {
+    is CatalogBinding.RemoteSchema ->
+        error("a remote binding is relayed before the scan is parsed")
+    is CatalogBinding.Local ->
+        binding.store.planScanPage(
+            call.catalog(),
+            call.namespace(),
+            call.table(),
+            readAt,
+            atTimestamp,
+            columnStats = request.columnStats,
+            splitOffsets = request.splitOffsets,
+            paging = paging,
+        )
+    is CatalogBinding.Served ->
+        binding.reader.scanPage(
+            call.table(),
+            readAt,
+            atTimestamp,
+            columnStats = request.columnStats,
+            splitOffsets = request.splitOffsets,
+            paging = paging,
+        )
+}
+
+/**
+ * `page_size` and `page_token` of GET .../scan/pages. Each at most once:
+ * a repeated one is refused rather than read at its first occurrence.
+ * `page_size` is decimal digits only, in 1..[ScanPageLimits.MAX_PAGE_SIZE_CEILING];
+ * a server serves at most its configured maximum per page whatever is
+ * asked. A token that does not parse is 400 `bad_request`.
+ */
+internal fun parseScanPaging(
+    pageSizes: List<String>?,
+    pageTokens: List<String>?,
+): ScanPaging {
+    if ((pageSizes?.size ?: 0) > 1) throw BadRequestException("page_size may be sent at most once")
+    if ((pageTokens?.size ?: 0) > 1) throw BadRequestException("page_token may be sent at most once")
+    val pageSize =
+        pageSizes?.single()?.let { raw ->
+            raw.takeIf { it.isNotEmpty() && it.all { c -> c in '0'..'9' } && it.length <= 5 }?.toInt()
+                ?.takeIf { it in 1..ScanPageLimits.MAX_PAGE_SIZE_CEILING }
+                ?: throw BadRequestException(
+                    "page_size must be an integer in 1..${ScanPageLimits.MAX_PAGE_SIZE_CEILING}",
+                )
+        }
+    return ScanPaging(pageSize, pageTokens?.single()?.let(ScanPageToken::parse))
 }
 
 /**
@@ -1787,6 +1890,7 @@ private suspend fun handleServedReadSessionScan(
             throw HoglakeException.Forbidden("access denied")
         }
     }
+    Metrics.scanServed("read_session", files.size)
     call.respond(files.map { it.toDto() })
 }
 

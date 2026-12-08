@@ -556,6 +556,47 @@ def test_changes_correctness(catalog, ns):
     assert first == 0
 
 
+def test_scan_pages_reassemble_the_scan_plan(catalog, ns):
+    table = ns.create_table("paged", _events_schema())
+    for start in (0, 10, 20):
+        table.append(_events_data(10, start=start))
+    head = catalog.refresh().head_snapshot_id
+    middle = sorted(table.files(snapshot=head), key=lambda f: f.row_id_start)[1]
+    dv = catalog._commit(
+        {
+            "read_snapshot": head,
+            "deletes": [
+                {
+                    "namespace": "ns1",
+                    "table": "paged",
+                    "files": [
+                        {
+                            "data_file_id": middle.data_file_id,
+                            "path": f"s3://{BUCKET}/{RUN_ID}/fab/paged-dv.puffin",
+                            "delete_count": 3,
+                            "file_size_bytes": 10,
+                        }
+                    ],
+                }
+            ],
+        }
+    ).snapshot_id
+
+    pages = list(table.scan_pages(snapshot=dv, page_size=1))
+    assert [len(p.files) for p in pages] == [1, 1, 1]
+    assert [p.next_page_token is None for p in pages] == [False, False, True]
+    assert {(p.snapshot_id, p.table_uuid) for p in pages} == {(dv, table.table_uuid)}
+    # The union is the unpaged plan, in row-id order, the vector on its own file's page.
+    paged = [f for p in pages for f in p.files]
+    assert paged == sorted(
+        table.scan_plan(snapshot=dv), key=lambda f: f.data_file.row_id_start
+    )
+    assert [f.delete_file is not None for f in paged] == [False, True, False]
+    assert paged[1].data_file.data_file_id == middle.data_file_id
+    assert paged[1].delete_file.delete_count == 3
+    assert list(table.scan_files(snapshot=dv, page_size=2)) == paged
+
+
 def test_variant_declarations_round_trip_through_the_server(ns):
     """What pyhoglake declares, the server stores and returns: a declared
     and an undeclared variant through create_table, a declaration through

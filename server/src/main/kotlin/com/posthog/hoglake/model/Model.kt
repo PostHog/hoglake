@@ -1228,6 +1228,19 @@ data class ScanFile(
     val teamId: Long? = null,
 )
 
+/**
+ * One page of a paged scan plan (GET .../scan/pages): files in
+ * `(row_id_start, data_file_id)` order, all read at [snapshotId], and the
+ * token of the next page, or null when the plan is complete. A page may
+ * hold no files and still have a next page.
+ */
+data class ScanPage(
+    val snapshotId: Long,
+    val tableUuid: UUID,
+    val files: List<ScanFile>,
+    val nextPageToken: String?,
+)
+
 data class ColumnStats(
     val fieldId: Long,
     val valueCount: Long,
@@ -2789,6 +2802,20 @@ sealed class HoglakeException(message: String) : RuntimeException(message) {
     class BackendQueryTimeout(detail: String) : HoglakeException(detail)
 
     class PartitionLookupInvalidRequest(detail: String) : HoglakeException(detail)
+
+    /**
+     * A paged scan's `page_token` that is malformed, or that belongs to a
+     * different request -> 400 `bad_request`, the code of every malformed
+     * request: a client that repeats the first page's parameters gets it
+     * only for a token this server did not issue, so it needs no code of
+     * its own. [reason] is `malformed` or `mismatch`, for the refusal
+     * counter. The token cannot be used again; the client plans again from
+     * the first page.
+     */
+    class ScanPageTokenInvalid(
+        val reason: String,
+        detail: String,
+    ) : HoglakeException(detail)
 
     class PartitionLookupUnavailable(val reason: String, detail: String) : HoglakeException(detail)
 

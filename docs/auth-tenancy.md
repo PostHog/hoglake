@@ -917,7 +917,7 @@ As shipped; `auth/AuthPolicy.kt` is the authoritative table.
 | `POST /v1/catalogs` | operator only | ✓ |
 | `GET/DELETE /v1/catalogs/{c}` | `read` / `admin` | ✓ |
 | `…/namespaces*`, `…/tables*`, `…/views*` | `read` (GET) / `write` (mutating) | ✓ |
-| `…/scan`, `…/files`, `…/changes`, `…/partitions*` | `read` | ✓ |
+| `…/scan`, `…/scan/pages`, `…/files`, `…/changes`, `…/partitions*` | `read` | ✓ |
 | `…/commit*`, `…/uploads*`, `…/table-creations*`, `…/alter`, `…/truncate` | `write` | ✓ |
 | `POST …/maintenance/*` | `maintenance` | ✓ |
 | `GET …/maintenance/status`, `…/runs` | `read` | ✓ |
@@ -1110,7 +1110,7 @@ requests go through the Client.
   nothing. The Host verifies the forwarded token again and applies its own
   `ReadScope`; a Client that forwarded a request it should have refused
   would be refused by the Host.
-- **What is forwarded.** `GET` for the four relayed routes of §6.5c, with the
+- **What is forwarded.** `GET` for the five relayed routes of §6.5c, with the
   caller's `Authorization` header and `X-Request-Id`, to a path built from the
   caller's catalog, the schema's name on the Host and an identifier-grammar
   table name (anything else is a local 404), with the query parameters
@@ -1215,7 +1215,7 @@ by the same caller rule:
   (`team_<id>`, the canonical form: `team_` and a decimal id that fits a
   `Long`, with no leading zero, lowercase) from its host, exactly as a
   `namespace` entry serves its name: the same boot checks, `https` unless
-  `allow_insecure_http`, the session profile on, read-only, the same four
+  `allow_insecure_http`, the session profile on, read-only, the same five
   relayed routes. `team` is the only family; any other value is a boot error.
   A `namespace` entry whose name is `team_<digits>`, in any case and with any
   leading zeros, is a boot error beside it, because one name would then have
@@ -1293,8 +1293,8 @@ by the same caller rule:
     made, because hoglite refuses `scoped` tokens on its SQL routes
     ([auth.md](auth.md)). A placed catalog the engine no longer holds is
     relayed, and the Host's answer decides.
-- **What is relayed.** Four routes, `GET` only: the namespace, its tables, one
-  table, and the scan. The request goes to the Host with the same path
+- **What is relayed.** Five routes, `GET` only: the namespace, its tables, one
+  table, the scan, and the scan's paged form (`…/scan/pages`). The request goes to the Host with the same path
   (`/v1/catalogs/<catalog>/namespaces/<schema>/...`, `<schema>` being the
   Host's name), the same query and the
   caller's `Authorization` header, unchanged. As §6.5b says, a query
@@ -1384,7 +1384,8 @@ server's PostgreSQL, such as the imports. One pattern covers every team, so no
 per-team entry is needed.
 
 A Host with the read session profile also admits a dedicated read session on
-the four relayed `GET` routes, by the same rule:
+four of the relayed `GET` routes (not the paged scan, which a read session
+does not use), by the same rule:
 [auth.md](auth.md#read-sessions-on-a-remote-schema).
 
 ```json
@@ -1446,10 +1447,10 @@ the four relayed `GET` routes, by the same rule:
   `/v1/catalogs/<source_catalog>/`, so the source catalog, every team's
   imports, is open to unauthenticated and tenant reads. Run a Host with
   `enforce`.
-- **What is served.** The four relayed routes, from the source catalog's own
+- **What is served.** The five relayed routes, from the source catalog's own
   snapshots: the namespace (its name only: no containment and no
   `namespace_id`, which is a counter of the shared source catalog), its
-  tables, one table, and the scan. The reader is bound to the one namespace
+  tables, one table, and the scan, paged or not. The reader is bound to the one namespace
   and reads the store itself, not the caller's grant view, which names a
   catalog the source is not. A head read of the namespace is one lookup; only
   a pinned read lists namespaces. The table answer carries `remote: true`, as

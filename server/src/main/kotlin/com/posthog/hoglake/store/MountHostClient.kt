@@ -158,6 +158,13 @@ class MountHostClient(
         table: String,
     ) = relaySchema(call, schema, null, "tables", tableName(schema.schema, table), "scan")
 
+    /** [schemaScan]'s paged form, GET .../scan/pages, relayed as it came: the Host pages the scan. */
+    suspend fun schemaScanPages(
+        call: ApplicationCall,
+        schema: CatalogBinding.RemoteSchema,
+        table: String,
+    ) = relaySchema(call, schema, null, "tables", tableName(schema.schema, table), "scan", "pages")
+
     /**
      * Forward the caller's GET for `/v1/catalogs/{catalog}/namespaces/{schema}[/tail...]`,
      * the schema under its name on the host, and relay the answer as

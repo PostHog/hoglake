@@ -41,6 +41,7 @@ from pyhoglake.models import (
     DeleteFile,
     ExpiryResult,
     ScanFile,
+    ScanPage,
     Snapshot,
     TableInfo,
     ViewInfo,
@@ -185,6 +186,23 @@ MODEL_CASES = [
         st.fixed_dictionaries(
             {"data_file": DATA_FILE},
             optional={"delete_file": st.one_of(st.none(), DELETE_FILE)},
+        ),
+    ),
+    (
+        ScanPage,
+        st.fixed_dictionaries(
+            {
+                "snapshot_id": I64,
+                "table_uuid": st.uuids().map(str),
+                "files": st.lists(
+                    st.fixed_dictionaries(
+                        {"data_file": DATA_FILE},
+                        optional={"delete_file": st.one_of(st.none(), DELETE_FILE)},
+                    ),
+                    max_size=2,
+                ),
+                "next_page_token": st.one_of(st.none(), st.text(max_size=40)),
+            }
         ),
     ),
     (

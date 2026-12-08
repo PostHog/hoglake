@@ -14,6 +14,7 @@ internal object RemoteSchemaFixtures {
             "/v1/catalogs/{catalog}/namespaces/{namespace}/tables",
             "/v1/catalogs/{catalog}/namespaces/{namespace}/tables/{table}",
             "/v1/catalogs/{catalog}/namespaces/{namespace}/tables/{table}/scan",
+            "/v1/catalogs/{catalog}/namespaces/{namespace}/tables/{table}/scan/pages",
         )
 
     fun isRelayed(rule: AuthPolicy.Entry) = rule.method == HttpMethod.Get && rule.pattern in relayedPatterns

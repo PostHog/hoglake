@@ -1113,6 +1113,142 @@ def test_files_and_scan_plan(client, httpx_mock):
     assert plan[0].delete_file is None
 
 
+PAGES_URL = f"{BASE}/v1/catalogs/cat/namespaces/ns1/tables/events/scan/pages"
+
+
+def _page(ids, token, snapshot=7):
+    return {
+        "snapshot_id": snapshot,
+        "table_uuid": TABLE_WIRE["table_uuid"],
+        "files": [{"data_file": dict(DATA_FILE_WIRE, data_file_id=i)} for i in ids],
+        "next_page_token": token,
+    }
+
+
+def test_scan_pages_follows_tokens_through_short_and_empty_pages(client, httpx_mock):
+    t = _table(client, httpx_mock)
+    httpx_mock.add_response(
+        method="GET", url=f"{PAGES_URL}?page_size=2&snapshot=7", json=_page([1, 2], "a")
+    )
+    # A short page and an empty page that still carry a token are not the end.
+    httpx_mock.add_response(
+        method="GET", url=f"{PAGES_URL}?page_token=a", json=_page([3], "b")
+    )
+    httpx_mock.add_response(
+        method="GET", url=f"{PAGES_URL}?page_token=b", json=_page([], "c")
+    )
+    httpx_mock.add_response(
+        method="GET", url=f"{PAGES_URL}?page_token=c", json=_page([4], None)
+    )
+    pages = list(t.scan_pages(snapshot=7, page_size=2))
+    assert [[f.data_file.data_file_id for f in p.files] for p in pages] == [
+        [1, 2],
+        [3],
+        [],
+        [4],
+    ]
+    assert [p.next_page_token for p in pages] == ["a", "b", "c", None]
+    assert {p.snapshot_id for p in pages} == {7}
+    assert len(httpx_mock.get_requests()) == 2 + 4  # catalog + table, then 4 pages
+
+
+def test_scan_pages_is_lazy_and_scan_files_flattens(client, httpx_mock):
+    t = _table(client, httpx_mock)
+    before = len(httpx_mock.get_requests())
+    files = t.scan_files(page_size=1)
+    assert len(httpx_mock.get_requests()) == before  # nothing sent until consumed
+    httpx_mock.add_response(
+        method="GET", url=f"{PAGES_URL}?page_size=1", json=_page([5], "n")
+    )
+    httpx_mock.add_response(
+        method="GET", url=f"{PAGES_URL}?page_token=n", json=_page([6], None)
+    )
+    assert [f.data_file.data_file_id for f in files] == [5, 6]
+
+
+@pytest.mark.parametrize("bad", [0, 50_001, -1, True, 2.0, "10", None])
+def test_scan_pages_refuses_a_bad_page_size_before_any_request(client, httpx_mock, bad):
+    t = _table(client, httpx_mock)
+    before = len(httpx_mock.get_requests())
+    with pytest.raises(ValueError, match="page_size"):
+        t.scan_pages(page_size=bad)
+    with pytest.raises(ValueError, match="page_size"):
+        t.scan_files(page_size=bad)
+    assert len(httpx_mock.get_requests()) == before
+
+
+def test_scan_pages_accepts_the_page_size_bounds(client, httpx_mock):
+    t = _table(client, httpx_mock)
+    for size in (1, 50_000):
+        httpx_mock.add_response(
+            method="GET", url=f"{PAGES_URL}?page_size={size}", json=_page([], None)
+        )
+        assert [p.files for p in t.scan_pages(page_size=size)] == [()]
+
+
+def test_scan_pages_expired_mid_iteration_raises_after_the_pages_read(
+    client, httpx_mock
+):
+    t = _table(client, httpx_mock)
+    httpx_mock.add_response(
+        method="GET", url=f"{PAGES_URL}?page_size=1", json=_page([1], "a")
+    )
+    httpx_mock.add_response(
+        method="GET",
+        url=f"{PAGES_URL}?page_token=a",
+        json={"error": "snapshot 7 has expired", "detail": "replan"},
+        status_code=410,
+    )
+    pages = t.scan_pages(page_size=1)
+    assert [f.data_file.data_file_id for f in next(pages).files] == [1]
+    with pytest.raises(ExpiredError):
+        next(pages)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {k: v for k, v in _page([1], None).items() if k != "next_page_token"},
+        dict(_page([1], None), next_page_token=7),
+        dict(_page([1], None), files=None),
+        dict(_page([1], None), files={}),
+    ],
+    ids=["token-missing", "token-not-a-string", "files-null", "files-not-an-array"],
+)
+def test_scan_pages_malformed_page_is_refused(client, httpx_mock, body):
+    # A missing token must not read as the last page: the plan would end silently short.
+    t = _table(client, httpx_mock)
+    httpx_mock.add_response(method="GET", url=f"{PAGES_URL}?page_size=1", json=body)
+    with pytest.raises(MalformedResponseError, match="ScanPage"):
+        list(t.scan_pages(page_size=1))
+
+
+def test_scan_pages_an_empty_token_is_not_the_end(client, httpx_mock):
+    # Only null ends the plan; an empty string is a token like any other.
+    t = _table(client, httpx_mock)
+    httpx_mock.add_response(
+        method="GET", url=f"{PAGES_URL}?page_size=1", json=_page([1], "")
+    )
+    httpx_mock.add_response(
+        method="GET", url=f"{PAGES_URL}?page_token=", json=_page([2], None)
+    )
+    assert [f.data_file.data_file_id for f in t.scan_files(page_size=1)] == [1, 2]
+
+
+def test_scan_pages_refuses_a_token_that_repeats_the_one_sent(client, httpx_mock):
+    t = _table(client, httpx_mock)
+    httpx_mock.add_response(
+        method="GET", url=f"{PAGES_URL}?page_size=1", json=_page([1], "a")
+    )
+    httpx_mock.add_response(
+        method="GET", url=f"{PAGES_URL}?page_token=a", json=_page([2], "a")
+    )
+    pages = t.scan_pages(page_size=1)
+    next(pages)
+    with pytest.raises(MalformedResponseError, match="repeats"):
+        next(pages)
+
+
 def test_changes_params_and_expired(client, httpx_mock):
     t = _table(client, httpx_mock)
     httpx_mock.add_response(
@@ -1297,6 +1433,14 @@ def test_reads_auto_pin_to_the_ddl_snapshot(client, httpx_mock):
         json=[{"data_file": DATA_FILE_WIRE}],
     )
     assert t.scan_plan()[0].data_file.data_file_id == 10
+
+    # scan_pages() pins its first page the same way.
+    httpx_mock.add_response(
+        method="GET",
+        url=f"{PAGES_URL}?page_size=3&snapshot=8",
+        json=_page([], None, snapshot=8),
+    )
+    assert [p.snapshot_id for p in t.scan_pages(page_size=3)] == [8]
 
     # An explicit snapshot still wins over the pin.
     httpx_mock.add_response(

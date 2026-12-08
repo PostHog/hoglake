@@ -1,6 +1,6 @@
 """Contract pedantry: every OpenAPI operation, exactly as documented.
 
-For each of the 25 operations in server/src/main/resources/openapi/
+For every pyhoglake operation in server/src/main/resources/openapi/
 hoglake.yaml this suite asserts the client sends EXACTLY the documented
 method + path + query-parameter set + body-field set — and nothing more
 — plus the error mapping for every documented status of every endpoint.
@@ -16,7 +16,7 @@ Documented divergences found (asserted below so they stay visible):
 """
 
 import json
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
 
 import pyarrow as pa
 import pytest
@@ -228,7 +228,7 @@ def test_snapshot_and_at_timestamp_mutually_exclusive_no_request(client, httpx_m
     # the wire at all
     t = _table(client, httpx_mock)
     n_before = len(httpx_mock.get_requests())
-    for fn in (t.info, t.files, t.scan_plan):
+    for fn in (t.info, t.files, t.scan_plan, t.scan_pages, t.scan_files):
         with pytest.raises(ValueError):
             fn(snapshot=1, at_timestamp="2026-01-01T00:00:00Z")
     assert len(httpx_mock.get_requests()) == n_before
@@ -350,6 +350,41 @@ def test_op_plan_scan(client, httpx_mock):
     httpx_mock.add_response(method="GET", url=f"{url}?snapshot=8", json=[])
     t.scan_plan(snapshot=8)
     assert dict(_last(httpx_mock).url.params) == {"snapshot": "8"}
+
+
+def test_op_plan_scan_pages(client, httpx_mock):
+    t = _table(client, httpx_mock)
+    path = "/v1/catalogs/cat/namespaces/ns1/tables/events/scan/pages"
+
+    def page(token):
+        return {
+            "snapshot_id": 8,
+            "table_uuid": TABLE_WIRE["table_uuid"],
+            "files": [],
+            "next_page_token": token,
+        }
+
+    httpx_mock.add_response(
+        method="GET", url=f"{BASE}{path}?page_size=500&snapshot=8", json=page("t/1+=")
+    )
+    httpx_mock.add_response(
+        method="GET", url=f"{BASE}{path}?page_token=t%2F1%2B%3D", json=page(None)
+    )
+    list(t.scan_pages(snapshot=8, page_size=500))
+    first, second = httpx_mock.get_requests()[-2:]
+    # The first page carries the size and the travel; every later one the token alone.
+    _assert_wire(first, "GET", path, params={"page_size": "500", "snapshot": "8"})
+    _assert_wire(second, "GET", path, params={"page_token": "t/1+="})
+
+    ts = datetime(2026, 9, 4, 12, 0, tzinfo=UTC)
+    httpx_mock.add_response(method="GET", json=page(None))
+    list(t.scan_pages(at_timestamp=ts))
+    _assert_wire(
+        _last(httpx_mock),
+        "GET",
+        path,
+        params={"page_size": "10000", "at_timestamp": "2026-09-04T12:00:00+00:00"},
+    )
 
 
 def test_op_list_files(client, httpx_mock):
@@ -789,6 +824,66 @@ def _err_cases():
             NotFoundError,
         ),
         (
+            "planScanPages-400",
+            lambda c, m: (
+                lambda t: (
+                    m.add_response(
+                        method="GET",
+                        url=f"{BASE}/v1/catalogs/cat/namespaces/ns1/tables/events/scan/pages?page_size=10000",
+                        json=ERR,
+                        status_code=400,
+                    ),
+                    lambda: list(t.scan_pages()),
+                )[1]
+            )(_table(c, m)),
+            HoglakeError,
+        ),
+        (
+            "planScanPages-404",
+            lambda c, m: (
+                lambda t: (
+                    m.add_response(
+                        method="GET",
+                        url=f"{BASE}/v1/catalogs/cat/namespaces/ns1/tables/events/scan/pages?page_size=10000",
+                        json=ERR,
+                        status_code=404,
+                    ),
+                    lambda: list(t.scan_pages()),
+                )[1]
+            )(_table(c, m)),
+            NotFoundError,
+        ),
+        (
+            "planScanPages-410",
+            lambda c, m: (
+                lambda t: (
+                    m.add_response(
+                        method="GET",
+                        url=f"{BASE}/v1/catalogs/cat/namespaces/ns1/tables/events/scan/pages?page_size=10000",
+                        json=ERR,
+                        status_code=410,
+                    ),
+                    lambda: list(t.scan_pages()),
+                )[1]
+            )(_table(c, m)),
+            ExpiredError,
+        ),
+        (
+            "planScanPages-422",
+            lambda c, m: (
+                lambda t: (
+                    m.add_response(
+                        method="GET",
+                        url=f"{BASE}/v1/catalogs/cat/namespaces/ns1/tables/events/scan/pages?page_size=10000",
+                        json=ERR,
+                        status_code=422,
+                    ),
+                    lambda: list(t.scan_pages()),
+                )[1]
+            )(_table(c, m)),
+            ValidationError,
+        ),
+        (
             "listFiles-404",
             lambda c, m: (
                 lambda t: (
@@ -1039,6 +1134,7 @@ def test_documented_error_statuses_map_to_typed_exceptions(case, client, httpx_m
     call = setup(client, httpx_mock)
     with pytest.raises(exc_cls) as ei:
         call()
+    assert type(ei.value) is exc_cls
     assert ei.value.status_code == int(name.rsplit("-", 1)[1])
     assert ei.value.message == "boom"
     assert ei.value.detail == "why"

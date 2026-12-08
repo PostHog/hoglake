@@ -31,6 +31,7 @@ import com.posthog.hoglake.model.PartitionFieldValues
 import com.posthog.hoglake.model.PartitionSpec
 import com.posthog.hoglake.model.PartitionValues
 import com.posthog.hoglake.model.ScanFile
+import com.posthog.hoglake.model.ScanPage
 import com.posthog.hoglake.model.Snapshot
 import com.posthog.hoglake.model.SnapshotChange
 import com.posthog.hoglake.model.SnapshotResolution
@@ -48,6 +49,10 @@ import com.posthog.hoglake.service.CollidingNames
 import com.posthog.hoglake.service.ColumnTrees
 import com.posthog.hoglake.service.Identifiers
 import com.posthog.hoglake.service.NameResolution
+import com.posthog.hoglake.service.ScanPageBudget
+import com.posthog.hoglake.service.ScanPageLimits
+import com.posthog.hoglake.service.ScanPageToken
+import com.posthog.hoglake.service.ScanPaging
 import com.posthog.hoglake.service.ScanService
 import com.posthog.hoglake.service.columnsByFieldId
 import com.posthog.hoglake.service.requireOperationMetadata
@@ -139,6 +144,8 @@ class HogliteCatalogStore(
      * [createCatalog] refuses any other, and [HogliteHydrator] reads footers only under it (#675).
      */
     internal val dataPathTemplate: String? = null,
+    /** HOGLAKE_SCAN_PAGE_*: the bounds of one page of [planScanPage], the same as PostgreSQL's. */
+    internal val scanPageLimits: ScanPageLimits = ScanPageLimits.DEFAULT,
 ) : CatalogStore {
     internal val json: ObjectMapper = jacksonObjectMapper()
 
@@ -3273,242 +3280,142 @@ class HogliteCatalogStore(
                         at,
                         headRead = snapshot == null && atTimestamp == null,
                     )
-                // The DV join picks the newest epoch VISIBLE AT the pin: history-
-                // preserving supersession means a pinned scan sees the vector
-                // that was live then.
-                // Only requested payload travels over the wire. Keyset pages share
-                // one logical snapshot AND the operation's immutable tenant binding.
-                // `stats_fields` narrows the stored stats IN the engine, so a
-                // one-field request over a wide table costs one entry per file,
-                // not the whole stats_json, against every budget below (#685).
-                val fieldIds = columnStats?.fieldIds
-                val wantedCte = if (fieldIds != null) "WITH wanted(id) AS (SELECT value FROM json_each(?)) " else ""
-                val wantedArgs: Array<Any?> = fieldIds?.let { arrayOf(json.writeValueAsString(it)) } ?: emptyArray()
-                val narrowFrom =
-                    "FROM json_each(f.stats_json) s " +
-                        "WHERE json_extract(s.value, '\$.fieldId') IN (SELECT id FROM wanted)"
-                val narrowedAgg = "json_group_array(json(s.value))"
-                val narrowed = if (fieldIds == null) "f.stats_json" else "(SELECT $narrowedAgg $narrowFrom)"
-                // Narrowing walks the file's whole stats_json, so it runs ONCE
-                // per row: the MATERIALIZED page keeps SQLite from copying it
-                // into the length check, the CASE and the length column, and
-                // its LIMITed keyset subquery from running it on rows past the
-                // page. A page of 256 files of a 1,000-column table still costs
-                // about 0.1 s of hoglited time, 10,000 columns about 1 s.
-                // The page holds a narrowed payload only up to the per-row
-                // share, and the length of a larger one in its place: never
-                // 256 full payloads the CASE below then drops (128 of 2 MiB
-                // took ~380 MiB of SQLite heap or temp files). SQLite computes
-                // the three identical aggregate calls once.
-                val pageNarrowed =
-                    "(SELECT CASE WHEN length(CAST($narrowedAgg AS BLOB)) <= $SCAN_MAX_ROW_JSON_BYTES " +
-                        "THEN $narrowedAgg ELSE length(CAST($narrowedAgg AS BLOB)) END $narrowFrom)"
-                val statsColumn = if (fieldIds == null) "f.stats_json" else "p.ns"
-                val statsBytes =
-                    when {
-                        columnStats == null -> "0"
-                        fieldIds == null -> "length(CAST(f.stats_json AS BLOB))"
-                        else -> "CASE WHEN typeof(p.ns) = 'integer' THEN p.ns ELSE length(CAST(p.ns AS BLOB)) END"
-                    }
-                val offsetBytes = if (splitOffsets) "length(CAST(f.split_offsets_json AS BLOB))" else "0"
-
-                fun boundedJson(
-                    column: String,
-                    bytes: String,
-                ): String =
-                    if (bytes == "0") {
-                        "NULL"
-                    } else {
-                        "CASE WHEN $bytes <= $SCAN_MAX_ROW_JSON_BYTES THEN $column ELSE NULL END"
-                    }
-
-                // A payload over the page's per-row share is not refused: it is
-                // read outside the page, so a page stays inside the engine's
-                // response cap and a file PostgreSQL serves (100k split offsets,
-                // stats of a wide table) is served here too (#685). The page's
-                // oversized payloads of one column share a query while their
-                // summed length stays under SCAN_ALONE_BATCH_BYTES: one round
-                // trip per batch, not per file.
-                fun oversized(
-                    column: String,
-                    lengths: Map<Long, Long>,
-                ): Map<Long, Any?> {
-                    val payloads = HashMap<Long, Any?>()
-                    val batch = mutableListOf<Long>()
-                    var batchBytes = 0L
-
-                    fun read() {
-                        if (batch.isEmpty()) return
-                        queryCatalog(
-                            catalog,
-                            "${wantedCte}SELECT f.id, $column FROM files f " +
-                                "WHERE f.id IN (SELECT value FROM json_each(?))",
-                            *wantedArgs,
-                            json.writeValueAsString(batch),
-                        ).rows.forEach { payloads[it[0].asLong()] = it[1] }
-                        // A page's file is never missing here unless expiry purged
-                        // it, which retainedRead reports as Expired; never read
-                        // a missing payload as null.
-                        check(payloads.keys.containsAll(batch)) {
-                            "scan plan read-alone payloads missing for files ${batch - payloads.keys}"
-                        }
-                        batch.clear()
-                        batchBytes = 0L
-                    }
-                    for ((fileId, length) in lengths) {
-                        if (batchBytes + length > SCAN_ALONE_BATCH_BYTES) read()
-                        batch += fileId
-                        batchBytes += length
-                    }
-                    read()
-                    return payloads
-                }
-                val projection =
-                    HogliteSql.FILE_COLUMNS
-                        .replace("f.stats_json", boundedJson(statsColumn, statsBytes))
-                        .replace("f.split_offsets_json", boundedJson("f.split_offsets_json", offsetBytes))
+                val reader = HogliteScanReader(this, catalog, t.tableId, at, columnStats, splitOffsets)
+                // The scan wire contract is one list: refuse an oversized plan,
+                // never truncate it. The budget is charged before a payload is
+                // read alone, so an unaffordable one is never fetched.
+                val budget = HogliteScanBudget()
+                val collected = mutableListOf<Pair<ScanFile, FileRow>>()
                 var afterRow = -1L
                 var afterId = -1L
-                val budget = HogliteScanBudget()
-                var files: List<Pair<ScanFile, FileRow>>
-                val collected = mutableListOf<Pair<ScanFile, FileRow>>()
                 while (true) {
-                    val rows =
-                        queryCatalog(
-                            catalog,
-                            """${if (fieldIds != null) "$wantedCte," else "WITH"} page AS MATERIALIZED (
-                               SELECT f.id AS id, ${if (fieldIds != null) pageNarrowed else "NULL"} AS ns
-                                 FROM (SELECT f.id FROM files f
-                                        WHERE f.table_id = ? AND f.begin_snapshot <= ?
-                                          AND (f.end_snapshot IS NULL OR f.end_snapshot > ?)
-                                          AND (f.row_id_start, f.id) > (?, ?)
-                                        ORDER BY f.row_id_start, f.id LIMIT ?) k
-                                 JOIN files f ON f.id = k.id)
-                       SELECT $projection,
-                              d.delete_file_id, d.path, d.delete_count, d.file_size_bytes, d.begin_snapshot,
-                              $statsBytes, $offsetBytes
-                         FROM page p
-                         JOIN files f ON f.id = p.id
-                         LEFT JOIN dvs d ON d.data_file_id = f.id
-                           AND d.begin_snapshot <= ? AND (d.end_snapshot IS NULL OR d.end_snapshot > ?)
-                           AND d.epoch = (SELECT MAX(d2.epoch) FROM dvs d2
-                                           WHERE d2.data_file_id = f.id AND d2.begin_snapshot <= ?
-                                             AND (d2.end_snapshot IS NULL OR d2.end_snapshot > ?))
-                        ORDER BY f.row_id_start, f.id""",
-                            *wantedArgs,
-                            t.tableId,
-                            at,
-                            at,
-                            afterRow,
-                            afterId,
-                            SCAN_PAGE_SIZE,
-                            at,
-                            at,
-                            at,
-                            at,
-                        )
-                    val statsAlone = LinkedHashMap<Long, Long>()
-                    val offsetsAlone = LinkedHashMap<Long, Long>()
-                    for (row in rows.rows) {
-                        val statsLength = row[20].asLongOrNull() ?: 0L
-                        val offsetsLength = row[21].asLongOrNull() ?: 0L
-                        if (statsLength > SCAN_MAX_ROW_JSON_BYTES) statsAlone[row[0].asLong()] = statsLength
-                        if (offsetsLength > SCAN_MAX_ROW_JSON_BYTES) offsetsAlone[row[0].asLong()] = offsetsLength
-                        // Conservative UTF-8 + JSON envelope budget, independent of
-                        // HTTP timeouts. Refuse, never return a truncated scan. It
-                        // runs before a payload is read alone, so an unaffordable
-                        // one is never fetched.
-                        budget.add(
-                            512L + json.writeValueAsBytes(row).size +
-                                (statsAlone[row[0].asLong()] ?: 0L) + (offsetsAlone[row[0].asLong()] ?: 0L),
-                            statsLength + offsetsLength,
-                        )
-                    }
-                    val stats = oversized(narrowed, statsAlone)
-                    val offsets = oversized("f.split_offsets_json", offsetsAlone)
-                    // The budget charged the lengths the page measured. A payload
-                    // rewritten in place since (a concurrent INT -> LONG promotion
-                    // widens stats_json) comes back longer: charge the difference
-                    // before the page is accepted, or the caps stop being caps.
-                    for ((charged, fetched) in listOf(statsAlone to stats, offsetsAlone to offsets)) {
-                        for ((fileId, length) in charged) {
-                            val payload = fetched[fileId] as? String ?: continue
-                            val grown = payload.toByteArray(Charsets.UTF_8).size - length
-                            if (grown > 0) budget.grow(grown, grown)
-                        }
-                    }
-                    val page =
-                        rows.rows.map { row ->
-                            val fileId = row[0].asLong()
-                            if (fileId !in statsAlone && fileId !in offsetsAlone) return@map row
-                            row.toMutableList().apply {
-                                if (fileId in statsAlone) this[12] = stats[fileId]
-                                if (fileId in offsetsAlone) this[13] = offsets[fileId]
-                            }
-                        }
-                    collected.addAll(
-                        page.map { r ->
-                            val fr = toFileRow(r)
-                            val dv =
-                                if (r[15] == null) {
-                                    null
-                                } else {
-                                    DeleteFile(
-                                        deleteFileId = r[15].asLong(),
-                                        dataFileId = fr.file.dataFileId,
-                                        path = r[16].asString(),
-                                        fileFormat = DeleteFile.FORMAT,
-                                        deleteCount = r[17].asLong(),
-                                        fileSizeBytes = r[18].asLong(),
-                                        beginSnapshot = r[19].asLong(),
-                                    )
-                                }
-                            ScanFile(fr.file, dv) to fr
-                        },
+                    val rows = reader.page(afterRow, afterId)
+                    rows.forEach { budget.add(it.responseBytes, it.payloadBytes) }
+                    collected += reader.toFiles(rows) { grown -> budget.grow(grown, grown) }
+                    if (rows.size < SCAN_PAGE_SIZE) break
+                    afterRow = rows.last().rowIdStart
+                    afterId = rows.last().fileId
+                }
+                return reader.attach(collected)
+            }
+        }
+
+    /**
+     * One page of [planScan]'s plan, closing at the same files as
+     * PostgreSQL's ([ScanService.planScanPage]): each file is charged
+     * [ScanPageBudget.estimate] whole, statistics and offsets attached, in
+     * key order, and the page ends at its file count or the first file the
+     * budget refuses. The measured row sizes only decide how many rows are
+     * completed (payloads read alone, statistics resolved) at a time, about
+     * twice the room left, so a page never reads far past where it closes.
+     *
+     * Each statement examines a bounded window of keys
+     * ([HogliteScanReader.window]) and selects visibility per key, so a run
+     * of rows the snapshot does not see is passed over a window at a time,
+     * charged to [ScanPageLimits.skipAllowance]; past it the page ends short
+     * or empty and the token resumes after the last key examined.
+     * `retainedRead`'s floor check, after every statement, makes a snapshot
+     * expired since the first page a 410.
+     */
+    override fun planScanPage(
+        catalog: String,
+        namespace: String,
+        table: String,
+        snapshot: Long?,
+        atTimestamp: Instant?,
+        columnStats: ScanService.ColumnStatsRequest?,
+        splitOffsets: Boolean,
+        paging: ScanPaging,
+    ): ScanPage =
+        catalogOperation(catalog) {
+            val m = meta(catalog)
+            val at = paging.resolving { resolveRead(catalog, m, snapshot, atTimestamp) }
+            val headRead = snapshot == null && atTimestamp == null
+            return retainedRead(catalog, at) {
+                val ns = namespaceForRead(catalog, namespace, at, headRead)
+                val t = tableForRead(catalog, ns, namespace, table, at, headRead)
+                val pageSize = paging.requestedPageSize(scanPageLimits)
+                val scope =
+                    ScanPageToken.scopeOf(
+                        HoglitePartitionLookup.incarnationId(boundTenant(catalog)),
+                        t.tableId,
+                        t.tableUuid,
+                        at,
+                        pageSize,
+                        columnStats,
+                        splitOffsets,
                     )
-                    if (rows.rows.size < SCAN_PAGE_SIZE) break
-                    val last = rows.rows.last()
-                    afterRow = last[7].asLong()
-                    afterId = last[0].asLong()
-                }
-                files = collected
-                val providedFiles =
-                    if (columnStats == null) {
-                        0L
-                    } else {
-                        files.count { it.first.dataFile.statsState == StatsState.PROVIDED }.toLong()
+                paging.requireScope(scope)
+                val reader = HogliteScanReader(this, catalog, t.tableId, at, columnStats, splitOffsets)
+                val leafIds = if (columnStats != null) reader.leafFieldIds else emptySet()
+                val limit = scanPageLimits.effectivePageSize(pageSize, columnStats, leafIds)
+                val budget = ScanPageBudget(scanPageLimits.pageTargetBytes)
+                val files = mutableListOf<ScanFile>()
+                var afterRow = paging.token?.afterRow ?: -1L
+                var afterId = paging.token?.afterId ?: -1L
+                var complete = false
+                // Rows the snapshot does not see that the page may still pass over.
+                var skipLeft = scanPageLimits.skipAllowance.toLong()
+                walk@ while (true) {
+                    // A statement's last row is a look-ahead, never completed: when
+                    // the statement comes back full it tells a full page from the
+                    // last one, as PostgreSQL's window does, and is read again by
+                    // the next statement when the page has room for it.
+                    val remaining = limit - files.size
+                    val want = minOf(SCAN_PAGE_SIZE, remaining + 1)
+                    // Each statement examines at most SCAN_PAGE_SIZE keys past the rows
+                    // it wants (and no more of the allowance than is left), so no
+                    // statement walks an unbounded run of rows an old snapshot does not
+                    // see, a table the snapshot sees whole costs each statement at most
+                    // want + 256 keys, not the allowance, and a small page crosses such
+                    // a run 256 keys at a time, not a few.
+                    val examine = want + minOf(skipLeft, SCAN_PAGE_SIZE.toLong())
+                    val window = reader.window(afterRow, afterId, want, examine)
+                    val fetched = window.rows
+                    val rows = fetched.take(want - 1)
+                    var start = 0
+                    while (start < rows.size) {
+                        val room = scanPageLimits.pageTargetBytes - budget.bytes
+                        var end = start + 1
+                        var measured = rows[start].responseBytes
+                        while (end < rows.size && measured + rows[end].responseBytes <= 2 * room) {
+                            measured += rows[end].responseBytes
+                            end++
+                        }
+                        val chunk = rows.subList(start, end)
+                        // Growth since the rows were measured is in each file's estimate.
+                        val completed = reader.attach(reader.toFiles(chunk) {}, enforceCap = false)
+                        for ((i, file) in completed.withIndex()) {
+                            if (!budget.tryAdd(ScanPageBudget.estimate(file))) break@walk
+                            files += file
+                            afterRow = chunk[i].rowIdStart
+                            afterId = chunk[i].fileId
+                        }
+                        start = end
                     }
-                if (columnStats != null && providedFiles > 0) {
-                    val columns = columnsAt(catalog, t.tableId, at)
-                    // Match PostgreSQL's column-tree contract, including childless
-                    // VARIANTs in the conservative cap. This does not generate rows
-                    // for columns with no stored statistics.
-                    val leaves = columns.flatMap { it.selfAndDescendants() }.filter { it.children.isEmpty() }
-                    val leafIds = leaves.map { it.fieldId }.toSet()
-                    com.posthog.hoglake.service.enforceScanColumnStatsEntryCap(providedFiles, leafIds, columnStats)
-                    val wanted = columnStats.fieldIds?.intersect(leafIds) ?: leafIds
-                    val byId = columnsByFieldId(columns)
-                    files =
-                        files.map { (sf, fr) ->
-                            // Eligibility is the state captured with the selected file,
-                            // never a later hydration result. Payloads across queries
-                            // are not a new frozen statistics snapshot.
-                            if (sf.dataFile.statsState != StatsState.PROVIDED) {
-                                sf to fr
-                            } else {
-                                val stats = resolveStoredStats(fr.statsJson, byId, wanted)
-                                sf.copy(dataFile = sf.dataFile.copy(columnStats = stats)) to fr
-                            }
+                    if (fetched.size == want) {
+                        // The look-ahead stays unread: the walk passed the unseen rows
+                        // before the last row it took, at most what was left (want - 1
+                        // rows taken within want + min(skipLeft, 256) keys).
+                        skipLeft -= rows.last().pos - rows.size
+                    } else {
+                        // Every visible file of the window was taken: the same statement
+                        // says where the window ends.
+                        if (window.examined < examine) {
+                            complete = true
+                            break
                         }
+                        // The walk passes the window's unseen tail too, and a page past
+                        // its allowance ends there, short or empty, as on PostgreSQL.
+                        afterRow = checkNotNull(window.lastRow) { "a full scan window has a last key" }
+                        afterId = checkNotNull(window.lastId) { "a full scan window has a last key" }
+                        skipLeft -= window.examined - fetched.size
+                        if (skipLeft < 0) break
+                    }
+                    if (files.size == limit) break
                 }
-                if (splitOffsets) {
-                    files =
-                        files.map { (sf, fr) ->
-                            val offsets = fr.splitOffsetsJson?.let { json.readValue<List<Long>>(it) }
-                            sf.copy(dataFile = sf.dataFile.copy(splitOffsets = offsets)) to fr
-                        }
-                }
-                return files.map { it.first }
+                val next = if (complete) null else ScanPageToken(at, afterRow, afterId, pageSize, scope).encode()
+                return ScanPage(at, t.tableUuid, files, next)
             }
         }
 

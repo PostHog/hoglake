@@ -147,7 +147,7 @@ class App private constructor(
     }
 
     private val scanService by lazy {
-        ScanService(jdbi)
+        ScanService(jdbi, cfg.scanPageLimits, cfg.scanUnpagedMaxFiles)
     }
 
     /** The default store stays PostgreSQL. Verified placement selects additional backends per request. */

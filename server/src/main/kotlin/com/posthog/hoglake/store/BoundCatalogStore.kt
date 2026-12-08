@@ -16,12 +16,14 @@ import com.posthog.hoglake.model.NamespaceContainment
 import com.posthog.hoglake.model.NamespaceInfo
 import com.posthog.hoglake.model.PartitionValues
 import com.posthog.hoglake.model.ScanFile
+import com.posthog.hoglake.model.ScanPage
 import com.posthog.hoglake.model.Snapshot
 import com.posthog.hoglake.model.SnapshotResolution
 import com.posthog.hoglake.model.StorageUsage
 import com.posthog.hoglake.model.TableInfo
 import com.posthog.hoglake.model.TableSummaryInfo
 import com.posthog.hoglake.persistence.FileRepo
+import com.posthog.hoglake.service.ScanPaging
 import com.posthog.hoglake.service.ScanService
 import java.time.Instant
 import java.util.UUID
@@ -328,6 +330,22 @@ internal class BoundCatalogStore(
     ): List<ScanFile> {
         val stored = grant.readAt(catalog, namespace, snapshot, atTimestamp)
         return inner.planScan(catalog, stored, table, snapshot, atTimestamp, columnStats, splitOffsets)
+    }
+
+    /** As [planScan], per page: the grant is checked at each page's snapshot, the continuation's included. */
+    override fun planScanPage(
+        catalog: String,
+        namespace: String,
+        table: String,
+        snapshot: Long?,
+        atTimestamp: Instant?,
+        columnStats: ScanService.ColumnStatsRequest?,
+        splitOffsets: Boolean,
+        paging: ScanPaging,
+    ): ScanPage {
+        // The grant resolves the snapshot first: a token past head is refused as the store refuses it.
+        val stored = paging.resolving { grant.readAt(catalog, namespace, snapshot, atTimestamp) }
+        return inner.planScanPage(catalog, stored, table, snapshot, atTimestamp, columnStats, splitOffsets, paging)
     }
 
     // ---- consumer offsets ------------------------------------------------
