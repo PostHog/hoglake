@@ -132,7 +132,7 @@ data class Config(
     /** Estimated rendered bytes one page may hold ([ScanPageLimits.pageTargetBytes]). */
     val scanPageTargetBytes: Long =
         env("HOGLAKE_SCAN_PAGE_TARGET_BYTES", "${ScanPageLimits.DEFAULT.pageTargetBytes}").toLong(),
-    /** PostgreSQL: rows not visible at the snapshot one page statement may pass ([ScanPageLimits.skipAllowance]). */
+    /** Rows not visible at the snapshot one page may pass ([ScanPageLimits.skipAllowance]). */
     val scanPageSkipAllowance: Int =
         env("HOGLAKE_SCAN_PAGE_SKIP_ALLOWANCE", "${ScanPageLimits.DEFAULT.skipAllowance}").toInt(),
     /** PostgreSQL: the longest `split_offsets` selected inline ([ScanPageLimits.inlineSplitOffsets]). */

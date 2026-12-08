@@ -256,8 +256,9 @@ class ScanServiceIntegrationTest {
         val sent = mutableListOf<String>()
         db.jdbi.setSqlLogger(
             object : SqlLogger {
-                override fun logBeforeExecution(context: StatementContext) {
-                    sent += (context.renderedSql ?: context.rawSql ?: "")
+                override fun logAfterExecution(context: StatementContext) {
+                    // the executed statement, with its bound values
+                    sent += context.statement.toString()
                 }
             },
         )
@@ -267,6 +268,7 @@ class ScanServiceIntegrationTest {
             db.jdbi.setSqlLogger(SqlLogger.NOP_SQL_LOGGER)
         }
         val plan = sent.single { "FROM hog_data_file df" in it && "ORDER BY df.row_id_start, df.data_file_id" in it }
-        assertThat(plan).containsPattern("LIMIT 2\\s*$")
+        // a bound parameter (invariant 9), not text built from the configured value
+        assertThat(plan).containsPattern("LIMIT \\('?2'?(::int8)?\\)\\s*$")
     }
 }

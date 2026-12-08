@@ -23,8 +23,8 @@ import org.junit.jupiter.api.TestInstance
  * ended), 90,000 of them with statistics rows, 12,000 with a deletion
  * vector, all with two partition values. Measured: 23 pages, one more
  * than 50,000-file pages would need, as the page budgets close some
- * early; the walk about 19 to 23 s (re-measured with the page's
- * statistics sizes read first).
+ * early; the walk about 21 to 22 s (19 s before a page became a walk
+ * of chunked statements).
  */
 @Tag("integration")
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)

@@ -610,17 +610,21 @@ page with its statistics. A page closes at the first of:
 | files (`page_size`, at most this) | 50,000 | `HOGLAKE_SCAN_PAGE_MAX_SIZE` (lower only) |
 | `column_stats` entries (files x requested visible leaf columns) | 250,000 | `HOGLAKE_SCAN_PAGE_STATS_ENTRIES` |
 | estimated response bytes (`ScanPageBudget.estimate`, an upper bound) | 32 MiB | `HOGLAKE_SCAN_PAGE_TARGET_BYTES` |
-| PostgreSQL: rows not visible at the snapshot passed by one page | 10,000 | `HOGLAKE_SCAN_PAGE_SKIP_ALLOWANCE` |
+| Rows not visible at the snapshot passed by one page | 10,000 | `HOGLAKE_SCAN_PAGE_SKIP_ALLOWANCE` |
 
 A file that alone exceeds the byte target is a page of its own. A page
-may also hold no file and still continue (on PostgreSQL, after a run of
-rows not visible at the snapshot), so only `next_page_token = null` ends
-the plan. Both backends close a page at
+may also hold no file and still continue (on either backend, after a
+run of rows not visible at the snapshot), so only `next_page_token = null`
+ends the plan. Both backends close a page at
 the same files: each file is charged its estimate whole, in key order.
-On PostgreSQL one page statement walks `hog_data_file_maintenance_scan`
-for at most the page's files plus the skip allowance, reading the
-payload, DV and partition values only for its first `page_size` visible
-rows; a `split_offsets` list longer than
+On PostgreSQL a page's statements walk `hog_data_file_maintenance_scan`,
+each reading back the payload, DV, partition values and statistics of at
+most a chunk of visible rows (1,000, then twice the last, up to the
+page's size) and examining at most one more chunk of rows the snapshot
+does not see, so a page the byte target closes early reads back about
+twice the files it returns; on Hoglite each keyset statement examines at
+most 256 rows more than it wants, and returns its rows and where its
+window ends together. A `split_offsets` list longer than
 `HOGLAKE_SCAN_PAGE_INLINE_SPLIT_OFFSETS` (4,096, lowered for a page of
 many files so its inline lists fit the byte target) is read by id
 afterwards (`ScanPagePlanIntegrationTest`). No schema change on either
@@ -650,7 +654,7 @@ otherwise a 404 that the Guest reports as an invalid answer. Metrics:
 
 `HOGLAKE_SCAN_UNPAGED_MAX_FILES` caps an unpaged PostgreSQL plan: past
 it, `/scan` is a 422 naming `/scan/pages`, decided after reading one
-file past the cap (the statement takes `LIMIT cap + 1`) rather than the
+file past the cap (the statement takes a bound `LIMIT` of cap + 1) rather than the
 whole plan. The default, 0, is no cap, and it ships off; the most it
 takes is 2,147,483,647. A read session's served plan and a served
 import table's are capped too; a stream table's scoped plan is bounded

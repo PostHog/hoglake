@@ -255,6 +255,12 @@ class ScanPagesParityIntegrationTest {
             .hasSize(2)
             .allSatisfy { assertThat(it).matches(".*/p[12]\\.parquet") }
 
+        // One file read back per statement at first: f3's long list, accepted in an earlier
+        // statement than the page's last, still arrives (read by id after the walk).
+        val chunked = store(backend, ScanPageLimits(inlineSplitOffsets = 2, readBackChunk = 1))
+        assertThat(pages(chunked, cat, 28, snapshot = pinned)).singleElement()
+            .satisfies({ assertThat(it.files).isEqualTo(unpaged) })
+
         // a page of exactly the remaining files still ends the scan
         val exact = pages(store, cat, 28)
         assertThat(exact.map { it.files.size }).containsExactly(28)
@@ -459,9 +465,19 @@ class ScanPagesParityIntegrationTest {
             // 4 later | 4 later | the last later row, a short page and empty pages that still continue
             assertThat(paged.map { it.files.size }).containsExactly(2, 1, 0, 0, 0)
             assertThat(paged.dropLast(1).map { it.nextPageToken }).doesNotContainNull()
+            // Statements reading back one file at a time, each examining at most one more key,
+            // count the allowance across the page: old1-2 | old3 + 1 later, 2 later, past 2 |
+            // 4 later | 4 later | the last later row, the end
+            val chunked = store(backend, ScanPageLimits(skipAllowance = 2, readBackChunk = 1))
+            val walked = pages(chunked, cat, 2, snapshot = pinned)
+            assertThat(walked.map { it.files.size }).containsExactly(2, 1, 0, 0, 0)
+            assertThat(walked.flatMap { it.files }).isEqualTo(unpaged)
         } else {
-            // Hoglite's keyset filters visibility before its limit
-            assertThat(paged.map { it.files.size }).containsExactly(2, 1)
+            // Each statement examines at most the rows it wants (the page's rest and a
+            // look-ahead) plus the allowance left, so the 12 later rows are passed over
+            // in bounded windows too: old3 + 4 later | 5 later | the last 3, the end
+            assertThat(paged.map { it.files.size }).containsExactly(2, 1, 0, 0)
+            assertThat(paged.dropLast(1).map { it.nextPageToken }).doesNotContainNull()
         }
     }
 
@@ -569,6 +585,59 @@ class ScanPagesParityIntegrationTest {
         }
     }
 
+    /** [block]'s result, and the read-back bound (`:limit`) of each page statement PostgreSQL ran for it. */
+    private fun <T> readBacks(block: () -> T): Pair<T, List<Int>> {
+        val limits = mutableListOf<Int>()
+        pg?.jdbi?.setSqlLogger(
+            object : SqlLogger {
+                override fun logAfterExecution(context: StatementContext) {
+                    if ("WITH win AS MATERIALIZED" !in context.renderedSql) return
+                    val bound = Regex("""visible_rank <= \('?(\d+)'?""").find(context.statement.toString())
+                    checkNotNull(bound) { "no read-back bound in ${context.statement}" }
+                    limits += bound.groupValues[1].toInt()
+                }
+            },
+        )
+        return try {
+            block() to limits
+        } finally {
+            pg?.jdbi?.setSqlLogger(SqlLogger.NOP_SQL_LOGGER)
+        }
+    }
+
+    @Test
+    fun `on PostgreSQL a page the byte target closes early reads back about the files it returns`() {
+        // Eight files fill the byte target, and the page asks for 50: its statements read back
+        // 2 files, then 4, then 8 (each twice the last), not 50; the last page ends in its second.
+        val probe = fixture(Backend.POSTGRES)
+        append(probe.first, probe.second, (1..30).map { "f%02d".format(it) }, stats = false)
+        val each =
+            probe.first.planScan(probe.second, "ns", "t").map { ScanPageBudget.estimate(it) }.distinct().single()
+        val (store, cat) = fixture(Backend.POSTGRES, ScanPageLimits(pageTargetBytes = each * 8, readBackChunk = 2))
+        append(store, cat, (1..30).map { "f%02d".format(it) }, stats = false)
+        val perPage = mutableListOf<List<Int>>()
+        val paged = mutableListOf<ScanPage>()
+        var token: ScanPageToken? = null
+        do {
+            val (p, limits) =
+                readBacks {
+                    page(
+                        store,
+                        cat,
+                        ScanPaging(50, token),
+                        columnStats = null,
+                        splitOffsets = false,
+                    )
+                }
+            paged += p
+            perPage += limits
+            token = p.nextPageToken?.let(ScanPageToken::parse)
+        } while (token != null)
+        assertThat(paged.map { it.files.size }).containsExactly(8, 8, 8, 6)
+        assertThat(paged.flatMap { it.files }).isEqualTo(store.planScan(cat, "ns", "t"))
+        assertThat(perPage).containsExactly(listOf(2, 4, 8), listOf(2, 4, 8), listOf(2, 4, 8), listOf(2, 4))
+    }
+
     @Test
     fun `on PostgreSQL a page reads the bounds of only the files it can hold`() {
         // Large valid string bounds close each page at five files of twelve, exactly
@@ -622,6 +691,156 @@ class ScanPagesParityIntegrationTest {
         val read = reads.filter { !it.first }.map { it.second }
         assertThat(read).isEqualTo(paged.map { p -> p.files.map { it.dataFile.dataFileId } })
         assertThat(reads.filter { it.first }.map { it.second.size }).containsExactly(12, 7, 2)
+        // Statements reading back 2, then 4 files: a later statement measures against what the
+        // page already holds, so each file's bounds are still read once, and only for its page,
+        // including when the page is full before the later statement's first file (2 per page).
+        for ((perPage, sizes) in listOf(5 to listOf(5, 5, 2), 2 to List(6) { 2 })) {
+            val (chunked, chunkedReads) =
+                statsReads {
+                    pages(
+                        store(Backend.POSTGRES, ScanPageLimits(pageTargetBytes = each * perPage, readBackChunk = 2)),
+                        cat,
+                        null,
+                        table = "s",
+                    )
+                }
+            assertThat(chunked.map { it.files.size }).describedAs("$perPage per page").isEqualTo(sizes)
+            assertThat(chunked.flatMap { it.files }).describedAs("$perPage per page").isEqualTo(unpaged)
+            assertThat(chunkedReads.filter { !it.first }.flatMap { it.second })
+                .describedAs("$perPage per page")
+                .isEqualTo(unpaged.map { it.dataFile.dataFileId })
+        }
+    }
+
+    @ParameterizedTest(name = "{displayName} [{index}] {0}")
+    @EnumSource(Backend::class)
+    fun `a page continues past a full window while its allowance lasts, and ends only below zero`(backend: Backend) {
+        // Eight rows ended before the pin, then six visible. With an allowance of 10, a page of 5
+        // on PostgreSQL passes a statement holding fewer files than it wants and continues (2 + 2,
+        // then 4 + 2 keys); Hoglite's one window holds all 14 keys. The allowance left is 2.
+        val (store, cat) = fixture(backend, ScanPageLimits(skipAllowance = 10, readBackChunk = 2))
+        append(store, cat, (1..8).map { "a$it" }, stats = false)
+        store.truncateTable(cat, "ns", "t", store.getTable(cat, "ns", "t").tableUuid, author = "test", message = "end")
+        append(store, cat, (1..6).map { "b$it" }, stats = false)
+        val sparse = pages(store, cat, 5, columnStats = null)
+        assertThat(sparse.map { it.files.size }).containsExactly(5, 1)
+        assertThat(sparse.flatMap { it.files }).isEqualTo(store.planScan(cat, "ns", "t"))
+        // No allowance at all: a table the snapshot sees whole still fills each page, across
+        // PostgreSQL's chunks of 2 and 3 and Hoglite's 6-key windows; reaching 0 ends nothing.
+        val (whole, wholeCat) = fixture(backend, ScanPageLimits(skipAllowance = 0, readBackChunk = 2))
+        append(whole, wholeCat, (1..12).map { "f$it" }, stats = false)
+        val dense = pages(whole, wholeCat, 5, columnStats = null)
+        assertThat(dense.map { it.files.size }).containsExactly(5, 5, 2)
+        assertThat(dense.flatMap { it.files }).isEqualTo(whole.planScan(wholeCat, "ns", "t"))
+        if (backend == Backend.HOGLITE) {
+            // A Hoglite window looks past the rows it wants by at most 256 keys of the allowance:
+            // 265 rows ended before the pin, then six visible, an allowance of 262. The first
+            // window, 6 + 256 keys, all ended, leaves exactly 0, so the page goes on: 6 keys,
+            // 3 ended and 3 files, and the allowance is below zero. The next page finds the rest.
+            val (deep, deepCat) = fixture(backend, ScanPageLimits(skipAllowance = 262))
+            append(deep, deepCat, (1..265).map { "a%03d".format(it) }, stats = false)
+            deep.truncateTable(
+                deepCat,
+                "ns",
+                "t",
+                deep.getTable(deepCat, "ns", "t").tableUuid,
+                author = "test",
+                message = "end",
+            )
+            append(deep, deepCat, (1..6).map { "b$it" }, stats = false)
+            val crossed = pages(deep, deepCat, 5, columnStats = null)
+            assertThat(crossed.map { it.files.size }).containsExactly(3, 3)
+            assertThat(crossed.flatMap { it.files }).isEqualTo(deep.planScan(deepCat, "ns", "t"))
+        }
+    }
+
+    @Test
+    fun `on Hoglite a page's window statement walks files_scan from the key`() {
+        // The statement enters the keyset on the index and reads no other row of the
+        // table; the window of `examine` keys is the most it can examine.
+        val (store, cat) = fixture(Backend.HOGLITE)
+        append(store, cat, (1..20).map { "f$it" })
+        val hoglite = store as HogliteCatalogStore
+        val t = store.getTable(cat, "ns", "t")
+        val at = store.getCatalog(cat).headSnapshotId
+        hoglite.catalogOperation(cat) {
+            for (stats in listOf(null, ScanService.ColumnStatsRequest(), ScanService.ColumnStatsRequest(setOf(1)))) {
+                val reader = HogliteScanReader(hoglite, cat, t.tableId, at, stats, splitOffsets = true)
+                val wanted = stats?.fieldIds?.let { arrayOf<Any?>(hoglite.json.writeValueAsString(it)) } ?: emptyArray()
+                val args = arrayOf(*wanted, at, at, t.tableId, -1L, -1L, 8L, 4, at, at, at, at)
+                val plan = hoglite.queryCatalog(cat, "EXPLAIN QUERY PLAN ${reader.windowSql()}", *args)
+                val text = plan.rows.joinToString { it.last().asString() }
+                assertThat(text)
+                    .describedAs("stats %s: %s", stats, text)
+                    .containsPattern(
+                        """SEARCH f USING (COVERING )?INDEX files_scan \(table_id=\? AND row_id_start>\?\)""",
+                    )
+                    .doesNotContain("SCAN f")
+                // and it answers: four files of the eight keys after the start, at positions 1..4,
+                // with the window's eighth key; the table's 20 keys when it ends inside the window;
+                // no file and no last key past the table's end
+                val all = store.planScan(cat, "ns", "t", at).map { it.dataFile }
+                val first = reader.window(-1L, -1L, 4, 8L)
+                assertThat(first.rows.map { it.pos }).containsExactly(1L, 2L, 3L, 4L)
+                assertThat(first.rows.map { it.fileId }).isEqualTo(all.take(4).map { it.dataFileId })
+                assertThat(first.examined to (first.lastRow to first.lastId))
+                    .isEqualTo(8L to (all[7].rowIdStart to all[7].dataFileId))
+                assertThat(reader.window(-1L, -1L, 4, 30L).examined).isEqualTo(20L)
+                val past = reader.window(all.last().rowIdStart, all.last().dataFileId, 4, 8L)
+                assertThat(past.rows).isEmpty()
+                assertThat(listOf(past.examined, past.lastRow, past.lastId)).containsExactly(0L, null, null)
+            }
+        }
+    }
+
+    @ParameterizedTest(name = "{displayName} [{index}] {0}")
+    @EnumSource(Backend::class)
+    fun `a page counts the rows it passes across its statements`(backend: Backend) {
+        // Three files ended before the pin ahead of 258 visible ones, and 50 appended after it:
+        // a page of 300 is two Hoglite statements, and the allowance of 3 the first spends on the
+        // ended files is not the second's. The page ends after the window of its last statement.
+        fun passed(
+            limits: ScanPageLimits,
+            sizes: List<Int>,
+        ): Int {
+            val (store, cat) = fixture(backend, limits)
+            append(store, cat, (1..3).map { "a$it" }, stats = false)
+            store.truncateTable(
+                cat,
+                "ns",
+                "t",
+                store.getTable(cat, "ns", "t").tableUuid,
+                author = "test",
+                message = "end",
+            )
+            append(store, cat, (1..258).map { "b%03d".format(it) }, stats = false)
+            val pinned = store.getCatalog(cat).headSnapshotId
+            append(store, cat, (1..50).map { "n%02d".format(it) }, stats = false)
+            val later = store.planScan(cat, "ns", "t").filter { "/n" in it.dataFile.path }
+            assertThat(later).hasSize(50)
+            val paged = pages(store, cat, 300, snapshot = pinned, columnStats = null)
+            assertThat(paged.flatMap { it.files }).isEqualTo(store.planScan(cat, "ns", "t", pinned))
+            assertThat(paged.map { it.files.size }).isEqualTo(sizes)
+            // later files passed by the first page
+            val token = ScanPageToken.parse(paged.first().nextPageToken!!)
+            return later.count { f ->
+                val r = f.dataFile.rowIdStart
+                r < token.afterRow || (r == token.afterRow && f.dataFile.dataFileId <= token.afterId)
+            }
+        }
+        // PostgreSQL: one window of 300 + 3 keys after the start; Hoglite: 255 files, then a
+        // window of the 46 rows it still wants (45 and a look-ahead) with nothing left to skip
+        assertThat(
+            passed(ScanPageLimits(skipAllowance = 3), listOf(258, 0)),
+        ).isEqualTo(if (backend == Backend.POSTGRES) 42 else 43)
+        if (backend == Backend.POSTGRES) {
+            // Chunks of 2: the first statement spends the allowance (2 + 2 keys), the next ones
+            // read 4, 8, ... 128 files, and the last 5 files and the 42 later rows that fill
+            // its window of 47; the allowance is then below zero. Each later page examines 2 + 2
+            // of the 8 later rows left, and the last finds the end.
+            val chunked = ScanPageLimits(skipAllowance = 3, readBackChunk = 2)
+            assertThat(passed(chunked, listOf(258, 0, 0, 0))).isEqualTo(42)
+        }
     }
 
     @Test

@@ -1033,6 +1033,74 @@ class HogliteExpiryIntegrationTest {
             .hasMessageContaining("is below the expiry floor")
     }
 
+    @Test
+    fun `a sweep between the window statements of one page changes none of its files`() {
+        // 300 files ended before the pin, then 4 visible: the first page of 2 is two window
+        // statements (259 ended keys, then the next window's files). A sweep whose floor is the
+        // pin runs before the second statement and purges the ended rows under the walk; each
+        // statement's rows, key count and last key are one snapshot's, so no file is lost or
+        // repeated (#794: a window answered by two reads lost the visible files).
+        val (c, t) = setup()
+        store.commit(
+            c,
+            CommitRequest(
+                idempotencyKey = UUID.randomUUID(),
+                appends =
+                    listOf(
+                        TableAppend(
+                            "ns",
+                            "t",
+                            (1..300).map { FileRegistration("s3://hoglake-it/$c/data/a$it.parquet", 10, 100, 50) },
+                        ),
+                    ),
+            ),
+        )
+        store.truncateTable(c, "ns", "t", t.tableUuid, author = "test", message = "end")
+        store.commit(
+            c,
+            CommitRequest(
+                idempotencyKey = UUID.randomUUID(),
+                appends =
+                    listOf(
+                        TableAppend(
+                            "ns",
+                            "t",
+                            (1..4).map { FileRegistration("s3://hoglake-it/$c/data/b$it.parquet", 10, 100, 50) },
+                        ),
+                    ),
+            ),
+        )
+        val pin = head(c)
+        val plan = store.planScan(c, "ns", "t", pin)
+        assertThat(plan).hasSize(4)
+        val reads = java.util.concurrent.atomic.AtomicInteger()
+        val hook =
+            Hook({ m, p, b ->
+                m == "POST" && p.endsWith("/query") && "FROM files f" in b && reads.incrementAndGet() == 2
+            }, before = { sweepTo(c, pin) })
+        hooks += hook
+        try {
+            fun page(token: ScanPageToken?) =
+                pstore.planScanPage(c, "ns", "t", pin, null, null, false, ScanPaging(2, token))
+
+            val pages = mutableListOf(page(null))
+            // the sweep ran inside the first page, not between pages
+            assertThat(hook.remaining).isZero()
+            var token = pages.last().nextPageToken?.let(ScanPageToken::parse)
+            while (token != null) {
+                pages += page(token)
+                token = pages.last().nextPageToken?.let(ScanPageToken::parse)
+            }
+            // the sweep purged the ended rows and kept the pin readable
+            assertThat(n(c, "SELECT COUNT(*) FROM files")).isEqualTo(4)
+            assertThat(store.getCatalog(c).earliestSnapshotId).isEqualTo(pin)
+            assertThat(pages.flatMap { it.files }).isEqualTo(plan)
+            assertThat(pages.first().files).hasSize(2)
+        } finally {
+            hooks -= hook
+        }
+    }
+
     @ParameterizedTest
     @ValueSource(strings = ["head", "pinned", "expired"])
     fun `expiry cannot change a sort allocator between an alter plan and its receipt`(mode: String) {

@@ -32,10 +32,12 @@ data class ScanPageLimits(
      */
     val pageTargetBytes: Long = 32L * 1024 * 1024,
     /**
-     * PostgreSQL: index entries one page statement may examine beyond the
-     * page's file count, for rows of the table not visible at the pinned
-     * snapshot. A run longer than this yields a short (or empty) page
-     * whose token resumes after the last row examined.
+     * Rows of the table not visible at the pinned snapshot one page may pass
+     * over, on either store: each of its statements examines at most the
+     * files it still wants plus a bounded share of what is left of this (a
+     * PostgreSQL read-back chunk, 256 keys on Hoglite), so a run
+     * longer than it yields a short (or empty) page whose token resumes
+     * after the last row examined, and no statement walks an unbounded run.
      */
     val skipAllowance: Int = 10_000,
     /**
@@ -45,6 +47,14 @@ data class ScanPageLimits(
      * is read by file id afterwards.
      */
     val inlineSplitOffsets: Int = 4_096,
+    /**
+     * PostgreSQL: visible files the first statement of a page reads back
+     * (payload, DV, partition values, statistics); each later statement
+     * reads back twice as many, up to the page's size. A page the byte
+     * target closes early so reads back at most about twice the files it
+     * returns plus this, not its whole `page_size`. Not configuration.
+     */
+    val readBackChunk: Int = 1_000,
 ) {
     init {
         require(maxPageSize in 1..MAX_PAGE_SIZE_CEILING) {
@@ -56,6 +66,7 @@ data class ScanPageLimits(
         require(inlineSplitOffsets >= 0) {
             "scan page inline split offsets must be >= 0, got $inlineSplitOffsets"
         }
+        require(readBackChunk >= 1) { "scan page read-back chunk must be >= 1, got $readBackChunk" }
     }
 
     /**

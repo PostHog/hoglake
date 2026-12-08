@@ -15,8 +15,9 @@ import com.posthog.hoglake.service.enforceScanColumnStatsEntryCap
 /**
  * One scan plan's reads of `files` on Hoglite, for one table at one
  * snapshot, shared by the unpaged plan and the paged one. A caller walks
- * the keyset `(row_id_start, id)` with [page] in internal pages of at
- * most [SCAN_PAGE_SIZE] rows, decides which rows it accepts from their
+ * the keyset `(row_id_start, id)` with [page] (the unpaged plan) or
+ * [window] (the paged one, bounded by the keys it examines) in internal
+ * pages of at most [SCAN_PAGE_SIZE] rows, decides which rows it accepts from their
  * measured sizes BEFORE any payload is read alone, completes the
  * accepted ones with [toFiles], and attaches the requested statistics
  * and offsets with [attach].
@@ -44,6 +45,8 @@ internal class HogliteScanReader(
         val offsetsLength: Long,
         /** Conservative UTF-8 + JSON envelope size of this file, read-alone payloads included. */
         val responseBytes: Long,
+        /** [window] only: the row's 1-based position among the keys its window examined. */
+        val pos: Long = 0,
     ) {
         val fileId: Long get() = row[0].asLong()
         val rowIdStart: Long get() = row[7].asLong()
@@ -163,14 +166,129 @@ internal class HogliteScanReader(
                 at,
                 at,
             )
-        return result.rows.map { row ->
-            val statsLength = row[20].asLongOrNull() ?: 0L
-            val offsetsLength = row[21].asLongOrNull() ?: 0L
-            val alone =
-                (if (statsLength > SCAN_MAX_ROW_JSON_BYTES) statsLength else 0L) +
-                    (if (offsetsLength > SCAN_MAX_ROW_JSON_BYTES) offsetsLength else 0L)
-            Row(row, statsLength, offsetsLength, 512L + json.writeValueAsBytes(row).size + alone)
+        return result.rows.map { measure(it) }
+    }
+
+    /**
+     * [page]'s and [window]'s row: its [ROW_COLUMNS] file, DV and payload
+     * lengths, measured.
+     */
+    private fun measure(
+        row: List<Any?>,
+        pos: Long = 0,
+    ): Row {
+        val statsLength = row[20].asLongOrNull() ?: 0L
+        val offsetsLength = row[21].asLongOrNull() ?: 0L
+        val alone =
+            (if (statsLength > SCAN_MAX_ROW_JSON_BYTES) statsLength else 0L) +
+                (if (offsetsLength > SCAN_MAX_ROW_JSON_BYTES) offsetsLength else 0L)
+        return Row(row, statsLength, offsetsLength, 512L + json.writeValueAsBytes(row).size + alone, pos)
+    }
+
+    /**
+     * [page], bounded by the keys it examines rather than by the files it
+     * finds: the first [limit] files visible at [at] among the next [examine]
+     * keys of the table after `(afterRow, afterId)`, each with its [Row.pos]
+     * among those keys, and how many keys the window holds and its last key.
+     * Visibility is selected per key, not filtered before the limit, so a
+     * run of rows the snapshot does not see costs the statement at most
+     * [examine] index entries, never the whole run. One statement answers
+     * all of it: the rows and the window's end come from one engine
+     * snapshot, so a purge or a commit between two reads cannot make the
+     * window's count or last key disagree with the rows taken from it.
+     * [windowSql] is the statement.
+     */
+    fun window(
+        afterRow: Long,
+        afterId: Long,
+        limit: Int,
+        examine: Long,
+    ): Window {
+        require(limit in 1..SCAN_PAGE_SIZE) { "scan page limit $limit outside 1..$SCAN_PAGE_SIZE" }
+        require(examine in limit..limit + SCAN_PAGE_SIZE.toLong()) {
+            "scan window $examine outside the $limit keys it wants to $SCAN_PAGE_SIZE more"
         }
+        val result =
+            store.queryCatalog(
+                catalog,
+                windowSql(),
+                *wantedArgs,
+                at,
+                at,
+                tableId,
+                afterRow,
+                afterId,
+                examine,
+                limit,
+                at,
+                at,
+                at,
+                at,
+            )
+        // One row per file read back, or one row of NULL file columns when none
+        // was; every row carries the window's key count and last key.
+        val first = result.rows.first()
+        return Window(
+            rows =
+                result.rows
+                    .filter { it[0] != null }
+                    .map { measure(it.subList(0, ROW_COLUMNS).toList(), it[ROW_COLUMNS].asLong()) },
+            examined = first[ROW_COLUMNS + 1].asLong(),
+            lastRow = first[ROW_COLUMNS + 2].asLongOrNull(),
+            lastId = first[ROW_COLUMNS + 3].asLongOrNull(),
+        )
+    }
+
+    /**
+     * [window]'s answer: the files read back, the number of keys the window
+     * held (below the `examine` asked for when the table ends inside it),
+     * and its last key, null when it is empty.
+     */
+    class Window(
+        val rows: List<Row>,
+        val examined: Long,
+        val lastRow: Long?,
+        val lastId: Long?,
+    )
+
+    /**
+     * [window]'s statement. The window is the inner keyset of at most
+     * `examine` keys on `files_scan`, numbered in key order; the first
+     * `limit` visible ones are read back, nothing else. The one-row `tail`
+     * drives the result, so a window with no visible file still answers.
+     */
+    internal fun windowSql(): String =
+        """${if (fieldIds != null) "$wantedCte," else "WITH"} keys AS MATERIALIZED (
+               SELECT k.id AS id, k.r AS r, row_number() OVER (ORDER BY k.r, k.id) AS pos,
+                      (k.b <= ? AND (k.e IS NULL OR k.e > ?)) AS v
+                 FROM (SELECT f.id AS id, f.row_id_start AS r, f.begin_snapshot AS b, f.end_snapshot AS e
+                         FROM files f
+                        WHERE f.table_id = ? AND (f.row_id_start, f.id) > (?, ?)
+                        ORDER BY f.row_id_start, f.id LIMIT ?) k),
+             vis AS MATERIALIZED (SELECT id, pos FROM keys WHERE v ORDER BY pos LIMIT ?),
+             page AS MATERIALIZED (
+               SELECT f.id AS id, ${if (fieldIds != null) pageNarrowed else "NULL"} AS ns, k.pos AS pos
+                 FROM vis k JOIN files f ON f.id = k.id),
+             tail AS MATERIALIZED (
+               SELECT c.n AS n, l.r AS r, l.id AS id
+                 FROM (SELECT count(*) AS n FROM keys) c
+                 LEFT JOIN (SELECT r, id FROM keys ORDER BY pos DESC LIMIT 1) l ON 1)
+       SELECT $projection,
+              d.delete_file_id, d.path, d.delete_count, d.file_size_bytes, d.begin_snapshot,
+              $statsBytes, $offsetBytes, p.pos, t.n, t.r, t.id
+         FROM tail t
+         LEFT JOIN page p ON 1
+         LEFT JOIN files f ON f.id = p.id
+         LEFT JOIN dvs d ON d.data_file_id = f.id
+           AND d.begin_snapshot <= ? AND (d.end_snapshot IS NULL OR d.end_snapshot > ?)
+           AND d.epoch = (SELECT MAX(d2.epoch) FROM dvs d2
+                           WHERE d2.data_file_id = f.id AND d2.begin_snapshot <= ?
+                             AND (d2.end_snapshot IS NULL OR d2.end_snapshot > ?))
+        ORDER BY f.row_id_start, f.id"""
+
+    internal companion object {
+        /** A [page] row's columns: the file, its DV, and the two payload lengths. */
+        private const val ROW_COLUMNS = 22
     }
 
     /**

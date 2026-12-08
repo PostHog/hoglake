@@ -1146,8 +1146,8 @@ paths:
         default a page also closes at about 32 MiB of response, at 250000
         `column_stats` entries (so with statistics it holds at most
         250000 / requested visible leaf columns files, and at least one),
-        and, on PostgreSQL, after passing 10000 rows of the table that are
-        not visible at the snapshot. A server serves at most its
+        and after passing 10000 rows of the table that are not visible at
+        the snapshot. A server serves at most its
         configured maximum files per page whatever `page_size` asks. A
         file, its deletion vector, statistics, split offsets and partition
         values are always in the same page, and a file is in exactly one

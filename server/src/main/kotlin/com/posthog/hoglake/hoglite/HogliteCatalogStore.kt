@@ -3309,10 +3309,13 @@ class HogliteCatalogStore(
      * completed (payloads read alone, statistics resolved) at a time, about
      * twice the room left, so a page never reads far past where it closes.
      *
-     * The inner keyset filters visibility before its LIMIT, so every row a
-     * statement returns is visible and the token resumes after the last
-     * file returned. `retainedRead`'s floor check, after every statement,
-     * makes a snapshot expired since the first page a 410.
+     * Each statement examines a bounded window of keys
+     * ([HogliteScanReader.window]) and selects visibility per key, so a run
+     * of rows the snapshot does not see is passed over a window at a time,
+     * charged to [ScanPageLimits.skipAllowance]; past it the page ends short
+     * or empty and the token resumes after the last key examined.
+     * `retainedRead`'s floor check, after every statement, makes a snapshot
+     * expired since the first page a 410.
      */
     override fun planScanPage(
         catalog: String,
@@ -3351,6 +3354,8 @@ class HogliteCatalogStore(
                 var afterRow = paging.token?.afterRow ?: -1L
                 var afterId = paging.token?.afterId ?: -1L
                 var complete = false
+                // Rows the snapshot does not see that the page may still pass over.
+                var skipLeft = scanPageLimits.skipAllowance.toLong()
                 walk@ while (true) {
                     // A statement's last row is a look-ahead, never completed: when
                     // the statement comes back full it tells a full page from the
@@ -3358,7 +3363,15 @@ class HogliteCatalogStore(
                     // the next statement when the page has room for it.
                     val remaining = limit - files.size
                     val want = minOf(SCAN_PAGE_SIZE, remaining + 1)
-                    val fetched = reader.page(afterRow, afterId, want)
+                    // Each statement examines at most SCAN_PAGE_SIZE keys past the rows
+                    // it wants (and no more of the allowance than is left), so no
+                    // statement walks an unbounded run of rows an old snapshot does not
+                    // see, a table the snapshot sees whole costs each statement at most
+                    // want + 256 keys, not the allowance, and a small page crosses such
+                    // a run 256 keys at a time, not a few.
+                    val examine = want + minOf(skipLeft, SCAN_PAGE_SIZE.toLong())
+                    val window = reader.window(afterRow, afterId, want, examine)
+                    val fetched = window.rows
                     val rows = fetched.take(want - 1)
                     var start = 0
                     while (start < rows.size) {
@@ -3380,9 +3393,24 @@ class HogliteCatalogStore(
                         }
                         start = end
                     }
-                    if (fetched.size < want) {
-                        complete = true
-                        break
+                    if (fetched.size == want) {
+                        // The look-ahead stays unread: the walk passed the unseen rows
+                        // before the last row it took, at most what was left (want - 1
+                        // rows taken within want + min(skipLeft, 256) keys).
+                        skipLeft -= rows.last().pos - rows.size
+                    } else {
+                        // Every visible file of the window was taken: the same statement
+                        // says where the window ends.
+                        if (window.examined < examine) {
+                            complete = true
+                            break
+                        }
+                        // The walk passes the window's unseen tail too, and a page past
+                        // its allowance ends there, short or empty, as on PostgreSQL.
+                        afterRow = checkNotNull(window.lastRow) { "a full scan window has a last key" }
+                        afterId = checkNotNull(window.lastId) { "a full scan window has a last key" }
+                        skipLeft -= window.examined - fetched.size
+                        if (skipLeft < 0) break
                     }
                     if (files.size == limit) break
                 }

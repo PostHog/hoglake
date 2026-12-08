@@ -19,7 +19,9 @@ import org.junit.jupiter.api.TestInstance
  * hoglited's per-query row limit, where `/scan` refuses it with a 422.
  *
  * 1,000,001 files, no statistics. Measured: 21 pages, 20 of 50,000 files
- * and one of 1; the walk about 11 to 14 s, about 34 s for the class.
+ * and one of 1; the walk about 27 s (17 s before each statement
+ * examined a bounded window of keys and returned where it ends), about
+ * 61 s for the class.
  */
 @Tag("integration")
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
