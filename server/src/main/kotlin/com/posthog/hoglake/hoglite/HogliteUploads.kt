@@ -81,6 +81,18 @@ internal class HogliteUploads(
             if (claim.owner != owner || claim.prefix != normalized || claim.fileKind != kind) {
                 throw HoglakeException.CommitConflict("upload identity was reused with a different definition")
             }
+            // A retry returns the STORED row (INSERT OR IGNORE kept it), whose
+            // path a tenant writer can rewrite with raw SQL while keeping its
+            // owner, prefix and kind (#668). The path is a write destination,
+            // so it is held to the trusted data_path (audited and counted when
+            // outside it) and to the claim's own prefix before it is handed out.
+            val inside = store.underTrustedPrefix(catalog, dataPath, "upload", listOf(claim)) { listOf(it.path) }
+            if (inside.isEmpty() || !pathStaysUnder(claim.path, "$normalized/")) {
+                throw HoglakeException.CommitConflict(
+                    "upload '$id' has a stored path outside its prefix or the catalog data_path; " +
+                        "claim a new upload id",
+                )
+            }
             return claim
         }
 

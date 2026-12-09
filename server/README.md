@@ -1223,9 +1223,12 @@ one whose tenant was created before hoglite held the field, answers 409
 `data_path_unverified` to it, so its removal queue never drains and a drop
 with removals queued is refused as `removals_pending` for good (the refusal
 says so). Such catalogs exist in dev only, none in prod; the procedure is to
-drop and recreate them: have an operator delete the catalog's objects by hand
-and remove its tenant with hoglite's `DELETE /v1/tenants/{tid}`, then create
-the catalog again. A legacy catalog with nothing queued drops as any other.
+drop and recreate them (below). A legacy catalog with nothing queued drops as
+any other. Until then its reads and commits are bounded by its writable
+`meta.data_path` row alone: a tenant writer who rewrites the row can register
+another catalog's objects as this catalog's live files, and its scans and
+listings serve those paths; nothing deletes or rewrites them (cleanup and
+compaction refuse the catalog).
 With `HOGLAKE_HOGLITE_DATA_PATH_TEMPLATE` set, cleanup, compaction and the
 hydrator also require the trusted `data_path` to be the catalog's placement
 under the template: both must agree. A catalog whose manifest holds another
@@ -1233,6 +1236,35 @@ prefix (created before the template) is refused by each, audited
 (`data_path_placement_mismatch`) and counted
 (`hoglake_hoglite_data_path_placement_mismatch_total{catalog,surface}`); a
 legacy catalog is still 409 `data_path_unverified`, template or not.
+
+**Hoglite cleanup: what an operator removes by hand.** The API never deletes
+what it cannot prove safe, so three shapes need an operator with raw access to
+the hoglite tenant (operator authority):
+
+- A removal row whose path lies outside the catalog's trusted `data_path`, on
+  any catalog (a tenant writer can queue one with raw SQL). Cleanup keeps it
+  queued for good (the bounded removal view refuses it per key before any S3
+  call; `cleanup_violation` audit,
+  `hoglake_path_outside_data_path_total{surface="removal_store"}`), and the
+  drop refuses the catalog as `removals_pending` while it stays (the refusal
+  says so). It names no object of this catalog, so nothing is deleted for it:
+  check the path is not under the catalog's `data_path`, then delete the row
+  from the tenant (`DELETE FROM removals WHERE path = ? AND drained_at IS
+  NULL`). Cleanup and the drop then proceed.
+- A legacy catalog (no trusted `data_path`) with removals queued: delete by
+  hand the objects its undrained removal rows name under its own `data_path`
+  (never under another prefix), delete its tenant with hoglite's
+  `DELETE /v1/tenants/{tid}`, and create the catalog again; the new tenant's
+  manifest holds the `data_path`.
+- A tenant with no catalog in it (a create that failed before its bootstrap).
+  The drop answers 404 and never deletes it: the same shape is a create
+  bootstrapping on another replica, and nothing fences that. If its manifest
+  holds the intended `data_path`, a create with that `data_path` completes the
+  catalog and nothing else is needed. Otherwise (an older engine's tenant
+  holds none, and a create answers 409 `already_exists`), confirm no create of
+  that name is in flight on any replica, delete the tenant with hoglite's
+  `DELETE /v1/tenants/{tid}` (it holds no hoglake rows, so no object needs
+  removing), and create the catalog again.
 
 Hoglite supports `POST /v1/catalogs/{catalog}/maintenance/compact` for the
 catalog in the token's placement. Its `CompactionStorage` adapter uses the same

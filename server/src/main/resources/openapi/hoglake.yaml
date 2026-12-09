@@ -283,7 +283,10 @@ paths:
             `already_exists`: the name is taken. On Hoglite also when the
             name's tenant exists and holds a different `data_path` (or
             none): a tenant's `data_path` is set at create and never
-            changes, so drop the catalog first.
+            changes. A tenant that holds a catalog is dropped first; one
+            with no catalog in it (left by a create that failed before its
+            bootstrap) is removed by an operator (server/README.md,
+            "Hoglite cleanup"), because the API drop refuses it.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/ApiError" }
@@ -307,13 +310,23 @@ paths:
             `backend_unavailable`: the catalog backend did not answer, or
             (Hoglite) the hoglited it reached served no
             `X-Hoglite-Data-Path` on the tenant create — an engine from
-            before the trusted data_path. No catalog is created in either
-            case; a tenant the create made is left in place (never
-            deleted by a failed create), so roll hoglited forward and
-            retry with the same data_path, or drop the catalog.
+            before the trusted data_path. Either fails before the
+            catalog's bootstrap, so no catalog is created. On Hoglite a
+            tenant the create made is left in place (a failed create never
+            deletes one). A retry with the same `data_path` completes the
+            create only when that tenant's manifest holds that prefix (a
+            failure after the tenant create on a current engine); a tenant
+            an older engine made holds none and can never gain one, so a
+            retry answers 409 `already_exists` and an operator removes the
+            tenant (server/README.md, "Hoglite cleanup") before the create
+            is sent again, after the upgrade.
+            `commit_outcome_unknown` (no Retry-After): the bootstrap
+            transaction may have committed and its answer was lost or
+            could not be trusted. The catalog may exist: GET it before
+            deciding whether to create it again.
           headers:
             Retry-After:
-              description: Seconds to back off before retrying.
+              description: Seconds to back off before retrying; never on `commit_outcome_unknown`.
               schema: { type: integer }
           content:
             application/json:
@@ -397,7 +410,18 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/ApiError" }
-        "404": { $ref: "#/components/responses/NotFound" }
+        "404":
+          description: >-
+            No such catalog. On Hoglite also a name whose tenant holds no
+            catalog (a create that failed before its bootstrap, or one
+            bootstrapping it now): the drop never deletes such a tenant,
+            because it cannot fence a create on another replica. A create
+            with the same `data_path` completes the catalog; otherwise an
+            operator removes the tenant (server/README.md, "Hoglite
+            cleanup").
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ApiError" }
         "409":
           description: >
             `catalog_not_empty`, with `reason` one of: `live_namespaces`
@@ -407,7 +431,11 @@ paths:
             `files_pending_expiry` (ended file rows and their deletion vectors;
             expiry purges them once the floor passes them),
             `removals_pending` (undrained removal queue; let cleanup
-            finish), `active_compaction_claims` (a compactor may still be
+            finish. On Hoglite a queued removal never drains on a legacy
+            catalog, one with no trusted `data_path`, nor on any catalog
+            when its path lies outside the catalog's `data_path`; the
+            detail says so, and an operator clears it: server/README.md,
+            "Hoglite cleanup"), `active_compaction_claims` (a compactor may still be
             writing an output; claims expire within an hour),
             `consumer_offsets` (there is no offset-delete API),
             `active_uploads` (register, abandon, or let them expire and
@@ -1582,7 +1610,13 @@ paths:
         - name: offset
           in: query
           required: false
-          description: Rows to skip; use with `limit` to page. Defaults to 0.
+          description: >
+            Rows to skip; use with `limit` to page. Defaults to 0. On
+            Hoglite, `offset` and `limit` count the files served: a file
+            whose path lies outside the catalog's trusted `data_path` is
+            withheld from the answer and not counted, so a page is short
+            only at the end. The server reads the skipped files to count
+            them, so a deep offset costs a walk of the files before it.
           schema: { type: integer, minimum: 0 }
         - name: partition
           in: query
@@ -1914,7 +1948,10 @@ paths:
         "409":
           description: >
             reconciliation_required — the window crosses a TRUNCATE that this
-            append-oriented feed cannot represent. Reconcile the destination
+            append-oriented feed cannot represent, or (Hoglite) it holds a
+            file or deletion vector row whose path lies outside the
+            catalog's trusted `data_path`, which the feed withholds rather
+            than serve the window as complete. Reconcile the destination
             from a full snapshot before advancing its checkpoint. Do not retry
             or skip the window automatically. The lower bound is exclusive:
             windows starting at the reconciled truncate snapshot are allowed.
@@ -3171,7 +3208,10 @@ paths:
           description: >-
             Upload identity reused with different intent; or, on Hoglite,
             `data_path_unverified` (see that component response): a claim
-            is a licence to write under the prefix.
+            is a licence to write under the prefix; or, on Hoglite,
+            `commit_conflict` for a retried claim whose stored path no
+            longer lies under its prefix and the catalog's `data_path`
+            (rewritten around the API): claim a new upload id.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/ApiError" }
@@ -4567,8 +4607,13 @@ components:
         cleanup, compaction and an upload claim refuse until the catalog
         is dropped and created again. Reads, commits, expiry, retirement
         and the expired-upload sweep (which only queue removal rows) are
-        unaffected, so the catalog can still be emptied and dropped. Not
-        retryable.
+        unaffected, so the catalog can still be emptied. The API drop
+        takes it only while no removal is queued: a queued removal never
+        drains (cleanup refuses the catalog), so the drop answers 409
+        `catalog_not_empty` (`removals_pending`) for good, and an
+        operator deletes the objects the queue names by hand, deletes
+        the hoglite tenant and creates the catalog again
+        (server/README.md, "Hoglite cleanup"). Not retryable.
       content:
         application/json:
           schema: { $ref: "#/components/schemas/ApiError" }
@@ -4743,11 +4788,7 @@ components:
           type: string
           description: >
             The prefix the dropped catalog owned. Nothing under it was
-            deleted; list it to find what is left. On Hoglite a tenant
-            whose catalog never finished bootstrapping (a create that
-            failed between the tenant create and its one transaction) is
-            dropped too; its `data_path` is then the manifest's, or empty
-            when the tenant holds none.
+            deleted; list it to find what is left.
 
     StorageUsage:
       type: object

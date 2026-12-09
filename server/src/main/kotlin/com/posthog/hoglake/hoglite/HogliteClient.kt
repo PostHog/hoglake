@@ -1214,8 +1214,7 @@ class HogliteClient(
     }
 
     /**
-     * The monitor the store's catalog create holds (and its drop of a
-     * tenant with no catalog in it), one per backend in
+     * The monitor the store's catalog create holds, one per backend in
      * this process: shared by every client cloned from a backend's root
      * client ([forRequest]) and so by every per-request store built on
      * them, which is what makes it serialize anything (a store lives for
@@ -1568,6 +1567,11 @@ class HogliteClient(
                     tokenLapsed = true,
                 )
             }
+            // The tenant's own deletion uses no data_path (its parse forgets
+            // the tenant on a 200 or 404), so its answer's headers are never
+            // judged: an anomaly there must not hide a delete that applied
+            // (HogliteDeleteOutcomeUnknown is the parse's to raise).
+            if (method == "DELETE") return parse(status, resp.body(), null)
             val served =
                 try {
                     servedDataPath(tenant, path.startsWith(TENANT_ROUTE_PREFIX), status, dataPathOf(resp))
@@ -1579,6 +1583,11 @@ class HogliteClient(
                     if (txid != null && status == 200) {
                         throw HoglakeException.CommitOutcomeUnknown(txid, e.message ?: "data_path anomaly")
                     }
+                    // Any other answer of a tx is classified as the tx's parse
+                    // classifies it (a 500 or an unlabelled 422 may follow an
+                    // apply: unknown, never a retryable 503), with no
+                    // data_path: none of those arms reads one.
+                    if (txid != null) return parse(status, resp.body(), null)
                     throw HoglakeException.BackendUnavailable(e.message ?: "data_path anomaly")
                 }
             return parse(status, resp.body(), served)

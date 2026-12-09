@@ -215,9 +215,38 @@ internal class HogliteCompaction(
         val rows = mutableListOf<List<Any?>>()
         val cursorKey = store.boundTenant(catalog) to tableId
         val start = cursors.get(cursorKey)
-        var after = start
+        var after = start.after
         val budget = cfg.candidateBudget
         val candidateIndex = if (indexed) " INDEXED BY files_compaction_bucket" else ""
+
+        fun select(index: String) =
+            "SELECT f.id, f.path, f.record_count, f.file_size_bytes, f.footer_size, " +
+                "f.row_id_start, f.explicit_row_ids, f.begin_snapshot, f.spec_id, " +
+                "f.partition_values_json, d.delete_file_id, d.path, d.delete_count " +
+                "FROM files f$index LEFT JOIN dvs d ON d.data_file_id = f.id " +
+                "AND d.end_snapshot IS NULL " +
+                "WHERE f.table_id = ? AND f.end_snapshot IS NULL AND f.file_size_bytes < ? " +
+                "AND f.begin_snapshot <= ? " +
+                verifiedOnly
+        val order =
+            "ORDER BY COALESCE(f.spec_id, -1), COALESCE(f.partition_values_json, ''), f.file_size_bytes, f.id"
+        // The admitted tail the last sweep carried (at most minInputFiles - 1
+        // files of the bucket its window ended in, all before the cursor),
+        // read again by id under the same predicates and ahead of the page:
+        // the files that may still form a group with the bucket's next ones.
+        if (start.carried.isNotEmpty()) {
+            interrupted()
+            rows.addAll(
+                store.queryCatalog(
+                    catalog,
+                    select("") + "AND f.id IN (${start.carried.joinToString(",") { "?" }}) " + order,
+                    tableId,
+                    cfg.targetBytes,
+                    m.head,
+                    *start.carried.toTypedArray(),
+                ).rows,
+            )
+        }
         var exhausted = false
         while (rows.size < budget) {
             // Old tenants have no bucket-order index. One capped read avoids
@@ -227,18 +256,10 @@ internal class HogliteCompaction(
             val page =
                 store.queryCatalog(
                     catalog,
-                    "SELECT f.id, f.path, f.record_count, f.file_size_bytes, f.footer_size, " +
-                        "f.row_id_start, f.explicit_row_ids, f.begin_snapshot, f.spec_id, " +
-                        "f.partition_values_json, d.delete_file_id, d.path, d.delete_count " +
-                        "FROM files f$candidateIndex LEFT JOIN dvs d ON d.data_file_id = f.id " +
-                        "AND d.end_snapshot IS NULL " +
-                        "WHERE f.table_id = ? AND f.end_snapshot IS NULL AND f.file_size_bytes < ? " +
-                        "AND f.begin_snapshot <= ? " +
-                        verifiedOnly +
+                    select(candidateIndex) +
                         "AND (COALESCE(f.spec_id, -1), COALESCE(f.partition_values_json, ''), " +
                         "f.file_size_bytes, f.id) > (?, ?, ?, ?) " +
-                        "ORDER BY COALESCE(f.spec_id, -1), COALESCE(f.partition_values_json, ''), " +
-                        "f.file_size_bytes, f.id LIMIT ?",
+                        order + " LIMIT ?",
                     tableId,
                     cfg.targetBytes,
                     m.head,
@@ -283,8 +304,8 @@ internal class HogliteCompaction(
         // audited like a scan's, rather than packed into a group whose
         // open the bounded store view then refuses — which would fail the
         // same group on every run and stall the table's compaction. The
-        // cursor still advances over it (`rows` below), so it is not
-        // re-fetched first on every sweep.
+        // cursor still advances over it (below), so it is not re-fetched
+        // on every sweep.
         val admitted =
             store.underTrustedPrefix(catalog, m.dataPath, "compaction", candidates) { (candidate, _) ->
                 listOfNotNull(candidate.path, candidate.dv?.path)
@@ -308,22 +329,22 @@ internal class HogliteCompaction(
             }
         }
         m.candidates = admitted.map { it.first.dataFileId }
-        // Retain at most minInputFiles - 1 rows from the last contiguous bucket.
-        // The window always advances: candidateBudget is at least minInputFiles.
-        // This progress rule does not pack groups or repeat admission rules.
-        var next = HogliteCompactionCursors.START
+        // A full window moves the cursor to its last FETCHED row, so every
+        // full page advances, however many of its rows admission skipped
+        // (the carried rows sort before the cursor, and the page after
+        // them read at least one row past it). The last bucket's ADMITTED
+        // tail, at most minInputFiles - 1 files, is carried separately and
+        // read again by id next sweep, so it can still meet the bucket's
+        // later files. This progress rule does not pack groups or repeat
+        // admission rules.
+        var next = HogliteCompactionCursors.Resume.START
         if (!exhausted && rows.isNotEmpty()) {
-            // The last FETCHED row names the bucket; its admitted rows are
+            // The last fetched row names the bucket; its admitted rows are
             // the tail (none, when every row of that bucket was skipped).
             val tail =
                 byBucket[Bucket(candidates.last().second.first, candidates.last().second.second)].orEmpty()
                     .takeLast(cfg.minInputFiles - 1)
-            val first =
-                tail.firstOrNull()?.let {
-                        candidate ->
-                    rows.indexOfFirst { it[0].asLong() == candidate.dataFileId }
-                } ?: rows.size
-            next = if (first == 0) start else candidatePosition(rows[first - 1])
+            next = HogliteCompactionCursors.Resume(candidatePosition(rows.last()), tail.map { it.dataFileId })
         }
         cursors.put(cursorKey, next)
         return CandidateFetch(
@@ -934,6 +955,18 @@ internal class HogliteCompaction(
 internal class HogliteCompactionCursors {
     data class Position(val specId: Long, val valuesJson: String, val bytes: Long, val fileId: Long)
 
+    /**
+     * Where a table's next sweep resumes: the candidate order [after] the
+     * last row a full window fetched, plus the [carried] file ids (the
+     * admitted tail of that window's last bucket, all at or before
+     * [after]) that it reads again first.
+     */
+    data class Resume(val after: Position, val carried: List<Long> = emptyList()) {
+        companion object {
+            val START = Resume(HogliteCompactionCursors.START)
+        }
+    }
+
     val variantLayouts = VariantLayoutMemory()
     val memoryRefusals = MemoryRefusalMemory()
     private val nextCatalogId = AtomicLong()
@@ -946,19 +979,19 @@ internal class HogliteCompactionCursors {
     fun catalogId(tenant: String): Long = catalogIds.getOrPut(tenant) { nextCatalogId.incrementAndGet() }
 
     private val positions =
-        object : LinkedHashMap<Pair<String, Long>, Position>(16, 0.75f, true) {
-            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Pair<String, Long>, Position>?) = size > 4096
+        object : LinkedHashMap<Pair<String, Long>, Resume>(16, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Pair<String, Long>, Resume>?) = size > 4096
         }
 
     @Synchronized
-    fun get(key: Pair<String, Long>): Position = positions[key] ?: START
+    fun get(key: Pair<String, Long>): Resume = positions[key] ?: Resume.START
 
     @Synchronized
     fun put(
         key: Pair<String, Long>,
-        value: Position,
+        value: Resume,
     ) {
-        if (value == START) positions.remove(key) else positions[key] = value
+        if (value == Resume.START) positions.remove(key) else positions[key] = value
     }
 
     companion object {

@@ -1610,8 +1610,10 @@ class CleanupServiceIntegrationTest {
         // The two chunks come from ONE bucket, 1,500 keys split 1,000 and
         // 500: the catalog's removal view is bounded to its data_path
         // (#668), so a second bucket's rows would be refused per key before
-        // any call and never form a chunk. Every 50th object exists (30 in
-        // all, so whatever the claim's row order, both chunks hold some);
+        // any call and never form a chunk. Every 50th object exists, and
+        // the store below also writes one object it is about to be asked to
+        // delete as the first key of EACH chunk it receives, so both chunks
+        // hold an existing object whatever the claim's row order;
         // `DeleteObjects` does not care about the rest.
         val catalogId = seedCatalog("cl-crash-partial")
         val all = (1..1_500).map { "s3://$BUCKET/cl-crash-partial/f$it.parquet" }
@@ -1628,14 +1630,19 @@ class CleanupServiceIntegrationTest {
         }
         // Which keys form the first chunk is the claim's row order, which
         // nothing pins: the override records them, and the assertions below
-        // read against that record rather than guess.
+        // read against that record rather than guess. Its sentinels pin the
+        // mix: chunk membership decides which one is which, not the test.
         val firstChunk = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val sentinels = java.util.concurrent.CopyOnWriteArrayList<String>()
         val killed =
             object : RemovalStore(minio.s3URL, "us-east-1", minio.userName, minio.password, true) {
                 override fun deleteChunk(
                     bucket: String,
                     chunk: List<Pair<String, String>>,
                 ): Map<String, String> {
+                    val sentinel = chunk.first().second
+                    putObject(sentinel)
+                    sentinels += sentinel
                     if (firstChunk.isNotEmpty()) {
                         throw IllegalStateException("the pod went away between two chunks")
                     }
@@ -1653,9 +1660,14 @@ class CleanupServiceIntegrationTest {
         assertThat(firstChunk)
             .describedAs("a full chunk went before the throw")
             .hasSize(RemovalStore.MAX_KEYS_PER_DELETE)
-        val (inFirst, inSecond) = present.partition { it in firstChunk }
-        assertThat(inSecond).describedAs("the mix this test is about: an object in each chunk").isNotEmpty()
-        assertThat(present.filter { !removals.exists(it) })
+        assertThat(sentinels).describedAs("one sentinel per chunk the store was asked to delete").hasSize(2)
+        assertThat(sentinels[0]).isIn(firstChunk)
+        assertThat(sentinels[1]).isNotIn(firstChunk)
+        val existed = (present + sentinels).distinct()
+        val (inFirst, inSecond) = existed.partition { it in firstChunk }
+        assertThat(inFirst).describedAs("the mix this test is about: an object in each chunk").contains(sentinels[0])
+        assertThat(inSecond).describedAs("the mix this test is about: an object in each chunk").contains(sentinels[1])
+        assertThat(existed.filter { !removals.exists(it) })
             .describedAs("exactly the first chunk went; the second never was attempted")
             .containsExactlyInAnyOrderElementsOf(inFirst)
         assertThat(ledgerRows(catalogId)).allSatisfy {
@@ -1683,7 +1695,7 @@ class CleanupServiceIntegrationTest {
             assertThat(it.drainedOutcome).isEqualTo("deleted")
             assertThat(it.attempts).describedAs("a re-drain over a mixed batch is not a failure").isZero()
         }
-        present.forEach { assertThat(removals.exists(it)).isFalse() }
+        existed.forEach { assertThat(removals.exists(it)).isFalse() }
     }
 
     @Test

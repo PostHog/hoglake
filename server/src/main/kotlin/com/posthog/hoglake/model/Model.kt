@@ -2911,7 +2911,9 @@ sealed class HoglakeException(message: String) : RuntimeException(message) {
      * catalog-bound operator gets [redacted] instead
      * (store/BoundCatalogStore.kt, #667). Fields, not a subclass, so every
      * subtype keeps its own wire code (CommitConflictSpecParityTest).
-     * PostgreSQL only: the Hoglite store has no overlap check yet (#666).
+     * PostgreSQL only: the Hoglite store's overlap refusal (hoglite's
+     * own check) names a tenant, not a catalog, so it is always the
+     * redacted wording, with no [overlaps].
      */
     class Validation(
         detail: String,
@@ -3285,7 +3287,9 @@ sealed class HoglakeException(message: String) : RuntimeException(message) {
      * nothing deletes or writes under it until the catalog is recreated.
      * Reads, commits, expiry, retirement and the expired-upload sweep
      * (which only queue removal rows) are unaffected, so the catalog can
-     * still be emptied and dropped.
+     * still be emptied; the API drop takes it only while no removal is
+     * queued (a queued one never drains), and otherwise an operator
+     * removes it by hand (server/README.md, "Hoglite cleanup").
      */
     class DataPathUnverified(detail: String) : HoglakeException(detail)
 }

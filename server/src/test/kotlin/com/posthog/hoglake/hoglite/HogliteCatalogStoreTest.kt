@@ -8,7 +8,6 @@ import com.posthog.hoglake.compaction.CompactionConfig
 import com.posthog.hoglake.hydrator.ObjectStore
 import com.posthog.hoglake.model.CatalogInfo
 import com.posthog.hoglake.model.CatalogNotEmptyReason
-import com.posthog.hoglake.model.DroppedCatalog
 import com.posthog.hoglake.model.HoglakeException
 import com.posthog.hoglake.model.MaintenanceTask
 import com.posthog.hoglake.model.MaintenanceTrigger
@@ -698,7 +697,12 @@ class HogliteCatalogStoreTest {
             .isInstanceOf(HoglakeException.Validation::class.java)
             .hasMessageContaining("overlaps another catalog's")
             .hasMessageContaining("catalog data_paths must be disjoint")
-            .hasMessageContaining("t-other-1")
+            // hoglite names the other tenant and its data_path; neither reaches
+            // the caller (the log keeps them), as a PostgreSQL overlap is
+            // redacted for a caller whose token does not name the other catalog.
+            .hasMessageNotContaining("t-other-1")
+            .hasMessageNotContaining("\"s3://bucket\"")
+        assertThat((failure as HoglakeException.Validation).overlaps).isNull()
         // Nothing was created, so nothing is deleted.
         assertThat(requests).containsExactly("POST /v1/t/t-wh-1/query", "PUT /v1/tenants/t-wh-1")
         assertThat(tenants).isEmpty()
@@ -719,28 +723,38 @@ class HogliteCatalogStoreTest {
     }
 
     @Test
-    fun `a drop removes a tenant whose catalog never bootstrapped`() {
-        // The create failed between the tenant PUT and its one transaction
-        // (and its clean-up failed too): a tenant with the manifest's
-        // data_path and no schema, which locks the name and the prefix.
-        tenants["t-wh-1"] = Tenant().apply { manifestDataPath = "s3://bucket/wh" }
-
-        val dropped = store.dropCatalog("wh", null, null)
-
-        assertThat(dropped.dataPath).isEqualTo("s3://bucket/wh")
-        // No fence transaction: there is no catalog to prove empty.
-        assertThat(requests.map { it.substringBefore(" ::") })
-            .containsExactly("POST /v1/t/t-wh-1/query", "POST /v1/t/t-wh-1/release", "DELETE /v1/tenants/t-wh-1")
-        assertThat(tenants).isEmpty()
-        // The name is free: a create now bootstraps a fresh catalog.
-        assertThat(store.createCatalog("wh", "s3://bucket/elsewhere", null, null).dataPath)
-            .isEqualTo("s3://bucket/elsewhere")
-
-        // A tenant with no data_path at all (an older engine's) drops too,
-        // and reports no prefix.
-        tenants["t-x-1"] = Tenant()
-        assertThat(store.dropCatalog("x", null, null).dataPath).isEmpty()
-        assertThat(tenants).doesNotContainKey("t-x-1")
+    fun `a drop never deletes a tenant whose catalog never bootstrapped`() {
+        // The create failed between the tenant PUT and its one transaction:
+        // a tenant with the manifest's data_path and no schema. It is also
+        // exactly what a create in flight on another replica looks like, and
+        // nothing here fences that create, so the drop refuses (404, naming
+        // the way out) and deletes nothing: no fence, no release, no DELETE.
+        for ((tenant, manifest) in listOf("t-wh-1" to "s3://bucket/wh", "t-x-1" to null)) {
+            tenants[tenant] = Tenant().apply { manifestDataPath = manifest }
+            val catalog = tenant.removePrefix("t-").removeSuffix("-1")
+            requests.clear()
+            assertThatThrownBy { store.dropCatalog(catalog, null, null) }
+                .describedAs(catalog)
+                .isInstanceOf(HoglakeException.NotFound::class.java)
+                .hasMessageContaining("holds no catalog")
+                .hasMessageContaining("an operator removes the tenant")
+            assertThat(requests.map { it.substringBefore(" ::") })
+                .describedAs(catalog)
+                .containsExactly("POST /v1/t/$tenant/query")
+            assertThat(tenants).describedAs(catalog).containsKey(tenant)
+        }
+        // A create with the same data_path completes the catalog, which then
+        // drops the fenced way.
+        assertThat(store.createCatalog("wh", "s3://bucket/wh", null, null).dataPath).isEqualTo("s3://bucket/wh")
+        assertThat(store.dropCatalog("wh", null, null).dataPath).isEqualTo("s3://bucket/wh")
+        assertThat(tenants).doesNotContainKey("t-wh-1")
+        // The tenant without a data_path (an older engine's) can never take
+        // one: a create is AlreadyExists, and points at the operator.
+        assertThatThrownBy { store.createCatalog("x", "s3://bucket/x", null, null) }
+            .isInstanceOf(HoglakeException.AlreadyExists::class.java)
+            .hasMessageContaining("set at create")
+            .hasMessageContaining("an operator removes the tenant")
+        assertThat(tenants).containsKey("t-x-1")
 
         // A `meta` table WITHOUT its row is not an unbootstrapped tenant: the
         // bootstrap writes both at once, so only raw SQL leaves this shape.
@@ -753,75 +767,6 @@ class HogliteCatalogStoreTest {
         assertThat(requests.map { it.substringBefore(" ::") })
             .containsExactly("POST /v1/t/t-y-1/query", "POST /v1/t/t-y-1/query")
         assertThat(tenants).containsKey("t-y-1")
-    }
-
-    @Test
-    fun `a drop that finds a tenant with no catalog waits for the create that is bootstrapping it`() {
-        // The tenant is absent at the create's probe. Between its PUT and
-        // its bootstrap a drop starts on another thread: it would find a
-        // tenant with no catalog in it and delete it, after the bootstrap
-        // landed, with no fence and no emptiness proof, while the create
-        // answered success. The drop's probe-and-delete takes the create
-        // lock, so it blocks on it until the create (read-back included)
-        // has left, then finds a bootstrapped catalog and drops THAT, the
-        // fenced way.
-        val lock = client.createLock
-        var drop: Thread? = null
-        var dropped: DroppedCatalog? = null
-        beforePut = {
-            drop =
-                Thread { dropped = store.dropCatalog("wh", null, null) }.apply {
-                    isDaemon = true
-                    start()
-                }
-            awaitBlockedOn(drop!!, lock)
-        }
-
-        val created = store.createCatalog("wh", "s3://bucket/wh", null, null)
-        drop!!.join(10_000)
-
-        assertThat(created.dataPath).isEqualTo("s3://bucket/wh")
-        assertThat(dropped?.dataPath).isEqualTo("s3://bucket/wh")
-        assertThat(requests.map { it.substringBefore(" ::") })
-            .containsExactly(
-                // The create, whole, under the lock: its answer is read in
-                // the boot transaction (#682), so nothing follows it.
-                "POST /v1/t/t-wh-1/query",
-                "PUT /v1/tenants/t-wh-1",
-                "POST /v1/t/t-wh-1/query",
-                "POST /v1/t/t-wh-1/tx",
-                // Then the drop: a bootstrapped catalog, so fenced before deleted.
-                "POST /v1/t/t-wh-1/query",
-                "POST /v1/t/t-wh-1/query",
-                "POST /v1/t/t-wh-1/tx",
-                "POST /v1/t/t-wh-1/release",
-                "DELETE /v1/tenants/t-wh-1",
-            )
-        assertThat(txStatements.last()).contains("UPDATE meta SET dropping = 1 WHERE id = 1")
-        assertThat(tenants).isEmpty()
-    }
-
-    /**
-     * Spin until [thread] is blocked entering [monitor] (not merely some
-     * monitor), or has ended (it never blocked: the caller's assertions
-     * say so), or fail after ten seconds.
-     */
-    private fun awaitBlockedOn(
-        thread: Thread,
-        monitor: Any,
-    ) {
-        val threads = java.lang.management.ManagementFactory.getThreadMXBean()
-        val deadline = System.nanoTime() + 10_000_000_000L
-        while (thread.isAlive && System.nanoTime() < deadline) {
-            val info = threads.getThreadInfo(thread.threadId())
-            if (info?.threadState == Thread.State.BLOCKED &&
-                info.lockInfo?.identityHashCode == System.identityHashCode(monitor)
-            ) {
-                return
-            }
-            Thread.sleep(1)
-        }
-        throw AssertionError("the drop never blocked on the create lock")
     }
 
     @Test
@@ -841,11 +786,15 @@ class HogliteCatalogStoreTest {
         assertThat(tenants["t-wh-1"]!!.dropping).isFalse()
         assertThat(requests.filter { it.startsWith("DELETE") || it.endsWith("/release") }).isEmpty()
 
-        // A catalog with a trusted path gets the plain reason: cleanup drains it.
+        // A catalog with a trusted path gets the plain reason (cleanup drains
+        // it), plus the one row cleanup never drains on any catalog: a path
+        // outside the trusted prefix, which an operator removes.
         seed("t-ok-1", "ok")
         assertThat(catchThrowable { store.dropCatalog("ok", null, null) })
             .hasMessageContaining("2 removal(s) are not drained")
             .hasMessageNotContaining("never will be")
+            .hasMessageContaining("outside the catalog's data_path stays queued")
+            .hasMessageContaining("an operator deletes that row")
     }
 
     @Test
@@ -1010,6 +959,11 @@ class HogliteCatalogStoreTest {
                 .`as`("$name $path")
                 .isInstanceOf(HoglakeException.Validation::class.java)
         }
+        // The Hoglite-only rule (the header carries printable ASCII alone),
+        // before the tenant PUT; PostgreSQL accepts this path.
+        assertThat(catchThrowable { store.createCatalog("ok", "s3://bucket/café", null, null) })
+            .isInstanceOf(HoglakeException.Validation::class.java)
+            .hasMessageContaining("printable ASCII")
         assertThat(requests).isEmpty()
     }
 

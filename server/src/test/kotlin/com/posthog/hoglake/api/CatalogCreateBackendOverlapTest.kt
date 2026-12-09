@@ -115,6 +115,28 @@ class CatalogCreateBackendOverlapTest {
         }
 
     @Test
+    fun `hoglite's own overlap refusal names neither the other tenant nor its data_path to a bound operator`() =
+        withServer("none", engine = { method, _ ->
+            if (method == "PUT") {
+                409 to
+                    """{"code":"data_path_overlap","error":"tenant opaque_1 cannot take data_path """ +
+                    """\"s3://bucket/secret/x\": it overlaps tenant t-secret-7 (data_path """ +
+                    """\"s3://bucket/secret\"); tenant data_paths must be disjoint"}"""
+            } else {
+                404 to """{"error":"tenant does not exist"}"""
+            }
+        }) { engineCalls, create ->
+            // The routed token is an operator's bound to catalog `lake` alone.
+            val response = create("s3://bucket/secret/x")
+            assertThat(response.status).isEqualTo(HttpStatusCode.UnprocessableEntity)
+            assertThat(response.bodyAsText())
+                .contains("overlaps another catalog's; catalog data_paths must be disjoint")
+                .doesNotContain("t-secret-7")
+                .doesNotContain("(data_path")
+            assertThat(engineCalls.get()).describedAs("the probe, then the PUT").isEqualTo(2)
+        }
+
+    @Test
     fun `a lazily opened PostgreSQL backend is read for the check`() =
         withServer("none", postgresBackendId = "6b0c6d0e-1f2a-4b3c-9d4e-5f6a7b8c9d0e") { engineCalls, create ->
             // HOGLAKE_DEFAULT_BACKEND=none with HOGLAKE_POSTGRES_BACKEND_ID: the
@@ -345,6 +367,9 @@ class CatalogCreateBackendOverlapTest {
         postgresBackendId: String = "",
         postgres: (Config) -> CatalogStore = { this.postgres },
         peerReadTimeoutMs: Int = 5_000,
+        engine: (method: String, path: String) -> Pair<Int, String> = { _, _ ->
+            422 to """{"code":"refused","error":"engine-dispatch-probe"}"""
+        },
         body: suspend (AtomicInteger, suspend (String) -> HttpResponse) -> Unit,
     ) {
         val engineCalls = AtomicInteger()
@@ -353,8 +378,9 @@ class CatalogCreateBackendOverlapTest {
                 createContext("/") { exchange ->
                     engineCalls.incrementAndGet()
                     exchange.requestBody.close()
-                    val bytes = """{"code":"refused","error":"engine-dispatch-probe"}""".toByteArray()
-                    exchange.sendResponseHeaders(422, bytes.size.toLong())
+                    val (status, answer) = engine(exchange.requestMethod, exchange.requestURI.path)
+                    val bytes = answer.toByteArray()
+                    exchange.sendResponseHeaders(status, bytes.size.toLong())
                     exchange.responseBody.use { it.write(bytes) }
                 }
                 start()

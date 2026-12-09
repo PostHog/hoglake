@@ -1058,6 +1058,38 @@ class HogliteClientTest {
     }
 
     @Test
+    fun `differing data_path headers never change a tenant DELETE's or a failed tx's outcome`() {
+        // Every answer carries two differing values; DELETE answers 200 and
+        // /tx answers 500 (which may follow an apply).
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/") { ex ->
+            ex.requestBody.readBytes()
+            ex.responseHeaders.add(HogliteClient.DATA_PATH_HEADER, "s3://b/one")
+            ex.responseHeaders.add(HogliteClient.DATA_PATH_HEADER, "s3://b/two")
+            val (status, body) =
+                if (ex.requestMethod == "DELETE") {
+                    200 to "{\"ok\":true}"
+                } else {
+                    500 to "{\"error\":\"engine failed after the apply\"}"
+                }
+            val bytes = body.toByteArray()
+            ex.sendResponseHeaders(status, bytes.size.toLong())
+            ex.responseBody.use { it.write(bytes) }
+        }
+        server.start()
+        servers += server
+        val c = client("http://127.0.0.1:${server.address.port}")
+        // The deletion uses no data_path: its 200 is the tenant gone, not a
+        // retryable 503 that would invite a DELETE of a replacement.
+        c.deleteTenant("t")
+        // A tx's 500 stays the tx's unknown outcome (no Retry-After replay),
+        // whatever its headers say.
+        assertThatThrownBy { c.tx("t", "tx-500", null, listOf(HogliteStatement("UPDATE kv SET v=1"))) }
+            .isInstanceOf(HoglakeException.CommitOutcomeUnknown::class.java)
+            .hasMessageContaining("hoglite answered 500")
+    }
+
+    @Test
     fun `a tenant that served a data_path is never read as legacy because one answer lacked it`() {
         val query = "{\"cols\":[\"x\"],\"rows\":[[1]],\"affected\":0}"
         // Served once, then absent: the absence is the anomaly, not a legacy

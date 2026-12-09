@@ -246,9 +246,12 @@ class HogliteTrustedDataPathIntegrationTest {
         assertThat(store.dropCatalog(cat, null, null).dataPath).isEqualTo(dataPathOf(cat))
     }
 
-    @Test
-    fun `a file row outside the prefix is dropped from scan, listing and changefeed answers`() {
-        val cat = HogliteConformanceEngine.uniqueName("scanfilter")
+    /** A catalog with table ns.t and raw file rows at [paths] (row_id_start = index), all begun at snapshot 1. */
+    private fun catalogWithFiles(
+        prefix: String,
+        paths: (cat: String) -> List<String>,
+    ): Pair<String, List<String>> {
+        val cat = HogliteConformanceEngine.uniqueName(prefix)
         store.createCatalog(cat, dataPathOf(cat), null, null)
         store.createNamespace(cat, "ns", null, null)
         store.createTable(
@@ -259,9 +262,8 @@ class HogliteTrustedDataPathIntegrationTest {
         )
         // The table landed at snapshot 1, the head; rows begun there are visible.
         val tableId = rawRead(cat, "SELECT id FROM tables").firstRow()!![0].asLong()
-        val inside = "${dataPathOf(cat)}/data/ns/t/in.parquet"
-        val outside = "s3://${HogliteConformanceEngine.DATA_BUCKET}/elsewhere/out.parquet"
-        for ((i, path) in listOf(inside, outside).withIndex()) {
+        val rows = paths(cat)
+        for ((i, path) in rows.withIndex()) {
             rawWrite(
                 cat,
                 "INSERT INTO files(table_id, path, file_format, record_count, file_size_bytes, row_id_start, " +
@@ -272,15 +274,142 @@ class HogliteTrustedDataPathIntegrationTest {
                 i.toLong(),
             )
         }
+        return cat to rows
+    }
+
+    private val outsidePath = "s3://${HogliteConformanceEngine.DATA_BUCKET}/elsewhere/out.parquet"
+
+    @Test
+    fun `a file row outside the prefix is dropped from scan and listing answers and refuses the changefeed`() {
+        val (cat, rows) =
+            catalogWithFiles("scanfilter") { cat -> listOf("${dataPathOf(cat)}/data/ns/t/in.parquet", outsidePath) }
+        val inside = rows[0]
 
         val plan = store.planScan(cat, "ns", "t", null, null, null, false)
         assertThat(plan.map { it.dataFile.path }).containsExactly(inside)
         assertThat(store.listFiles(cat, "ns", "t", null, null, null, false, null, 0, emptyMap()).map { it.path })
             .containsExactly(inside)
-        assertThat(store.changes(cat, "ns", "t", 0, null).files.map { it.path }).containsExactly(inside)
+        // A window that withholds a row is refused, never served as complete:
+        // a consumer would checkpoint past the row (an append, or a deletion
+        // vector) it never saw. The refusal names no path.
+        assertThatThrownBy { store.changes(cat, "ns", "t", 0, null) }
+            .isInstanceOf(HoglakeException.ReconciliationRequired::class.java)
+            .hasMessageContaining("outside the catalog's data_path")
+            .hasMessageNotContaining(outsidePath)
         assertThat(counter("hoglake_path_outside_data_path_total", "catalog", cat, "surface", "scan")).isEqualTo(1.0)
         assertThat(counter("hoglake_path_outside_data_path_total", "catalog", cat, "surface", "files")).isEqualTo(1.0)
         assertThat(counter("hoglake_path_outside_data_path_total", "catalog", cat, "surface", "changes")).isEqualTo(1.0)
+    }
+
+    @Test
+    fun `file listing pages count served files, so a withheld row never ends the paging early`() {
+        val (cat, rows) =
+            catalogWithFiles("filepages") { cat ->
+                listOf(
+                    "${dataPathOf(cat)}/data/ns/t/a.parquet",
+                    outsidePath,
+                    "${dataPathOf(cat)}/data/ns/t/b.parquet",
+                    "${dataPathOf(cat)}/data/ns/t/c.parquet",
+                )
+            }
+
+        fun page(offset: Int) =
+            store.listFiles(cat, "ns", "t", null, null, null, false, 2, offset, emptyMap()).map { it.path }
+        // Cut from the raw rows, the first page would be [a] alone: short, so
+        // a client following the contract would stop there and never see c.
+        assertThat(page(0)).containsExactly(rows[0], rows[2])
+        assertThat(page(2)).containsExactly(rows[3])
+        assertThat(page(1)).containsExactly(rows[2], rows[3])
+        assertThat(page(3)).isEmpty()
+    }
+
+    @Test
+    fun `withheld scan rows are charged to a page's skip allowance and end it with a token`() {
+        val (cat, rows) =
+            catalogWithFiles("scanskip") { cat ->
+                listOf(
+                    "${dataPathOf(cat)}/data/ns/t/a.parquet",
+                    outsidePath,
+                    "s3://${HogliteConformanceEngine.DATA_BUCKET}/elsewhere/out2.parquet",
+                    "${dataPathOf(cat)}/data/ns/t/d.parquet",
+                )
+            }
+        val tight =
+            HogliteCatalogStore(
+                client,
+                HogliteConformanceEngine.TENANTS,
+                scanPageLimits = com.posthog.hoglake.service.ScanPageLimits(skipAllowance = 1),
+            )
+
+        fun page(token: com.posthog.hoglake.service.ScanPageToken?) =
+            tight.planScanPage(
+                cat,
+                "ns",
+                "t",
+                null,
+                null,
+                null,
+                false,
+                com.posthog.hoglake.service.ScanPaging(10, token),
+            )
+        // One withheld row fits the allowance of one; the second ends the page
+        // short, its token after that row, rather than walking on.
+        val first = page(null)
+        assertThat(first.files.map { it.dataFile.path }).containsExactly(rows[0])
+        assertThat(first.nextPageToken).isNotNull()
+        val second = page(com.posthog.hoglake.service.ScanPageToken.parse(first.nextPageToken!!))
+        assertThat(second.files.map { it.dataFile.path }).containsExactly(rows[3])
+        assertThat(second.nextPageToken).isNull()
+        assertThat(counter("hoglake_path_outside_data_path_total", "catalog", cat, "surface", "scan")).isEqualTo(2.0)
+    }
+
+    @Test
+    fun `a retried upload claim never hands out a stored path rewritten outside its prefix`() {
+        val cat = HogliteConformanceEngine.uniqueName("uploadpath")
+        store.createCatalog(cat, dataPathOf(cat), null, null)
+        val id = UUID.randomUUID()
+        val owner = UUID.randomUUID()
+        val prefix = "${dataPathOf(cat)}/data/ns/t"
+        val first = store.uploads.claim(cat, id, owner, prefix, "data")
+        assertThat(store.uploads.claim(cat, id, owner, prefix, "data").path).isEqualTo(first.path)
+
+        // A tenant writer rewrites the stored row, keeping owner, prefix and
+        // kind: outside the catalog's data_path, then inside it but outside
+        // the claim's prefix. A retry must hand out neither.
+        val rewrites =
+            listOf(
+                "s3://${HogliteConformanceEngine.DATA_BUCKET}/victim-$cat/x.parquet",
+                "${dataPathOf(cat)}/data/other/x.parquet",
+            )
+        for (rewritten in rewrites) {
+            rawWrite(cat, "UPDATE uploads SET path = ? WHERE upload_id = ?", rewritten, id.toString())
+            assertThatThrownBy { store.uploads.claim(cat, id, owner, prefix, "data") }
+                .describedAs(rewritten)
+                .isInstanceOf(HoglakeException.CommitConflict::class.java)
+                .hasMessageContaining("stored path outside")
+                .hasMessageNotContaining(rewritten)
+        }
+        assertThat(counter("hoglake_path_outside_data_path_total", "catalog", cat, "surface", "upload"))
+            .isEqualTo(1.0)
+    }
+
+    @Test
+    fun `a meta row differing only by a trailing slash is not a mismatch, and a huge row is audited capped`() {
+        val cat = HogliteConformanceEngine.uniqueName("rowpath")
+        store.createCatalog(cat, dataPathOf(cat), null, null)
+        rawWrite(cat, "UPDATE meta SET data_path = ? WHERE id = 1", "${dataPathOf(cat)}/")
+        assertThat(audited { assertThat(store.getCatalog(cat).dataPath).isEqualTo(dataPathOf(cat)) })
+            .noneMatch { it["action"].asText() == "data_path_mismatch" }
+        assertThat(counter("hoglake_hoglite_data_path_mismatch_total", "catalog", cat)).isZero()
+
+        // Raw SQL bypasses the create's length bound: a multi-megabyte row is
+        // still a mismatch (counted), but the audit carries a capped value.
+        rawWrite(cat, "UPDATE meta SET data_path = 's3://victim/' || hex(zeroblob(2000000)) WHERE id = 1")
+        val events = audited { assertThat(store.getCatalog(cat).dataPath).isEqualTo(dataPathOf(cat)) }
+        val mismatch = events.single { it["action"].asText() == "data_path_mismatch" }
+        assertThat(mismatch["detail"].asText().length).isLessThan(1_000)
+        assertThat(mismatch["detail"].asText()).contains("4000012 chars").contains(dataPathOf(cat))
+        assertThat(counter("hoglake_hoglite_data_path_mismatch_total", "catalog", cat)).isEqualTo(1.0)
     }
 
     @Test
@@ -335,26 +464,28 @@ class HogliteTrustedDataPathIntegrationTest {
     }
 
     @Test
-    fun `an overlapping data_path is the 422 PostgreSQL answers, and a half-created tenant can be dropped`() {
+    fun `an overlapping data_path is the redacted 422 PostgreSQL answers, and a half-created tenant is not dropped`() {
         val owner = HogliteConformanceEngine.uniqueName("owner")
         store.createCatalog(owner, dataPathOf(owner), null, null)
         // hoglite's own check, over every tenant of the backend: the same
         // 422 CatalogService.createCatalog answers between PostgreSQL
-        // catalogs, and nothing is left behind.
+        // catalogs, redacted (hoglite names the other tenant and its path,
+        // which no caller of this create may read), and nothing is left behind.
         val under = HogliteConformanceEngine.uniqueName("under")
         assertThatThrownBy { store.createCatalog(under, "${dataPathOf(owner)}/sub", null, null) }
             .isInstanceOf(HoglakeException.Validation::class.java)
             .hasMessageContaining("catalog data_paths must be disjoint")
-            .hasMessageContaining(tenantOf(owner))
+            .hasMessageNotContaining(tenantOf(owner))
         assertThat(status(under).body()).contains("\"manifest\":null")
-        // A data_path is printable ASCII: refused before any request.
+        // A Hoglite data_path is printable ASCII: refused before any request.
         assertThatThrownBy { store.createCatalog(under, "${dataPathOf(under)}/café", null, null) }
             .isInstanceOf(HoglakeException.Validation::class.java)
             .hasMessageContaining("printable ASCII")
 
         // A tenant created with a data_path whose bootstrap never landed: the
-        // drop removes it and reports the manifest's prefix, and the name
-        // and prefix are free again.
+        // drop refuses it (404) and deletes nothing, because it cannot tell it
+        // from a create bootstrapping on another replica. A create with the
+        // same data_path completes it, and the catalog then drops as any other.
         val half = HogliteConformanceEngine.uniqueName("half")
         val put =
             http.send(
@@ -365,8 +496,10 @@ class HogliteTrustedDataPathIntegrationTest {
             )
         assertThat(put.statusCode()).isEqualTo(200)
         assertThatThrownBy { store.getCatalog(half) }.isInstanceOf(HoglakeException.Validation::class.java)
-        assertThat(store.dropCatalog(half, null, null).dataPath).isEqualTo(dataPathOf(half))
-        assertThat(status(half).body()).contains("\"manifest\":null")
+        assertThatThrownBy { store.dropCatalog(half, null, null) }
+            .isInstanceOf(HoglakeException.NotFound::class.java)
+            .hasMessageContaining("holds no catalog")
+        assertThat(json.readTree(status(half).body())["manifest"]["data_path"].asText()).isEqualTo(dataPathOf(half))
         assertThat(store.createCatalog(half, dataPathOf(half), null, null).dataPath).isEqualTo(dataPathOf(half))
 
         // A `meta` table whose row was deleted with raw SQL is NOT a tenant
@@ -379,6 +512,7 @@ class HogliteTrustedDataPathIntegrationTest {
         // Repaired, it drops as any empty catalog does.
         rawWrite(half, "INSERT INTO meta(id, name, data_path) VALUES (1, ?, ?)", half, dataPathOf(half))
         assertThat(store.dropCatalog(half, null, null).dataPath).isEqualTo(dataPathOf(half))
+        assertThat(status(half).body()).contains("\"manifest\":null")
     }
 
     /** HOGLAKE_HOGLITE_DATA_PATH_TEMPLATE placing every catalog of the engine's bucket at its name. */

@@ -318,9 +318,10 @@ class HogliteCatalogStore(
      * proof that a tenant holds nothing worth keeping. A retry with the
      * same data_path completes the create: the probe finds no catalog, the
      * PUT is idempotent, and the bootstrap runs. A tenant left with a
-     * different data_path, or without one (an older hoglited), is
-     * removed by an explicit [dropCatalog] (which deletes a tenant with no
-     * `meta` table) or by an operator.
+     * different data_path, or without one (an older hoglited), can never
+     * be completed (the manifest's value is set at create or never): an
+     * operator removes it (server/README.md, "Hoglite cleanup"), because
+     * [dropCatalog] refuses to delete a tenant with no `meta` table.
      *
      * Creates are SERIALIZED per backend within this process
      * ([HogliteClient.createLock], shared by every client and store of
@@ -329,10 +330,7 @@ class HogliteCatalogStore(
      * cross-tenant lock, so two concurrent creates of different tenants
      * with overlapping paths can both pass it, and two creates of the
      * same tenant can both find it absent. Within one hoglake process
-     * they cannot. [dropCatalog]'s deletion of a tenant with no catalog
-     * takes the same lock, so a drop cannot probe between this call's
-     * PUT and its bootstrap, see a tenant with no catalog, and delete it
-     * under the create. ACROSS PODS NO SERIALIZATION IS PROVIDED: hoglite's
+     * they cannot. ACROSS PODS NO SERIALIZATION IS PROVIDED: hoglite's
      * overlap check is the only cross-pod guard, with that known race
      * between two concurrent creates (hoglite's README says to serialize
      * creates in front of it).
@@ -349,6 +347,7 @@ class HogliteCatalogStore(
     ): CatalogInfo {
         validateCatalogName(name)
         CatalogService.validateDataPath(dataPath)
+        CatalogService.validateHogliteDataPath(dataPath)
         // The template is what bounds the hydrator's reads: a catalog placed elsewhere would have its
         // files refused, and one placed at another catalog's template path inside that one's bound.
         dataPathTemplate?.let { HogliteHydrator.placement(it, name) }?.let { placed ->
@@ -471,8 +470,18 @@ class HogliteCatalogStore(
         r: HogliteRejected,
     ): Throwable =
         when {
+            // The probe found no catalog in the tenant, so this is a tenant
+            // a failed create left (an older engine's, with no data_path, or
+            // one created at another path): it cannot take this path, and
+            // the API does not delete it ([dropCatalog]).
             r.status == 409 && rejectionCode(r) == HogliteClient.CODE_DATA_PATH_MISMATCH ->
-                alreadyExists(name, dataPath, held = null)
+                HoglakeException.AlreadyExists(
+                    "catalog '$name' has a hoglite tenant with no catalog in it whose data_path is not " +
+                        "'${Identifiers.cap(dataPath)}' (a create that failed, perhaps on an engine from " +
+                        "before the trusted data_path); a tenant's data_path is set at create and never " +
+                        "changes, so an operator removes the tenant before the catalog can be created " +
+                        "(server/README.md, Hoglite cleanup)",
+                )
             // hoglite's own validation of the path: malformed, or inside the
             // engine's own storage. CatalogService's check runs first, so
             // this is hoglite knowing something hoglake does not; a request
@@ -482,14 +491,20 @@ class HogliteCatalogStore(
                     "hoglite refused data_path '${Identifiers.cap(dataPath)}' for catalog '$name': " +
                         rejectionDetail(r),
                 )
-            // PostgreSQL's overlap answer, in its words (CatalogService.createCatalog):
-            // one condition, one error, whichever store refuses it. hoglite
-            // names the other TENANT; this backend keeps no name for it.
-            r.status == 409 && rejectionCode(r) == HogliteClient.CODE_DATA_PATH_OVERLAP ->
+            // PostgreSQL's overlap answer, in its redacted words
+            // (CatalogService.refuseDataPathOverlap): one condition, one
+            // error, whichever store refuses it. hoglite's detail names the
+            // other TENANT and its data_path, which this backend cannot map
+            // back to a catalog the caller may know, so no caller reads it
+            // (PostgreSQL shows the other catalog only to a token that
+            // names it, StoreGrant.createRefusal); the log keeps it.
+            r.status == 409 && rejectionCode(r) == HogliteClient.CODE_DATA_PATH_OVERLAP -> {
+                log.warn { "catalog '$name': hoglite refused data_path as overlapping: ${rejectionDetail(r)}" }
                 HoglakeException.Validation(
-                    "data_path '${Identifiers.cap(dataPath)}' overlaps another catalog's on this backend; " +
-                        "catalog data_paths must be disjoint (${rejectionDetail(r)})",
+                    "data_path '${Identifiers.cap(dataPath)}' overlaps another catalog's; " +
+                        "catalog data_paths must be disjoint",
                 )
+            }
             // Every other final answer surfaces as the client raised it,
             // as before this field existed.
             else -> r
@@ -812,30 +827,29 @@ class HogliteCatalogStore(
      * 502 (which may follow the delete) ends in that same outcome.
      *
      * A tenant with no catalog in it — no `meta` TABLE, so the schema
-     * never bootstrapped — is deleted without the fence: there is nothing
-     * to prove empty and nothing a writer could land, and the tenant is
-     * what keeps the name (and, when it holds one, the data_path)
-     * unusable. The answer's `data_path` is then the manifest's, or empty
-     * when the tenant holds none (a create on an older engine that failed
-     * its bootstrap). A `meta` table WITHOUT its row is not that: the
+     * never bootstrapped (a create that failed between its tenant PUT and
+     * its one transaction) — is NOT deleted: the drop answers 404, as for
+     * any name with no catalog, and its detail names the way out. Such a
+     * tenant is exactly what a create looks like between its PUT and its
+     * bootstrap, and nothing this process holds fences a create running
+     * on another replica ([HogliteClient.createLock] is per process), so
+     * a delete on the strength of a schema read could remove a catalog
+     * whose bootstrap landed after the read, with no fence and no
+     * emptiness proof, while that create answers 201. A create with the
+     * same data_path completes the catalog (then it drops as any other);
+     * otherwise an operator removes the tenant (server/README.md, "Hoglite
+     * cleanup"). A `meta` table WITHOUT its row is not that either: the
      * bootstrap is one transaction, so the row can only have been deleted
      * with raw SQL, and a tenant so damaged is refused
      * (BackendUnavailable), never deleted on the strength of the damage.
      *
-     * The probe and that deletion run under [HogliteClient.createLock],
-     * the monitor [createCatalog] holds from its probe through its
-     * bootstrap: a tenant with no catalog is exactly what a create looks
-     * like between its PUT and its one transaction, so without the lock a
-     * drop probing in that window would go on to delete the tenant
-     * after the create's bootstrap landed in it: a live catalog gone
-     * without the fence or the emptiness proof, and a create that
-     * answered success for it. A catalog that IS bootstrapped is dropped
-     * outside the lock: its fence, not the lock, is what stops writers.
-     *
      * A legacy tenant (no trusted data_path) can never drain its removal
      * queue, because cleanup refuses it ([trustedDataPath]), so its
      * `removals_pending` refusal says so and names the way out: an
-     * operator deletes the tenant and its objects by hand.
+     * operator deletes the tenant and its objects by hand. On any catalog
+     * a removal row whose path lies outside the trusted prefix (written
+     * around hoglake with raw SQL) never drains either, since the bounded
+     * removal view refuses it per key; the refusal names that remedy too.
      */
     override fun dropCatalog(
         catalog: String,
@@ -861,23 +875,20 @@ class HogliteCatalogStore(
         binding?.missing?.let { throw it }
         val tenantId = binding?.tenant ?: tenants.tenantFor(catalog)
         val info =
-            synchronized(client.createLock) {
-                when (val probe = dropMetadata(catalog, tenantId)) {
-                    DropMetadata.Absent -> throw missingCatalog(catalog)
-                    is DropMetadata.Unbootstrapped -> {
-                        log.warn { "catalog '$catalog': its tenant holds no catalog; deleting the tenant" }
-                        try {
-                            deleteTenant(catalog, tenantId)
-                        } catch (e: HogliteDeleteOutcomeUnknown) {
-                            // No fence to report: the tenant held no catalog, and a
-                            // retry probes it again under the same lock.
-                            val failure = e.failure
-                            throw if (failure is HogliteRejected) mapRejected(catalog, failure) else failure
-                        }
-                        return DroppedCatalog(catalog, probe.dataPath ?: "")
-                    }
-                    is DropMetadata.Present -> probe.meta
+            when (val probe = dropMetadata(catalog, tenantId)) {
+                DropMetadata.Absent -> throw missingCatalog(catalog)
+                DropMetadata.Unbootstrapped -> {
+                    log.warn { "catalog '$catalog': its tenant holds no catalog; refusing the drop" }
+                    throw missingCatalog(
+                        catalog,
+                        "catalog '$catalog': its hoglite tenant holds no catalog (a create failed before its " +
+                            "bootstrap, or one is bootstrapping it now). A create with the same data_path " +
+                            "completes it; the API never deletes such a tenant, because it cannot fence a " +
+                            "create on another replica. To free the name, an operator removes the tenant " +
+                            "(server/README.md, Hoglite cleanup)",
+                    )
                 }
+                is DropMetadata.Present -> probe.meta
             }
 
         // The emptiness preconditions AND the write fence in ONE
@@ -931,11 +942,13 @@ class HogliteCatalogStore(
             CatalogNotEmptyReason.REMOVALS_PENDING,
         ) {
             if (info.dataPathTrusted) {
-                "$it removal(s) are not drained"
+                "$it removal(s) are not drained (let cleanup drain them; a removal row whose path lies " +
+                    "outside the catalog's data_path stays queued for good, and an operator deletes that row " +
+                    "from the tenant: server/README.md, Hoglite cleanup)"
             } else {
                 "$it removal(s) are not drained and never will be: the catalog predates the trusted " +
                     "data_path, so cleanup refuses it; have an operator delete its objects and its hoglite " +
-                    "tenant by hand, then create the catalog again"
+                    "tenant by hand, then create the catalog again (server/README.md, Hoglite cleanup)"
             }
         }
         emptyGuard(
@@ -1056,15 +1069,15 @@ class HogliteCatalogStore(
 
     /**
      * Release and delete [catalog]'s tenant [tenantId]: the tail of
-     * [dropCatalog] (after its fence) and its deletion of a tenant with
-     * no catalog. hoglite routes release AND delete to the owning pod (a
+     * [dropCatalog], after its fence (the only caller: no path deletes a
+     * tenant with no catalog in it). hoglite routes release AND delete to the owning pod (a
      * 421/503 rides the client's retry taxonomy) and answers release
      * idempotently once no live owner remains. The 409 catch is
      * transitional: an old engine (pre delete-routing) refuses a delete
      * under a live remote owner — release again and retry with a pause.
      * release answers 409 (not owned here) as success, so a caught 409 is
      * always the delete's. A DELETE whose answer was lost surfaces as
-     * [HogliteDeleteOutcomeUnknown], which each caller classifies.
+     * [HogliteDeleteOutcomeUnknown], which the caller classifies.
      */
     private fun deleteTenant(
         catalog: String,
@@ -2882,6 +2895,15 @@ class HogliteCatalogStore(
                 var last: List<Any?>? = null
                 var remaining = limit ?: Int.MAX_VALUE
                 var pageSize = SCAN_PAGE_SIZE
+                // With a trusted data_path, `offset` and `limit` count SERVED
+                // files: a row outside the prefix is withheld (audited and
+                // counted), and a page cut from the raw rows would come back
+                // short, which the paging contract reads as the last page. So
+                // the offset is walked here, admitted file by admitted file,
+                // rather than skipped in the engine. A legacy tenant withholds
+                // nothing and keeps the engine's OFFSET.
+                val admitting = m.dataPathTrusted && limit != null
+                var skip = if (admitting) offset else 0
                 while (remaining > 0) {
                     val cursor = last
                     val cursorArgs = mutableListOf<Any?>()
@@ -2907,8 +2929,8 @@ class HogliteCatalogStore(
                             val comparison = if (desc) "<" else ">"
                             " AND (${sortColumnSql(sort)} $comparison ? OR (${sortColumnSql(sort)} = ? AND f.id > ?))"
                         }
-                    val count = minOf(remaining, pageSize)
-                    val initialOffset = if (last == null && limit != null) offset else 0
+                    val count = minOf(remaining.toLong() + skip, pageSize.toLong()).toInt()
+                    val initialOffset = if (last == null && limit != null && !admitting) offset else 0
                     val rows =
                         try {
                             queryCatalog(
@@ -2925,18 +2947,17 @@ class HogliteCatalogStore(
                             pageSize = maxOf(1, count / 2)
                             continue
                         }
-                    page.addAll(rows.map { toFileRow(it) })
-                    remaining -= rows.size
+                    val served =
+                        underTrustedPrefix(catalog, m, "files", rows.map { toFileRow(it) }) { listOf(it.file.path) }
+                    val skipped = minOf(skip, served.size)
+                    skip -= skipped
+                    val taken = served.subList(skipped, served.size).take(remaining)
+                    page.addAll(taken)
+                    remaining -= taken.size
                     if (rows.size < count) break
                     last = rows.last()
                 }
-                return withOrderingBounds(
-                    catalog,
-                    t.tableId,
-                    at,
-                    sortSpec,
-                    underTrustedPrefix(catalog, m, "files", page) { listOf(it.file.path) },
-                )
+                return withOrderingBounds(catalog, t.tableId, at, sortSpec, page)
             }
         }
 
@@ -3430,13 +3451,22 @@ class HogliteCatalogStore(
             // Expiry can purge barriers or ended files/DVs between these reads.
             // Their snapshots precede the floor. Recheck the exclusive lower bound before returning.
             requireRetained(meta(catalog).earliestSnapshotId)
-            return ChangesPlan(
-                t.tableUuid,
-                fromSnapshot,
-                to,
-                underTrustedPrefix(catalog, m, "changes", files) { listOf(it.path) },
-                underTrustedPrefix(catalog, m, "changes", dvs) { listOf(it.path) },
-            )
+            // A file or DV outside the trusted prefix is withheld (audited and
+            // counted), and the WINDOW is refused: an answer without it, ending
+            // at `to`, reads as complete, and a consumer would checkpoint past
+            // an append or a deletion it never saw. The refusal names no path.
+            val servedFiles = underTrustedPrefix(catalog, m, "changes", files) { listOf(it.path) }
+            val servedDvs = underTrustedPrefix(catalog, m, "changes", dvs) { listOf(it.path) }
+            val withheld = (files.size - servedFiles.size) + (dvs.size - servedDvs.size)
+            if (withheld > 0) {
+                throw HoglakeException.ReconciliationRequired(
+                    "table '${t.namespace}.${t.name}': changefeed window ($fromSnapshot, $to] holds $withheld " +
+                        "file or deletion vector row(s) whose path lies outside the catalog's data_path; they " +
+                        "are withheld, so the window cannot be served complete. Reconcile the destination from " +
+                        "a full snapshot before advancing its checkpoint, and have an operator repair the rows",
+                )
+            }
+            return ChangesPlan(t.tableUuid, fromSnapshot, to, servedFiles, servedDvs)
         }
 
     // ==================== snapshots ========================================
@@ -3654,19 +3684,20 @@ class HogliteCatalogStore(
                         // Growth since the rows were measured is in each file's estimate.
                         val completed = reader.attach(reader.toFiles(chunk) {}, enforceCap = false)
                         // A file (or its DV) outside the trusted prefix is dropped as
-                        // [planScan] drops it; the page's cursor still passes over it.
-                        val served =
-                            java.util.Collections.newSetFromMap(java.util.IdentityHashMap<ScanFile, Boolean>()).apply {
-                                addAll(
-                                    underTrustedPrefix(catalog, m, "scan", completed) {
-                                        listOfNotNull(it.dataFile.path, it.deleteFile?.path)
-                                    },
-                                )
-                            }
+                        // [planScan] drops it; the page's cursor passes over it, and it
+                        // is charged to the skip allowance like a row the snapshot does
+                        // not see, so a long run of them ends the page short (or empty)
+                        // with a token after the last one, rather than walking (and
+                        // auditing) the whole run in one request.
                         for ((i, file) in completed.withIndex()) {
-                            if (file !in served) {
+                            val served =
+                                underTrustedPrefix(catalog, m, "scan", listOf(file)) {
+                                    listOfNotNull(it.dataFile.path, it.deleteFile?.path)
+                                }
+                            if (served.isEmpty()) {
                                 afterRow = chunk[i].rowIdStart
                                 afterId = chunk[i].fileId
+                                if (--skipLeft < 0) break@walk
                                 continue
                             }
                             if (!budget.tryAdd(ScanPageBudget.estimate(file))) break@walk
@@ -3681,6 +3712,9 @@ class HogliteCatalogStore(
                         // before the last row it took, at most what was left (want - 1
                         // rows taken within want + min(skipLeft, 256) keys).
                         skipLeft -= rows.last().pos - rows.size
+                        // Rows outside the trusted prefix, charged above, can leave
+                        // less than that: past the allowance the page ends here.
+                        if (skipLeft < 0) break
                     } else {
                         // Every visible file of the window was taken: the same statement
                         // says where the window ends.
@@ -4034,8 +4068,8 @@ class HogliteCatalogStore(
     private sealed interface DropMetadata {
         data class Present(val meta: MetaRow) : DropMetadata
 
-        /** The tenant exists and holds no catalog: no `meta` table at all. [dataPath] is the manifest's. */
-        data class Unbootstrapped(val dataPath: String?) : DropMetadata
+        /** The tenant exists and holds no catalog: no `meta` table at all. */
+        data object Unbootstrapped : DropMetadata
 
         data object Absent : DropMetadata
     }
@@ -4062,7 +4096,7 @@ class HogliteCatalogStore(
                 if (tenantAbsent(r)) null else throw mapRejected(catalog, r)
             }
         val probe = read(META_TABLE_EXISTS_SQL) ?: return DropMetadata.Absent
-        if (probe.firstRow()!![0].asLong() == 0L) return DropMetadata.Unbootstrapped(probe.dataPath)
+        if (probe.firstRow()!![0].asLong() == 0L) return DropMetadata.Unbootstrapped
         val result = read(metaSql) ?: return DropMetadata.Absent
         val row =
             result.firstRow()
@@ -4134,14 +4168,19 @@ class HogliteCatalogStore(
      * audited (`data_path_mismatch`, outcome `invariant_violation`) and
      * counted, never thrown — the served value is what every caller acts
      * on, and refusing the read would let the row deny service to the
-     * catalog it belongs to.
+     * catalog it belongs to. The two are compared without a trailing `/`,
+     * as [placedDataPath] compares, so a row that names the same prefix
+     * with or without one is not reported. The row's value is capped in
+     * the audit detail ([Identifiers.cap], with its length): raw SQL
+     * bypasses the create's length bound, and every meta read of the
+     * catalog would otherwise copy whatever it holds into the audit log.
      */
     internal fun servedDataPath(
         catalog: String,
         rowDataPath: String,
         served: String?,
     ): String? {
-        if (served != null && served != rowDataPath) {
+        if (served != null && served.trimEnd('/') != rowDataPath.trimEnd('/')) {
             Metrics.hogliteDataPathMismatch(catalog)
             Audit.event(
                 "data_path_mismatch",
@@ -4149,8 +4188,8 @@ class HogliteCatalogStore(
                 null,
                 outcome = "invariant_violation",
                 detail =
-                    "meta.data_path='$rowDataPath' differs from the tenant manifest's '$served'; " +
-                        "acting on the manifest's",
+                    "meta.data_path='${Identifiers.cap(rowDataPath)}' (${rowDataPath.length} chars) differs " +
+                        "from the tenant manifest's '$served'; acting on the manifest's",
             )
         }
         return served

@@ -90,7 +90,7 @@ class CatalogService(
          */
         const val MAX_DATA_PATH_LENGTH = 512
 
-        /** The characters a data_path may hold: see [validateDataPath]. */
+        /** The characters a Hoglite data_path may hold: see [validateHogliteDataPath]. */
         private val PRINTABLE_ASCII = 0x21..0x7E
 
         /**
@@ -104,17 +104,8 @@ class CatalogService(
          * catalogs off it. Non-s3 schemes are refused because the
          * hydrator/cleanup object store only speaks s3 — a catalog with an
          * unparseable data_path poisons the removal queue (rows retry
-         * forever). Both catalog stores call it.
-         *
-         * PRINTABLE ASCII ONLY (0x21..0x7E). On the Hoglite backend the
-         * value travels in an HTTP header (`X-Hoglite-Data-Path`, #668):
-         * hoglite writes header bytes as UTF-8 and Java's HttpClient reads
-         * them as ISO-8859-1, so any other character fails to round-trip
-         * and the create refuses the echo as "not the requested path".
-         * hoglite itself accepts any valid UTF-8 there, so this rule is
-         * hoglake's and is stricter than the engine's; a PostgreSQL
-         * catalog follows it too, so a data_path is one thing on both
-         * backends.
+         * forever). Both catalog stores call it; the Hoglite store adds
+         * [validateHogliteDataPath].
          */
         internal fun validateDataPath(dataPath: String) {
             if (dataPath.isBlank()) throw HoglakeException.Validation("data_path must not be blank")
@@ -132,12 +123,6 @@ class CatalogService(
             if (dataPath.any { it.isWhitespace() || it.isISOControl() }) {
                 throw HoglakeException.Validation("data_path must not contain whitespace or control characters")
             }
-            if (dataPath.any { it.code !in PRINTABLE_ASCII }) {
-                throw HoglakeException.Validation(
-                    "data_path must be printable ASCII (it travels in an HTTP header on the Hoglite backend), " +
-                        "got '${Identifiers.cap(dataPath)}'",
-                )
-            }
             val rest =
                 dataPath.removePrefix("s3://").takeIf { it != dataPath }
                     ?: throw HoglakeException.Validation("data_path must be an s3://<bucket>[/<prefix>] URI")
@@ -150,6 +135,27 @@ class CatalogService(
             }
             if (rest.split('/').any { it == "." || it == ".." }) {
                 throw HoglakeException.Validation("data_path must not contain '.' or '..' segments")
+            }
+        }
+
+        /**
+         * The Hoglite create's rule on top of [validateDataPath]: PRINTABLE
+         * ASCII ONLY (0x21..0x7E), checked before the tenant PUT. On that
+         * backend the value travels in an HTTP header
+         * (`X-Hoglite-Data-Path`, #668): hoglite writes header bytes as
+         * UTF-8 and Java's HttpClient reads them as ISO-8859-1, so any
+         * other character fails to round-trip and the create refuses the
+         * echo as "not the requested path". hoglite itself accepts any
+         * valid UTF-8 there, so this rule is hoglake's and is stricter than
+         * the engine's. A PostgreSQL catalog never sends its data_path in a
+         * header and keeps the rule it had.
+         */
+        internal fun validateHogliteDataPath(dataPath: String) {
+            if (dataPath.any { it.code !in PRINTABLE_ASCII }) {
+                throw HoglakeException.Validation(
+                    "data_path must be printable ASCII on the Hoglite backend (it travels in an HTTP header), " +
+                        "got '${Identifiers.cap(dataPath)}'",
+                )
             }
         }
 

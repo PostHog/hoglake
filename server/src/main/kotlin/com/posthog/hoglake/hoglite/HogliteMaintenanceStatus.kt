@@ -85,6 +85,9 @@ internal class HogliteMaintenanceStatus(
             }
             // Every value uses the same read snapshot and the same tenant binding.
             val results = store.readCatalog(catalog, statements).iterator()
+            // metaRow is where the refusal lives: a missing row, or a tenant
+            // whose meta names another catalog, is the missing catalog. The
+            // name check below is belt and braces.
             val meta = store.metaRow(catalog, results.next())
             if (meta.name != catalog) throw HoglakeException.NotFound("catalog '$catalog'")
             val hydration = if ("files_live_stats" in indexes) results.next().firstRow() else null
