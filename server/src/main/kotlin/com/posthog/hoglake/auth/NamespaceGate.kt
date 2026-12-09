@@ -4,11 +4,11 @@ import com.posthog.hoglake.api.BlockingDispatchPhase
 import com.posthog.hoglake.api.NamespaceDto
 import com.posthog.hoglake.model.HoglakeException
 import com.posthog.hoglake.model.NamespaceContainment
+import com.posthog.hoglake.model.NamespaceInfo
 import com.posthog.hoglake.observability.Metrics
 import com.posthog.hoglake.store.CatalogBinding
 import com.posthog.hoglake.store.CatalogStoreSelector
 import io.ktor.http.HttpHeaders
-import io.ktor.http.HttpMethod
 import io.ktor.server.application.Application
 import io.ktor.server.application.ApplicationCall
 import io.ktor.server.application.ApplicationCallPipeline
@@ -53,16 +53,30 @@ internal val PendingNamespaceKey = AttributeKey<AuthDecision.ByNamespace>("Hogla
  *
  * [containment] is `(catalog, namespace) -> its containment`, null when the
  * namespace is missing, dropped or uncontained. One indexed read
- * (`hog_namespace_live_name`) per scoped request on these routes.
+ * (`hog_namespace_live_name_folded`) per scoped request on these routes.
+ *
+ * The namespace resolves by fold, as the handler resolves it, so `TEAM_5` is
+ * authorized as `team_5` is, on the mark of the namespace it resolves to. A
+ * name that resolves to a legacy pair, neither spelled as asked, is the 404
+ * of a missing namespace here, never the 422 a caller that is not scoped
+ * gets: the caller's view of the store answers it as missing
+ * (StoreGrant.kt, [scopedLookup]).
  */
 fun Application.installNamespaceGate(
     /** The catalog's data_path, null when it is missing: a scoped upload claim's check (ScopedWrites.kt). */
     dataPath: (catalog: String) -> String? = { null },
+    /**
+     * The contained namespace a name resolves to, with its stored name: what a
+     * scoped upload claim's prefix must spell. No default: one that answered
+     * null would let a claim's segment through unchecked (scopedClaimNamespace).
+     */
+    containedNamespace: (catalog: String, namespace: String) -> NamespaceInfo?,
     containment: (catalog: String, namespace: String) -> NamespaceContainment?,
 ) {
     installCallNamespaceGate(
         dataPath = { _, catalog -> dataPath(catalog) },
         containment = { _, catalog, namespace -> containment(catalog, namespace) },
+        containedNamespace = { _, catalog, namespace -> containedNamespace(catalog, namespace) },
     )
 }
 
@@ -85,6 +99,9 @@ fun Application.installNamespaceGate(selector: CatalogStoreSelector) {
             ->
             selector.forCatalog(call, catalog).liveContainment(catalog, namespace)
         },
+        containedNamespace = { call, catalog, namespace ->
+            selector.forCatalog(call, catalog).liveContainedNamespace(catalog, namespace)
+        },
         containedFor = { call, catalog, field, value ->
             selector.forCatalog(call, catalog).liveContainedFor(catalog, field, value)
         },
@@ -94,38 +111,51 @@ fun Application.installNamespaceGate(selector: CatalogStoreSelector) {
         isExport = { call, catalog -> selector.resolve(call, catalog) !is CatalogBinding.Local },
         refuseRemoteSchemas = selector::refuseRemoteSchemas.takeIf { selector.hasRemoteSchemas },
         scopedNamespace = { call, pending ->
-            if (call.request.httpMethod != HttpMethod.Get) {
-                null
-            } else {
-                selector.scopedNamespaceBinding(pending.catalog, pending.namespace)?.takeIf {
-                    it.matches(call.request.httpMethod, call.attributes.getOrNull(RouteMatchKey))
-                }?.let { binding ->
-                    ScopedNamespaceRead {
-                        val expected = "/v1/catalogs/${binding.catalog}/namespaces/${binding.namespace}"
-                        val lengths = call.request.headers.getAll(HttpHeaders.ContentLength)
-                        if (call.request.uri != expected || (lengths != null && lengths != listOf("0")) ||
-                            call.request.headers.getAll(HttpHeaders.TransferEncoding) != null
-                        ) {
-                            throw BadRequestException("invalid scoped namespace request")
+            val match = call.attributes.getOrNull(RouteMatchKey)
+            if (call.verifiedBackendAuthority?.isReadSession == true &&
+                ReadSessionProfile.matchesNamespace(call.request.httpMethod, match) &&
+                selector.allowsReadSessionRoute(pending.catalog, pending.namespace)
+            ) {
+                ScopedNamespaceRead {
+                    val expected = "/v1/catalogs/${pending.catalog}/namespaces/${pending.namespace}"
+                    val lengths = call.request.headers.getAll(HttpHeaders.ContentLength)
+                    if (call.request.uri != expected || (lengths != null && lengths != listOf("0")) ||
+                        call.request.headers.getAll(HttpHeaders.TransferEncoding) != null
+                    ) {
+                        throw BadRequestException("invalid scoped namespace request")
+                    }
+                    // Bound end-of-stream detection, including HTTP/2 without a length.
+                    // Parent cancellation still propagates through withTimeoutOrNull.
+                    val empty =
+                        withTimeoutOrNull(5_000) {
+                            call.request.receiveChannel().readAvailable(ByteArray(1), 0, 1) == -1
                         }
-                        // Bound end-of-stream detection, including HTTP/2 without a length.
-                        // Parent cancellation still propagates through withTimeoutOrNull.
-                        val empty =
-                            withTimeoutOrNull(5_000) {
-                                call.request.receiveChannel().readAvailable(ByteArray(1), 0, 1) == -1
-                            }
-                        if (empty != true) throw BadRequestException("invalid scoped namespace request")
-                        runInterruptible { selector.readScopedNamespace(call, binding) }
+                    if (empty != true) throw BadRequestException("invalid scoped namespace request")
+                    runInterruptible {
+                        selector.readScopedNamespace(call, ReadSessionTarget(pending.catalog, pending.namespace))
                     }
                 }
+            } else {
+                null
             }
         },
+        scopedTableRoute = { call, pending ->
+            val match = call.attributes.getOrNull(RouteMatchKey)
+            call.verifiedBackendAuthority?.isReadSession == true &&
+                (
+                    ReadSessionProfile.matchesTable(call.request.httpMethod, match) ||
+                        ReadSessionProfile.matchesScan(call.request.httpMethod, match)
+                ) &&
+                selector.allowsReadSessionRoute(pending.catalog, pending.namespace, match?.table)
+        },
+        relaysReadSession = { selector.relaysReadSession(it) || selector.servesReadSession(it) },
     )
 }
 
 private fun Application.installCallNamespaceGate(
     dataPath: (ApplicationCall, String) -> String?,
     containment: (ApplicationCall, String, String) -> NamespaceContainment?,
+    containedNamespace: (ApplicationCall, String, String) -> NamespaceInfo?,
     containedFor: (
         ApplicationCall,
         String,
@@ -135,6 +165,8 @@ private fun Application.installCallNamespaceGate(
     isExport: (ApplicationCall, String) -> Boolean = { _, _ -> false },
     refuseRemoteSchemas: ((ApplicationCall, String, Collection<String>) -> Unit)? = null,
     scopedNamespace: (ApplicationCall, AuthDecision.ByNamespace) -> ScopedNamespaceRead? = { _, _ -> null },
+    scopedTableRoute: (ApplicationCall, AuthDecision.ByNamespace) -> Boolean = { _, _ -> false },
+    relaysReadSession: (String) -> Boolean = { false },
 ) {
     // After the blocking dispatcher, so the read runs admitted on it. An
     // application without one (a test harness) gets the gate right after
@@ -144,7 +176,16 @@ private fun Application.installCallNamespaceGate(
         NamespaceGatePhase,
     )
     attributes.put(NamespaceGateKey, Unit)
-    attributes.put(ScopedLookupsKey, ScopedLookups(containment, dataPath, containedFor, refuseRemoteSchemas))
+    attributes.put(
+        ScopedLookupsKey,
+        ScopedLookups(
+            containment = containment,
+            dataPath = dataPath,
+            containedNamespace = containedNamespace,
+            containedFor = containedFor,
+            refuseRemoteSchemas = refuseRemoteSchemas,
+        ),
+    )
     intercept(NamespaceGatePhase) {
         val pending = call.attributes.getOrNull(PendingNamespaceKey) ?: return@intercept
         val caller = call.hoglakeAuth.callerOrNull
@@ -152,7 +193,15 @@ private fun Application.installCallNamespaceGate(
         // This selection precedes isExport: resolve can issue legacy SQL.
         // A selected read always finishes here, including every refusal.
         val selected = scopedNamespace(call, pending)
-        if (selected == null && call.verifiedBackendAuthority?.readSessionBinding != null) {
+        if (selected == null && scopedTableRoute(call, pending)) {
+            // The table and scan routes execute terminal typed reads without legacy SQL.
+            return@intercept
+        }
+        // A read session on a remote schema or a served namespace goes on to
+        // isExport, which hands it that binding or the 404 of a missing namespace.
+        if (selected == null && call.verifiedBackendAuthority?.isReadSession == true &&
+            !relaysReadSession(pending.namespace)
+        ) {
             val refusal = HoglakeException.NotFound("namespace")
             countRefusal(
                 service,
@@ -184,9 +233,10 @@ private fun Application.installCallNamespaceGate(
                     return@intercept
                 }
             val mark = result?.containment
-            if (result != null && mark != null && caller != null &&
-                caller.mayUseContained(pending.catalog, mark.field, mark.value, null, pending.required)
-            ) {
+            val markAllowed =
+                mark == null ||
+                    caller?.mayUseContained(pending.catalog, mark.field, mark.value, null, pending.required) == true
+            if (result != null && caller != null && markAllowed) {
                 Metrics.authRequest(service.mode.wire, service.listener, "ok", service.clientClass(call))
                 call.respond(result)
             } else {

@@ -64,6 +64,27 @@ class MetricsFacadeTest {
     }
 
     @Test
+    fun `scan requests, files and page token refusals carry only their mode or reason`() {
+        val registry = PrometheusMeterRegistry(PrometheusConfig.DEFAULT)
+        Metrics.bind(registry)
+        Metrics.scanServed("unpaged", 7)
+        Metrics.scanServed("first", 3)
+        Metrics.scanServed("continuation", 0)
+        Metrics.scanServed("continuation", 5)
+        Metrics.scanPageTokenRefused("mismatch")
+        assertThat(registry.get("hoglake_scan_requests_total").tags("mode", "continuation").counter().count())
+            .isEqualTo(2.0)
+        assertThat(registry.get("hoglake_scan_requests_total").tags("mode", "unpaged").counter().count()).isEqualTo(1.0)
+        val continuation = registry.get("hoglake_scan_files").tags("mode", "continuation").summary()
+        assertThat(continuation.count()).isEqualTo(2)
+        assertThat(continuation.totalAmount()).isEqualTo(5.0)
+        assertThat(registry.get("hoglake_scan_files").tags("mode", "unpaged").summary().totalAmount()).isEqualTo(7.0)
+        assertThat(registry.get("hoglake_scan_page_token_refusals_total").tags("reason", "mismatch").counter().count())
+            .isEqualTo(1.0)
+        assertThat(registry.meters.flatMap { m -> m.id.tags.map { it.key } }.toSet()).containsOnly("mode", "reason")
+    }
+
+    @Test
     fun `zero-count expiry and removal increments create no series`() {
         val registry = PrometheusMeterRegistry(PrometheusConfig.DEFAULT)
         Metrics.bind(registry)

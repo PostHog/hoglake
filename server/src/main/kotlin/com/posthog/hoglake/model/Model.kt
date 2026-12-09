@@ -604,6 +604,18 @@ fun boundReencodeFor(
     }
 
 /**
+ * The types whose 4-byte bounds some permitted promotion widens to 8
+ * ([boundReencodeFor] not NONE). A stats writer that bound one of them
+ * before a promote committed re-checks its bounds against the field's
+ * current type before its own COMMIT (#729): the hydrator's sweep and
+ * compaction's group commit.
+ */
+val BOUND_WIDENING_TYPES: Set<ColType> =
+    PROMOTIONS
+        .filter { (from, targets) -> targets.any { boundReencodeFor(from, it) != BoundReencode.NONE } }
+        .keys
+
+/**
  * One typed ALTER TABLE operation.
  *
  * Column-addressing ops name their target by a DOTTED PATH of column
@@ -1192,7 +1204,16 @@ data class DeleteFile(
     val deleteCount: Long,
     val fileSizeBytes: Long,
     val beginSnapshot: Long,
-)
+) {
+    companion object {
+        /**
+         * The one deletion-vector format: `hog_delete_file.file_format`'s
+         * CHECK and the spec's `DeleteFile.file_format` enum. Hoglite's
+         * `dvs` stores no format, so every Hoglite read stamps this one.
+         */
+        const val FORMAT = "puffin-dv"
+    }
+}
 
 /** A data file paired with its live deletion vector, for read planning. */
 data class ScanFile(
@@ -1205,6 +1226,19 @@ data class ScanFile(
      * null on every ordinary (non-mount) scan.
      */
     val teamId: Long? = null,
+)
+
+/**
+ * One page of a paged scan plan (GET .../scan/pages): files in
+ * `(row_id_start, data_file_id)` order, all read at [snapshotId], and the
+ * token of the next page, or null when the plan is complete. A page may
+ * hold no files and still have a next page.
+ */
+data class ScanPage(
+    val snapshotId: Long,
+    val tableUuid: UUID,
+    val files: List<ScanFile>,
+    val nextPageToken: String?,
 )
 
 data class ColumnStats(
@@ -2089,11 +2123,15 @@ data class RetirementResult(
     /** hog_delete_file rows deleted — DVs, superseded ones included. */
     val dvsRetired: Long,
     /**
-     * Paths queued into hog_file_removal with reason `table_drop_gc`:
-     * [rowsRetired] + [dvsRetired], since every deleted row queues its
-     * path exactly once. Carried separately because it is what the
-     * cleanup drain has to absorb, and the two must agree — a gap
-     * between them is an object that lost its only reference.
+     * Paths queued into hog_file_removal with reason `table_drop_gc`.
+     * Carried separately because it is what the cleanup drain has to
+     * absorb. On PostgreSQL it is [rowsRetired] + [dvsRetired], since
+     * every deleted row queues its path exactly once. On Hoglite each
+     * distinct path is queued once, by the batch that removes its last
+     * reference (no other file, deletion vector or active upload), so a
+     * shared object (one puffin file of several vectors, a path two
+     * tables registered) leaves it below the sum, and that gap is not a
+     * leak.
      */
     val pathsQueued: Long,
     /** Batch transactions that committed. */
@@ -2624,6 +2662,71 @@ data class ChangesPlan(
     val deleteFiles: List<DeleteFile>,
 )
 
+/**
+ * What a blind replay of a hoglite write would do once its outcome is
+ * unknown ([HoglakeException.CommitOutcomeUnknown]), and so whether the
+ * 503 invites one with `Retry-After` (#682). Every hoglite write is one
+ * engine transaction under a fresh txid, so an API caller's retry is a
+ * NEW transaction; the server's own retry of the same txid is exactly-once
+ * and is not what this classifies. The replay runs after the original
+ * applied and after anything another writer did in between, so a write
+ * converges only when its replay is a no-op against both. `runTx`
+ * defaults to [CONVERGES]; the write whose replay does not converge
+ * names its class at its call.
+ */
+enum class WriteReplay {
+    /**
+     * The replay reaches the same state and answers 200, so the 503
+     * carries `Retry-After`. `runTx`'s default, so every write not named
+     * below: a commit under its idempotency_key (the receipt is
+     * replayed), an upload claim (keyed by its upload id), renewal or
+     * abandonment, a table creation's prepare, publish or abort (keyed by
+     * its operation id), and the maintenance writes (server README,
+     * "Backends"). A maintenance task's replay runs the NEXT batch (an
+     * expiry with `batch=1` plans from the floor the lost run advanced;
+     * a `schedule-expired` with `limit=1` fences the next eligible
+     * claim): work the next run would do anyway, which undoes nothing
+     * and is refused by nothing. A renewal's replay is likewise a fresh
+     * renewal: it extends the owner's claims active when it runs, from
+     * its own clock, as the owner's next renewal would.
+     */
+    CONVERGES,
+
+    /**
+     * A commit without an idempotency_key: duplicate paths are legal, so
+     * a replay registers the same files a second time and answers 200.
+     * No `Retry-After`; the detail says to read the table and to send a
+     * key next time.
+     */
+    KEYLESS_COMMIT,
+
+    /**
+     * A write that sets a value without a guard on the value it replaces:
+     * an options patch, a containment mark or clear, an offset commit. A
+     * replay alone converges, but one after another writer's change
+     * undoes that change (a patch that disabled `consumer_floor`
+     * disables the floor another operator re-enabled, and expiry passes
+     * active consumer offsets; a clear clears a mark set in between) or
+     * is refused by it (an offset behind one another worker committed
+     * answers 409 `offset_regression` for a write that applied). No
+     * `Retry-After`; the detail says to read the current value before
+     * deciding.
+     */
+    UNCONDITIONAL,
+
+    /**
+     * A DDL: the replay applies a second time (a truncate ends the files
+     * committed in between; a sort-order change re-applies; a catalog
+     * drop deletes a catalog another operator recreated under the name
+     * after the drop finished) or is refused as already applied (a
+     * create answers 409, a namespace, table or view drop 404, an
+     * add-column 422 "already exists"), which reads as the DDL's own
+     * failure. No `Retry-After`; the detail says to read the object
+     * before deciding.
+     */
+    DDL,
+}
+
 /** Service-level failures the API layer maps to status codes. */
 sealed class HoglakeException(message: String) : RuntimeException(message) {
     /** The selected backend does not implement this operation. */
@@ -2700,11 +2803,64 @@ sealed class HoglakeException(message: String) : RuntimeException(message) {
 
     class PartitionLookupInvalidRequest(detail: String) : HoglakeException(detail)
 
+    /**
+     * A paged scan's `page_token` that is malformed, or that belongs to a
+     * different request -> 400 `bad_request`, the code of every malformed
+     * request: a client that repeats the first page's parameters gets it
+     * only for a token this server did not issue, so it needs no code of
+     * its own. [reason] is `malformed` or `mismatch`, for the refusal
+     * counter. The token cannot be used again; the client plans again from
+     * the first page.
+     */
+    class ScanPageTokenInvalid(
+        val reason: String,
+        detail: String,
+    ) : HoglakeException(detail)
+
     class PartitionLookupUnavailable(val reason: String, detail: String) : HoglakeException(detail)
 
-    class NotFound(what: String) : HoglakeException(what)
+    class NotFound(
+        what: String,
+        /** Internal audit tag for append-only table refusals; never sent on the wire. */
+        val auditAt: String? = null,
+    ) : HoglakeException(what)
 
     class AlreadyExists(what: String) : HoglakeException(what)
+
+    /**
+     * A lookup by name that two visible siblings answer, neither of them
+     * spelled as requested -> HTTP 422 `ambiguous_name`
+     * (docs/identifier-case.md, "Resolution").
+     *
+     * Names are compared after folding ASCII case, and no two live
+     * siblings may be fold-equal, so this is reachable only through a
+     * pair that predates that rule (`Events` beside `EVENTS`, asked for as
+     * `events`). Not retryable as sent: the caller spells one of
+     * [candidates] exactly, which always resolves, or the pair's owner
+     * renames one. [kind] is `namespace`, `table`, `view` or `column`;
+     * [where] places the name (` in namespace 'ns'`) and is empty for a
+     * namespace.
+     *
+     * NOT a [NotFound] and not a [Validation] subtype: a client must be
+     * able to tell "nothing has this name" (create it) from "two things
+     * do" (never create a third), and a 422 `validation` reads as a
+     * malformed request. A scoped caller on a namespace-gated route is
+     * answered 404 instead, as for a missing namespace; the gate maps
+     * that, not this type.
+     */
+    class AmbiguousName(
+        val kind: String,
+        val requested: String,
+        val candidates: List<String>,
+        where: String = "",
+    ) : HoglakeException(
+            // The requested name has not passed the identifier pattern, so
+            // it is capped as Identifiers.cap caps one; the candidates are
+            // stored names and are not.
+            "$kind name '${if (requested.length > 64) requested.take(61) + "..." else requested}' " +
+                "is ambiguous$where: it matches ${candidates.joinToString(" and ") { "'$it'" }}, " +
+                "which differ only by case. Spell one of them exactly",
+        )
 
     /** A changefeed window crosses a deletion it cannot represent; never blindly retry or skip it. */
     class ReconciliationRequired(detail: String) : HoglakeException(detail)
@@ -2747,7 +2903,22 @@ sealed class HoglakeException(message: String) : RuntimeException(message) {
      */
     open class CommitConflict(detail: String) : HoglakeException(detail)
 
-    class Validation(detail: String) : HoglakeException(detail)
+    /**
+     * -> 422. [overlaps] and [redacted] are set together, by a catalog
+     * create alone: its data_path overlaps the data_path of catalog
+     * [overlaps], and the detail names that catalog and its S3 prefix,
+     * which only a caller whose token names [overlaps] may read. A
+     * catalog-bound operator gets [redacted] instead
+     * (store/BoundCatalogStore.kt, #667). Fields, not a subclass, so every
+     * subtype keeps its own wire code (CommitConflictSpecParityTest).
+     * PostgreSQL only: the Hoglite store has no overlap check yet (#666).
+     */
+    class Validation(
+        detail: String,
+        val overlaps: String? = null,
+        val redacted: String? = null,
+        val auditAt: String? = null,
+    ) : HoglakeException(detail)
 
     /**
      * No credential, or one that does not verify -> HTTP 401 with
@@ -2776,7 +2947,24 @@ sealed class HoglakeException(message: String) : RuntimeException(message) {
      * A 403 is only ever returned for a catalog the caller already knows
      * is its own.
      */
-    class Forbidden(detail: String) : HoglakeException(detail)
+    open class Forbidden(detail: String) : HoglakeException(detail)
+
+    /**
+     * A backend that verifies the token itself (hoglite) answered 401 for a
+     * token hoglake verified and that has not expired -> HTTP 403
+     * `backend_refused_authority`, with no bearer challenge. The two
+     * verifiers' rules differ (docs/auth.md, "Backends that verify the
+     * token themselves"), so a fresh token with the same claims is refused
+     * again: a 401 sent clients into a re-mint loop (#681).
+     *
+     * Subclasses [Forbidden] so audit, metrics and the clients' 403 arm
+     * treat it as a refused credential; its own code tells an operator
+     * that the backend, not hoglake, refused it.
+     */
+    class BackendRefusedAuthority(detail: String) : Forbidden(detail)
+
+    /** A read-only operator token cannot authorize this operation: HTTP 403 `insufficient_scope`. */
+    class InsufficientScope(detail: String) : HoglakeException(detail)
 
     class OffsetRegression(detail: String) : HoglakeException(detail)
 
@@ -2930,32 +3118,122 @@ sealed class HoglakeException(message: String) : RuntimeException(message) {
     open class BackendUnavailable(detail: String) : HoglakeException(detail)
 
     /**
-     * A commit the backend may or may not have applied -> HTTP 503
-     * `commit_outcome_unknown` with `Retry-After`. Raised by the hoglite
-     * backend when a transaction's attempts ended after at least one that
-     * may have applied (the engine's 504 `outcome_unknown`: applied, then
-     * the owner failed before durability was confirmed; a transport
-     * failure after the request was sent) and no later answer settled it.
+     * hoglite refused, with its 401, a token hoglake verified whose `iat` or
+     * `nbf` is more than hoglite's fixed 60 s ahead of hoglite's clock (the
+     * refusal's `Date`) -> HTTP 503 `backend_unavailable` with
+     * [retryAfterSeconds] as the `Retry-After`. hoglake admits such a token
+     * within `HOGLAKE_AUTH_CLOCK_SKEW_SECONDS`, hoglite within its 60 s, so
+     * the same token passes once hoglite's clock catches up (#681).
      *
-     * It IS a [BackendUnavailable] (retryable, never a refusal: the commit
-     * may have landed, so nothing may treat it as final), with its own
-     * code so a writer can tell "the database did not answer" from "your
-     * commit may be durable". Inside the server, a retry of the SAME
-     * backend transaction ([txid]) is exactly-once. The txid is
-     * server-generated, so the message tells an API caller only what it
-     * can do: a retry with the same idempotency_key is exactly-once, and
-     * one without a key is at-least-once, the same as a lost COMMIT
-     * acknowledgement on Postgres. [txid] stays in the message for
-     * operators.
+     * It IS a [BackendUnavailable] on the wire: nothing was applied, and a
+     * client that tells a 503 that applied nothing by its code (the DuckDB
+     * extension's commit retry) retries it as one, with the same token, not
+     * a re-mint. Audit (and the counters that take its outcome) gives it its
+     * own outcome: the cause is a caller's clock, hoglake's skew setting or
+     * hoglite's clock, not the database failing to answer, and an operator
+     * pages on the latter.
+     */
+    class BackendTokenNotYetValid(
+        detail: String,
+        val retryAfterSeconds: Long,
+    ) : BackendUnavailable(detail)
+
+    /**
+     * A write the backend may or may not have applied -> HTTP 503
+     * `commit_outcome_unknown`, with `Retry-After` only when [replaySafe].
+     * Raised by the hoglite backend when a transaction's attempts ended
+     * after at least one that may have applied (the engine's 504
+     * `outcome_unknown`: applied, then the owner failed before durability
+     * was confirmed; a transport failure after the request was sent) and
+     * no later answer settled it.
+     *
+     * It IS a [BackendUnavailable] (never a refusal: the write may have
+     * landed, so nothing may treat it as final), with its own code so a
+     * writer can tell "the database did not answer" from "your write may
+     * be durable". Inside the server, a retry of the SAME backend
+     * transaction ([txid]) is exactly-once. The txid is server-generated,
+     * so the message tells an API caller only what it can do. [txid]
+     * stays in the message for operators.
+     *
+     * [replay] says what a blind replay of the REQUEST does, and so
+     * whether the 503 may invite one with `Retry-After` (#682): only a
+     * [WriteReplay.CONVERGES] write is [replaySafe]. The other classes
+     * carry NO Retry-After, as PostgreSQL's lost COMMIT acknowledgement
+     * (a 500) carries none, and their detail says to read before
+     * deciding. The hoglite client raises every unknown outcome as
+     * [WriteReplay.CONVERGES]; the write that knows better re-raises it
+     * through [withReplay] at its `runTx` call.
+     *
+     * [applied] marks the other case with this code: [txid] did apply and
+     * a later call of the same request failed in a way that cannot mean
+     * "nothing ran" (hoglite refusing a token that expired mid-request).
+     * The request partly applied, so the message says so rather than that
+     * the outcome is unknown, followed by what [replay] says of a retry.
+     *
+     * [tokenLapsed] marks a 401 that ended a call after an earlier
+     * transaction of the request applied or may have. [txid] names that
+     * earlier transaction, or the failing call's own when one of its
+     * attempts was ambiguous. A best-effort maintenance step fails its run
+     * only on that: an ambiguous outcome with no lapse is a step failure
+     * like any other.
      */
     class CommitOutcomeUnknown(
         val txid: String,
-        detail: String,
+        /** What the backend answered, or did not: the message's tail. */
+        val detail: String,
+        val replay: WriteReplay = WriteReplay.CONVERGES,
+        val applied: Boolean = false,
+        val tokenLapsed: Boolean = false,
     ) : BackendUnavailable(
-            "commit outcome unknown: it may or may not have been applied. A retry with the same " +
-                "idempotency_key is exactly-once; without a key, read the table before a retry " +
-                "(backend transaction '$txid'): $detail",
-        )
+            (
+                if (applied) {
+                    "request partly applied: backend transaction '$txid' applied and a later step failed. "
+                } else {
+                    ""
+                }
+            ) +
+                when (replay) {
+                    // A partly applied request promises exactly-once only under a key,
+                    // and convergence, not a repeat, to the rest.
+                    WriteReplay.CONVERGES ->
+                        if (applied) {
+                            "Only an operation that takes an idempotency_key is exactly-once on a retry with " +
+                                "the same key; a retry of any other converges rather than repeats: a maintenance " +
+                                "task runs its next batch, and any other write lands the same state again " +
+                                "(backend transaction '$txid'): $detail"
+                        } else {
+                            "write outcome unknown: it may or may not have been applied. A retry converges: a " +
+                                "commit replays its receipt under the same idempotency_key, a maintenance task " +
+                                "runs its next batch, and any other write lands the same state again (backend " +
+                                "transaction '$txid'): $detail"
+                        }
+                    WriteReplay.KEYLESS_COMMIT ->
+                        (if (applied) "" else "commit outcome unknown: it may or may not have been applied. ") +
+                            "Do not retry it blindly: without an idempotency_key a replay registers the same " +
+                            "files a second time. Read the table to learn whether it landed, and send an " +
+                            "idempotency_key with every commit so that a retry is exactly-once (backend " +
+                            "transaction '$txid'): $detail"
+                    WriteReplay.UNCONDITIONAL ->
+                        (if (applied) "" else "write outcome unknown: it may or may not have been applied. ") +
+                            "Do not retry it blindly: a replay would undo, or be refused by, a write that " +
+                            "landed after it. Read the current value to learn whether it landed (backend " +
+                            "transaction '$txid'): $detail"
+                    WriteReplay.DDL ->
+                        (if (applied) "" else "operation outcome unknown: it may or may not have been applied. ") +
+                            "Do not retry it blindly: a replay would apply it a second time or be refused as " +
+                            "already applied. Read the catalog, namespace, table or view to learn whether it " +
+                            "landed (backend transaction '$txid'): $detail"
+                },
+        ) {
+        /** Whether the 503 carries `Retry-After`: a blind replay of the request converges. */
+        val replaySafe: Boolean get() = replay == WriteReplay.CONVERGES
+
+        /** The same unknown outcome with the write's own replay class; this one, the client's report, as cause. */
+        fun withReplay(replay: WriteReplay): CommitOutcomeUnknown =
+            CommitOutcomeUnknown(txid, detail, replay, applied, tokenLapsed).apply {
+                initCause(this@CommitOutcomeUnknown)
+            }
+    }
 
     /**
      * A commit to a table with the object-prefix layout registered a file

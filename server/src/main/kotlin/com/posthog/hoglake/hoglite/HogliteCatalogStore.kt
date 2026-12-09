@@ -3,6 +3,7 @@ package com.posthog.hoglake.hoglite
 import com.fasterxml.jackson.databind.ObjectMapper
 import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
 import com.fasterxml.jackson.module.kotlin.readValue
+import com.posthog.hoglake.RequestAdmission
 import com.posthog.hoglake.model.CatalogInfo
 import com.posthog.hoglake.model.CatalogNotEmptyReason
 import com.posthog.hoglake.model.ChangeKind
@@ -30,6 +31,7 @@ import com.posthog.hoglake.model.PartitionFieldValues
 import com.posthog.hoglake.model.PartitionSpec
 import com.posthog.hoglake.model.PartitionValues
 import com.posthog.hoglake.model.ScanFile
+import com.posthog.hoglake.model.ScanPage
 import com.posthog.hoglake.model.Snapshot
 import com.posthog.hoglake.model.SnapshotChange
 import com.posthog.hoglake.model.SnapshotResolution
@@ -39,13 +41,20 @@ import com.posthog.hoglake.model.StatsState
 import com.posthog.hoglake.model.StorageUsage
 import com.posthog.hoglake.model.TableInfo
 import com.posthog.hoglake.model.TableSummaryInfo
+import com.posthog.hoglake.model.WriteReplay
 import com.posthog.hoglake.model.assignFieldIds
 import com.posthog.hoglake.observability.Audit
 import com.posthog.hoglake.observability.Metrics
 import com.posthog.hoglake.persistence.FileRepo
 import com.posthog.hoglake.service.CatalogService
+import com.posthog.hoglake.service.CollidingNames
 import com.posthog.hoglake.service.ColumnTrees
 import com.posthog.hoglake.service.Identifiers
+import com.posthog.hoglake.service.NameResolution
+import com.posthog.hoglake.service.ScanPageBudget
+import com.posthog.hoglake.service.ScanPageLimits
+import com.posthog.hoglake.service.ScanPageToken
+import com.posthog.hoglake.service.ScanPaging
 import com.posthog.hoglake.service.ScanService
 import com.posthog.hoglake.service.columnsByFieldId
 import com.posthog.hoglake.service.requireOperationMetadata
@@ -83,7 +92,10 @@ fun interface HogliteTenantResolver {
  *
  * This class keeps no cross-catalog state. [tenants] tells it which
  * tenant holds a catalog. Cross-catalog rules (unique names, disjoint
- * data paths) belong to the component that owns the catalogs.
+ * data paths) belong to the component that owns the catalogs; the one
+ * such rule this class applies, the data_path overlap check of
+ * [createCatalog], runs over the catalogs that component hands it
+ * through [peerCatalogs].
  *
  * It implements [CatalogStore], the seam used by the request-scoped backend selector.
  */
@@ -91,8 +103,32 @@ class HogliteCatalogStore(
     internal val client: HogliteClient,
     /** Catalog name -> tenant id. See [HogliteTenantResolver]. */
     private val tenants: HogliteTenantResolver,
+    /**
+     * The catalogs of this server's OTHER backend, read when a create
+     * checks its data_path for overlap ([createCatalog]). The selector
+     * passes the PostgreSQL catalogs of a server with a PostgreSQL
+     * backend, default or lazily opened; nothing else enumerates
+     * catalogs here, because the server keeps no list of hoglite
+     * tenants, so the reverse (a PostgreSQL create against hoglite
+     * catalogs) is checked by nothing. Between hoglite catalogs,
+     * [dataPathTemplate] keeps creates apart: it places each at the
+     * template with its name, and a catalog name holds no `/`, so two
+     * names get disjoint placements (one name on two hoglite backends
+     * gets the same one, #689). On one backend hoglite also checks the
+     * data_path the tenant create carries against every other tenant's
+     * (#668, 409 `data_path_overlap`); against another server's
+     * PostgreSQL catalogs it is the operator's. The default sees none.
+     */
+    private val peerCatalogs: () -> List<CatalogInfo> = { emptyList() },
     /** CommitService's blind-partitioned-append enforcement flag, for the commit port. */
     internal val refuseBlindPartitionedAppends: Boolean = false,
+    /**
+     * HOGLAKE_REFUSE_COLLIDING_NAMES: where this store and its ports stage the
+     * refusal of a name that collides with a live sibling after ASCII case
+     * folding. The same class the PostgreSQL services take.
+     */
+    internal val collidingNames: com.posthog.hoglake.service.CollidingNames =
+        com.posthog.hoglake.service.CollidingNames(),
     internal val ledgerRetentionSeconds: Long = com.posthog.hoglake.service.CleanupService.LEDGER_RETENTION_SECONDS,
     internal val smallFileThresholdBytes: Long = 512L * 1024 * 1024,
     internal val minInputFiles: Int = com.posthog.hoglake.compaction.CompactionGrouping.DEFAULT_MIN_INPUT_FILES,
@@ -101,6 +137,17 @@ class HogliteCatalogStore(
     private val operatorAuthority: Boolean = true,
     internal val expiryPurgePage: Int = com.posthog.hoglake.service.ExpiryService.PURGE_PAGE,
     internal val expiryPurgeBudgetMs: Long = com.posthog.hoglake.service.ExpiryService.PURGE_BUDGET_MS,
+    internal val retirementBatch: Int = HogliteRetirement.DEFAULT_BATCH,
+    internal val retirementQueueCeiling: Long = HogliteRetirement.DEFAULT_QUEUE_CEILING,
+    /** Where retirement runs resume; the selector shares one per backend across request-scoped stores. */
+    internal val retirementCursors: HogliteRetirementCursors = HogliteRetirementCursors(),
+    /**
+     * HOGLAKE_HOGLITE_DATA_PATH_TEMPLATE, or null: every catalog's `data_path`, `{catalog}` its name.
+     * [createCatalog] refuses any other, and [HogliteHydrator] reads footers only under it (#675).
+     */
+    internal val dataPathTemplate: String? = null,
+    /** HOGLAKE_SCAN_PAGE_*: the bounds of one page of [planScanPage], the same as PostgreSQL's. */
+    internal val scanPageLimits: ScanPageLimits = ScanPageLimits.DEFAULT,
 ) : CatalogStore {
     internal val json: ObjectMapper = jacksonObjectMapper()
 
@@ -182,33 +229,42 @@ class HogliteCatalogStore(
         binding.missing?.let { throw it }
     }
 
-    /** Run blocking work only. Never suspend or change threads inside [body]. */
+    /**
+     * Run blocking work only. Never suspend or change threads inside [body].
+     *
+     * Under a dispatched request the operation holds ONE bulkhead permit
+     * for its whole duration ([HogliteClient.underRequestPermit]), taken
+     * before the tenant is bound: a full backend refuses the operation
+     * before its first call, never between two of them. Nested scopes
+     * run under the outer one's permit.
+     */
     internal inline fun <T> catalogOperation(
         catalog: String,
         creating: Boolean = false,
         body: () -> T,
-    ): T {
-        val entered = enterCatalogOperation(catalog, creating)
-        var failure: Throwable? = null
-        try {
-            return body()
-        } catch (e: Throwable) {
-            failure = e
-            throw e
-        } finally {
+    ): T =
+        client.underRequestPermit("operation on catalog '$catalog'") {
+            val entered = enterCatalogOperation(catalog, creating)
+            var failure: Throwable? = null
             try {
-                finishCatalogOperation(catalog, entered)
-            } catch (secondary: Throwable) {
-                val original = failure
-                if (original == null) throw secondary
-                // Nested scopes may observe the same poison. Preserve the body's
-                // outcome (especially an ambiguous txid), without self/duplicate suppression.
-                if (original !== secondary && original.suppressed.none { it === secondary }) {
-                    original.addSuppressed(secondary)
+                return body()
+            } catch (e: Throwable) {
+                failure = e
+                throw e
+            } finally {
+                try {
+                    finishCatalogOperation(catalog, entered)
+                } catch (secondary: Throwable) {
+                    val original = failure
+                    if (original == null) throw secondary
+                    // Nested scopes may observe the same poison. Preserve the body's
+                    // outcome (especially an ambiguous txid), without self/duplicate suppression.
+                    if (original !== secondary && original.suppressed.none { it === secondary }) {
+                        original.addSuppressed(secondary)
+                    }
                 }
             }
         }
-    }
 
     private fun missingCatalog(
         catalog: String,
@@ -223,8 +279,11 @@ class HogliteCatalogStore(
 
     /**
      * Create the catalog's tenant and its schema. The tenant id comes from
-     * [tenants]. The caller checks cross-catalog rules (unique names,
-     * disjoint data paths) before it calls this function.
+     * [tenants]. Of the cross-catalog rules, only data_path placement
+     * ([dataPathTemplate], when set) and the overlap check over
+     * [peerCatalogs] run here, before the catalog operation (so before
+     * its bulkhead permit and any engine call); unique names are the
+     * caller's.
      *
      * The tenant create carries [dataPath], which hoglite stores in the
      * tenant manifest as the TRUSTED copy (see [HogliteClient]'s KDoc):
@@ -287,10 +346,37 @@ class HogliteCatalogStore(
         dataPath: String,
         author: String?,
         message: String?,
-    ): CatalogInfo =
-        catalogOperation(name, creating = true) {
-            validateCatalogName(name)
-            CatalogService.validateDataPath(dataPath)
+    ): CatalogInfo {
+        validateCatalogName(name)
+        CatalogService.validateDataPath(dataPath)
+        // The template is what bounds the hydrator's reads: a catalog placed elsewhere would have its
+        // files refused, and one placed at another catalog's template path inside that one's bound.
+        dataPathTemplate?.let { HogliteHydrator.placement(it, name) }?.let { placed ->
+            if (dataPath.trimEnd('/') != placed) {
+                throw HoglakeException.Validation(
+                    "data_path '${Identifiers.cap(dataPath)}' is not this server's Hoglite placement for " +
+                        "catalog '$name', '$placed' (HOGLAKE_HOGLITE_DATA_PATH_TEMPLATE)",
+                )
+            }
+        }
+        // The data_path must be disjoint from every catalog this
+        // server can see, both directions, as CatalogService.createCatalog
+        // refuses it on PostgreSQL (#666): a catalog on another's
+        // prefix can register the other's objects, drop them, and
+        // have cleanup delete them from under it. The template
+        // above keeps Hoglite placements apart from each other, not
+        // from a PostgreSQL catalog under the same prefix, so this
+        // runs with it too, after it, so a misplaced create reads
+        // nothing. A same-name PostgreSQL catalog is still another
+        // catalog on this backend, so it is not skipped. Before the
+        // tenant PUT, so a refused create leaves no tenant behind.
+        // Not serialized against a concurrent PostgreSQL create. Outside
+        // the catalog operation, as every check above it: none needs the
+        // tenant, and the read waits on PostgreSQL (its pool, its lazy
+        // open, a 5 s socket bound), which must not hold a permit of this
+        // hoglite backend's bulkhead while it does.
+        peerCatalogs().forEach { CatalogService.refuseDataPathOverlap(dataPath, it) }
+        return catalogOperation(name, creating = true) {
             val tenantId = boundTenant(name)
             synchronized(client.createLock) {
                 val before = probeTenant(name, tenantId)
@@ -302,12 +388,13 @@ class HogliteCatalogStore(
                         throw createRefusal(name, dataPath, r)
                     }
                 probeForeignKeys(name, tenantId)
-                bootstrap(name, tenantId, dataPath, answer.dataPath, author, message)
-                // The read-back under the lock too: a drop waiting on it
-                // cannot remove the catalog between the bootstrap and this.
-                return getCatalog(name)
+                // The answer is the meta row read IN the bootstrap's
+                // transaction (#682), under the lock: a drop waiting on it
+                // cannot remove the catalog between the bootstrap and it.
+                return bootstrap(name, tenantId, dataPath, answer.dataPath, author, message).toCatalogInfo()
             }
         }
+    }
 
     /** What [probeTenant] found in a catalog's tenant before (and after) a create. */
     private sealed interface TenantProbe {
@@ -324,8 +411,13 @@ class HogliteCatalogStore(
     /**
      * Whether [tenant] exists and holds hoglake's schema, from one read
      * of [META_TABLE_EXISTS_SQL]. A 404 is the absent tenant; an
-     * authority refusal is mapped; any other refusal surfaces as the
-     * client raised it, as [backendCall] would.
+     * authority refusal is mapped; a refusal [mapRejected] reads as
+     * [HoglakeException.Validation] (a refused statement: 400, 409, 422,
+     * `refused`, `out_of_memory`) is a 503, as in [probeForeignKeys]: the
+     * read is the store's own, so the engine refusing it says the engine
+     * cannot answer, never that the caller's request was wrong. Any other
+     * refusal (a read-guard answer, an unclassified server failure)
+     * surfaces as the client raised it, as [backendCall] would.
      */
     private fun probeTenant(
         catalog: String,
@@ -337,6 +429,12 @@ class HogliteCatalogStore(
             } catch (r: HogliteRejected) {
                 if (tenantAbsent(r)) return TenantProbe.Absent
                 if (r.status == 401 || r.status == 403) throw mapRejected(catalog, r)
+                if (mapRejected(catalog, r) is HoglakeException.Validation) {
+                    throw HoglakeException.BackendUnavailable(
+                        "hoglite refused to read tenant '$tenant' before the create (${r.status}: ${r.body}); " +
+                            "the create cannot tell whether it already holds a catalog",
+                    )
+                }
                 throw r
             }
         return if (result.firstRow()!![0].asLong() == 0L) {
@@ -400,7 +498,9 @@ class HogliteCatalogStore(
     /**
      * The catalog's schema, after the tenant create answered [served]:
      * refused (BackendUnavailable) unless hoglite echoed [dataPath] as the
-     * tenant's trusted copy, then bootstrapped in ONE transaction.
+     * tenant's trusted copy, then bootstrapped in ONE transaction, which
+     * also reads the new meta row back (with the data_path hoglite served
+     * beside it): the create's answer.
      */
     private fun bootstrap(
         name: String,
@@ -409,7 +509,7 @@ class HogliteCatalogStore(
         served: String?,
         author: String?,
         message: String?,
-    ) {
+    ): MetaRow {
         if (served != dataPath) {
             throw HoglakeException.BackendUnavailable(
                 if (served == null) {
@@ -443,19 +543,31 @@ class HogliteCatalogStore(
             name,
             dataPath,
         )
+        // Snapshot 0's ts comes from the engine's clock, like every later
+        // snapshot's ([insertSnapshotRow]), so the clamp never starts
+        // from a pod's time.
         boot.add(
-            "INSERT INTO snapshots(id, ts, author, message, schema_version) VALUES (0, ?, ?, ?, 0)",
-            HogliteSchema.now(),
+            "INSERT INTO snapshots(id, ts, author, message, schema_version) " +
+                "VALUES (0, ${HogliteSchema.NOW_SQL}, ?, ?, 0)",
             author,
             message,
         )
-        try {
-            client.tx(tenantId, freshTxid("create-catalog"), null, boot.statements())
-        } catch (g: HogliteGuardFailure) {
-            throw boot.classify(g)
-        } catch (r: HogliteRejected) {
-            throw mapRejected(name, r)
-        }
+        // The answer is read IN the transaction: a read after it could
+        // fail although the create applied, and invite its replay (#682).
+        val created = boot.add(metaSql)
+        val results =
+            try {
+                client.tx(tenantId, freshTxid("create-catalog"), null, boot.statements())
+            } catch (g: HogliteGuardFailure) {
+                throw boot.classify(g)
+            } catch (r: HogliteRejected) {
+                throw mapRejected(name, r)
+            } catch (u: HoglakeException.CommitOutcomeUnknown) {
+                // A DDL like the ones runTx classifies: a replay meets the
+                // meta guard above and reads as its own 409 (#682).
+                throw u.withReplay(WriteReplay.DDL)
+            }
+        return metaRow(name, results[created])
     }
 
     override fun getCatalog(name: String): CatalogInfo =
@@ -497,7 +609,9 @@ class HogliteCatalogStore(
                     null
                 }
             }
-        val metas = readMetas(bound)
+        // One permit for every chunk and retry of the list, held by the
+        // request thread that waits for them (HogliteClient, "Bulkhead").
+        val metas = client.underRequestPermit("list of ${bound.size} catalogs") { readMetas(bound) }
         return bound.indices.mapNotNull { i ->
             val name = bound[i].first
             val result = metas[i]
@@ -519,20 +633,52 @@ class HogliteCatalogStore(
     /** Catalogs per `/v1/query-batch` request; a test hook, so a test can force several. */
     internal var listBatchSize: Int = LIST_BATCH_SIZE
 
+    /** Files per range of a pinned getTable's or listTables's totals; a test hook, so a test can force several. */
+    internal var totalsRangeSize: Int = TOTALS_RANGE_SIZE
+
+    /** Files per range of [partitionValues] and the partition reports; a test hook, so a test can force several. */
+    internal var partitionRangeSize: Int = PARTITION_RANGE_SIZE
+
+    /** Rows per page of [listConsumers] and [listOffsets]; a test hook, so a test can force several. */
+    internal var offsetPageSize: Int = LISTING_PAGE_SIZE
+
+    /** Bytes of counts [partitionValues] holds at once; a test hook, so a test can force several walks. */
+    internal var partitionValuesHeldBytes: Long = PARTITION_VALUES_HELD_BYTES
+
+    /** Called with the bytes of counts [partitionValues] holds after each statement; a test hook. */
+    internal var partitionValuesHeld: ((Long) -> Unit)? = null
+
+    /** Bytes of groups and small-file sizes a partition report holds ([HoglitePartitions]); a test hook. */
+    internal var partitionReportHeldBytes: Long = PARTITION_REPORT_HELD_BYTES
+
+    /** [partitionValues]'s bound per spec field on a request's walks; a test hook, so a test can run out of it. */
+    internal var partitionValuesFieldDeadlineMs: Long = PARTITION_VALUES_FIELD_DEADLINE_MS
+
+    /** Rows per range of [storageUsage]; a test hook, so a test can force several. */
+    internal var storageRangeSize: Int = STORAGE_RANGE_SIZE
+
     /**
      * The meta read of each (name, tenant) in [bound], in order: the
      * result (its first row is the meta row, or absent when the tenant has
      * none; its data_path is the tenant's served one), or null when that
-     * tenant does not exist (404). Any other answer for an item is retried
-     * on its own through [HogliteClient.query] (which owns re-routing and
-     * the retry budget), and an item that still fails fails the call, as
-     * a single [getCatalog] would. That covers a whale-class tenant: the
-     * batch goes to the standard pool, which answers that item 421 with
-     * the class, and the retry follows the hint to the whale pool.
+     * tenant does not exist (404). A 403 fails the call. Any other answer
+     * for an item is retried on its own through [HogliteClient.query]
+     * (which owns re-routing and the retry budget), and an item that still
+     * fails fails the call, as a single [getCatalog] would. That covers a
+     * whale-class tenant: the batch goes to the standard pool, which
+     * answers that item 421 with the class, and the retry follows the hint
+     * to the whale pool. An item's 401 carries no `Date`, so the first such
+     * item is re-read alone, and its refusal fails the call with a `Date`.
+     * That is often a relaying pod's, not the verifier's, so
+     * [HogliteClient.authorityRefusal] judges each rule on the stricter of
+     * it and hoglake's clock. The other 401 items are retried only when
+     * that re-read succeeds, so a refused token costs one read more, not
+     * one per item.
      */
     private fun readMetas(bound: List<Pair<String, String>>): List<HogliteQueryResult?> {
         val out = arrayOfNulls<HogliteQueryResult>(bound.size)
         val retry = mutableListOf<Int>()
+        val refused = mutableListOf<Int>()
         val sql = metaSql
         val chunks = bound.indices.chunked(listBatchSize.coerceIn(1, HogliteClient.MAX_BATCH_READS))
         // The chunks are independent requests: sent together, a list costs
@@ -553,11 +699,15 @@ class HogliteCatalogStore(
                 when {
                     a.status == 200 -> out[i] = a.result!!
                     a.status == 404 -> out[i] = null
-                    a.status == 401 || a.status == 403 ->
-                        throw mapRejected(bound[i].first, HogliteRejected(a.status, a.body))
+                    a.status == 403 -> throw mapRejected(bound[i].first, HogliteRejected(a.status, a.body))
+                    a.status == 401 -> refused += i
                     else -> retry += i
                 }
             }
+        }
+        refused.firstOrNull()?.let { i ->
+            out[i] = readMetaOne(bound[i].first, bound[i].second, sql)
+            retry += refused.drop(1)
         }
         if (retry.isNotEmpty()) {
             val rows = parallelReads(retry) { i -> readMetaOne(bound[i].first, bound[i].second, sql) }
@@ -580,25 +730,59 @@ class HogliteCatalogStore(
     /**
      * [read] for each of [items], [LIST_FALLBACK_PARALLELISM] at a time, on
      * [fanoutPool]. The reads address explicit tenant ids, so they need no
-     * operation binding on the pool's threads. The first failure is
-     * rethrown once every read has finished.
+     * operation binding on the pool's threads. They do carry the request's
+     * admission ([RequestAdmission.carrying]): the request thread blocks
+     * here until every one is done, so the workers' calls are the
+     * request's — capped at its budget and under the permit [listCatalogs]
+     * holds — not background work (#679). The first failure is rethrown
+     * once every read has finished.
+     *
+     * Every read has finished, even when this thread is INTERRUPTED while
+     * it waits: the carried admission is only good while the request
+     * holds its permit, so the request thread does not leave the workers
+     * behind to run under an admission that has been released (the next
+     * one to start would take a permit of its own and the rest would run
+     * under none). A read that has not started skips the engine; one in
+     * flight finishes within its own capped budget. Then the interrupt
+     * is restored and the list fails as a plain [HoglakeException.BackendUnavailable],
+     * the way an interrupted call fails inside [HogliteClient].
      */
     private fun <T> parallelReads(
         items: List<Int>,
         read: (Int) -> T,
     ): List<T> {
         if (items.size == 1) return listOf(read(items[0]))
-        val futures = items.map { i -> fanoutPool.submit<T> { read(i) } }
-        var failure: Throwable? = null
-        val results =
-            futures.map { f ->
-                try {
-                    f.get()
-                } catch (e: java.util.concurrent.ExecutionException) {
-                    failure = failure ?: e.cause
-                    null
+        val admission = RequestAdmission.current()
+        val abandoned = java.util.concurrent.atomic.AtomicBoolean()
+        val futures =
+            items.map { i ->
+                fanoutPool.submit<T?> {
+                    if (abandoned.get()) null else RequestAdmission.carrying(admission) { read(i) }
                 }
             }
+        var failure: Throwable? = null
+        var interrupted = false
+        val results =
+            futures.map { f ->
+                var result: T? = null
+                while (true) {
+                    try {
+                        result = f.get()
+                        break
+                    } catch (e: java.util.concurrent.ExecutionException) {
+                        failure = failure ?: e.cause
+                        break
+                    } catch (_: InterruptedException) {
+                        abandoned.set(true)
+                        interrupted = true
+                    }
+                }
+                result
+            }
+        if (interrupted) {
+            Thread.currentThread().interrupt()
+            throw HoglakeException.BackendUnavailable("interrupted while waiting for the list's hoglite reads")
+        }
         failure?.let { throw it }
         @Suppress("UNCHECKED_CAST")
         return results as List<T>
@@ -615,7 +799,17 @@ class HogliteCatalogStore(
      * Drop an EMPTY catalog: prove it empty and fence its writes in one
      * transaction, then release and delete its tenant. A retry after a
      * partial failure proceeds: the fence transaction itself is not
-     * fenced.
+     * fenced. A failure that may follow the fence is an unknown outcome
+     * that invites no retry (#682): the retry resolves the name again.
+     * Its detail says how to tell: a fenced catalog refuses a namespace
+     * create (a write that reaches its fence) as being dropped, and
+     * DELETE again finishes that drop. An authority
+     * refusal after the fence keeps its 401/403 and names the fence too,
+     * unless a tenant DELETE whose answer was lost came before it
+     * ([HogliteDeleteOutcomeUnknown]): then the catalog may be gone, and
+     * the unknown outcome says to probe a catalog under the name with a
+     * namespace create before any DELETE again. A DELETE answered 500 or
+     * 502 (which may follow the delete) ends in that same outcome.
      *
      * A tenant with no catalog in it — no `meta` TABLE, so the schema
      * never bootstrapped — is deleted without the fence: there is nothing
@@ -651,6 +845,18 @@ class HogliteCatalogStore(
         if (!operatorAuthority) {
             throw HoglakeException.Forbidden("hoglite catalog deletion requires operator authority")
         }
+        // One permit for the probe, the fence, the release and the delete
+        // (HogliteClient, "Bulkhead"): a drop that has fenced is never
+        // refused the rest by a full backend.
+        return client.underRequestPermit("drop of catalog '$catalog'") { dropHeld(catalog, author, message) }
+    }
+
+    /** [dropCatalog] past its authority check, under the operation's permit. */
+    private fun dropHeld(
+        catalog: String,
+        author: String?,
+        message: String?,
+    ): DroppedCatalog {
         val binding = operationBindings.get()?.get(catalog)
         binding?.missing?.let { throw it }
         val tenantId = binding?.tenant ?: tenants.tenantFor(catalog)
@@ -660,7 +866,14 @@ class HogliteCatalogStore(
                     DropMetadata.Absent -> throw missingCatalog(catalog)
                     is DropMetadata.Unbootstrapped -> {
                         log.warn { "catalog '$catalog': its tenant holds no catalog; deleting the tenant" }
-                        deleteTenant(catalog, tenantId)
+                        try {
+                            deleteTenant(catalog, tenantId)
+                        } catch (e: HogliteDeleteOutcomeUnknown) {
+                            // No fence to report: the tenant held no catalog, and a
+                            // retry probes it again under the same lock.
+                            val failure = e.failure
+                            throw if (failure is HogliteRejected) mapRejected(catalog, failure) else failure
+                        }
                         return DroppedCatalog(catalog, probe.dataPath ?: "")
                     }
                     is DropMetadata.Present -> probe.meta
@@ -671,7 +884,7 @@ class HogliteCatalogStore(
         // transaction: the guards run in the resolution ORDER the
         // Postgres side documents (CatalogNotEmptyReason's KDoc is the
         // contract), and the same tx sets meta.dropping, which every
-        // mutating tenant tx guards on (runTx statement 0) — so no
+        // mutating tenant tx guards on (runTx's DROP_FENCE_SQL) — so no
         // namespace or commit can land between these
         // checks and the tenant deletion below. The fence tx itself
         // opts out of the fence (a retried drop after a partial failure
@@ -685,6 +898,7 @@ class HogliteCatalogStore(
 
         val fenceNow = HogliteSchema.now()
         val fence = HogliteTx()
+        fence.expectOne(NAME_GUARD_SQL, catalog) { missingCatalog(catalog) }
 
         fun emptyGuard(
             sql: String,
@@ -745,30 +959,112 @@ class HogliteCatalogStore(
                 "or wait out their expiry window)"
         }
         fence.add("UPDATE meta SET dropping = 1 WHERE id = 1")
+        // Not replay-safe, like the other DDLs (#682): the fence protects
+        // THIS catalog, and the request names the catalog, not the
+        // incarnation. A replay after another operator finished the drop
+        // and recreated the name passes the same guards against the
+        // empty replacement and deletes it.
+        val fenceTxid = freshTxid("drop-fence")
         try {
-            client.tx(tenantId, freshTxid("drop-fence"), null, fence.statements())
+            client.tx(tenantId, fenceTxid, null, fence.statements())
         } catch (g: HogliteGuardFailure) {
             throw fence.classify(g)
         } catch (r: HogliteRejected) {
             throw mapRejected(catalog, r)
+        } catch (u: HoglakeException.CommitOutcomeUnknown) {
+            // A read of the catalog does not show the fence, so the detail
+            // names what does: a write refused as "being dropped".
+            throw HoglakeException.CommitOutcomeUnknown(
+                u.txid,
+                "the drop's write fence may have applied; if a namespace create (a write that reaches the " +
+                    "catalog's fence) now answers 404 'being dropped', sending DELETE again finishes the drop: " +
+                    u.detail,
+                WriteReplay.DDL,
+                applied = u.applied,
+                tokenLapsed = u.tokenLapsed,
+            ).apply { initCause(u) }
         }
 
         // Order matters: the fence stops new writes, then the owner is
         // released so nothing in flight can re-materialize the tenant,
-        // THEN its durable state.
-        deleteTenant(catalog, tenantId)
+        // THEN its durable state ([deleteTenant]).
+        //
+        // The fence has applied, so a failure from here on is the fence's
+        // unknown outcome, not a 503 that invites a replay (the replay
+        // would meet the same hazard as the fence's own, above) nor a 4xx
+        // or 500 that reads as the drop's own refusal. Only an authority
+        // answer keeps its status.
+        try {
+            deleteTenant(catalog, tenantId)
+        } catch (e: HogliteDeleteOutcomeUnknown) {
+            // A DELETE whose answer was lost, or that answered 500 or 502,
+            // may have removed the tenant, so whatever ended the call (a 401
+            // or 403 on a retry included) says nothing about the fence: the
+            // catalog may be gone, and a catalog under
+            // the name now may be a replacement that a DELETE with fresh
+            // authority would drop. No read tells the two apart (the
+            // tenant, and a templated data_path, are functions of the
+            // name), and only the original is fenced. Both are empty, so
+            // a table- or namespace-scoped write answers 404 on either
+            // for its own reason; the detail names the one write that
+            // reaches the fence first, a namespace create. The probe and
+            // the DELETE are not atomic, and the drop re-checks only the
+            // name and emptiness, not the incarnation: an empty
+            // replacement created in between is dropped.
+            val failure = e.failure
+            throw HoglakeException.CommitOutcomeUnknown(
+                fenceTxid,
+                "the catalog was fenced and the delete of its tenant may have applied: an attempt's answer was " +
+                    "lost or did not say, and the call ended with: ${failure.message}. If GET of the catalog " +
+                    "answers 404 the drop finished. Otherwise POST a namespace create to it (a write that reaches " +
+                    "the catalog's fence): only a 404 whose detail says 'being dropped' means it is this catalog, " +
+                    "still fenced, and sending DELETE again finishes the drop. Any other answer (a 201, or a 409 " +
+                    "because the namespace already exists) means it is a replacement created since: do not send " +
+                    "DELETE for the catalog, and drop the probe namespace only if the probe answered 201. The " +
+                    "probe and the DELETE are not atomic: a replacement created between them is refused by the " +
+                    "DELETE only if it is not empty (409 catalog_not_empty)",
+                WriteReplay.DDL,
+                applied = true,
+                tokenLapsed =
+                    (failure as? HoglakeException.CommitOutcomeUnknown)?.tokenLapsed == true ||
+                        (failure as? HogliteRejected)?.status == 401,
+            ).apply { initCause(e) }
+        } catch (e: RuntimeException) {
+            // An authority refusal keeps its status (and its type), but its
+            // detail names the fence it leaves behind: a token that expires
+            // inside this loop (#680) must not read as "nothing happened".
+            val fenced =
+                "the catalog is fenced (a namespace create, a write that reaches the fence, answers 404 " +
+                    "'being dropped'), but releasing or deleting its tenant failed"
+            val reauthorize = "$fenced; sending DELETE again with valid authority finishes the drop: ${e.message}"
+            throw when (e) {
+                is HoglakeException.Unauthenticated -> HoglakeException.Unauthenticated(e.reason, reauthorize)
+                is HoglakeException.BackendRefusedAuthority -> HoglakeException.BackendRefusedAuthority(reauthorize)
+                is HoglakeException.Forbidden -> HoglakeException.Forbidden(reauthorize)
+                else ->
+                    HoglakeException.CommitOutcomeUnknown(
+                        fenceTxid,
+                        "$fenced; while it stays fenced, sending DELETE again finishes the drop: ${e.message}",
+                        WriteReplay.DDL,
+                        applied = true,
+                        tokenLapsed = (e as? HoglakeException.CommitOutcomeUnknown)?.tokenLapsed == true,
+                    )
+            }.apply { initCause(e) }
+        }
         return DroppedCatalog(catalog, info.dataPath)
     }
 
     /**
      * Release and delete [catalog]'s tenant [tenantId]: the tail of
-     * [dropCatalog], and the clean-up of a [createCatalog] that failed
-     * after making the tenant. hoglite routes release AND delete to the
-     * owning pod (a 421/503 rides the client's retry taxonomy) and
-     * answers release idempotently once no live owner remains. The 409
-     * catch is transitional: an old engine (pre delete-routing) refuses a
-     * delete under a live remote owner — release again and retry with a
-     * pause.
+     * [dropCatalog] (after its fence) and its deletion of a tenant with
+     * no catalog. hoglite routes release AND delete to the owning pod (a
+     * 421/503 rides the client's retry taxonomy) and answers release
+     * idempotently once no live owner remains. The 409 catch is
+     * transitional: an old engine (pre delete-routing) refuses a delete
+     * under a live remote owner — release again and retry with a pause.
+     * release answers 409 (not owned here) as success, so a caught 409 is
+     * always the delete's. A DELETE whose answer was lost surfaces as
+     * [HogliteDeleteOutcomeUnknown], which each caller classifies.
      */
     private fun deleteTenant(
         catalog: String,
@@ -777,8 +1073,8 @@ class HogliteCatalogStore(
         var fencingFailure: HogliteRejected? = null
         for (attempt in 0 until 3) {
             if (attempt > 0) Thread.sleep(200)
-            backendCall(catalog) { client.release(tenantId) }
             try {
+                client.release(tenantId)
                 client.deleteTenant(tenantId)
                 return
             } catch (e: HogliteRejected) {
@@ -801,12 +1097,139 @@ class HogliteCatalogStore(
     override fun storageUsage(catalog: String): StorageUsage =
         catalogOperation(catalog) {
             meta(catalog)
-            val row = queryCatalog(catalog, STORAGE_USAGE_SQL).firstRow()!!
-            return StorageUsage(
-                trackedBytes = Math.addExact(row[0].asLong(), row[1].asLong()),
-                pendingDeleteFiles = row[2].asLong(),
-            )
+            // It sums [storageRangeSize] files and DVs at a time, in id
+            // order: one sum over every row scans the manifest and crosses
+            // hoglited's 5 s query timeout at a few million files (#686).
+            // A range is that many rows, not ids: expiry deletes ended rows
+            // and the allocator never reuses an id, so after long churn
+            // most of the id space is empty. DVs go by delete_file_id, not
+            // rowid: SQLite gives a new row the rowid of a deleted last
+            // row, which can sit inside a range already read. The ranges
+            // are separate reads, so a commit or an expiry between two of
+            // them shows in the ranges read after it, as any footprint
+            // sampled while the catalog changes does. The undrained
+            // removals are counted in the same statements, in id order
+            // through the two cleanup queue indexes (each partial on one
+            // side of `reason`), so a large backlog is ranges too.
+            val size = storageRangeSize.toLong()
+            var tracked = 0L
+            var pending = 0L
+            // The last key read of each side: files, DVs, staging removals, other removals.
+            val last = LongArray(4)
+            while (true) {
+                val sums =
+                    queryCatalog(catalog, STORAGE_RANGE_SQL, *last.flatMap { listOf(it, size) }.toTypedArray())
+                        .firstRow()!!
+                tracked = Math.addExact(tracked, Math.addExact(sums[1].asLong(), sums[4].asLong()))
+                pending += sums[8].asLong() + sums[11].asLong()
+                if (last.indices.all { sums[it * 3 + 2].asLong() < size }) break
+                // A side that is done reads no rows (a NULL last key) and keeps its place.
+                for (i in last.indices) last[i] = sums[i * 3].asLongOrNull() ?: last[i]
+            }
+            return StorageUsage(trackedBytes = tracked, pendingDeleteFiles = pending)
         }
+
+    // ==================== colliding names ==================================
+
+    /**
+     * Stage one fold collision of a create or a rename in [tx]
+     * (HOGLAKE_REFUSE_COLLIDING_NAMES, [CollidingNames]).
+     *
+     * [from] is a `FROM ... WHERE ...` over the live siblings that collide
+     * ([HogliteNames]' `*_COLLISION` fragments), and [args] binds it. The
+     * check runs INSIDE the write's transaction, so it answers for the
+     * state the write commits against: hoglite serializes a tenant's
+     * transactions, as the per-catalog commit lock does on PostgreSQL.
+     *
+     * With the flag ON it is a guard (`COUNT(*) = 0`): a collision aborts
+     * the transaction, and the decoder re-reads the stored name of what
+     * collided after the rollback and reports it through the site, which
+     * counts it and throws [refusal]. A sibling dropped between the
+     * rollback and that read leaves nothing to name; that answers a
+     * retryable conflict, since a retry now succeeds.
+     *
+     * With the flag OFF it is an unguarded read of the colliding stored
+     * name in the same transaction, which can never abort it. The
+     * returned action reports what it read once the transaction has
+     * COMMITTED (counted and warned once, never thrown), so a write that
+     * failed for another reason is not counted. Call it with [runTx]'s
+     * results. The read and the write are therefore atomic with each
+     * other in both modes; the count is not, and a pod that dies between
+     * the commit and the action loses one increment.
+     */
+    internal fun stageCollision(
+        catalog: String,
+        tx: HogliteTx,
+        site: CollidingNames.Site,
+        kind: CollidingNames.Kind,
+        from: String,
+        args: List<Any?>,
+        name: String,
+        refusal: (stored: String) -> HoglakeException,
+    ): (List<HogliteQueryResult>) -> Unit {
+        // The sibling named is the contract's first candidate: the exact
+        // spelling, then by the name's bytes (RelationNames on PostgreSQL).
+        val named = "SELECT name $from ORDER BY name = ? DESC, name LIMIT 1"
+        val namedArgs = (args + name).toTypedArray()
+        if (collidingNames.refuse) {
+            tx.expectZero("SELECT COUNT(*) $from", *args.toTypedArray()) {
+                val stored =
+                    queryCatalog(catalog, named, *namedArgs)
+                        .firstRow()?.get(0)?.asString()
+                if (stored != null) site.found(kind) { refusal(stored) }
+                HoglakeException.CommitConflict("a name this request collided with changed under it; retry")
+            }
+            return {}
+        }
+        val at = tx.add(named, *namedArgs)
+        return { results ->
+            results[at].firstRow()?.get(0)?.asString()?.let { stored -> site.found(kind) { refusal(stored) } }
+        }
+    }
+
+    /**
+     * The staged checks of a table taking [name] in [ns] (create, rename,
+     * a table creation's publish), after the caller's exact-duplicate
+     * guard: another live table of the namespace in another spelling
+     * (`table`), then a live view in ANY spelling (`table_view`: tables
+     * and views are one scope). [selfId] is the table being renamed,
+     * which is excluded BY ID, so a rename that changes only its own case
+     * is legal; null for a new table. Returns the post-commit action.
+     */
+    internal fun stageTableName(
+        catalog: String,
+        tx: HogliteTx,
+        namespaceId: Long,
+        namespace: String,
+        name: String,
+        selfId: Long?,
+    ): (List<HogliteQueryResult>) -> Unit {
+        val site = collidingNames.at(catalog, namespaceId)
+        val tables =
+            stageCollision(
+                catalog,
+                tx,
+                site,
+                CollidingNames.Kind.TABLE,
+                HogliteNames.TABLE_FOLD_COLLISION,
+                listOf(namespace, name, selfId ?: -1L),
+                name,
+            ) { CollidingNames.tableExists(it, namespace) }
+        val views =
+            stageCollision(
+                catalog,
+                tx,
+                site,
+                CollidingNames.Kind.TABLE_VIEW,
+                HogliteNames.VIEW_FOLD_COLLISION,
+                listOf(namespace, name),
+                name,
+            ) { CollidingNames.viewExists(it, namespace) }
+        return { results ->
+            tables(results)
+            views(results)
+        }
+    }
 
     // ==================== namespaces =======================================
 
@@ -826,10 +1249,22 @@ class HogliteCatalogStore(
             }
             meta(catalog) // 404 first, as on the Postgres path
             val tx = HogliteTx()
+            // The exact duplicate is refused whatever the flag says; another
+            // spelling of a live namespace is the staged refusal.
             tx.expectZero(
                 "SELECT COUNT(*) FROM namespaces WHERE name = ? AND dropped_snapshot IS NULL",
                 name,
-            ) { HoglakeException.AlreadyExists("namespace '$name' already exists") }
+            ) { CollidingNames.namespaceExists(name) }
+            val folded =
+                stageCollision(
+                    catalog,
+                    tx,
+                    collidingNames.at(catalog, null),
+                    CollidingNames.Kind.NAMESPACE,
+                    HogliteNames.NAMESPACE_FOLD_COLLISION,
+                    listOf(name),
+                    name,
+                ) { CollidingNames.namespaceExists(it) }
             tx.allocateDdlSnapshot()
             tx.insertSnapshotRow(author, message)
             tx.affectOne(
@@ -846,7 +1281,8 @@ class HogliteCatalogStore(
                     "(SELECT next_namespace_id - 1 FROM meta WHERE id = 1))",
             )
             val readback = tx.add(HogliteSql.READBACK_DDL)
-            val results = runTx(catalog, freshTxid("create-ns"), null, tx)
+            val results = runTx(catalog, freshTxid("create-ns"), null, tx, replay = WriteReplay.DDL)
+            folded(results)
             val row = results[readback].firstRow()!!
             return NamespaceInfo(namespaceId = row[3].asLong(), name = name)
         }
@@ -857,34 +1293,75 @@ class HogliteCatalogStore(
         atTimestamp: Instant?,
     ): List<NamespaceInfo> =
         catalogOperation(catalog) {
-            val m = meta(catalog)
-            val rows =
-                if (snapshot == null && atTimestamp == null) {
-                    queryCatalog(
-                        catalog,
-                        "SELECT $NAMESPACE_COLUMNS FROM namespaces WHERE dropped_snapshot IS NULL ORDER BY name",
-                    )
-                } else {
-                    val at = resolveRead(catalog, m, snapshot, atTimestamp)
-                    // The containment columns are not versioned: a pinned
-                    // read gets the current containment, as on Postgres.
-                    queryCatalog(
-                        catalog,
-                        "SELECT $NAMESPACE_COLUMNS FROM namespaces WHERE created_snapshot <= ? " +
-                            "AND (dropped_snapshot IS NULL OR dropped_snapshot > ?) ORDER BY name",
-                        at,
-                        at,
-                    )
-                }
-            return rows.rows.map { namespaceInfo(it) }
+            val headRead = snapshot == null && atTimestamp == null
+            return headRetried(headRead) {
+                val m = meta(catalog)
+                val at = resolveRead(catalog, m, snapshot, atTimestamp)
+                retainedRead(catalog, at) { namespacesAt(catalog, at) }
+            }
         }
+
+    /**
+     * The namespaces live at [at], in keyset pages under hoglited's row
+     * cap (#686), all at [at]: a head read pins the head it resolved, so
+     * a namespace created or dropped between two pages is not
+     * half-listed. The containment columns are not versioned: a pinned
+     * read gets the current containment, as on Postgres.
+     *
+     * Two reads, so a page is an index walk, never a scan of every
+     * namespace: the namespaces live now walk namespaces_live (live
+     * names are unique), and those dropped after [at] walk
+     * namespaces_dropped in (drop, name) order from [at], a key no two
+     * rows share: the namespaces one snapshot drops were live together,
+     * so their names differ. That walk is read after the live pages so
+     * that a namespace dropped between a live page and that walk is in
+     * one of them (a namespace in both is listed once). A page of either
+     * costs its rows, never the namespaces dropped before [at]; the merge
+     * restores name order. Names are ASCII identifiers, so String order
+     * is SQLite's BINARY order.
+     */
+    private fun namespacesAt(
+        catalog: String,
+        at: Long,
+    ): List<NamespaceInfo> {
+        val live =
+            keysetPages(null) { last ->
+                queryCatalog(
+                    catalog,
+                    "SELECT $NAMESPACE_COLUMNS FROM namespaces INDEXED BY namespaces_live " +
+                        "WHERE dropped_snapshot IS NULL AND created_snapshot <= ?" +
+                        (if (last == null) "" else " AND name > ?") +
+                        " ORDER BY name LIMIT $LISTING_PAGE_SIZE",
+                    at,
+                    *(last?.let { arrayOf(it[1]) } ?: emptyArray()),
+                ).rows
+            }
+        val dropped =
+            keysetPages(null) { last ->
+                queryCatalog(
+                    catalog,
+                    // A later page seeks past the last row, which was
+                    // dropped after [at]. Its IS NOT NULL admits the
+                    // partial index; a `dropped_snapshot > ?` beside the
+                    // row value would take the seek instead of it.
+                    "SELECT $NAMESPACE_COLUMNS, dropped_snapshot FROM namespaces WHERE " +
+                        (if (last == null) "dropped_snapshot > ?" else "dropped_snapshot IS NOT NULL") +
+                        " AND created_snapshot <= ?" +
+                        (if (last == null) "" else " AND (dropped_snapshot, name) > (?, ?)") +
+                        " ORDER BY dropped_snapshot, name LIMIT $LISTING_PAGE_SIZE",
+                    *(if (last == null) arrayOf(at, at) else arrayOf(at, last[4], last[1])),
+                ).rows
+            }
+        return (live + dropped).map { namespaceInfo(it) }
+            .distinctBy { it.namespaceId }
+            .sortedWith(compareBy({ it.name }, { it.namespaceId }))
+    }
 
     override fun getNamespace(
         catalog: String,
         namespace: String,
     ): NamespaceInfo =
         catalogOperation(catalog) {
-            meta(catalog)
             return liveNamespace(catalog, namespace)
         }
 
@@ -908,11 +1385,11 @@ class HogliteCatalogStore(
             val ns = liveNamespace(catalog, namespace)
             if (expectedNamespaceId != null && ns.namespaceId != expectedNamespaceId) {
                 throw HoglakeException.CommitConflict(
-                    "namespace '$namespace' no longer has the expected identity",
+                    "namespace '${ns.name}' no longer has the expected identity",
                 )
             }
             val containedRefusal = {
-                HoglakeException.Forbidden("namespace '$namespace' is contained; only an operator may drop it")
+                HoglakeException.Forbidden("namespace '${ns.name}' is contained; only an operator may drop it")
             }
             if (ns.containment != null && !mayDropContained) throw containedRefusal()
             val tx = HogliteTx()
@@ -925,23 +1402,37 @@ class HogliteCatalogStore(
             }
             // Emptiness under hoglite's per-tenant serialization: the guard
             // runs IN the transaction that flips the flag, so the live set
-            // it counts is the live set the drop commits against.
+            // it counts is the live set the drop commits against. The
+            // refusal is worded after the rollback, as CatalogService words
+            // it: the stored name and both counts, re-read.
+            val notEmpty = {
+                val counts =
+                    queryCatalog(
+                        catalog,
+                        "SELECT (SELECT COUNT(*) FROM tables WHERE namespace_id = ? AND dropped_snapshot IS NULL), " +
+                            "(SELECT COUNT(*) FROM views WHERE namespace_id = ? AND dropped_snapshot IS NULL)",
+                        ns.namespaceId,
+                        ns.namespaceId,
+                    ).firstRow()!!
+                val what =
+                    buildList {
+                        if (counts[0].asLong() > 0) add("${counts[0].asLong()} table(s)")
+                        if (counts[1].asLong() > 0) add("${counts[1].asLong()} view(s)")
+                    }.joinToString(" and ").ifEmpty { "live table(s) or view(s)" }
+                HoglakeException.NamespaceNotEmpty(
+                    "namespace '${ns.name}' in catalog '$catalog' is not empty: $what remain",
+                )
+            }
             tx.expectZero(
                 "SELECT COUNT(*) FROM tables WHERE namespace_id = ? AND dropped_snapshot IS NULL",
                 ns.namespaceId,
-            ) {
-                HoglakeException.NamespaceNotEmpty(
-                    "namespace '$namespace' in catalog '$catalog' is not empty: live table(s) remain",
-                )
-            }
+                failure = notEmpty,
+            )
             tx.expectZero(
                 "SELECT COUNT(*) FROM views WHERE namespace_id = ? AND dropped_snapshot IS NULL",
                 ns.namespaceId,
-            ) {
-                HoglakeException.NamespaceNotEmpty(
-                    "namespace '$namespace' in catalog '$catalog' is not empty: live view(s) remain",
-                )
-            }
+                failure = notEmpty,
+            )
             tx.expectOne(
                 "SELECT COUNT(*) FROM namespaces WHERE id = ? AND dropped_snapshot IS NULL",
                 ns.namespaceId,
@@ -958,7 +1449,7 @@ class HogliteCatalogStore(
                 ns.namespaceId,
             )
             val readback = tx.add(HogliteSql.READBACK_DDL)
-            val results = runTx(catalog, freshTxid("drop-ns"), null, tx)
+            val results = runTx(catalog, freshTxid("drop-ns"), null, tx, replay = WriteReplay.DDL)
             val row = results[readback].firstRow()!!
             return CommitResult(snapshotId = row[0].asLong(), schemaVersion = row[1].asLong())
         }
@@ -1017,40 +1508,42 @@ class HogliteCatalogStore(
                     throw HoglakeException.Validation("org-marked containment needs the Postgres backend")
                 }
             }
-            val liveId = "(SELECT id FROM namespaces WHERE name = ? AND dropped_snapshot IS NULL)"
+            // The namespace resolves by fold; its id below is the first
+            // fold-equal candidate, which is the resolved one whenever
+            // resolution answers (an ambiguous name throws first).
+            val liveId = HogliteNames.LIVE_NAMESPACE_ID_FIRST
             val pre =
                 readCatalog(
                     catalog,
                     listOf(
                         HogliteStatement(metaSql),
-                        HogliteStatement(
-                            "SELECT $NAMESPACE_COLUMNS FROM namespaces WHERE name = ? AND dropped_snapshot IS NULL",
-                            listOf(namespace),
-                        ),
+                        HogliteStatement(HogliteNames.LIVE_NAMESPACE_CANDIDATES, HogliteNames.nameArgs(namespace)),
                         // The scan watermark, read BEFORE the scan, so every
                         // row the scan cannot see sits above it.
                         HogliteStatement(
                             "SELECT (SELECT next_file_id FROM meta WHERE id = 1), " +
-                                "(SELECT COALESCE(MAX(rowid), 0) FROM dvs), " +
                                 "(SELECT COALESCE(MAX(id), 0) FROM removals)",
                         ),
                         HogliteStatement(
                             "SELECT (SELECT COUNT(*) FROM table_versions WHERE namespace_id = $liveId) + " +
                                 "(SELECT COUNT(*) FROM views WHERE namespace_id = $liveId)",
-                            listOf(namespace, namespace),
+                            listOf(namespace, namespace, namespace, namespace),
                         ),
+                        // The reused-name refusal FOLDS: a read at a past
+                        // snapshot resolves a namespace by fold, so a dropped
+                        // `Team_5` would be served to a reader of `team_5`.
                         HogliteStatement(
-                            "SELECT COUNT(*) FROM namespaces WHERE name = ? AND id <> $liveId",
-                            listOf(namespace, namespace),
+                            "SELECT COUNT(*) FROM namespaces WHERE name = ? COLLATE NOCASE AND id <> $liveId",
+                            listOf(namespace, namespace, namespace),
                         ),
                     ),
                 )
             val meta = metaRow(catalog, pre[0])
             val ns =
-                pre[1].firstRow()?.let { namespaceInfo(it) }
+                resolveNamespace(namespace, pre[1].rows)
                     ?: throw HoglakeException.NotFound("namespace '$namespace' in catalog '$catalog'")
             if (ns.containment == containment) return ns
-            if (containment != null && ns.containment != null) throw alreadyContained(namespace, ns.containment)
+            if (containment != null && ns.containment != null) throw alreadyContained(ns.name, ns.containment)
             val tx = HogliteTx()
             tx.expectOne(
                 "SELECT COUNT(*) FROM namespaces WHERE id = ? AND dropped_snapshot IS NULL",
@@ -1060,9 +1553,10 @@ class HogliteCatalogStore(
                 // The cheap refusals first, as on Postgres: a namespace that
                 // held tables is told so, not that its own files sit under
                 // its prefix.
-                if (pre[3].firstRow()!![0].asLong() > 0) throw heldRefusal(namespace)
-                if (pre[4].firstRow()!![0].asLong() > 0) throw nameReusedRefusal(namespace)
-                foreignPathUnderPrefix(catalog, meta.dataPath, namespace)?.let { throw prefixTaken(namespace, it) }
+                if (pre[3].firstRow()!![0].asLong() > 0) throw heldRefusal(ns.name)
+                if (pre[4].firstRow()!![0].asLong() > 0) throw nameReusedRefusal(ns.name)
+                // The prefix is the STORED name's: paths are bytes.
+                foreignPathUnderPrefix(catalog, meta.dataPath, ns.name)?.let { throw prefixTaken(ns.name, it) }
 
                 tx.expectZero(
                     "SELECT COUNT(*) FROM namespaces WHERE id = ? AND contained_field IS NOT NULL",
@@ -1078,7 +1572,7 @@ class HogliteCatalogStore(
                             ns.namespaceId,
                         ).firstRow()?.takeIf { it[0] != null }
                     if (now != null) {
-                        alreadyContained(namespace, NamespaceContainment(now[0].asString(), now[1].asLong()))
+                        alreadyContained(ns.name, NamespaceContainment(now[0].asString(), now[1].asLong()))
                     } else {
                         HoglakeException.CommitConflict(
                             "namespace '$namespace' changed containment while it was being marked; retry",
@@ -1086,22 +1580,25 @@ class HogliteCatalogStore(
                     }
                 }
                 tx.expectZero("SELECT COUNT(*) FROM table_versions WHERE namespace_id = ?", ns.namespaceId) {
-                    heldRefusal(namespace)
+                    heldRefusal(ns.name)
                 }
                 tx.expectZero("SELECT COUNT(*) FROM views WHERE namespace_id = ?", ns.namespaceId) {
-                    heldRefusal(namespace)
+                    heldRefusal(ns.name)
                 }
-                tx.expectZero("SELECT COUNT(*) FROM namespaces WHERE name = ? AND id <> ?", namespace, ns.namespaceId) {
-                    nameReusedRefusal(namespace)
+                tx.expectZero(
+                    "SELECT COUNT(*) FROM namespaces WHERE name = ? COLLATE NOCASE AND id <> ?",
+                    ns.name,
+                    ns.namespaceId,
+                ) {
+                    nameReusedRefusal(ns.name)
                 }
                 val watermark = pre[2].firstRow()!!
                 val arms =
                     prefixRaceArms(
                         meta.dataPath,
-                        namespace,
+                        ns.name,
                         fromFileId = watermark[0].asLong(),
-                        fromDvRowid = watermark[1].asLong(),
-                        fromRemovalId = watermark[2].asLong(),
+                        fromRemovalId = watermark[1].asLong(),
                     )
                 tx.expectZero(
                     "SELECT " + arms.joinToString(" + ") { "(SELECT COUNT(*) FROM ${it.first})" },
@@ -1114,7 +1611,7 @@ class HogliteCatalogStore(
                             *arms.flatMap { it.second }.toTypedArray(),
                         ).firstRow()?.get(0)?.asString()
                     if (hit != null) {
-                        prefixTaken(namespace, hit)
+                        prefixTaken(ns.name, hit)
                     } else {
                         HoglakeException.CommitConflict(
                             "cannot mark namespace '$namespace' contained: a file was registered under its prefix " +
@@ -1136,7 +1633,7 @@ class HogliteCatalogStore(
             } else {
                 val notEmpty = {
                     HoglakeException.NamespaceNotEmpty(
-                        "namespace '$namespace' still holds tables or views; containment can only be " +
+                        "namespace '${ns.name}' still holds tables or views; containment can only be " +
                             "cleared from an empty namespace",
                     )
                 }
@@ -1158,7 +1655,11 @@ class HogliteCatalogStore(
                 containment?.value,
                 ns.namespaceId,
             ) { HoglakeException.NotFound("namespace '$namespace' in catalog '$catalog'") }
-            runTx(catalog, freshTxid("ns-containment"), null, tx)
+            // Not replay-safe (#682): the guards check liveness and
+            // emptiness, not the containment this write replaces, so a
+            // replay after another operator re-marked (or cleared) the
+            // namespace undoes that change.
+            runTx(catalog, freshTxid("ns-containment"), null, tx, replay = WriteReplay.UNCONDITIONAL)
             return ns.copy(containment = containment)
         }
 
@@ -1172,18 +1673,50 @@ class HogliteCatalogStore(
     override fun liveContainment(
         catalog: String,
         namespace: String,
-    ): NamespaceContainment? =
+    ): NamespaceContainment? = liveContainedNamespace(catalog, namespace)?.containment
+
+    /** [liveContainment] with the stored name [namespace] resolved to by fold: a scoped upload claim's read. */
+    override fun liveContainedNamespace(
+        catalog: String,
+        namespace: String,
+    ): NamespaceInfo? =
         try {
             catalogOperation(catalog) {
-                queryCatalog(
-                    catalog,
-                    "SELECT contained_field, contained_value FROM namespaces " +
-                        "WHERE name = ? AND dropped_snapshot IS NULL",
-                    namespace,
-                ).firstRow()?.takeIf { it[0] != null }?.let { NamespaceContainment(it[0].asString(), it[1].asLong()) }
+                // The meta row rides along in the same read so the name
+                // check costs no round trip: this is an auth read, and a
+                // mis-mapped tenant must answer "no catalog", not another
+                // catalog's containment.
+                // By fold, as the handler resolves it: the gate authorizes
+                // the resolved namespace, never the spelling. An ambiguous
+                // name is not caught here; the gate decides what a scoped
+                // caller sees for it.
+                val (metaResult, rows) =
+                    readCatalog(
+                        catalog,
+                        listOf(
+                            HogliteStatement(metaSql),
+                            HogliteStatement(HogliteNames.LIVE_NAMESPACE_CANDIDATES, HogliteNames.nameArgs(namespace)),
+                        ),
+                    )
+                metaRow(catalog, metaResult)
+                resolveNamespace(namespace, rows.rows)?.takeIf { it.containment != null }
             }
         } catch (_: HoglakeException.NotFound) {
             null
+        }
+
+    override fun namespaceIdAt(
+        catalog: String,
+        namespace: String,
+        snapshot: Long?,
+        atTimestamp: Instant?,
+    ): Long? =
+        catalogOperation(catalog) {
+            val at = resolveRead(catalog, meta(catalog), snapshot, atTimestamp)
+            resolveNamespace(
+                namespace,
+                queryCatalog(catalog, HogliteNames.NAMESPACE_AT_CANDIDATES, namespace, at, at, namespace).rows,
+            )?.namespaceId
         }
 
     /**
@@ -1229,6 +1762,12 @@ class HogliteCatalogStore(
             if (System.nanoTime() - deadline > 0) throw unverified(null)
             return try {
                 read()
+            } catch (e: HoglakeException.BackendTokenNotYetValid) {
+                // The caller's token, not the scan: keep its Retry-After.
+                throw e
+            } catch (e: HoglakeException.CommitOutcomeUnknown) {
+                // A request that partly applied, not a scan that ran out of time.
+                throw e
             } catch (e: HoglakeException.BackendUnavailable) {
                 throw unverified(e)
             }
@@ -1288,10 +1827,14 @@ class HogliteCatalogStore(
      * the escaped arms are a SQL superset: any path under the root that
      * holds a `%`, on a row above the watermark. A hit refuses the mark,
      * and a retry scans again with a new watermark. The unary `+` keeps
-     * SQLite off the path indexes: the id range is the narrow one. DVs
-     * have no index on delete_file_id, so their arm uses rowid. A
-     * rowid only grows while nothing deletes the DV with the largest
-     * rowid, and no hoglite code deletes DV rows. Claims are not
+     * SQLite off the path indexes: the id range is the narrow one. A DV
+     * takes its delete_file_id from the files' allocator in the
+     * transaction that registers it, so the DV arm takes the files'
+     * watermark, through dvs_delete_file. Not rowid: expiry deletes DV
+     * rows, and SQLite gives a new row the rowid of a deleted last row,
+     * which can sit at or below a rowid watermark. Removal ids are
+     * AUTOINCREMENT for the same reason: the drained-ledger purge
+     * deletes the newest row too. Claims are not
      * re-read, as on Postgres: a claim cannot register a file into the
      * prefix, because the commit check refuses it.
      */
@@ -1299,7 +1842,6 @@ class HogliteCatalogStore(
         dataPath: String,
         namespace: String,
         fromFileId: Long,
-        fromDvRowid: Long,
         fromRemovalId: Long,
     ): List<Pair<String, List<Any?>>> {
         val root = dataPath.trimEnd('/') + "/"
@@ -1311,7 +1853,7 @@ class HogliteCatalogStore(
             "dvs WHERE path >= ? AND path < ?" to literal,
             "removals WHERE drained_at IS NULL AND path >= ? AND path < ?" to literal,
             "files WHERE id >= ? AND $escaped" to listOf(fromFileId, root, pastPrefix(root)),
-            "dvs WHERE rowid > ? AND $escaped" to listOf(fromDvRowid, root, pastPrefix(root)),
+            "dvs WHERE delete_file_id >= ? AND $escaped" to listOf(fromFileId, root, pastPrefix(root)),
             "removals WHERE drained_at IS NULL AND id > ? AND $escaped" to
                 listOf(fromRemovalId, root, pastPrefix(root)),
         )
@@ -1339,8 +1881,8 @@ class HogliteCatalogStore(
 
     private fun nameReusedRefusal(namespace: String) =
         HoglakeException.CommitConflict(
-            "namespace name '$namespace' has belonged to another, dropped namespace in this catalog; " +
-                "only a name no other namespace has had can be marked contained",
+            "namespace name '$namespace' is held by another live namespace or has belonged to another, " +
+                "dropped namespace in this catalog; only a name no other namespace has had can be marked contained",
         )
 
     private fun prefixTaken(
@@ -1370,6 +1912,10 @@ class HogliteCatalogStore(
             // refusals, same messages, as the Postgres path.
             ColumnTrees.validate(columns)
             val ns = liveNamespace(catalog, namespace)
+            // Again with the site, once the namespace is resolved: sibling
+            // columns that differ only by case, and `_hog` in another case,
+            // are staged against the namespace while the table has no id.
+            ColumnTrees.validate(columns, colliding = collidingNames.at(catalog, ns.namespaceId))
             val assigned = assignFieldIds(columns, firstFieldId = 1)
             val tableUuid = UUID.randomUUID()
             val maxFieldId = assigned.flatMap { it.selfAndDescendants() }.maxOf { it.fieldId }
@@ -1381,9 +1927,10 @@ class HogliteCatalogStore(
             ) { HoglakeException.NotFound("namespace '$namespace' in catalog '$catalog'") }
             tx.expectZero(
                 "SELECT COUNT(*) FROM tables WHERE namespace = ? AND name = ? AND dropped_snapshot IS NULL",
-                namespace,
+                ns.name,
                 name,
-            ) { HoglakeException.AlreadyExists("table '$namespace.$name' already exists in catalog '$catalog'") }
+            ) { CollidingNames.tableExists(name, ns.name) }
+            val staged = stageTableName(catalog, tx, ns.namespaceId, ns.name, name, selfId = null)
             tx.allocateDdlSnapshot()
             tx.insertSnapshotRow(author, message)
             tx.affectOne(
@@ -1394,7 +1941,7 @@ class HogliteCatalogStore(
                     "VALUES ((SELECT next_table_id - 1 FROM meta WHERE id = 1), " +
                     "?, ?, ?, ?, ?, ${HogliteSchema.HEAD_SQL})",
                 ns.namespaceId,
-                namespace,
+                ns.name,
                 name,
                 tableUuid.toString(),
                 maxFieldId + 1,
@@ -1404,7 +1951,7 @@ class HogliteCatalogStore(
                 "INSERT INTO table_versions(table_id, namespace_id, namespace, name, begin_snapshot) " +
                     "VALUES ((SELECT next_table_id - 1 FROM meta WHERE id = 1), ?, ?, ?, ${HogliteSchema.HEAD_SQL})",
                 ns.namespaceId,
-                namespace,
+                ns.name,
                 name,
             )
             tx.add(
@@ -1416,13 +1963,14 @@ class HogliteCatalogStore(
                     "(SELECT next_table_id - 1 FROM meta WHERE id = 1))",
             )
             val readback = tx.add(HogliteSql.READBACK_DDL)
-            val results = runTx(catalog, freshTxid("create-table"), null, tx)
+            val results = runTx(catalog, freshTxid("create-table"), null, tx, replay = WriteReplay.DDL)
+            staged(results)
             val row = results[readback].firstRow()!!
             val snapshotId = row[0].asLong()
             return TableInfo(
                 tableId = row[2].asLong(),
                 tableUuid = tableUuid,
-                namespace = namespace,
+                namespace = ns.name,
                 name = name,
                 columns = assigned,
                 readSnapshotId = snapshotId,
@@ -1451,26 +1999,11 @@ class HogliteCatalogStore(
             return retainedRead(catalog, at) {
                 // A pinned read resolves the namespace incarnation at its snapshot, as listTables does.
                 val ns = namespaceAt(catalog, namespace, at)
-                val t = tableAt(catalog, ns.namespaceId, namespace, table, at)
+                val t = tableAt(catalog, ns.namespaceId, namespace, table, at, ns.name)
                 // table_totals is exact at head only, so a pinned read
                 // aggregates the files visible at `at`.
-                val counts =
-                    if (totals) {
-                        val row =
-                            queryCatalog(
-                                catalog,
-                                "SELECT COALESCE(SUM(record_count),0), COUNT(*), COALESCE(SUM(file_size_bytes),0) " +
-                                    "FROM files WHERE table_id = ? AND begin_snapshot <= ? " +
-                                    "AND (end_snapshot IS NULL OR end_snapshot > ?)",
-                                t.tableId,
-                                at,
-                                at,
-                            ).firstRow()!!
-                        listOf(row[0].asLong(), row[1].asLong(), row[2].asLong())
-                    } else {
-                        null
-                    }
-                return tableInfo(catalog, namespace, table, t, at, counts)
+                val counts = if (totals) totalsAt(catalog, listOf(t.tableId), at).getValue(t.tableId) else null
+                return tableInfo(catalog, t, at, counts)
             }
         }
 
@@ -1489,31 +2022,21 @@ class HogliteCatalogStore(
         namespace: String,
         table: String,
     ): Triple<MetaRow, NamespaceInfo, TableRow> {
-        val head = HogliteSchema.HEAD_SQL
         val (metaResult, nsResult, tableResult) =
             readCatalog(
                 catalog,
                 listOf(
                     HogliteStatement(metaSql),
-                    HogliteStatement(LIVE_NAMESPACE_SQL, listOf(namespace)),
-                    HogliteStatement(
-                        "SELECT t.id, t.table_uuid, v.namespace_id, v.namespace, v.name, v.comment, " +
-                            "v.properties_json, t.next_row_id, t.schema_version, $head" +
-                            " FROM table_versions v JOIN tables t ON t.id = v.table_id " +
-                            "WHERE v.namespace_id = $LIVE_NAMESPACE_ID_SQL AND v.name = ? " +
-                            "AND v.begin_snapshot <= $head AND (v.end_snapshot IS NULL OR v.end_snapshot > $head) " +
-                            "AND t.created_snapshot <= $head " +
-                            "AND (t.dropped_snapshot IS NULL OR t.dropped_snapshot > $head)",
-                        listOf(namespace, table),
-                    ),
+                    HogliteStatement(HogliteNames.LIVE_NAMESPACE_CANDIDATES, HogliteNames.nameArgs(namespace)),
+                    HogliteStatement(headTableSql(totals = false), HogliteNames.tableArgs(namespace, table)),
                 ),
             )
         val m = metaRow(catalog, metaResult)
         val ns =
-            nsResult.firstRow()?.let { namespaceInfo(it) }
+            resolveNamespace(namespace, nsResult.rows)
                 ?: throw HoglakeException.NotFound("namespace '$namespace' in catalog '$catalog'")
         val row =
-            tableResult.firstRow()
+            resolveTable(ns.name, table, tableResult.rows)
                 ?: throw HoglakeException.NotFound("table '$namespace.$table' in catalog '$catalog'")
         check(
             row[9].asLong() == m.head,
@@ -1537,33 +2060,23 @@ class HogliteCatalogStore(
         table: String,
         totals: Boolean,
     ): TableInfo {
-        val head = HogliteSchema.HEAD_SQL
         val (metaResult, nsResult, tableResult) =
             readCatalog(
                 catalog,
                 listOf(
                     HogliteStatement(metaSql),
-                    HogliteStatement(LIVE_NAMESPACE_SQL, listOf(namespace)),
+                    HogliteStatement(HogliteNames.LIVE_NAMESPACE_CANDIDATES, HogliteNames.nameArgs(namespace)),
                     // Column 9 is the head the statement saw; the totals follow it.
-                    HogliteStatement(
-                        "SELECT t.id, t.table_uuid, v.namespace_id, v.namespace, v.name, v.comment, " +
-                            "v.properties_json, t.next_row_id, t.schema_version, $head" +
-                            (if (totals) ", tt.record_count, tt.file_count, tt.file_size_bytes" else "") +
-                            " FROM table_versions v JOIN tables t ON t.id = v.table_id " +
-                            (if (totals) "LEFT JOIN table_totals tt ON tt.table_id = t.id " else "") +
-                            "WHERE v.namespace_id = $LIVE_NAMESPACE_ID_SQL AND v.name = ? " +
-                            "AND v.begin_snapshot <= $head AND (v.end_snapshot IS NULL OR v.end_snapshot > $head) " +
-                            "AND t.created_snapshot <= $head " +
-                            "AND (t.dropped_snapshot IS NULL OR t.dropped_snapshot > $head)",
-                        listOf(namespace, table),
-                    ),
+                    HogliteStatement(headTableSql(totals), HogliteNames.tableArgs(namespace, table)),
                 ),
             )
         val m = metaRow(catalog, metaResult)
         val at = resolveRead(catalog, m, null, null)
-        nsResult.firstRow() ?: throw HoglakeException.NotFound("namespace '$namespace' in catalog '$catalog'")
+        val ns =
+            resolveNamespace(namespace, nsResult.rows)
+                ?: throw HoglakeException.NotFound("namespace '$namespace' in catalog '$catalog'")
         val row =
-            tableResult.firstRow()
+            resolveTable(ns.name, table, tableResult.rows)
                 ?: throw HoglakeException.NotFound("table '$namespace.$table' in catalog '$catalog' at snapshot $at")
         // One transaction is one engine snapshot, so a statement head that
         // differs from the meta row is an engine defect, never a race.
@@ -1575,15 +2088,37 @@ class HogliteCatalogStore(
         // table_totals row.
         val counts = if (totals) (10..12).map { row[it].asLongOrNull() ?: 0L } else null
         return retainedRead(catalog, at) {
-            tableInfo(catalog, namespace, table, tableRowOf(row.subList(0, 9)), at, counts)
+            tableInfo(catalog, tableRowOf(row.subList(0, 9)), at, counts)
         }
     }
 
-    /** The rest of a getTable at [at]: each read is pinned at [at]. [counts] is record, file and byte totals. */
+    /**
+     * The head read of one table by fold, for [headTableRow] and
+     * [headTable]: [TABLE_ROW_COLUMNS], the head the statement saw (column
+     * 9) and, with [totals], the table_totals (10-12). At head the live
+     * version is the one with no end and the live incarnation the one
+     * with no drop, so the table is found through `tables`' head name,
+     * keyed on the namespace's STORED name ([HogliteNames]): the scan is
+     * bounded by one namespace, and `tables_live_name_nocase` serves it
+     * where the tenant has it. Args: [HogliteNames.tableArgs].
+     */
+    private fun headTableSql(totals: Boolean): String {
+        val head = HogliteSchema.HEAD_SQL
+        return "SELECT $TABLE_ROW_COLUMNS, $head" +
+            (if (totals) ", tt.record_count, tt.file_count, tt.file_size_bytes" else "") +
+            " FROM tables t JOIN table_versions v ON v.table_id = t.id AND v.end_snapshot IS NULL " +
+            (if (totals) "LEFT JOIN table_totals tt ON tt.table_id = t.id " else "") +
+            "WHERE t.namespace = ${HogliteNames.LIVE_NAMESPACE_NAME_FIRST} " +
+            "AND t.name = ? COLLATE NOCASE AND t.dropped_snapshot IS NULL " +
+            "ORDER BY t.name = ? DESC, t.name LIMIT ${NameResolution.CANDIDATE_LIMIT}"
+    }
+
+    /**
+     * The rest of a getTable at [at]: each read is pinned at [at]. [counts] is record, file and byte totals.
+     * The names are [t]'s STORED names at [at], whatever spelling the request resolved through.
+     */
     private fun tableInfo(
         catalog: String,
-        namespace: String,
-        table: String,
         t: TableRow,
         at: Long,
         counts: List<Long>?,
@@ -1592,8 +2127,8 @@ class HogliteCatalogStore(
         return TableInfo(
             tableId = t.tableId,
             tableUuid = t.tableUuid,
-            namespace = namespace,
-            name = table,
+            namespace = t.namespace,
+            name = t.name,
             columns = columns,
             readSnapshotId = at,
             recordCount = counts?.get(0),
@@ -1620,70 +2155,102 @@ class HogliteCatalogStore(
         atTimestamp: Instant?,
     ): List<TableSummaryInfo> =
         catalogOperation(catalog) {
-            if (snapshot == null && atTimestamp == null) return headListing(catalog, namespace)
+            if (snapshot == null && atTimestamp == null) return headRetried(true) { headListing(catalog, namespace) }
             val m = meta(catalog)
             val at = resolveRead(catalog, m, snapshot, atTimestamp)
-            return retainedRead(catalog, at) {
-                // A pinned listing resolves the namespace incarnation at its snapshot.
-                val ns = namespaceAt(catalog, namespace, at)
-                // Totals are the files visible at `at`, as Postgres's listing
-                // rolls them up at its snapshot: a PINNED listing aggregates the
-                // manifest at `at` per table, never the head counters
-                // (table_totals is exact at head only, see headListing).
-                val visible =
-                    "FROM files f WHERE f.table_id = t.id AND f.begin_snapshot <= ? " +
-                        "AND (f.end_snapshot IS NULL OR f.end_snapshot > ?)"
-                val totalsSql =
-                    "(SELECT COALESCE(SUM(f.record_count),0) $visible), (SELECT COUNT(*) $visible), " +
-                        "(SELECT COALESCE(SUM(f.file_size_bytes),0) $visible)"
-                // snapshotCount/earliestSnapshotId count RETAINED change rows, so
-                // the window opens at the expiry floor — read from meta so the
-                // day expiry lands the read is already right.
-                // Object ids overlap across tables, namespaces, and views.
-                val tableKinds = ChangeKind.TABLE_SCOPED.map { it.wire }.toTypedArray()
-                val kindParams = tableKinds.joinToString(",") { "?" }
-                // Column 9 (the head) and the table_totals join are unused here.
-                // They keep the pinned statement as it was before the head
-                // listing moved to its own transaction (#537).
-                val rows =
-                    queryCatalog(
-                        catalog,
-                        """SELECT t.id, t.table_uuid, v.name, v.comment, $totalsSql,
-                                  (SELECT COUNT(DISTINCT c.snapshot_id) FROM changes c
-                                    WHERE c.object_id = t.id AND c.kind IN ($kindParams)
-                                      AND c.snapshot_id >= ? AND c.snapshot_id <= ?),
-                                  (SELECT MIN(c.snapshot_id) FROM changes c
-                                    WHERE c.object_id = t.id AND c.kind IN ($kindParams)
-                                      AND c.snapshot_id >= ? AND c.snapshot_id <= ?),
-                                  ${HogliteSchema.HEAD_SQL}
-                             FROM tables t
-                             JOIN table_versions v ON v.table_id = t.id
-                              AND v.begin_snapshot <= ? AND (v.end_snapshot IS NULL OR v.end_snapshot > ?)
-                             LEFT JOIN table_totals tt ON tt.table_id = t.id
-                            WHERE v.namespace_id = ?
-                              AND t.created_snapshot <= ? AND (t.dropped_snapshot IS NULL OR t.dropped_snapshot > ?)
-                            ORDER BY v.name""",
-                        at,
-                        at,
-                        at,
-                        at,
-                        at,
-                        at,
-                        *tableKinds,
-                        m.earliestSnapshotId,
-                        at,
-                        *tableKinds,
-                        m.earliestSnapshotId,
-                        at,
-                        at,
-                        at,
-                        ns.namespaceId,
-                        at,
-                        at,
-                    )
-                return rows.rows.map { tableSummaryOf(it) }
+            return pinnedListing(catalog, namespace, at, m.earliestSnapshotId)
+        }
+
+    /**
+     * A pinned listTables at [at], in keyset pages. snapshotCount and
+     * earliestSnapshotId count retained change rows from the expiry
+     * floor ([floor] when [at] was resolved), so a sweep between two pages that moves the floor but keeps
+     * [at] leaves the later pages fewer to count (see
+     * [headListingPages]): [retainedRead] refuses a floor other than the
+     * first page's, and the listing reads [at] again in the new window,
+     * up to [HEAD_READ_ATTEMPTS] times. A sweep that passes [at] is
+     * final, as for any pinned read.
+     */
+    private fun pinnedListing(
+        catalog: String,
+        namespace: String,
+        at: Long,
+        floor: Long,
+    ): List<TableSummaryInfo> {
+        var attempt = 1
+        var window = floor
+        while (true) {
+            try {
+                return retainedRead(catalog, at, window) { pinnedListingPages(catalog, namespace, at, window) }
+            } catch (e: HoglakeException.Expired) {
+                val now = meta(catalog).earliestSnapshotId
+                if (attempt == HEAD_READ_ATTEMPTS || at < now) throw e
+                window = now
+                attempt++
             }
         }
+    }
+
+    /** [pinnedListing]'s pages at [at], counting retained change rows from [floor]. */
+    private fun pinnedListingPages(
+        catalog: String,
+        namespace: String,
+        at: Long,
+        floor: Long,
+    ): List<TableSummaryInfo> {
+        // A pinned listing resolves the namespace incarnation at its snapshot.
+        val ns = namespaceAt(catalog, namespace, at)
+        // snapshotCount/earliestSnapshotId count RETAINED change rows, so
+        // the window opens at the expiry floor [floor].
+        // Object ids overlap across tables, namespaces, and views.
+        val tableKinds = ChangeKind.TABLE_SCOPED.map { it.wire }.toTypedArray()
+        val kindParams = tableKinds.joinToString(",") { "?" }
+        // Columns 4-6 (the totals) are filled per page below, and
+        // column 9 (the head) and the table_totals join are unused
+        // here. They keep the pinned statement as it was before the
+        // head listing moved to its own transaction (#537). Keyset
+        // pages under hoglited's row cap (#686), all pinned at `at`.
+        return keysetPages(null, TABLE_PAGE_SIZE) { last ->
+            val page =
+                queryCatalog(
+                    catalog,
+                    """SELECT t.id, t.table_uuid, v.name, v.comment, NULL, NULL, NULL,
+                              (SELECT COUNT(DISTINCT c.snapshot_id) FROM changes c
+                                WHERE c.object_id = t.id AND c.kind IN ($kindParams)
+                                  AND c.snapshot_id >= ? AND c.snapshot_id <= ?),
+                              (SELECT MIN(c.snapshot_id) FROM changes c
+                                WHERE c.object_id = t.id AND c.kind IN ($kindParams)
+                                  AND c.snapshot_id >= ? AND c.snapshot_id <= ?),
+                              ${HogliteSchema.HEAD_SQL}
+                         FROM tables t
+                         JOIN table_versions v ON v.table_id = t.id
+                          AND v.begin_snapshot <= ? AND (v.end_snapshot IS NULL OR v.end_snapshot > ?)
+                         LEFT JOIN table_totals tt ON tt.table_id = t.id
+                        WHERE v.namespace_id = ?
+                          AND t.created_snapshot <= ? AND (t.dropped_snapshot IS NULL OR t.dropped_snapshot > ?)
+                          ${if (last == null) "" else "AND (v.name, t.id) > (?, ?)"}
+                        ORDER BY v.name, t.id LIMIT $TABLE_PAGE_SIZE""",
+                    *tableKinds,
+                    floor,
+                    at,
+                    *tableKinds,
+                    floor,
+                    at,
+                    at,
+                    at,
+                    ns.namespaceId,
+                    at,
+                    at,
+                    *(last?.let { arrayOf(it[2], it[0]) } ?: emptyArray()),
+                ).rows
+            // Totals are the files visible at `at`, as Postgres's
+            // listing rolls them up at its snapshot: a PINNED listing
+            // aggregates the manifest at `at`, never the head counters
+            // (table_totals is exact at head only, see headListing).
+            val totals = totalsAt(catalog, page.map { it[0].asLong() }, at)
+            page.map { r -> r.take(4) + totals.getValue(r[0].asLong()) + r.drop(7) }
+        }.map { tableSummaryOf(it) }
+    }
 
     /**
      * A head listTables: meta, the live namespace and the listing in ONE
@@ -1694,6 +2261,11 @@ class HogliteCatalogStore(
      * the listing, so no argument carries a value from another snapshot.
      * The namespace statement tells a missing namespace (NotFound) from
      * an empty one (no rows).
+     *
+     * That transaction reads the first page; hoglited caps a read at 100k
+     * rows (#686), so a larger namespace continues in [headListingPages].
+     * Expiry can pass the first page's head before the last page, and
+     * [listTables] then lists again from the new head ([headRetried]).
      */
     private fun headListing(
         catalog: String,
@@ -1711,7 +2283,7 @@ class HogliteCatalogStore(
                 catalog,
                 listOf(
                     HogliteStatement(metaSql),
-                    HogliteStatement(LIVE_NAMESPACE_SQL, listOf(namespace)),
+                    HogliteStatement(HogliteNames.LIVE_NAMESPACE_CANDIDATES, HogliteNames.nameArgs(namespace)),
                     // Column 9 is the head the statement saw.
                     HogliteStatement(
                         """SELECT t.id, t.table_uuid, v.name, v.comment,
@@ -1727,21 +2299,354 @@ class HogliteCatalogStore(
                              JOIN table_versions v ON v.table_id = t.id
                               AND v.begin_snapshot <= $head AND (v.end_snapshot IS NULL OR v.end_snapshot > $head)
                              LEFT JOIN table_totals tt ON tt.table_id = t.id
-                            WHERE v.namespace_id = $LIVE_NAMESPACE_ID_SQL
+                            WHERE v.namespace_id = ${HogliteNames.LIVE_NAMESPACE_ID_FIRST}
                               AND t.created_snapshot <= $head AND (t.dropped_snapshot IS NULL OR t.dropped_snapshot > $head)
-                            ORDER BY v.name""",
-                        tableKinds + tableKinds + namespace,
+                            ORDER BY v.name, t.id LIMIT $TABLE_PAGE_SIZE""",
+                        tableKinds + tableKinds + HogliteNames.nameArgs(namespace),
                     ),
                 ),
             )
         val m = metaRow(catalog, metaResult)
-        nsResult.firstRow() ?: throw HoglakeException.NotFound("namespace '$namespace' in catalog '$catalog'")
+        // The listing read the FIRST fold-equal namespace, which is the
+        // resolved one whenever resolution succeeds; an ambiguous name
+        // throws here, before the listing is used.
+        val ns =
+            resolveNamespace(namespace, nsResult.rows)
+                ?: throw HoglakeException.NotFound("namespace '$namespace' in catalog '$catalog'")
         // One transaction is one engine snapshot, so a statement head that
         // differs from the meta row is an engine defect, never a race.
         check(listing.rows.all { it[9].asLong() == m.head }) {
             "head listing saw a head other than meta head ${m.head} in one transaction"
         }
-        return listing.rows.map { tableSummaryOf(it) }
+        if (listing.rows.size < TABLE_PAGE_SIZE) return listing.rows.map { tableSummaryOf(it) }
+        return (listing.rows + headListingPages(catalog, m, ns.namespaceId, listing.rows.last()))
+            .map { tableSummaryOf(it) }
+    }
+
+    /**
+     * The pages of a head listing after its first, pinned at the first
+     * page's head [m], so a listing never mixes two heads (#537). Each
+     * page is one statement. table_totals is exact at the CURRENT head
+     * only, so a page takes it back to `at` by the files that began after
+     * `at` and are live now (subtracted) and the files live at `at` that
+     * ended since (added back). Both sets are the page's tables' commits
+     * since the first page, never a table's whole manifest (the aggregate
+     * over `files` the pinned listing runs is what #537 keeps off head
+     * reads) and never another table's: a large truncate elsewhere in the
+     * catalog costs this page nothing.
+     *
+     * snapshotCount and earliestSnapshotId count the change rows each
+     * page reads: an expiry sweep deletes the change rows below its new
+     * floor in the transaction that raises it, so a sweep between two
+     * pages that does not pass `at` (which [retainedRead] catches) leaves
+     * the later pages fewer retained snapshots to count. Re-reading the
+     * floor per page would not change that, since the rows are gone, so
+     * [retainedRead] refuses a floor other than the first page's [m]
+     * floor after the last page, and [listTables] lists again from the
+     * new head, as after an expiry that passes `at`.
+     */
+    private fun headListingPages(
+        catalog: String,
+        m: MetaRow,
+        namespaceId: Long,
+        after: List<Any?>,
+    ): List<List<Any?>> {
+        val at = m.head
+        val tableKinds = ChangeKind.TABLE_SCOPED.map { it.wire }.toTypedArray()
+        val kindParams = tableKinds.joinToString(",") { "?" }
+        val begun = "FROM files f WHERE f.table_id = t.id AND f.begin_snapshot > ? AND f.end_snapshot IS NULL"
+        // A seek of files_table_ended per table of the page (`end_snapshot
+        // > ?` implies the partial index's NOT NULL). The unary `+` keeps
+        // begin_snapshot off files_table, whose range would be every file
+        // the table had at `at`.
+        val ended = "FROM files f WHERE f.table_id = t.id AND f.end_snapshot > ? AND +f.begin_snapshot <= ?"
+        return retainedRead(catalog, at, m.earliestSnapshotId) {
+            keysetPages(after, TABLE_PAGE_SIZE) { last ->
+                queryCatalog(
+                    catalog,
+                    // The files begun since `at` are subtracted before the
+                    // ended ones are added back: both totals fit a Long,
+                    // so the running sum does too.
+                    """SELECT t.id, t.table_uuid, v.name, v.comment,
+                              COALESCE(tt.record_count,0) - (SELECT COALESCE(SUM(f.record_count),0) $begun)
+                                + (SELECT COALESCE(SUM(f.record_count),0) $ended),
+                              COALESCE(tt.file_count,0) - (SELECT COUNT(*) $begun) + (SELECT COUNT(*) $ended),
+                              COALESCE(tt.file_size_bytes,0) - (SELECT COALESCE(SUM(f.file_size_bytes),0) $begun)
+                                + (SELECT COALESCE(SUM(f.file_size_bytes),0) $ended),
+                              (SELECT COUNT(DISTINCT c.snapshot_id) FROM changes c
+                                WHERE c.object_id = t.id AND c.kind IN ($kindParams)
+                                  AND c.snapshot_id >= ? AND c.snapshot_id <= ?),
+                              (SELECT MIN(c.snapshot_id) FROM changes c
+                                WHERE c.object_id = t.id AND c.kind IN ($kindParams)
+                                  AND c.snapshot_id >= ? AND c.snapshot_id <= ?)
+                         FROM tables t
+                         JOIN table_versions v ON v.table_id = t.id
+                          AND v.begin_snapshot <= ? AND (v.end_snapshot IS NULL OR v.end_snapshot > ?)
+                         LEFT JOIN table_totals tt ON tt.table_id = t.id
+                        WHERE v.namespace_id = ?
+                          AND t.created_snapshot <= ? AND (t.dropped_snapshot IS NULL OR t.dropped_snapshot > ?)
+                          AND (v.name, t.id) > (?, ?)
+                        ORDER BY v.name, t.id LIMIT $TABLE_PAGE_SIZE""",
+                    // Per total: begun's `at`, then ended's two.
+                    *Array(9) { at },
+                    *tableKinds,
+                    m.earliestSnapshotId,
+                    at,
+                    *tableKinds,
+                    m.earliestSnapshotId,
+                    at,
+                    at,
+                    at,
+                    namespaceId,
+                    at,
+                    at,
+                    last!![2],
+                    last[0],
+                ).rows
+            }
+        }
+    }
+
+    /**
+     * Every row of a keyset-paged read. [page] gets the last row of the
+     * page before ([after] for the first call) and returns at most
+     * [pageSize] rows; a shorter page is the last. A page that ends on the
+     * row it started after (a sort key that is not unique) fails the read
+     * rather than read the same page forever.
+     */
+    internal inline fun keysetPages(
+        after: List<Any?>?,
+        pageSize: Int = LISTING_PAGE_SIZE,
+        page: (List<Any?>?) -> List<List<Any?>>,
+    ): List<List<Any?>> {
+        val rows = mutableListOf<List<Any?>>()
+        var last = after
+        while (true) {
+            val next = page(last)
+            rows.addAll(next)
+            if (next.size < pageSize) return rows
+            check(next.last() != last) { "keyset page ended on the row it started after: $last" }
+            last = next.last()
+        }
+    }
+
+    /**
+     * [keysetPages] for rows of no bounded width: [page] gets the last row
+     * read and the page size, and a page refused as
+     * [HoglakeException.BackendResultTooLarge] is asked again at half the
+     * size from the same row, the pages after it staying that size. A
+     * page of one row that is still too large is the error, and a page
+     * that ends on the row it started after fails the read, as in
+     * [keysetPages].
+     */
+    internal inline fun narrowingPages(
+        pageSize: Int,
+        page: (List<Any?>?, Int) -> List<List<Any?>>,
+    ): List<List<Any?>> {
+        val rows = mutableListOf<List<Any?>>()
+        var last: List<Any?>? = null
+        var size = pageSize
+        while (true) {
+            val next =
+                try {
+                    page(last, size)
+                } catch (tooLarge: HoglakeException.BackendResultTooLarge) {
+                    if (size == 1) throw tooLarge
+                    size = maxOf(1, size / 2)
+                    continue
+                }
+            rows.addAll(next)
+            if (next.size < size) return rows
+            check(next.last() != last) { "keyset page ended on the row it started after: $last" }
+            last = next.last()
+        }
+    }
+
+    /** A file's place in files_table's (table_id, begin_snapshot, id) order. */
+    private data class FileKey(
+        val tableId: Long,
+        val begin: Long,
+        val id: Long,
+    ) : Comparable<FileKey> {
+        override fun compareTo(other: FileKey) =
+            compareValuesBy(this, other, FileKey::tableId, FileKey::begin, FileKey::id)
+    }
+
+    /**
+     * Calls [read] once per range of at most [size] files of [tableIds]
+     * that began by [at], in files_table's (table_id, begin_snapshot, id)
+     * order, so each statement over a large manifest stays under
+     * hoglited's 5 s query timeout and 100k-row cap (#686). A range of
+     * several small tables is one range: a page of 1,000 tables with a few
+     * files each is two statements, not two per table.
+     *
+     * [read] gets the range as arms: conditions on `files f`, each with
+     * its arguments, that partition the range and that [filesIn] joins
+     * into one statement. Each arm is an equality or a range on a prefix
+     * of files_table, which the planner seeks on, where a row value
+     * `(begin_snapshot, id) > (?, ?)` seeks on begin_snapshot only and
+     * walks every file of a snapshot that a large commit wrote.
+     *
+     * The ranges cut the key space into consecutive intervals, each ended
+     * by the key [size] files into it, so every file is in exactly one
+     * range even when expiry deletes rows between two of them. No file
+     * begins by [at] after [at] is resolved, so the ranges hold one
+     * snapshot's files as long as [at] does not expire, which the
+     * caller's [retainedRead] checks afterwards.
+     *
+     * A range end that does not pass the one before is an engine or
+     * query defect, and fails the read rather than walk the same range
+     * forever.
+     *
+     * [size] bounds a range's rows, not its bytes: a row's partition
+     * values have no length limit of their own. When [read] fails with
+     * [HoglakeException.BackendResultTooLarge], the same range is read
+     * again at half the files, and the ranges after it stay that size,
+     * as the hydrator narrows its pages; a range of one file that is
+     * still too large is the error. So [read] must keep nothing of a
+     * range until its every statement has answered.
+     */
+    internal fun fileRanges(
+        catalog: String,
+        tableIds: Collection<Long>,
+        at: Long,
+        size: Int,
+        read: (List<Pair<String, List<Any?>>>) -> Unit,
+    ) {
+        val ids = tableIds.distinct().sorted()
+        var lo: FileKey? = null
+        var span = size
+        while (true) {
+            val rest = fileArms(ids, at, lo, null)
+            if (rest.isEmpty()) return
+            // An index-only walk of files_table to the range's last key:
+            // the arms are in key order, which the compound's merge keeps.
+            val (sql, args) = filesIn(rest, "f.table_id, f.begin_snapshot, f.id", indexed = true)
+            val hi =
+                queryCatalog(catalog, "$sql ORDER BY 1, 2, 3 LIMIT 1 OFFSET ${span - 1}", *args)
+                    .firstRow()?.let { FileKey(it[0].asLong(), it[1].asLong(), it[2].asLong()) }
+            check(hi == null || lo == null || hi > lo) {
+                "file range end $hi in catalog '$catalog' does not pass the range start $lo"
+            }
+            try {
+                if (hi == null) return read(rest)
+                read(fileArms(ids, at, lo, hi))
+            } catch (tooLarge: HoglakeException.BackendResultTooLarge) {
+                // Never the same refused request again: a narrower range from the same start.
+                if (span == 1) throw tooLarge
+                span = maxOf(1, span / 2)
+                continue
+            }
+            lo = hi
+        }
+    }
+
+    /** The files of [ids] that began by [at] with a key in ([lo], [hi]], as [fileRanges]'s arms. */
+    private fun fileArms(
+        ids: List<Long>,
+        at: Long,
+        lo: FileKey?,
+        hi: FileKey?,
+    ): List<Pair<String, List<Any?>>> {
+        val tie = "f.table_id = ? AND f.begin_snapshot = ?"
+        if (lo != null && hi != null && lo.tableId == hi.tableId) {
+            if (lo.begin == hi.begin) {
+                return listOf("$tie AND f.id > ? AND f.id <= ?" to listOf(lo.tableId, lo.begin, lo.id, hi.id))
+            }
+            return listOf(
+                "$tie AND f.id > ?" to listOf(lo.tableId, lo.begin, lo.id),
+                "f.table_id = ? AND f.begin_snapshot > ? AND f.begin_snapshot < ?" to
+                    listOf(lo.tableId, lo.begin, hi.begin),
+                "$tie AND f.id <= ?" to listOf(hi.tableId, hi.begin, hi.id),
+            )
+        }
+        val arms = mutableListOf<Pair<String, List<Any?>>>()
+        if (lo != null) {
+            arms += "$tie AND f.id > ?" to listOf(lo.tableId, lo.begin, lo.id)
+            arms += "f.table_id = ? AND f.begin_snapshot > ? AND f.begin_snapshot <= ?" to
+                listOf(lo.tableId, lo.begin, at)
+        }
+        val whole = ids.filter { (lo == null || it > lo.tableId) && (hi == null || it < hi.tableId) }
+        if (whole.isNotEmpty()) {
+            arms += "f.table_id IN (${whole.joinToString(",") { "?" }}) AND f.begin_snapshot <= ?" to whole + at
+        }
+        if (hi != null) {
+            arms += "f.table_id = ? AND f.begin_snapshot < ?" to listOf(hi.tableId, hi.begin)
+            arms += "$tie AND f.id <= ?" to listOf(hi.tableId, hi.begin, hi.id)
+        }
+        return arms
+    }
+
+    /**
+     * [arms] as one statement: a `SELECT [columns]` from `files f` per
+     * arm, each with [where] and its [whereArgs] appended, joined by
+     * UNION ALL. [indexed] names files_table, for the index-only walk.
+     */
+    internal fun filesIn(
+        arms: List<Pair<String, List<Any?>>>,
+        columns: String,
+        where: String = "",
+        whereArgs: List<Any?> = emptyList(),
+        indexed: Boolean = false,
+    ): Pair<String, Array<Any?>> {
+        val from = if (indexed) "files f INDEXED BY files_table" else "files f"
+        return arms.joinToString(" UNION ALL ") { "SELECT $columns FROM $from WHERE ${it.first}$where" } to
+            arms.flatMap { it.second + whereArgs }.toTypedArray()
+    }
+
+    /**
+     * Record, file and byte totals of the files of each of [tableIds]
+     * visible at [at], summed a [fileRanges] range at a time: the
+     * aggregate a pinned getTable or listTables runs, which as one
+     * statement crosses hoglited's 5 s query timeout at a few million
+     * files (#686).
+     */
+    private fun totalsAt(
+        catalog: String,
+        tableIds: Collection<Long>,
+        at: Long,
+    ): Map<Long, List<Long>> {
+        val sums = tableIds.associateWith { LongArray(3) }
+        fileRanges(catalog, tableIds, at, totalsRangeSize) { arms ->
+            val (sql, args) =
+                filesIn(
+                    arms,
+                    "f.table_id, f.record_count, f.file_size_bytes",
+                    " AND (f.end_snapshot IS NULL OR f.end_snapshot > ?)",
+                    listOf(at),
+                )
+            queryCatalog(
+                catalog,
+                "SELECT r.table_id, COALESCE(SUM(r.record_count),0), COUNT(*), " +
+                    "COALESCE(SUM(r.file_size_bytes),0) FROM ($sql) r GROUP BY r.table_id",
+                *args,
+            ).rows.forEach { r ->
+                val total = sums.getValue(r[0].asLong())
+                for (i in total.indices) total[i] += r[i + 1].asLong()
+            }
+        }
+        return sums.mapValues { it.value.toList() }
+    }
+
+    /**
+     * SQLite's BINARY order of two strings, for a sort that must agree
+     * with an `ORDER BY` of TEXT: UTF-8 byte order, which is code point
+     * order, where [String.compareTo] compares UTF-16 units.
+     */
+    private fun binaryOrder(
+        a: String,
+        b: String,
+    ): Int {
+        var i = 0
+        var j = 0
+        while (i < a.length && j < b.length) {
+            val x = a.codePointAt(i)
+            val y = b.codePointAt(j)
+            if (x != y) return x.compareTo(y)
+            i += Character.charCount(x)
+            j += Character.charCount(y)
+        }
+        return (i < a.length).compareTo(j < b.length)
     }
 
     /** One listing row: columns 0-8 of the head and the pinned listing alike. */
@@ -1771,17 +2676,18 @@ class HogliteCatalogStore(
             val t = liveTable(catalog, namespace, table)
             if (expectedTableUuid != null && t.tableUuid != expectedTableUuid) {
                 throw HoglakeException.TableRecreated(
-                    "table '$namespace.$table' was dropped and recreated: expected incarnation " +
-                        "$expectedTableUuid, live incarnation is ${t.tableUuid}",
-                    table = "$namespace.$table",
+                    "table '${t.namespace}.${t.name}' no longer has the expected UUID: it was " +
+                        "recreated; re-read it before retrying",
+                    table = "${t.namespace}.${t.name}",
                     expectedTableUuid = expectedTableUuid,
                     currentTableUuid = t.tableUuid,
                 )
             }
             // THE WHOLE DROP is the mark: file rows stay live on the dropped
-            // table and RetirementService ends + queues them in paced batches
-            // once the drop sinks under the expiry floor (hoglake #193:
-            // ending 3M file rows under the commit lock was an outage).
+            // table and HogliteRetirement, run after each successful manual
+            // expiry (#674), ends + queues them in batches once the drop sinks
+            // under the expiry floor (hoglake #193: ending 3M file rows under
+            // the commit lock was an outage).
             val tx = HogliteTx()
             tx.expectOne(
                 "SELECT COUNT(*) FROM tables WHERE id = ? AND dropped_snapshot IS NULL",
@@ -1809,7 +2715,7 @@ class HogliteCatalogStore(
                 t.tableId,
             )
             val readback = tx.add(HogliteSql.READBACK_DDL)
-            val results = runTx(catalog, freshTxid("drop-table"), null, tx)
+            val results = runTx(catalog, freshTxid("drop-table"), null, tx, replay = WriteReplay.DDL)
             val row = results[readback].firstRow()!!
             return CommitResult(snapshotId = row[0].asLong(), schemaVersion = row[1].asLong())
         }
@@ -1827,9 +2733,9 @@ class HogliteCatalogStore(
             val t = liveTable(catalog, namespace, table)
             if (t.tableUuid != expectedTableUuid) {
                 throw HoglakeException.TableRecreated(
-                    "table '$namespace.$table' was dropped and recreated: expected incarnation " +
-                        "$expectedTableUuid, live incarnation is ${t.tableUuid}",
-                    table = "$namespace.$table",
+                    "table '${t.namespace}.${t.name}' no longer has the expected UUID: it was " +
+                        "recreated; re-read it before retrying",
+                    table = "${t.namespace}.${t.name}",
                     expectedTableUuid = expectedTableUuid,
                     currentTableUuid = t.tableUuid,
                 )
@@ -1841,8 +2747,8 @@ class HogliteCatalogStore(
                 expectedTableUuid.toString(),
             ) {
                 HoglakeException.TableRecreated(
-                    "table '$namespace.$table' was recreated under the truncate",
-                    table = "$namespace.$table",
+                    "table '${t.namespace}.${t.name}' was recreated under the truncate",
+                    table = "${t.namespace}.${t.name}",
                     expectedTableUuid = expectedTableUuid,
                     currentTableUuid = t.tableUuid,
                 )
@@ -1883,7 +2789,7 @@ class HogliteCatalogStore(
                 t.tableId,
             )
             val readback = tx.add(HogliteSql.READBACK_DDL)
-            val results = runTx(catalog, freshTxid("truncate"), null, tx)
+            val results = runTx(catalog, freshTxid("truncate"), null, tx, replay = WriteReplay.DDL)
             val row = results[readback].firstRow()!!
             return CommitResult(snapshotId = row[0].asLong(), schemaVersion = row[1].asLong())
         }
@@ -1907,7 +2813,15 @@ class HogliteCatalogStore(
             val at = resolveRead(catalog, m, snapshot, atTimestamp)
             return retainedRead(catalog, at) {
                 val ns = namespaceForRead(catalog, namespace, at, headRead = snapshot == null && atTimestamp == null)
-                val t = tableAt(catalog, ns.namespaceId, namespace, table, at)
+                val t =
+                    tableForRead(
+                        catalog,
+                        ns,
+                        namespace,
+                        table,
+                        at,
+                        headRead = snapshot == null && atTimestamp == null,
+                    )
                 if (partitionFilter.isNotEmpty()) {
                     // A filter on a key the table does not partition by at `at`
                     // can only be a client bug (or a stale spec), so refuse it
@@ -1916,7 +2830,7 @@ class HogliteCatalogStore(
                     val bad = partitionFilter.keys.firstOrNull { it < 0 || it >= arity }
                     if (bad != null) {
                         throw HoglakeException.Validation(
-                            "partition key_index $bad is out of range for table '$namespace.$table' " +
+                            "partition key_index $bad is out of range for table '${t.namespace}.${t.name}' " +
                                 "($arity partition keys)",
                         )
                     }
@@ -1935,11 +2849,30 @@ class HogliteCatalogStore(
                         " AND EXISTS (SELECT 1 FROM json_each(f.partition_values_json) pv " +
                             "WHERE pv.key = $keyIndex AND pv.value = ?)"
                     }
+                // Ordering bounds read one stats entry, the sort order's leading
+                // field, and nothing reads split offsets: narrowing in the engine
+                // keeps a page of wide files inside its response cap (#685). The
+                // keyset subquery picks the page first, so the narrowing walks
+                // only the page's stats_json.
+                val sortSpec = sortSpecAt(catalog, t.tableId, at)
+                val leadingFieldId = sortSpec?.fields?.firstOrNull()?.sourceFieldId
+                val stats =
+                    if (leadingFieldId == null) {
+                        "NULL"
+                    } else {
+                        "(SELECT json_group_array(json(s.value)) FROM json_each(f.stats_json) s " +
+                            "WHERE json_extract(s.value, '\$.fieldId') = ?)"
+                    }
+                val projection =
+                    HogliteSql.FILE_COLUMNS
+                        .replace("f.stats_json", stats)
+                        .replace("f.split_offsets_json", "NULL")
                 val prefix =
-                    "SELECT ${HogliteSql.FILE_COLUMNS} FROM files f WHERE f.table_id = ? " +
+                    "SELECT $projection FROM (SELECT f.id AS fid FROM files f WHERE f.table_id = ? " +
                         "AND f.begin_snapshot <= ? AND (f.end_snapshot IS NULL OR f.end_snapshot > ?)" + partitionWhere
                 val baseArgs =
                     buildList<Any?> {
+                        if (leadingFieldId != null) add(leadingFieldId)
                         add(t.tableId)
                         add(at)
                         add(at)
@@ -1948,6 +2881,7 @@ class HogliteCatalogStore(
                 val page = mutableListOf<FileRow>()
                 var last: List<Any?>? = null
                 var remaining = limit ?: Int.MAX_VALUE
+                var pageSize = SCAN_PAGE_SIZE
                 while (remaining > 0) {
                     val cursor = last
                     val cursorArgs = mutableListOf<Any?>()
@@ -1973,14 +2907,24 @@ class HogliteCatalogStore(
                             val comparison = if (desc) "<" else ">"
                             " AND (${sortColumnSql(sort)} $comparison ? OR (${sortColumnSql(sort)} = ? AND f.id > ?))"
                         }
-                    val count = minOf(remaining, SCAN_PAGE_SIZE)
+                    val count = minOf(remaining, pageSize)
                     val initialOffset = if (last == null && limit != null) offset else 0
                     val rows =
-                        queryCatalog(
-                            catalog,
-                            prefix + after + " ORDER BY $orderBy LIMIT ? OFFSET ?",
-                            *(baseArgs + cursorArgs + listOf(count, initialOffset)).toTypedArray(),
-                        ).rows
+                        try {
+                            queryCatalog(
+                                catalog,
+                                prefix + after + " ORDER BY $orderBy LIMIT ? OFFSET ?) k " +
+                                    "JOIN files f ON f.id = k.fid ORDER BY $orderBy",
+                                *(baseArgs + cursorArgs + listOf(count, initialOffset)).toTypedArray(),
+                            ).rows
+                        } catch (tooLarge: HoglakeException.BackendResultTooLarge) {
+                            // One stats entry per file can still exceed the cap: wide
+                            // string bounds on the leading sort field. Narrow the next
+                            // statement from the same cursor, never retry the refused one.
+                            if (count == 1) throw tooLarge
+                            pageSize = maxOf(1, count / 2)
+                            continue
+                        }
                     page.addAll(rows.map { toFileRow(it) })
                     remaining -= rows.size
                     if (rows.size < count) break
@@ -1990,6 +2934,7 @@ class HogliteCatalogStore(
                     catalog,
                     t.tableId,
                     at,
+                    sortSpec,
                     underTrustedPrefix(catalog, m, "files", page) { listOf(it.file.path) },
                 )
             }
@@ -2003,41 +2948,294 @@ class HogliteCatalogStore(
         atTimestamp: Instant?,
     ): PartitionValues =
         catalogOperation(catalog) {
-            val m = meta(catalog)
-            val at = resolveRead(catalog, m, snapshot, atTimestamp)
-            return retainedRead(catalog, at) {
-                val ns = namespaceForRead(catalog, namespace, at, headRead = snapshot == null && atTimestamp == null)
-                val t = tableAt(catalog, ns.namespaceId, namespace, table, at)
-                val spec = specAt(catalog, t.tableId, at) ?: return PartitionValues(-1, emptyList())
-                val fields =
-                    spec.fields.mapIndexed { keyIndex, field ->
-                        val cap = PartitionValues.PARTITION_VALUES_CAP
-                        // One past the cap, so "there are more" is
-                        // distinguishable from "exactly cap values".
-                        val rows =
-                            queryCatalog(
-                                catalog,
-                                "SELECT pv.value, COUNT(*) AS n FROM files f, json_each(f.partition_values_json) pv " +
-                                    "WHERE f.table_id = ? AND f.begin_snapshot <= ? " +
-                                    "AND (f.end_snapshot IS NULL OR f.end_snapshot > ?) " +
-                                    "AND pv.key = ? GROUP BY pv.value ORDER BY n DESC, pv.value LIMIT ?",
-                                t.tableId,
-                                at,
-                                at,
-                                keyIndex,
-                                cap + 1,
-                            )
-                        PartitionFieldValues(
-                            sourceFieldId = field.sourceFieldId,
-                            transform = field.transform,
-                            transformParam = field.transformParam,
-                            values = rows.rows.take(cap).map { it[0] as? String },
-                            truncated = rows.rows.size > cap,
-                        )
-                    }
-                return PartitionValues(spec.specId, fields)
+            val headRead = snapshot == null && atTimestamp == null
+            // One bound for the request, across its head attempts.
+            val started = System.nanoTime()
+            return headRetried(headRead) {
+                partitionValuesAt(catalog, namespace, table, snapshot, atTimestamp, started)
             }
         }
+
+    /**
+     * [partitionValues] at one snapshot, counted a [fileRanges] range of
+     * files at a time under hoglited's 5 s query timeout (#686) and
+     * merged here, with the order and truncation the single statement
+     * gave: frequency over every live file, `truncated` when a field has
+     * more than [PartitionValues.PARTITION_VALUES_CAP] distinct values.
+     * One statement per range counts up to [PARTITION_FIELDS_PER_READ]
+     * fields: a range of [partitionRangeSize] files has at most that many
+     * values per field, 40k rows under the 100k-row cap, and a range
+     * whose values pass the 64 MiB cap is read again narrower
+     * ([fileRanges]).
+     *
+     * The single statement held every distinct value of a field in
+     * hoglited's heap; here the counts held at once are bounded by
+     * [partitionValuesHeldBytes], shared among the fields still counting,
+     * each field's share half for its counts so far and half for the
+     * range being read. A statement's reply is held within those shares
+     * before the next statement is sent, so a range holds one reply at a
+     * time, never every field's. A range's counts join a field's only
+     * once every statement of the range answered: a range refused as too
+     * large is read again narrower, and must not count its files twice.
+     * A field whose counts pass its share drops its greatest values
+     * (BINARY order) and counts only values up to the greatest it kept
+     * for the rest of the walk, so what it holds at the walk's end is
+     * every value of a window of the value space, counted over every
+     * file. The window's counts join the field's ranking, and a further
+     * walk counts the values above the window. A field of N bytes of
+     * distinct values costs about N / share walks of the manifest; one
+     * whose values fit is one walk, as before.
+     *
+     * Walks have no bound of their own: at the default share (about
+     * 200k short values) a 5M-distinct field over millions of files is
+     * about twenty-five walks of several hundred statements, where PostgreSQL
+     * runs one aggregate per field, each bounded by its request
+     * session's 60 s `statement_timeout`, so about 60 s per field. So
+     * the request has the same bound, [partitionValuesFieldDeadlineMs]
+     * per field of the spec from [started] (System.nanoTime), checked
+     * before each range's statements; a range already sent can run past
+     * it by its own 5 s and the client's retry budget. It is one bound
+     * for the request rather than one per field, as the fields share
+     * the walks: a field that needs more than its 60 s still finishes
+     * when the others finish sooner, where PostgreSQL's would time out.
+     * A request that runs out refuses with
+     * [HoglakeException.BackendQueryTimeout] (422
+     * `backend_query_timeout`), never a partial ranking. The bound also
+     * ends the walks of a caller that disconnected, which nothing else
+     * here notices.
+     */
+    private fun partitionValuesAt(
+        catalog: String,
+        namespace: String,
+        table: String,
+        snapshot: Long?,
+        atTimestamp: Instant?,
+        started: Long,
+    ): PartitionValues {
+        val m = meta(catalog)
+        val at = resolveRead(catalog, m, snapshot, atTimestamp)
+        return retainedRead(catalog, at) {
+            val headRead = snapshot == null && atTimestamp == null
+            val ns = namespaceForRead(catalog, namespace, at, headRead)
+            val t = tableForRead(catalog, ns, namespace, table, at, headRead)
+            val spec = specAt(catalog, t.tableId, at) ?: return PartitionValues(-1, emptyList())
+            val cap = PartitionValues.PARTITION_VALUES_CAP
+            // The order the single statement's `ORDER BY n DESC,
+            // pv.value` gave: NULL first, then BINARY.
+            val byValue = nullsFirst(Comparator(::binaryOrder))
+            val order = compareByDescending<Pair<String?, Long>> { it.second }.thenBy(byValue) { it.first }
+            val windows = spec.fields.map { ValueWindow(byValue) }
+            val budgetMs = partitionValuesFieldDeadlineMs * spec.fields.size
+            val deadline = started + budgetMs * 1_000_000
+            var walks = 0
+            while (true) {
+                val counting = windows.indices.filter { !windows[it].done }
+                if (counting.isEmpty()) break
+                // Half for the counts so far, half for a range's counts
+                // before they join them ([ValueWindow.stage]).
+                val share = partitionValuesHeldBytes / (2L * counting.size)
+                walks++
+                fileRanges(catalog, listOf(t.tableId), at, partitionRangeSize) { arms ->
+                    if (System.nanoTime() - deadline > 0) {
+                        throw HoglakeException.BackendQueryTimeout(
+                            "partition values of '$namespace.$table' did not finish counting within " +
+                                "$budgetMs ms (walk $walks of the manifest): " +
+                                "its partition fields have more distinct values than one request counts",
+                        )
+                    }
+                    val (sql, args) =
+                        filesIn(
+                            arms,
+                            "f.partition_values_json",
+                            " AND (f.end_snapshot IS NULL OR f.end_snapshot > ?)",
+                            listOf(at),
+                        )
+                    try {
+                        for (keys in counting.chunked(PARTITION_FIELDS_PER_READ)) {
+                            val conditions = keys.map { windows[it].condition(it) }
+                            val rows =
+                                queryCatalog(
+                                    catalog,
+                                    "SELECT pv.key, pv.value, COUNT(*) FROM ($sql) r, " +
+                                        "json_each(r.partition_values_json) pv " +
+                                        "WHERE ${conditions.joinToString(" OR ") { it.first }} " +
+                                        "GROUP BY pv.key, pv.value",
+                                    *args,
+                                    *conditions.flatMap { it.second }.toTypedArray(),
+                                ).rows
+                            // Held within its share before the next statement,
+                            // so a range never holds every field's reply.
+                            for (r in rows) windows[r[0].asLong().toInt()].stage(r[1] as? String, r[2].asLong())
+                            for (k in keys) windows[k].holdStaged(share)
+                            partitionValuesHeld?.invoke(windows.sumOf { it.heldBytes + it.stagedBytes })
+                        }
+                    } catch (tooLarge: HoglakeException.BackendResultTooLarge) {
+                        // The range is read again, narrower: what it staged
+                        // would count its files twice.
+                        for (k in counting) windows[k].discardStaged()
+                        throw tooLarge
+                    }
+                    // Only once every statement of the range answered.
+                    for (k in counting) windows[k].commit(share)
+                }
+                for (k in counting) windows[k].close(order, cap)
+            }
+            val fields =
+                spec.fields.zip(windows) { field, w ->
+                    PartitionFieldValues(
+                        sourceFieldId = field.sourceFieldId,
+                        transform = field.transform,
+                        transformParam = field.transformParam,
+                        values = w.top.map { it.first },
+                        truncated = w.distinct > cap,
+                    )
+                }
+            PartitionValues(spec.specId, fields)
+        }
+    }
+
+    /**
+     * One partition field's counting in [partitionValuesAt]: the counts of
+     * the values in its current window of the value space (after [after]
+     * when [started], up to [through] when [bounded]; NULL sorts first),
+     * the counts of the range being read ([stage]), and the ranking of
+     * the windows already closed.
+     */
+    private class ValueWindow(
+        order: Comparator<String?>,
+    ) {
+        private val counts = java.util.TreeMap<String?, Long>(order)
+        private val staged = java.util.TreeMap<String?, Long>(order)
+
+        /** The heap estimate of the window's counts. */
+        var heldBytes = 0L
+            private set
+
+        /** The heap estimate of the range's staged counts. */
+        var stagedBytes = 0L
+            private set
+        private var stagedBounded = false
+        private var stagedThrough: String? = null
+        private var started = false
+        private var after: String? = null
+        private var bounded = false
+        private var through: String? = null
+
+        /** The closed windows' most frequent values, at most the cap, in the listing's order. */
+        var top: List<Pair<String?, Long>> = emptyList()
+            private set
+
+        /** The closed windows' distinct values. */
+        var distinct = 0L
+            private set
+
+        /** True once a window reached past the greatest value. */
+        var done = false
+            private set
+
+        /** This field's (key [index]) window as a condition on `pv`, with its arguments. */
+        fun condition(index: Int): Pair<String, List<Any?>> {
+            val sql = StringBuilder("(pv.key = ?")
+            val args = mutableListOf<Any?>(index)
+            if (started) {
+                if (after == null) {
+                    sql.append(" AND pv.value IS NOT NULL")
+                } else {
+                    sql.append(" AND pv.value > ?")
+                    args += after
+                }
+            }
+            if (bounded) {
+                if (through == null) {
+                    sql.append(" AND pv.value IS NULL")
+                } else {
+                    sql.append(" AND (pv.value IS NULL OR pv.value <= ?)")
+                    args += through
+                }
+            }
+            return sql.append(")").toString() to args
+        }
+
+        /** Counts [n] files of the range being read with [value]; [commit] joins them to the window's. */
+        fun stage(
+            value: String?,
+            n: Long,
+        ) {
+            val before = staged[value]
+            if (before == null) stagedBytes += cost(value)
+            staged[value] = (before ?: 0L) + n
+        }
+
+        /**
+         * Drops the range's greatest staged values until they fit
+         * [bytes], keeping at least one, and remembers the greatest kept:
+         * the range has counted every value up to it, none above.
+         */
+        fun holdStaged(bytes: Long) {
+            if (stagedBytes <= bytes) return
+            while (stagedBytes > bytes && staged.size > 1) stagedBytes -= cost(staged.pollLastEntry().key)
+            stagedBounded = true
+            stagedThrough = staged.lastKey()
+        }
+
+        /** Forgets the range being read, which is read again. */
+        fun discardStaged() {
+            staged.clear()
+            stagedBytes = 0
+            stagedBounded = false
+            stagedThrough = null
+        }
+
+        /**
+         * Joins the range's staged counts to the window's, bounding the
+         * window where the range stopped counting ([holdStaged]), then
+         * drops the greatest values until the counts fit [bytes], keeping
+         * at least one, and bounds the window at the greatest kept.
+         */
+        fun commit(bytes: Long) {
+            if (stagedBounded) {
+                // The staged values are the window's, so this bound is
+                // never above the window's own.
+                val above = counts.tailMap(stagedThrough, false)
+                for (value in above.keys) heldBytes -= cost(value)
+                above.clear()
+                bounded = true
+                through = stagedThrough
+            }
+            for ((value, n) in staged) {
+                val before = counts[value]
+                if (before == null) heldBytes += cost(value)
+                counts[value] = (before ?: 0L) + n
+            }
+            discardStaged()
+            if (heldBytes <= bytes) return
+            while (heldBytes > bytes && counts.size > 1) heldBytes -= cost(counts.pollLastEntry().key)
+            bounded = true
+            through = counts.lastKey()
+        }
+
+        /** Joins the window's counts to the ranking and opens the window above it. */
+        fun close(
+            order: Comparator<Pair<String?, Long>>,
+            cap: Int,
+        ) {
+            distinct += counts.size
+            top = (top + counts.map { it.key to it.value }).sortedWith(order).take(cap)
+            if (bounded) {
+                started = true
+                after = through
+                bounded = false
+                through = null
+            } else {
+                done = true
+            }
+            counts.clear()
+            heldBytes = 0
+        }
+
+        /** A held count's heap estimate: the String's UTF-16 chars, the entry and the boxed count. */
+        private fun cost(value: String?) = 2L * (value?.length ?: 0) + PARTITION_VALUE_ENTRY_BYTES
+    }
 
     override fun fileStats(
         catalog: String,
@@ -2052,7 +3250,15 @@ class HogliteCatalogStore(
             val at = resolveRead(catalog, m, snapshot, atTimestamp)
             return retainedRead(catalog, at) {
                 val ns = namespaceForRead(catalog, namespace, at, headRead = snapshot == null && atTimestamp == null)
-                val t = tableAt(catalog, ns.namespaceId, namespace, table, at)
+                val t =
+                    tableForRead(
+                        catalog,
+                        ns,
+                        namespace,
+                        table,
+                        at,
+                        headRead = snapshot == null && atTimestamp == null,
+                    )
                 val row =
                     queryCatalog(
                         catalog,
@@ -2113,7 +3319,7 @@ class HogliteCatalogStore(
             // An explicit to_snapshot pins the feed: its table and namespace
             // are the ones alive at `to`, as for every other pinned read.
             val ns = namespaceForRead(catalog, namespace, to, headRead = toSnapshot == null)
-            val t = tableAt(catalog, ns.namespaceId, namespace, table, to)
+            val t = tableForRead(catalog, ns, namespace, table, to, headRead = toSnapshot == null)
             // TRUNCATE / replacement barrier: a window that crosses a
             // table_altered + table_deleted_from pair, or a table_replaced
             // row, cannot be represented by an append-oriented feed.
@@ -2132,7 +3338,8 @@ class HogliteCatalogStore(
                 ).firstRow()
             if (truncated != null) {
                 throw HoglakeException.ReconciliationRequired(
-                    "table '$namespace.$table' was truncated or replaced at snapshot ${truncated[0].asLong()}; " +
+                    "table '${t.namespace}.${t.name}' was truncated or replaced at snapshot " +
+                        "${truncated[0].asLong()}; " +
                         "changefeed window ($fromSnapshot, $to] cannot represent this deletion. " +
                         "Reconcile the destination from a full snapshot before advancing its checkpoint.",
                 )
@@ -2210,7 +3417,7 @@ class HogliteCatalogStore(
                             deleteFileId = r[0].asLong(),
                             dataFileId = r[1].asLong(),
                             path = r[2].asString(),
-                            fileFormat = "puffin",
+                            fileFormat = DeleteFile.FORMAT,
                             deleteCount = r[3].asLong(),
                             fileSizeBytes = r[4].asLong(),
                             beginSnapshot = r[5].asLong(),
@@ -2326,144 +3533,172 @@ class HogliteCatalogStore(
             val at = resolveRead(catalog, m, snapshot, atTimestamp)
             return retainedRead(catalog, at) {
                 val ns = namespaceForRead(catalog, namespace, at, headRead = snapshot == null && atTimestamp == null)
-                val t = tableAt(catalog, ns.namespaceId, namespace, table, at)
-                // The DV join picks the newest epoch VISIBLE AT the pin: history-
-                // preserving supersession means a pinned scan sees the vector
-                // that was live then.
-                // Only requested payload travels over the wire. Keyset pages share
-                // one logical snapshot AND the operation's immutable tenant binding.
-                val statsBytes = if (columnStats != null) "length(CAST(f.stats_json AS BLOB))" else "0"
-                val offsetBytes = if (splitOffsets) "length(CAST(f.split_offsets_json AS BLOB))" else "0"
-
-                fun boundedJson(
-                    column: String,
-                    bytes: String,
-                ): String =
-                    if (bytes == "0") {
-                        "NULL"
-                    } else {
-                        "CASE WHEN $bytes <= $SCAN_MAX_ROW_JSON_BYTES THEN $column ELSE NULL END"
-                    }
-                val projection =
-                    HogliteSql.FILE_COLUMNS
-                        .replace("f.stats_json", boundedJson("f.stats_json", statsBytes))
-                        .replace("f.split_offsets_json", boundedJson("f.split_offsets_json", offsetBytes))
+                val t =
+                    tableForRead(
+                        catalog,
+                        ns,
+                        namespace,
+                        table,
+                        at,
+                        headRead = snapshot == null && atTimestamp == null,
+                    )
+                val reader = HogliteScanReader(this, catalog, t.tableId, at, columnStats, splitOffsets)
+                // The scan wire contract is one list: refuse an oversized plan,
+                // never truncate it. The budget is charged before a payload is
+                // read alone, so an unaffordable one is never fetched.
+                val budget = HogliteScanBudget()
+                val collected = mutableListOf<Pair<ScanFile, FileRow>>()
                 var afterRow = -1L
                 var afterId = -1L
-                val budget = HogliteScanBudget()
-                var files: List<Pair<ScanFile, FileRow>>
-                val collected = mutableListOf<Pair<ScanFile, FileRow>>()
                 while (true) {
-                    val rows =
-                        queryCatalog(
-                            catalog,
-                            """SELECT $projection,
-                              d.delete_file_id, d.path, d.delete_count, d.file_size_bytes, d.begin_snapshot,
-                              $statsBytes, $offsetBytes
-                         FROM files f
-                         LEFT JOIN dvs d ON d.data_file_id = f.id
-                           AND d.begin_snapshot <= ? AND (d.end_snapshot IS NULL OR d.end_snapshot > ?)
-                           AND d.epoch = (SELECT MAX(d2.epoch) FROM dvs d2
-                                           WHERE d2.data_file_id = f.id AND d2.begin_snapshot <= ?
-                                             AND (d2.end_snapshot IS NULL OR d2.end_snapshot > ?))
-                        WHERE f.table_id = ? AND f.begin_snapshot <= ?
-                          AND (f.end_snapshot IS NULL OR f.end_snapshot > ?)
-                          AND (f.row_id_start, f.id) > (?, ?)
-                        ORDER BY f.row_id_start, f.id LIMIT ?""",
-                            at,
-                            at,
-                            at,
-                            at,
-                            t.tableId,
-                            at,
-                            at,
-                            afterRow,
-                            afterId,
-                            SCAN_PAGE_SIZE,
-                        )
-                    for (r in rows.rows) {
-                        if ((r[20].asLongOrNull() ?: 0L) > SCAN_MAX_ROW_JSON_BYTES ||
-                            (r[21].asLongOrNull() ?: 0L) > SCAN_MAX_ROW_JSON_BYTES
-                        ) {
-                            throw HoglakeException.Validation(
-                                "scan plan file metadata exceeds maximum $SCAN_MAX_ROW_JSON_BYTES bytes",
-                            )
-                        }
-                        // Conservative UTF-8 + JSON envelope budget, independent of
-                        // HTTP timeouts. Refuse, never return a truncated scan.
-                        budget.add(
-                            512L + json.writeValueAsBytes(r).size,
-                            (r[20].asLongOrNull() ?: 0L) + (r[21].asLongOrNull() ?: 0L),
-                        )
-                    }
-                    collected.addAll(
-                        rows.rows.map { r ->
-                            val fr = toFileRow(r)
-                            val dv =
-                                if (r[15] == null) {
-                                    null
-                                } else {
-                                    DeleteFile(
-                                        deleteFileId = r[15].asLong(),
-                                        dataFileId = fr.file.dataFileId,
-                                        path = r[16].asString(),
-                                        fileFormat = "puffin",
-                                        deleteCount = r[17].asLong(),
-                                        fileSizeBytes = r[18].asLong(),
-                                        beginSnapshot = r[19].asLong(),
-                                    )
-                                }
-                            ScanFile(fr.file, dv) to fr
-                        },
-                    )
-                    if (rows.rows.size < SCAN_PAGE_SIZE) break
-                    val last = rows.rows.last()
-                    afterRow = last[7].asLong()
-                    afterId = last[0].asLong()
+                    val rows = reader.page(afterRow, afterId)
+                    rows.forEach { budget.add(it.responseBytes, it.payloadBytes) }
+                    collected += reader.toFiles(rows) { grown -> budget.grow(grown, grown) }
+                    if (rows.size < SCAN_PAGE_SIZE) break
+                    afterRow = rows.last().rowIdStart
+                    afterId = rows.last().fileId
                 }
                 // A file whose DV lies outside the prefix goes with it: serving
                 // the file without its vector would resurrect deleted rows.
-                files =
+                return reader.attach(
                     underTrustedPrefix(catalog, m, "scan", collected) { (sf, _) ->
                         listOfNotNull(sf.dataFile.path, sf.deleteFile?.path)
-                    }
-                val providedFiles =
-                    if (columnStats == null) {
-                        0L
-                    } else {
-                        files.count { it.first.dataFile.statsState == StatsState.PROVIDED }.toLong()
-                    }
-                if (columnStats != null && providedFiles > 0) {
-                    val columns = columnsAt(catalog, t.tableId, at)
-                    // Match PostgreSQL's column-tree contract, including childless
-                    // VARIANTs in the conservative cap. This does not generate rows
-                    // for columns with no stored statistics.
-                    val leaves = columns.flatMap { it.selfAndDescendants() }.filter { it.children.isEmpty() }
-                    val leafIds = leaves.map { it.fieldId }.toSet()
-                    com.posthog.hoglake.service.enforceScanColumnStatsEntryCap(providedFiles, leafIds, columnStats)
-                    val wanted = columnStats.fieldIds?.intersect(leafIds) ?: leafIds
-                    val byId = columnsByFieldId(columns)
-                    files =
-                        files.map { (sf, fr) ->
-                            // Eligibility is the state captured with the selected file,
-                            // never a later hydration result. Payloads across queries
-                            // are not a new frozen statistics snapshot.
-                            if (sf.dataFile.statsState != StatsState.PROVIDED) {
-                                sf to fr
-                            } else {
-                                val stats = resolveStoredStats(fr.statsJson, byId, wanted)
-                                sf.copy(dataFile = sf.dataFile.copy(columnStats = stats)) to fr
+                    },
+                )
+            }
+        }
+
+    /**
+     * One page of [planScan]'s plan, closing at the same files as
+     * PostgreSQL's ([ScanService.planScanPage]): each file is charged
+     * [ScanPageBudget.estimate] whole, statistics and offsets attached, in
+     * key order, and the page ends at its file count or the first file the
+     * budget refuses. The measured row sizes only decide how many rows are
+     * completed (payloads read alone, statistics resolved) at a time, about
+     * twice the room left, so a page never reads far past where it closes.
+     *
+     * Each statement examines a bounded window of keys
+     * ([HogliteScanReader.window]) and selects visibility per key, so a run
+     * of rows the snapshot does not see is passed over a window at a time,
+     * charged to [ScanPageLimits.skipAllowance]; past it the page ends short
+     * or empty and the token resumes after the last key examined.
+     * `retainedRead`'s floor check, after every statement, makes a snapshot
+     * expired since the first page a 410.
+     */
+    override fun planScanPage(
+        catalog: String,
+        namespace: String,
+        table: String,
+        snapshot: Long?,
+        atTimestamp: Instant?,
+        columnStats: ScanService.ColumnStatsRequest?,
+        splitOffsets: Boolean,
+        paging: ScanPaging,
+    ): ScanPage =
+        catalogOperation(catalog) {
+            val m = meta(catalog)
+            val at = paging.resolving { resolveRead(catalog, m, snapshot, atTimestamp) }
+            val headRead = snapshot == null && atTimestamp == null
+            return retainedRead(catalog, at) {
+                val ns = namespaceForRead(catalog, namespace, at, headRead)
+                val t = tableForRead(catalog, ns, namespace, table, at, headRead)
+                val pageSize = paging.requestedPageSize(scanPageLimits)
+                val scope =
+                    ScanPageToken.scopeOf(
+                        HoglitePartitionLookup.incarnationId(boundTenant(catalog)),
+                        t.tableId,
+                        t.tableUuid,
+                        at,
+                        pageSize,
+                        columnStats,
+                        splitOffsets,
+                    )
+                paging.requireScope(scope)
+                val reader = HogliteScanReader(this, catalog, t.tableId, at, columnStats, splitOffsets)
+                val leafIds = if (columnStats != null) reader.leafFieldIds else emptySet()
+                val limit = scanPageLimits.effectivePageSize(pageSize, columnStats, leafIds)
+                val budget = ScanPageBudget(scanPageLimits.pageTargetBytes)
+                val files = mutableListOf<ScanFile>()
+                var afterRow = paging.token?.afterRow ?: -1L
+                var afterId = paging.token?.afterId ?: -1L
+                var complete = false
+                // Rows the snapshot does not see that the page may still pass over.
+                var skipLeft = scanPageLimits.skipAllowance.toLong()
+                walk@ while (true) {
+                    // A statement's last row is a look-ahead, never completed: when
+                    // the statement comes back full it tells a full page from the
+                    // last one, as PostgreSQL's window does, and is read again by
+                    // the next statement when the page has room for it.
+                    val remaining = limit - files.size
+                    val want = minOf(SCAN_PAGE_SIZE, remaining + 1)
+                    // Each statement examines at most SCAN_PAGE_SIZE keys past the rows
+                    // it wants (and no more of the allowance than is left), so no
+                    // statement walks an unbounded run of rows an old snapshot does not
+                    // see, a table the snapshot sees whole costs each statement at most
+                    // want + 256 keys, not the allowance, and a small page crosses such
+                    // a run 256 keys at a time, not a few.
+                    val examine = want + minOf(skipLeft, SCAN_PAGE_SIZE.toLong())
+                    val window = reader.window(afterRow, afterId, want, examine)
+                    val fetched = window.rows
+                    val rows = fetched.take(want - 1)
+                    var start = 0
+                    while (start < rows.size) {
+                        val room = scanPageLimits.pageTargetBytes - budget.bytes
+                        var end = start + 1
+                        var measured = rows[start].responseBytes
+                        while (end < rows.size && measured + rows[end].responseBytes <= 2 * room) {
+                            measured += rows[end].responseBytes
+                            end++
+                        }
+                        val chunk = rows.subList(start, end)
+                        // Growth since the rows were measured is in each file's estimate.
+                        val completed = reader.attach(reader.toFiles(chunk) {}, enforceCap = false)
+                        // A file (or its DV) outside the trusted prefix is dropped as
+                        // [planScan] drops it; the page's cursor still passes over it.
+                        val served =
+                            java.util.Collections.newSetFromMap(java.util.IdentityHashMap<ScanFile, Boolean>()).apply {
+                                addAll(
+                                    underTrustedPrefix(catalog, m, "scan", completed) {
+                                        listOfNotNull(it.dataFile.path, it.deleteFile?.path)
+                                    },
+                                )
                             }
+                        for ((i, file) in completed.withIndex()) {
+                            if (file !in served) {
+                                afterRow = chunk[i].rowIdStart
+                                afterId = chunk[i].fileId
+                                continue
+                            }
+                            if (!budget.tryAdd(ScanPageBudget.estimate(file))) break@walk
+                            files += file
+                            afterRow = chunk[i].rowIdStart
+                            afterId = chunk[i].fileId
                         }
-                }
-                if (splitOffsets) {
-                    files =
-                        files.map { (sf, fr) ->
-                            val offsets = fr.splitOffsetsJson?.let { json.readValue<List<Long>>(it) }
-                            sf.copy(dataFile = sf.dataFile.copy(splitOffsets = offsets)) to fr
+                        start = end
+                    }
+                    if (fetched.size == want) {
+                        // The look-ahead stays unread: the walk passed the unseen rows
+                        // before the last row it took, at most what was left (want - 1
+                        // rows taken within want + min(skipLeft, 256) keys).
+                        skipLeft -= rows.last().pos - rows.size
+                    } else {
+                        // Every visible file of the window was taken: the same statement
+                        // says where the window ends.
+                        if (window.examined < examine) {
+                            complete = true
+                            break
                         }
+                        // The walk passes the window's unseen tail too, and a page past
+                        // its allowance ends there, short or empty, as on PostgreSQL.
+                        afterRow = checkNotNull(window.lastRow) { "a full scan window has a last key" }
+                        afterId = checkNotNull(window.lastId) { "a full scan window has a last key" }
+                        skipLeft -= window.examined - fetched.size
+                        if (skipLeft < 0) break
+                    }
+                    if (files.size == limit) break
                 }
-                return files.map { it.first }
+                val next = if (complete) null else ScanPageToken(at, afterRow, afterId, pageSize, scope).encode()
+                return ScanPage(at, t.tableUuid, files, next)
             }
         }
 
@@ -2472,23 +3707,47 @@ class HogliteCatalogStore(
     override fun listConsumers(catalog: String): List<ConsumerTableOffset> =
         catalogOperation(catalog) {
             meta(catalog)
-            return queryCatalog(
-                catalog,
-                """SELECT o.consumer_id, o.table_uuid, o.committed_snapshot, o.updated_at,
-                      t.namespace, t.name, CASE WHEN t.dropped_snapshot IS NULL THEN 0 ELSE 1 END
-                 FROM offsets o LEFT JOIN tables t ON t.table_uuid = o.table_uuid
-                ORDER BY o.consumer_id, t.namespace NULLS LAST, t.name NULLS LAST, o.table_uuid""",
-            ).rows.map { r ->
-                ConsumerTableOffset(
-                    consumerId = r[0].asString(),
-                    tableUuid = UUID.fromString(r[1].asString()),
-                    committedSnapshot = r[2].asLong(),
-                    updatedAt = HogliteSchema.parse(r[3].asString()),
-                    namespace = r[4] as? String,
-                    tableName = r[5] as? String,
-                    tableDropped = r[6].asLongOrNull() == 1L,
-                )
-            }
+            // Keyset pages under hoglited's row cap (#686) on the offsets
+            // primary key, sorted into the listing's order here. A key with
+            // the table's namespace and name would follow a rename or a
+            // purge between pages, and skip or repeat that offset; the key
+            // here cannot change, and each page is a walk of its index.
+            // Offsets are not versioned, so as on any page boundary a commit
+            // between pages shows in the pages read after it.
+            val size = offsetPageSize
+            val rows =
+                keysetPages(null, size) { last ->
+                    queryCatalog(
+                        catalog,
+                        """SELECT o.consumer_id, o.table_uuid, o.committed_snapshot, o.updated_at,
+                              t.namespace, t.name, CASE WHEN t.dropped_snapshot IS NULL THEN 0 ELSE 1 END
+                         FROM offsets o LEFT JOIN tables t ON t.table_uuid = o.table_uuid
+                        ${if (last == null) "" else "WHERE (o.consumer_id, o.table_uuid) > (?, ?)"}
+                        ORDER BY o.consumer_id, o.table_uuid
+                        LIMIT $size""",
+                        *(last?.let { arrayOf(it[0], it[1]) } ?: emptyArray()),
+                    ).rows
+                }.map { r ->
+                    ConsumerTableOffset(
+                        consumerId = r[0].asString(),
+                        tableUuid = UUID.fromString(r[1].asString()),
+                        committedSnapshot = r[2].asLong(),
+                        updatedAt = HogliteSchema.parse(r[3].asString()),
+                        namespace = r[4] as? String,
+                        tableName = r[5] as? String,
+                        tableDropped = r[6].asLongOrNull() == 1L,
+                    )
+                }
+            // The order the single statement's `ORDER BY o.consumer_id,
+            // t.namespace NULLS LAST, t.name NULLS LAST, o.table_uuid` gave:
+            // BINARY, an offset with no table last.
+            val binary = Comparator(::binaryOrder)
+            return rows.sortedWith(
+                compareBy(binary, ConsumerTableOffset::consumerId)
+                    .thenBy(nullsLast(binary), ConsumerTableOffset::namespace)
+                    .thenBy(nullsLast(binary), ConsumerTableOffset::tableName)
+                    .thenBy(binary) { it.tableUuid.toString() },
+            )
         }
 
     override fun listOffsets(
@@ -2497,12 +3756,18 @@ class HogliteCatalogStore(
     ): List<ConsumerOffset> =
         catalogOperation(catalog) {
             meta(catalog)
-            return queryCatalog(
-                catalog,
-                "SELECT consumer_id, table_uuid, committed_snapshot, updated_at FROM offsets " +
-                    "WHERE consumer_id = ? ORDER BY table_uuid",
-                consumerId,
-            ).rows.map { r ->
+            // Keyset pages under hoglited's row cap (#686).
+            val size = offsetPageSize
+            return keysetPages(null, size) { last ->
+                queryCatalog(
+                    catalog,
+                    "SELECT consumer_id, table_uuid, committed_snapshot, updated_at FROM offsets " +
+                        "WHERE consumer_id = ?" + (if (last == null) "" else " AND table_uuid > ?") +
+                        " ORDER BY table_uuid LIMIT $size",
+                    consumerId,
+                    *(last?.let { arrayOf(it[1]) } ?: emptyArray()),
+                ).rows
+            }.map { r ->
                 ConsumerOffset(
                     consumerId = r[0].asString(),
                     tableUuid = UUID.fromString(r[1].asString()),
@@ -2576,9 +3841,13 @@ class HogliteCatalogStore(
             val now = HogliteSchema.now()
             val tx = HogliteTx()
             // Monotonic: never move BACKWARDS. An EQUAL re-commit is the
-            // Postgres upsert's `<= EXCLUDED` arm — accepted, a no-op — which
-            // is what makes a client retry of a timed-out-but-applied call
-            // safe (each call carries a fresh txid).
+            // Postgres upsert's `<= EXCLUDED` arm — accepted, a no-op. Yet
+            // a client retry of a timed-out-but-applied call does not
+            // converge (#682): each call carries a fresh txid, so behind an
+            // offset another worker committed in between it answers 409
+            // offset_regression for a write that applied, and an equal one
+            // moves updated_at. So an unknown outcome invites no retry
+            // (WriteReplay.UNCONDITIONAL at the runTx below).
             // The expiry floor, re-asserted IN the transaction: the preflight
             // read is a separate request, and a sweep that advanced the floor
             // in between must not let this offset land below it.
@@ -2630,7 +3899,7 @@ class HogliteCatalogStore(
                 consumerId,
                 tableUuid.toString(),
             )
-            runTx(catalog, freshTxid("offset"), null, tx)
+            runTx(catalog, freshTxid("offset"), null, tx, replay = WriteReplay.UNCONDITIONAL)
             return ConsumerOffset(consumerId, tableUuid, snapshotId, HogliteSchema.parse(now))
         }
 
@@ -2640,10 +3909,15 @@ class HogliteCatalogStore(
         catalog: String,
         request: CommitRequest,
         userAgent: String?,
-    ): CommitResult =
-        catalogOperation(catalog) {
+        allowedAppendTableUuids: Set<String>?,
+    ): CommitResult {
+        if (allowedAppendTableUuids != null) {
+            throw HoglakeException.Forbidden("append-only table tokens are not supported on hoglite")
+        }
+        return catalogOperation(catalog) {
             HogliteCommit.commit(this, catalog, request)
         }
+    }
 
     override fun receipt(
         catalog: String,
@@ -2655,22 +3929,63 @@ class HogliteCatalogStore(
 
     // ==================== shared internals =================================
 
-    /** Recheck retention after all dependent reads, including reads that fail after expiry removes their rows. */
-    private inline fun <T> retainedRead(
+    /**
+     * Recheck retention after all dependent reads, including reads that
+     * fail after expiry removes their rows. It detects an expiry that
+     * passed [at] during [body]; nothing keeps [at] from expiring.
+     *
+     * With [floor], the expiry floor [body] counted retained change rows
+     * from, a sweep that moved the floor without passing [at] is Expired
+     * too: the reads before it counted rows the reads after it no longer
+     * see, so the answer mixes two retention windows. A [headRetried]
+     * read then reads again from the new head.
+     */
+    internal inline fun <T> retainedRead(
         catalog: String,
         at: Long,
+        floor: Long? = null,
         body: () -> T,
     ): T =
         try {
             body()
         } finally {
-            val floor =
+            val now =
                 queryCatalog(catalog, "SELECT earliest_snapshot_id FROM meta WHERE id = 1").firstRow()
-                    ?: throw HoglakeException.NotFound("catalog '$catalog' not found")
-            if (at < floor[0].asLong()) {
+                    ?.get(0)?.asLong() ?: throw HoglakeException.NotFound("catalog '$catalog' not found")
+            if (at < now) {
                 throw HoglakeException.Expired("snapshot $at expired while reading metadata")
             }
+            if (floor != null && floor != now) {
+                throw HoglakeException.Expired(
+                    "the expiry floor moved from $floor to $now while reading snapshot $at",
+                )
+            }
         }
+
+    /**
+     * [read], once more from the new head when a [headRead] of several
+     * statements ends [HoglakeException.Expired], at most
+     * [HEAD_READ_ATTEMPTS] times (#686). Such a read pins the head its
+     * first statement saw, and a commit plus an expiry sweep before its
+     * last statement can move the floor past that head: on Postgres the
+     * same listing is one statement and cannot expire. A pinned read's
+     * Expired is final. The last attempt's Expired is too, which takes a
+     * retention shorter than the read.
+     */
+    internal inline fun <T> headRetried(
+        headRead: Boolean,
+        read: () -> T,
+    ): T {
+        var attempt = 1
+        while (true) {
+            try {
+                return read()
+            } catch (e: HoglakeException.Expired) {
+                if (!headRead || attempt == HEAD_READ_ATTEMPTS) throw e
+                attempt++
+            }
+        }
+    }
 
     /**
      * The one meta row of a catalog tenant. [dataPath] is the TRUSTED
@@ -2771,20 +4086,35 @@ class HogliteCatalogStore(
         )
 
     /**
-     * THE ONE PLACE the tenant's data_path is read: [row] is a [metaSql]
-     * row and [served] the data_path hoglite sent beside it
-     * ([HogliteQueryResult.dataPath]). The served value wins; the row's
-     * is compared and nothing more (see [servedDataPath]).
+     * A [metaSql] row as the meta row of [catalog], and THE ONE PLACE the
+     * tenant's data_path is read: [served] is the data_path hoglite sent
+     * beside the row ([HogliteQueryResult.dataPath]). The served value
+     * wins; the row's is compared and nothing more (see [servedDataPath]).
+     *
+     * The row's name must be [catalog]: [tenants] is the caller's mapping,
+     * and a mapping error (a token whose `cat` names one catalog and whose
+     * `rtg.t` is another catalog's tenant) must not serve, write or drop
+     * the other catalog under the requested name (#670). The mismatch is
+     * NotFound for the REQUESTED catalog, which names nothing about the
+     * tenant's actual catalog to the caller; the warning carries both for
+     * the operator. Every path that reads the meta row parses it here, and
+     * the drop fence ([runTx]) guards the same equality for every
+     * mutating transaction, so a write with no meta read is refused too.
      */
     internal fun metaRow(
         catalog: String,
         row: List<Any?>,
         served: String?,
     ): MetaRow {
+        val name = row[0].asString()
+        if (name != catalog) {
+            log.warn { "catalog '$catalog' resolved to a tenant whose meta names '$name'; refusing" }
+            throw missingCatalog(catalog)
+        }
         val rowDataPath = row[1].asString()
         val trusted = servedDataPath(catalog, rowDataPath, served)
         return MetaRow(
-            name = row[0].asString(),
+            name = name,
             dataPath = trusted ?: rowDataPath,
             head = row[2].asLong(),
             schemaVersion = row[3].asLong(),
@@ -2850,6 +4180,44 @@ class HogliteCatalogStore(
         rowDataPath: String,
         served: String?,
     ): String = servedDataPath(catalog, rowDataPath, served) ?: throw dataPathUnverified(catalog)
+
+    /**
+     * [trusted], a catalog's TRUSTED data_path ([trustedDataPath]: the
+     * manifest's, never the row's), held to its placement under
+     * [template] (HOGLAKE_HOGLITE_DATA_PATH_TEMPLATE) when one is set:
+     * the manifest is the authority, and the template is the operator's
+     * statement of where every catalog lives, so a storage-acting path
+     * runs only where BOTH agree. The placement (or [trusted], without a
+     * template) is returned. A trusted path that is not the placement (a
+     * catalog created before the template, or under another one) is
+     * audited (`data_path_placement_mismatch`, outcome
+     * `invariant_violation`), counted, and refused with [refuse]'s
+     * exception, the [surface]'s own refusal. Callers resolve [trusted]
+     * first, so a legacy tenant is [HoglakeException.DataPathUnverified]
+     * whether or not a template is set.
+     */
+    internal fun placedDataPath(
+        catalog: String,
+        trusted: String,
+        template: String?,
+        surface: String,
+        refuse: (placed: String) -> Throwable,
+    ): String {
+        if (template == null) return trusted
+        val placed = HogliteHydrator.placement(template, catalog)
+        if (trusted.trimEnd('/') == placed) return placed
+        Metrics.hogliteDataPathPlacementMismatch(catalog, surface)
+        Audit.event(
+            "data_path_placement_mismatch",
+            catalog,
+            null,
+            outcome = "invariant_violation",
+            detail =
+                "$surface refused: the tenant manifest's data_path '${Identifiers.cap(trusted)}' is not the " +
+                    "catalog's placement '$placed' under HOGLAKE_HOGLITE_DATA_PATH_TEMPLATE",
+        )
+        throw refuse(placed)
+    }
 
     private fun dataPathUnverified(catalog: String): HoglakeException.DataPathUnverified =
         HoglakeException.DataPathUnverified(
@@ -2954,32 +4322,54 @@ class HogliteCatalogStore(
                     "(earliest retained snapshot is ${m.earliestSnapshotId})",
             )
 
+    /**
+     * The live namespace named [namespace] AFTER FOLDING ASCII case
+     * ([HogliteNames], [NameResolution]), read together with the meta
+     * row; the answer carries the STORED name. This is the pre-flight
+     * read of every namespace- and table-scoped write (dropNamespace,
+     * dropTable, truncateTable, createTable, views) and of [liveTable],
+     * and those writes answer from it before [runTx]'s name guard runs: a
+     * stale expected id or UUID is a 409 carrying the live one, a
+     * contained namespace a 403, an unknown name the namespace 404, two
+     * fold-equal namespaces neither spelled as asked 422
+     * `ambiguous_name`. Checking the meta row here keeps a mis-mapped
+     * tenant (#670) the catalog 404 on those answers too, at no extra
+     * round trip, in hoglake's check order (the catalog before the
+     * namespace).
+     */
     internal fun liveNamespace(
         catalog: String,
         namespace: String,
-    ): NamespaceInfo =
-        queryCatalog(
-            catalog,
-            "SELECT $NAMESPACE_COLUMNS FROM namespaces WHERE name = ? AND dropped_snapshot IS NULL",
-            namespace,
-        ).firstRow()?.let { namespaceInfo(it) }
+    ): NamespaceInfo {
+        val (metaResult, nsResult) =
+            readCatalog(
+                catalog,
+                listOf(
+                    HogliteStatement(metaSql),
+                    HogliteStatement(HogliteNames.LIVE_NAMESPACE_CANDIDATES, HogliteNames.nameArgs(namespace)),
+                ),
+            )
+        metaRow(catalog, metaResult)
+        return resolveNamespace(namespace, nsResult.rows)
             ?: throw HoglakeException.NotFound("namespace '$namespace' in catalog '$catalog'")
+    }
 
-    /** The namespace incarnation alive at [at]: created at or before it, not dropped by it. */
-    private fun namespaceAt(
+    /** [NameResolution] over namespace candidate rows read with [HogliteNames]' namespace columns. */
+    internal fun resolveNamespace(
+        requested: String,
+        rows: List<List<Any?>>,
+    ): NamespaceInfo? = NameResolution.resolve("namespace", requested, rows.map { namespaceInfo(it) }) { it.name }
+
+    /** The namespace incarnation alive at [at], resolved by fold: created at or before it, not dropped by it. */
+    internal fun namespaceAt(
         catalog: String,
         namespace: String,
         at: Long,
     ): NamespaceInfo =
-        queryCatalog(
-            catalog,
-            "SELECT $NAMESPACE_COLUMNS FROM namespaces WHERE name = ? AND created_snapshot <= ? " +
-                "AND (dropped_snapshot IS NULL OR dropped_snapshot > ?)",
+        resolveNamespace(
             namespace,
-            at,
-            at,
-        ).firstRow()?.let { namespaceInfo(it) }
-            ?: throw HoglakeException.NotFound("namespace '$namespace' in catalog '$catalog' at snapshot $at")
+            queryCatalog(catalog, HogliteNames.NAMESPACE_AT_CANDIDATES, namespace, at, at, namespace).rows,
+        ) ?: throw HoglakeException.NotFound("namespace '$namespace' in catalog '$catalog' at snapshot $at")
 
     /**
      * The namespace a READ resolves [namespace] to: the live one for a
@@ -3008,7 +4398,7 @@ class HogliteCatalogStore(
             row[2]?.let { NamespaceContainment(it.asString(), row[3].asLong()) },
         )
 
-    /** A live table row as the store uses one. */
+    /** A live table row as the store uses one. [namespace] and [name] are the STORED names. */
     internal class TableRow(
         val tableId: Long,
         val tableUuid: UUID,
@@ -3021,53 +4411,111 @@ class HogliteCatalogStore(
         val schemaVersion: Long,
     )
 
-    /** Resolve (namespace, name) at [at]: the VERSION visible then, of an incarnation alive then. */
+    /**
+     * [NameResolution] over table candidate rows read with
+     * [TABLE_ROW_COLUMNS] first (the stored name at index 4). [namespace]
+     * is the namespace's STORED name, for the ambiguity refusal.
+     */
+    internal fun resolveTable(
+        namespace: String,
+        requested: String,
+        rows: List<List<Any?>>,
+    ): List<Any?>? =
+        NameResolution.resolve("table", requested, rows, NameResolution.inNamespace(namespace)) {
+            it[4].asString()
+        }
+
+    /**
+     * Resolve (namespace, name) at [at], by fold: the VERSION visible
+     * then, of an incarnation alive then, so the answer carries the name
+     * the table HAD at [at]. [namespace] is the requested spelling and
+     * words the 404; [storedNamespace] is the resolved namespace's stored
+     * name and words the ambiguity.
+     *
+     * Bounded by the namespace: `table_versions_name` leads with
+     * namespace_id, and the NOCASE comparison filters that namespace's
+     * versions, as an exact name at a snapshot already scans them on
+     * PostgreSQL (docs/identifier-case.md: reads at a snapshot do not get
+     * slower).
+     */
     internal fun tableAt(
         catalog: String,
         namespaceId: Long,
         namespace: String,
         table: String,
         at: Long,
+        storedNamespace: String,
     ): TableRow {
+        val rows = queryCatalog(catalog, TABLE_AT_SQL, namespaceId, table, at, at, at, at, table).rows
         val row =
-            queryCatalog(
-                catalog,
-                "SELECT t.id, t.table_uuid, v.namespace_id, v.namespace, v.name, v.comment, " +
-                    "v.properties_json, t.next_row_id, t.schema_version FROM table_versions v " +
-                    "JOIN tables t ON t.id = v.table_id " +
-                    "WHERE v.namespace_id = ? AND v.name = ? " +
-                    "AND v.begin_snapshot <= ? AND (v.end_snapshot IS NULL OR v.end_snapshot > ?) " +
-                    "AND t.created_snapshot <= ? AND (t.dropped_snapshot IS NULL OR t.dropped_snapshot > ?)",
-                namespaceId,
-                table,
-                at,
-                at,
-                at,
-                at,
-            ).firstRow()
+            resolveTable(storedNamespace, table, rows)
                 ?: throw HoglakeException.NotFound(
                     "table '$namespace.$table' in catalog '$catalog' at snapshot $at",
                 )
         return tableRowOf(row)
     }
 
+    /**
+     * [tableAt] for a read that may be at head ([headRead]: no snapshot or
+     * timestamp asked for, [ns] the LIVE namespace). At head the table is
+     * found through `tables`' head name ([TABLE_AT_HEAD_NAME_SQL]), so a
+     * released tenant without `table_versions_name_nocase` scans one
+     * namespace's live tables, not its version history; the version is
+     * still the one visible at [at]. Nothing found falls back to [tableAt],
+     * which is exact: a table renamed or dropped since [at] is no longer
+     * under its head name but still has its version at [at].
+     */
+    internal fun tableForRead(
+        catalog: String,
+        ns: NamespaceInfo,
+        namespace: String,
+        table: String,
+        at: Long,
+        headRead: Boolean,
+    ): TableRow {
+        if (headRead) {
+            val rows =
+                queryCatalog(
+                    catalog,
+                    TABLE_AT_HEAD_NAME_SQL,
+                    at,
+                    at,
+                    ns.name,
+                    table,
+                    ns.namespaceId,
+                    at,
+                    table,
+                    table,
+                ).rows
+            resolveTable(ns.name, table, rows)?.let { return tableRowOf(it) }
+        }
+        return tableAt(catalog, ns.namespaceId, namespace, table, at, ns.name)
+    }
+
+    /**
+     * The live table (namespace, name), both resolved by fold. The table
+     * is read from `tables`' head name keyed on the namespace's STORED
+     * name ([HogliteNames]), so the lookup is bounded by one namespace.
+     */
     internal fun liveTable(
         catalog: String,
         namespace: String,
         table: String,
     ): TableRow {
         val ns = liveNamespace(catalog, namespace)
-        val row =
+        val rows =
             queryCatalog(
                 catalog,
-                "SELECT t.id, t.table_uuid, v.namespace_id, v.namespace, v.name, v.comment, " +
-                    "v.properties_json, t.next_row_id, t.schema_version FROM table_versions v " +
-                    "JOIN tables t ON t.id = v.table_id " +
-                    "WHERE v.namespace_id = ? AND v.name = ? AND v.end_snapshot IS NULL " +
-                    "AND t.dropped_snapshot IS NULL",
-                ns.namespaceId,
+                "SELECT $TABLE_ROW_COLUMNS FROM tables t " +
+                    "JOIN table_versions v ON v.table_id = t.id AND v.end_snapshot IS NULL " +
+                    "WHERE t.namespace = ? AND t.name = ? COLLATE NOCASE AND t.dropped_snapshot IS NULL " +
+                    "ORDER BY t.name = ? DESC, t.name LIMIT ${NameResolution.CANDIDATE_LIMIT}",
+                ns.name,
                 table,
-            ).firstRow()
+                table,
+            ).rows
+        val row =
+            resolveTable(ns.name, table, rows)
                 ?: throw HoglakeException.NotFound("table '$namespace.$table' in catalog '$catalog'")
         return tableRowOf(row)
     }
@@ -3098,18 +4546,36 @@ class HogliteCatalogStore(
         val comment: String?,
     )
 
-    /** The column forest visible at [at], parents before children. */
+    /**
+     * The column forest visible at [at], parents before children. With [latestTypes], each column's type
+     * and type params are those of its field id's LATEST row, live or dropped: an id-less file's binding
+     * (the Hoglite half of [com.posthog.hoglake.hydrator.Hydrator]'s `catalogColumns`). The names must be
+     * [at]'s, but a width-changing promote after [at] re-encodes only the stats that existed when it ran,
+     * and a promote then a drop leaves no live row while a snapshot between the two reads the promoted
+     * type. One row per column visible at [at], each joined to its latest row by a primary-key probe, so
+     * the result is as large as that schema, not the table's whole column history.
+     */
     internal fun columnsAt(
         catalog: String,
         tableId: Long,
         at: Long,
+        latestTypes: Boolean = false,
     ): List<Column> {
         val rows =
             queryCatalog(
                 catalog,
-                "SELECT field_id, parent_field_id, ordinal, name, type, type_params_json, nullable, comment " +
-                    "FROM columns WHERE table_id = ? AND begin_snapshot <= ? " +
-                    "AND (end_snapshot IS NULL OR end_snapshot > ?)",
+                if (latestTypes) {
+                    "SELECT c.field_id, c.parent_field_id, c.ordinal, c.name, l.type, l.type_params_json, " +
+                        "c.nullable, c.comment FROM columns c JOIN columns l ON l.table_id = c.table_id " +
+                        "AND l.field_id = c.field_id AND l.begin_snapshot = (SELECT MAX(m.begin_snapshot) " +
+                        "FROM columns m WHERE m.table_id = c.table_id AND m.field_id = c.field_id) " +
+                        "WHERE c.table_id = ? AND c.begin_snapshot <= ? " +
+                        "AND (c.end_snapshot IS NULL OR c.end_snapshot > ?)"
+                } else {
+                    "SELECT field_id, parent_field_id, ordinal, name, type, type_params_json, nullable, comment " +
+                        "FROM columns WHERE table_id = ? AND begin_snapshot <= ? " +
+                        "AND (end_snapshot IS NULL OR end_snapshot > ?)"
+                },
                 tableId,
                 at,
                 at,
@@ -3121,7 +4587,11 @@ class HogliteCatalogStore(
                     ordinal = r[2].asLong().toInt(),
                     name = r[3].asString(),
                     type = ColType.fromWire(r[4].asString()),
-                    typeParams = (r[5] as? String)?.let { json.readValue<Map<String, Any?>>(it) },
+                    typeParams =
+                        (r[5] as? String)
+                            ?.trim()
+                            ?.takeUnless { it.isEmpty() || it == "null" }
+                            ?.let { json.readValue<Map<String, Any?>>(it) },
                     nullable = r[6].asLong() != 0L,
                     comment = r[7] as? String,
                 )
@@ -3288,10 +4758,10 @@ class HogliteCatalogStore(
         catalog: String,
         tableId: Long,
         at: Long,
+        sort: SortSpec?,
         page: List<FileRow>,
     ): List<DataFile> {
         if (page.isEmpty()) return emptyList()
-        val sort = sortSpecAt(catalog, tableId, at)
         if (sort == null || sort.fields.isEmpty()) {
             return page.map { fr ->
                 val f = fr.file
@@ -3319,7 +4789,21 @@ class HogliteCatalogStore(
         }
     }
 
-    /** Record each outcome after the run. Ledger failures never replace the task outcome. */
+    /**
+     * Record each outcome after the run. Ledger failures never replace the task outcome, except a token
+     * that lapsed at the ledger write ([HoglakeException.CommitOutcomeUnknown.tokenLapsed], #680): it
+     * fails a run that succeeded, so the request answers 503, not 200, and takes the place of a failed
+     * run's own failure, which it carries as suppressed: every route maps the exception it is thrown.
+     *
+     * The run is ONE catalog operation, so a manual sweep (`POST
+     * .../maintenance/compact` and its kin, on the request thread) holds
+     * its request's bulkhead permit from before its first call to after
+     * the ledger write — across its rewrites and object-store work too,
+     * since that is how long it holds the thread — and every store call
+     * it makes runs under that permit rather than taking and returning
+     * one of its own ([catalogOperation]). A background loop's sweep has
+     * no admission and takes none (#679).
+     */
     internal fun <T> recorded(
         catalog: String,
         task: com.posthog.hoglake.model.MaintenanceTask,
@@ -3328,38 +4812,48 @@ class HogliteCatalogStore(
     ): T =
         catalogOperation(catalog) {
             val startedAt = java.time.Instant.now()
-            try {
-                val result = body()
-                recordRun(
-                    catalog,
-                    task,
-                    trigger,
-                    startedAt,
-                    java.time.Instant.now(),
-                    com.posthog.hoglake.model.MaintenanceRunStatus.OK,
-                    null,
-                    result,
-                )
-                return result
-            } catch (e: Throwable) {
-                recordRun(
-                    catalog,
-                    task,
-                    trigger,
-                    startedAt,
-                    java.time.Instant.now(),
-                    com.posthog.hoglake.model.MaintenanceRunStatus.FAILED,
-                    // Never null (the ledger's CHECK ties `error` to a failed
-                    // status), capped, from the root cause: MaintenanceRunStore's rule.
-                    com.posthog.hoglake.persistence.MaintenanceRunStore.errorText(e),
-                    (e as? com.posthog.hoglake.persistence.PartialResult)?.partial,
-                )
-                throw e
-            }
+            val result =
+                try {
+                    body()
+                } catch (e: Throwable) {
+                    recordRun(
+                        catalog,
+                        task,
+                        trigger,
+                        startedAt,
+                        java.time.Instant.now(),
+                        com.posthog.hoglake.model.MaintenanceRunStatus.FAILED,
+                        // Never null (the ledger's CHECK ties `error` to a failed
+                        // status), capped, from the root cause: MaintenanceRunStore's rule.
+                        com.posthog.hoglake.persistence.MaintenanceRunStore.errorText(e),
+                        (e as? com.posthog.hoglake.persistence.PartialResult)?.partial,
+                    )?.let { lapse ->
+                        // A run that failed by the lapse already answers it. Any other failure gives way:
+                        // a route maps the exception it is thrown, and only the lapse says the request
+                        // partly ran (#680). The run's own failure rides it, for the log.
+                        if (!(e is HoglakeException.CommitOutcomeUnknown && e.tokenLapsed)) {
+                            lapse.addSuppressed(e)
+                            throw lapse
+                        }
+                    }
+                    throw e
+                }
+            recordRun(
+                catalog,
+                task,
+                trigger,
+                startedAt,
+                java.time.Instant.now(),
+                com.posthog.hoglake.model.MaintenanceRunStatus.OK,
+                null,
+                result,
+            )?.let { throw it }
+            result
         }
 
     private val ledgerJson = com.posthog.hoglake.wireObjectMapper()
 
+    /** Write one ledger row, best-effort: logs a failure and returns it only when it is a token lapse. */
     private fun recordRun(
         catalog: String,
         task: com.posthog.hoglake.model.MaintenanceTask,
@@ -3369,11 +4863,11 @@ class HogliteCatalogStore(
         status: com.posthog.hoglake.model.MaintenanceRunStatus,
         error: String?,
         result: Any?,
-    ) {
+    ): HoglakeException.CommitOutcomeUnknown? {
         val binding = operationBindings.get()?.get(catalog)
         val taskMissing = binding?.missing
         try {
-            runCatching {
+            return runCatching {
                 val tx = HogliteTx()
                 tx.add(
                     "INSERT INTO maintenance_runs(task, run_trigger, started_at, finished_at, status, error, " +
@@ -3390,10 +4884,11 @@ class HogliteCatalogStore(
                     result?.let { ledgerJson.writeValueAsString(it) },
                 )
                 runTx(catalog, freshTxid("ledger"), null, tx)
-            }.onFailure { e ->
+            }.exceptionOrNull()?.let { e ->
                 io.github.oshai.kotlinlogging.KotlinLogging.logger {}
                     .warn(e) { "maintenance ledger: failed to record $task run for catalog '$catalog'" }
-            }
+                e as? HoglakeException.CommitOutcomeUnknown
+            }?.takeIf { it.tokenLapsed }
         } finally {
             // Keep the tenant binding and any task-level absence. Do not retain absence found only by the ledger.
             binding?.missing = taskMissing
@@ -3412,8 +4907,12 @@ class HogliteCatalogStore(
     internal val alters: HogliteAlters by lazy { HogliteAlters(this) }
     internal val views: HogliteViews by lazy { HogliteViews(this) }
     internal val options: HogliteOptions by lazy { HogliteOptions(this) }
-    internal val expiry: HogliteExpiry by lazy { HogliteExpiry(this, expiryPurgePage, expiryPurgeBudgetMs) }
-    internal val retirement: HogliteRetirement by lazy { HogliteRetirement(this) }
+    internal val expiry: HogliteExpiry by lazy {
+        HogliteExpiry(this, expiryPurgePage, expiryPurgeBudgetMs, retirement)
+    }
+    internal val retirement: HogliteRetirement by lazy {
+        HogliteRetirement(this, retirementBatch, retirementQueueCeiling, cursors = retirementCursors)
+    }
     internal val hydratorMaintenance: HogliteHydrator by lazy { HogliteHydrator(this) }
 
     /**
@@ -3500,12 +4999,30 @@ class HogliteCatalogStore(
     /**
      * Run [tx] against [catalog]'s tenant.
      *
-     * Every mutating tenant transaction carries the DROP FENCE as
-     * statement 0: dropCatalog's fencing phase sets `meta.dropping`
-     * under the same guard set that proves the catalog empty, and this
-     * statement is what stops any later write (namespace create, commit)
-     * from landing between those checks and the tenant's
-     * deletion. Bootstrap opts out (it is what CREATES the meta row).
+     * Every mutating tenant transaction carries the FENCE as its first
+     * [FENCE_STATEMENTS] statements. Statement 0 is the NAME GUARD: the
+     * tenant's meta names [catalog], so a tenant [tenants] mapped to the
+     * wrong name is never written (the [metaRow] check for writes whose
+     * pre-flight reads skip the meta row; #670). Statement 1 is the DROP
+     * FENCE: dropCatalog's fencing phase sets `meta.dropping` under the
+     * same guard set that proves the catalog empty, and this statement
+     * is what stops any later write (namespace create, commit) from
+     * landing between those checks and the tenant's deletion. Bootstrap
+     * opts out (it is what CREATES the meta row).
+     *
+     * [txid] is fresh per call, so a transaction whose answer was lost
+     * surfaces as [HoglakeException.CommitOutcomeUnknown] and the API
+     * caller's retry is a NEW transaction. [replay] says what that retry
+     * does (#682), and so whether the 503 invites one with `Retry-After`:
+     * the default, [WriteReplay.CONVERGES], when a blind replay reaches
+     * the same state and answers 200; [WriteReplay.KEYLESS_COMMIT],
+     * [WriteReplay.UNCONDITIONAL] or [WriteReplay.DDL] when it would apply
+     * a second time, undo a write that landed in between, or be refused.
+     * The client raises every unknown outcome as a converging one; the
+     * other classes re-raise it with the write's own (same txid and
+     * detail, the client's as cause), so the 503 carries no `Retry-After`
+     * and its detail says to read before deciding, as a lost COMMIT
+     * acknowledgement on PostgreSQL (a 500) invites nothing.
      */
     internal fun runTx(
         catalog: String,
@@ -3513,16 +5030,14 @@ class HogliteCatalogStore(
         fp: String?,
         tx: HogliteTx,
         fenced: Boolean = true,
+        replay: WriteReplay = WriteReplay.CONVERGES,
     ): List<HogliteQueryResult> =
         try {
             val statements =
                 if (fenced) {
                     listOf(
-                        HogliteStatement(
-                            "SELECT COUNT(*) FROM meta WHERE id = 1 AND dropping = 0",
-                            emptyList(),
-                            expectScalarInt = 1,
-                        ),
+                        HogliteStatement(NAME_GUARD_SQL, listOf(catalog), expectScalarInt = 1),
+                        HogliteStatement(DROP_FENCE_SQL, emptyList(), expectScalarInt = 1),
                     ) + tx.statements()
                 } else {
                     tx.statements()
@@ -3531,17 +5046,24 @@ class HogliteCatalogStore(
                 withBoundTenant(catalog) { tenant ->
                     client.tx(tenant, txid, fp, statements)
                 }
-            if (fenced) results.subList(1, results.size) else results
+            if (fenced) results.subList(FENCE_STATEMENTS, results.size) else results
         } catch (g: HogliteGuardFailure) {
             if (fenced) {
-                if (g.statementIndex == 0) {
-                    throw missingCatalog(catalog, "catalog '$catalog' (it is being dropped)")
+                when (g.statementIndex) {
+                    0 -> {
+                        log.warn { "catalog '$catalog' resolved to a tenant holding another catalog; refused" }
+                        throw missingCatalog(catalog)
+                    }
+                    1 -> throw missingCatalog(catalog, "catalog '$catalog' (it is being dropped)")
                 }
-                throw tx.classify(HogliteGuardFailure(g.statementIndex - 1, g.message ?: "guard failed"))
+                throw tx.classify(HogliteGuardFailure(g.statementIndex - FENCE_STATEMENTS, g.message ?: "guard failed"))
             }
             throw tx.classify(g)
         } catch (r: HogliteRejected) {
             throw mapRejected(catalog, r)
+        } catch (u: HoglakeException.CommitOutcomeUnknown) {
+            if (replay == WriteReplay.CONVERGES) throw u
+            throw u.withReplay(replay)
         }
 
     internal fun queryCatalog(
@@ -3663,7 +5185,8 @@ class HogliteCatalogStore(
         val code = body?.get("code")?.asText()
         val detail = body?.get("error")?.asText() ?: r.body
         return when {
-            r.status == 401 -> HoglakeException.Unauthenticated("invalid_token", "backend refused request authority")
+            // Only before a tx of the request applied: the client makes a later 401 CommitOutcomeUnknown.
+            r.status == 401 -> client.authorityRefusal(r.backendClockSeconds)
             r.status == 403 -> HoglakeException.Forbidden("backend refused request authority")
             r.status == 404 -> missingCatalog(catalog)
             code == "result_too_large" ->
@@ -3744,19 +5267,142 @@ class HogliteCatalogStore(
         internal const val SCAN_PAGE_SIZE = 256
         internal const val SCAN_MAX_FILES = 1_000_000
         internal const val SCAN_MAX_BYTES = 512L * 1024 * 1024
+
+        /** Largest payload a scan page carries inline; a larger one is read alone, never refused. */
         internal const val SCAN_MAX_ROW_JSON_BYTES = 64 * 1024
+
+        /**
+         * Summed stored length of the payloads one read-alone query carries:
+         * a quarter of hoglited's 64 MiB response cap, which leaves room for
+         * JSON escaping. A single larger payload still goes on its own query.
+         */
+        internal const val SCAN_ALONE_BATCH_BYTES = 16L * 1024 * 1024
         internal const val SCAN_MAX_METADATA_BYTES = 64L * 1024 * 1024
+
+        /**
+         * Rows per page of a listing ([listNamespaces], [listConsumers],
+         * [listOffsets]; [listTables] pages by [TABLE_PAGE_SIZE]).
+         * hoglited refuses a read of more than 100k rows or 64 MiB (#686).
+         */
+        internal const val LISTING_PAGE_SIZE = 1_000
+
+        /**
+         * Rows per page of [listTables]. A table row is the largest a
+         * listing reads: a comment of 16,384 characters, each of which
+         * the reply's JSON can escape to six bytes (`\u0001`), is about
+         * 98 KB, so a page of 500 stays under the 64 MiB cap.
+         */
+        internal const val TABLE_PAGE_SIZE = 500
+
+        /**
+         * Files per statement of a pinned getTable's or listTables's
+         * totals. A statement over every file of a table crosses
+         * hoglited's 5 s query timeout at a few million files (#686);
+         * 100k files sum in a fraction of a second.
+         */
+        internal const val TOTALS_RANGE_SIZE = 100_000
+
+        /**
+         * Files per statement of [partitionValues] and of the partition
+         * reports' manifest read ([HoglitePartitions]), each returning up
+         * to one row per file: a tenth of hoglited's 100k-row cap. A range
+         * whose rows pass the 64 MiB cap is read again at half the files
+         * ([fileRanges]).
+         */
+        internal const val PARTITION_RANGE_SIZE = 10_000
+
+        /**
+         * Heap estimate of the value counts one [partitionValues] request
+         * holds at once, shared among its fields; past it a field counts
+         * a window of its values per walk of the manifest.
+         */
+        internal const val PARTITION_VALUES_HELD_BYTES = 64L * 1024 * 1024
+
+        /** [partitionValues]'s estimate of a held count's heap beside its value's chars. */
+        internal const val PARTITION_VALUE_ENTRY_BYTES = 96L
+
+        /**
+         * Heap estimate of the groups and small-file sizes one partition
+         * report ([HoglitePartitions]) holds; past it the report refuses
+         * instead of holding more of the manifest.
+         */
+        internal const val PARTITION_REPORT_HELD_BYTES = 64L * 1024 * 1024
+
+        /** A partition report's estimate of a held group's heap beside its partition values' chars. */
+        internal const val PARTITION_GROUP_ENTRY_BYTES = 256L
+
+        /**
+         * A partition report's estimate of a held small file's heap: its
+         * size, and the boxed, indexed copy the planner's pack sorts when
+         * the debt of its group is computed.
+         */
+        internal const val PARTITION_SMALL_FILE_BYTES = 64L
+
+        /**
+         * Wall-clock bound of one [partitionValues] request's walks per
+         * field of the table's spec: the 60 s `statement_timeout` of a
+         * PostgreSQL request session, which bounds each of that store's
+         * per-field aggregates.
+         */
+        internal const val PARTITION_VALUES_FIELD_DEADLINE_MS = 60_000L
+
+        /**
+         * Partition fields per statement of [partitionValues]: one
+         * statement per range for a spec of up to this many fields.
+         */
+        internal const val PARTITION_FIELDS_PER_READ = 4
+
+        /** Attempts of a head read that expiry outruns ([headRetried]). */
+        internal const val HEAD_READ_ATTEMPTS = 3
+
+        /**
+         * Rows per statement of [storageUsage]'s sums: up to this many
+         * `files` in id order (a rowid seek), this many `dvs` in
+         * delete_file_id order (a dvs_delete_file seek), and this many
+         * undrained removals of each cleanup queue in id order.
+         */
+        internal const val STORAGE_RANGE_SIZE = 100_000
 
         private val CATALOG_NAME_REGEX = Regex(Identifiers.CATALOG_NAME_PATTERN)
 
         /** The namespace columns [namespaceInfo] reads, in its order. */
         private const val NAMESPACE_COLUMNS = "id, name, contained_field, contained_value"
-        private const val LIVE_NAMESPACE_SQL =
-            "SELECT $NAMESPACE_COLUMNS FROM namespaces WHERE name = ? AND dropped_snapshot IS NULL"
 
-        /** The live namespace's id as a subselect of one `?` (the name), for a statement in the same snapshot. */
-        private const val LIVE_NAMESPACE_ID_SQL =
-            "(SELECT id FROM namespaces WHERE name = ? AND dropped_snapshot IS NULL)"
+        /** The columns [tableRowOf] reads, in its order, over `tables t` joined to `table_versions v`. */
+        internal const val TABLE_ROW_COLUMNS =
+            "t.id, t.table_uuid, v.namespace_id, v.namespace, v.name, v.comment, " +
+                "v.properties_json, t.next_row_id, t.schema_version"
+
+        /**
+         * [tableAt]'s read: the table versions of one namespace visible at a
+         * snapshot, fold-equal to a name. Args: namespace id, name, at four
+         * times, name.
+         */
+        internal const val TABLE_AT_SQL =
+            "SELECT $TABLE_ROW_COLUMNS FROM table_versions v " +
+                "JOIN tables t ON t.id = v.table_id " +
+                "WHERE v.namespace_id = ? AND v.name = ? COLLATE NOCASE " +
+                "AND v.begin_snapshot <= ? AND (v.end_snapshot IS NULL OR v.end_snapshot > ?) " +
+                "AND t.created_snapshot <= ? AND (t.dropped_snapshot IS NULL OR t.dropped_snapshot > ?) " +
+                "ORDER BY v.name = ? DESC, v.name LIMIT ${NameResolution.CANDIDATE_LIMIT}"
+
+        /**
+         * [tableForRead]'s head lookup: a live table of the namespace by its
+         * head name (`tables_live_name_nocase`, keyed on the namespace's
+         * STORED name), with its version visible at a snapshot, whose name
+         * then is fold-equal too. Args: at, at, stored namespace, name,
+         * namespace id, at, name, name.
+         */
+        internal const val TABLE_AT_HEAD_NAME_SQL =
+            // CROSS JOIN fixes `tables` as the outer loop (SQLite's documented
+            // join-order override): the planner otherwise drives from
+            // table_versions_name_nocase, which a released tenant lacks.
+            "SELECT $TABLE_ROW_COLUMNS FROM tables t " +
+                "CROSS JOIN table_versions v ON v.table_id = t.id " +
+                "AND v.begin_snapshot <= ? AND (v.end_snapshot IS NULL OR v.end_snapshot > ?) " +
+                "WHERE t.namespace = ? AND t.name = ? COLLATE NOCASE AND t.dropped_snapshot IS NULL " +
+                "AND v.namespace_id = ? AND t.created_snapshot <= ? AND v.name = ? COLLATE NOCASE " +
+                "ORDER BY v.name = ? DESC, v.name LIMIT ${NameResolution.CANDIDATE_LIMIT}"
 
         /**
          * CatalogService's containment field rule (its CONTAINMENT_FIELD is
@@ -3772,11 +5418,26 @@ class HogliteCatalogStore(
          */
         internal const val CONTAINMENT_SCAN_PAGE = 256
 
-        /** [storageUsage]'s read: no live-row predicate on files or DVs. */
-        internal const val STORAGE_USAGE_SQL =
-            "SELECT (SELECT COALESCE(SUM(file_size_bytes),0) FROM files), " +
-                "(SELECT COALESCE(SUM(file_size_bytes),0) FROM dvs), " +
-                "(SELECT COUNT(*) FROM removals WHERE drained_at IS NULL)"
+        /**
+         * [storageUsage]'s sum of one range: for the files after an id,
+         * the DVs after a delete_file_id, and the undrained removals of
+         * each cleanup queue after an id, at most a limit of each, the
+         * last key, the bytes (none for a removal) and the rows read. No
+         * live-row predicate on files or DVs. The removal arms spell the
+         * removals_staging_queue and removals_bulk_queue predicates, so
+         * each is a walk of its partial index.
+         */
+        internal const val STORAGE_RANGE_SQL =
+            "SELECT * FROM " +
+                "(SELECT MAX(r.k), COALESCE(SUM(r.b),0), COUNT(*) FROM " +
+                "(SELECT id AS k, file_size_bytes AS b FROM files WHERE id > ? ORDER BY id LIMIT ?) r), " +
+                "(SELECT MAX(r.k), COALESCE(SUM(r.b),0), COUNT(*) FROM " +
+                "(SELECT delete_file_id AS k, file_size_bytes AS b FROM dvs WHERE delete_file_id > ? " +
+                "ORDER BY delete_file_id LIMIT ?) r), " +
+                "(SELECT MAX(r.k), 0, COUNT(*) FROM (SELECT id AS k FROM removals WHERE drained_at IS NULL " +
+                "AND reason = 'compaction_staging' AND id > ? ORDER BY id LIMIT ?) r), " +
+                "(SELECT MAX(r.k), 0, COUNT(*) FROM (SELECT id AS k FROM removals WHERE drained_at IS NULL " +
+                "AND reason <> 'compaction_staging' AND id > ? ORDER BY id LIMIT ?) r)"
 
         /** Catalogs per `/v1/query-batch` request in [listCatalogs]. */
         const val LIST_BATCH_SIZE = 250
@@ -3795,7 +5456,33 @@ class HogliteCatalogStore(
         /** SQLite's message for a refused FOREIGN KEY, immediate or at commit (deferred). */
         internal const val FOREIGN_KEY_REFUSAL = "FOREIGN KEY constraint failed"
 
+        /** [runTx]'s fence, statement 0: the tenant's meta names the catalog being written (one `?`, the name). */
+        internal const val NAME_GUARD_SQL = "SELECT COUNT(*) FROM meta WHERE id = 1 AND name = ?"
+
+        /** [runTx]'s fence, statement 1: no drop has fenced the catalog. */
+        internal const val DROP_FENCE_SQL = "SELECT COUNT(*) FROM meta WHERE id = 1 AND dropping = 0"
+
+        /** The statements [runTx] prepends to a fenced transaction; its results are stripped from the answer. */
+        internal const val FENCE_STATEMENTS = 2
+
         internal fun freshTxid(prefix: String): String = "$prefix:${UUID.randomUUID()}"
+
+        /**
+         * A token lapse ([HoglakeException.CommitOutcomeUnknown.tokenLapsed]) among [e]'s causes and
+         * suppressed exceptions, where a wrapped partial result or [recorded]'s ledger write attaches one.
+         */
+        internal fun tokenLapse(e: Throwable): HoglakeException.CommitOutcomeUnknown? {
+            val seen = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<Throwable, Boolean>())
+            val pending = ArrayDeque(listOf(e))
+            while (pending.isNotEmpty() && seen.size < 32) {
+                val next = pending.removeFirst()
+                if (!seen.add(next)) continue
+                if (next is HoglakeException.CommitOutcomeUnknown && next.tokenLapsed) return next
+                next.cause?.let(pending::addLast)
+                pending.addAll(next.suppressed)
+            }
+            return null
+        }
 
         /** 1 when the tenant holds hoglake's schema (the bootstrap landed), else 0. */
         internal const val META_TABLE_EXISTS_SQL =

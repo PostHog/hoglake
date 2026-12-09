@@ -49,7 +49,19 @@ class HogliteSchemaTest {
     fun `table_versions has a non-partial index that starts with namespace_id and name`() {
         val index =
             HogliteSchema.DDL.map(::normalized).filter {
-                it.startsWith("CREATE INDEX") && it.contains(" ON table_versions(namespace_id, name")
+                it.startsWith("CREATE INDEX") && it.contains(" ON table_versions(namespace_id, name,")
+            }
+
+        assertThat(index).hasSize(1)
+        assertThat(index.single()).doesNotContain("WHERE")
+    }
+
+    /** Its folded twin, for the lookup at a snapshot: not partial either, since time travel reads ended versions. */
+    @Test
+    fun `table_versions has a non-partial folded name index`() {
+        val index =
+            HogliteSchema.DDL.map(::normalized).filter {
+                it.contains(" ON table_versions(namespace_id, name COLLATE NOCASE")
             }
 
         assertThat(index).hasSize(1)

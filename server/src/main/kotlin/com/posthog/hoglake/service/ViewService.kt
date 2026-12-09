@@ -28,7 +28,15 @@ import org.jdbi.v3.core.kotlin.withHandleUnchecked
  * or rewrites it — it is an opaque string in the declared dialect,
  * interpreted only by the query engine that reads it back.
  */
-class ViewService(private val jdbi: Jdbi) : ViewBackend {
+class ViewService(
+    private val jdbi: Jdbi,
+    /**
+     * HOGLAKE_REFUSE_COLLIDING_NAMES: where this service stages the
+     * refusal of a name that collides with a live sibling after ASCII
+     * case folding. See [CollidingNames].
+     */
+    internal val collidingNames: CollidingNames = CollidingNames(),
+) : ViewBackend {
     override fun create(
         catalog: String,
         namespace: String,
@@ -53,11 +61,16 @@ class ViewService(private val jdbi: Jdbi) : ViewBackend {
                 val cat = requireCatalog(h, catalog)
                 Locks.acquireCatalogCommitLock(h, cat.catalogId, cat.name, CommitLockPath.DDL)
                 val ns = requireNamespace(h, cat.catalogId, catalog, namespace)
-                if (ViewRepo.findLiveByName(h, cat.catalogId, ns.namespaceId, ns.name, name) != null) {
-                    throw HoglakeException.AlreadyExists(
-                        "view '$name' already exists in namespace '$namespace'",
-                    )
-                }
+                // Against live views AND live tables: one name scope.
+                RelationNames.requireFree(
+                    h,
+                    cat.catalogId,
+                    cat.name,
+                    ns,
+                    name,
+                    CollidingNames.Kind.VIEW,
+                    collidingNames,
+                )
                 val alloc = CatalogRepo.allocateSnapshot(h, cat.catalogId)
                 SnapshotRepo.insert(h, cat.catalogId, alloc.snapshotId, alloc.schemaVersion, author, message)
                 val viewId = ViewRepo.allocateViewId(h, cat.catalogId)

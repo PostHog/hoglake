@@ -178,6 +178,175 @@ def test_namespace_lookup(client, httpx_mock):
         cat.namespace("missing")
 
 
+# -- identifier case (docs/identifier-case.md): names come from answers ------
+
+
+def test_namespace_lookup_takes_the_stored_name_from_the_answer(client, httpx_mock):
+    # The listing has no exact `analytics`; a server that resolves names
+    # after folding ASCII case answers GET .../namespaces/analytics with
+    # the stored `Analytics`, and every later URL is built from that.
+    cat = _catalog(client, httpx_mock)
+    httpx_mock.add_response(
+        method="GET",
+        url=f"{BASE}/v1/catalogs/cat/namespaces",
+        json=[{"name": "Analytics", "namespace_id": 1}],
+    )
+    httpx_mock.add_response(
+        method="GET",
+        url=f"{BASE}/v1/catalogs/cat/namespaces/analytics",
+        json={"name": "Analytics", "namespace_id": 1},
+    )
+    ns = cat.namespace("analytics")
+    assert ns.name == "Analytics"
+    assert ns.remote is False
+    httpx_mock.add_response(
+        method="GET",
+        url=f"{BASE}/v1/catalogs/cat/namespaces/Analytics/tables",
+        json=[],
+    )
+    assert ns.list_tables() == []
+
+
+def test_a_view_answered_under_the_stored_namespace_drops_through_it(
+    client, httpx_mock
+):
+    from pyhoglake.client import Namespace
+
+    cat = _catalog(client, httpx_mock)
+    view = {
+        "name": "Daily",
+        "namespace": "Ns1",
+        "view_uuid": "6d1c2f34-0000-4000-8000-000000000001",
+        "sql": "SELECT 1",
+        "dialect": "trino",
+    }
+    httpx_mock.add_response(
+        method="GET",
+        url=f"{BASE}/v1/catalogs/cat/namespaces/ns1/views/daily",
+        json=view,
+    )
+    v = Namespace(cat, "ns1", remote=False).view("daily")
+    httpx_mock.add_response(
+        method="DELETE",
+        url=re.compile(rf"{BASE}/v1/catalogs/cat/namespaces/Ns1/views/Daily\?.*"),
+        json={"snapshot_id": 7, "schema_version": 3},
+    )
+    v.drop(author="a", message="m")
+
+
+def test_ambiguous_name_is_its_own_validation_error(client, httpx_mock):
+    from pyhoglake import AmbiguousNameError
+
+    cat = _catalog(client, httpx_mock)
+    httpx_mock.add_response(
+        method="GET",
+        url=f"{BASE}/v1/catalogs/cat/namespaces/ns1/tables/events",
+        json={
+            "error": "ambiguous_name",
+            "detail": "table name 'events' is ambiguous in namespace 'ns1': it "
+            "matches 'Events' and 'EVENTS', which differ only by case",
+        },
+        status_code=422,
+    )
+    from pyhoglake.client import Namespace
+
+    with pytest.raises(AmbiguousNameError) as err:
+        Namespace(cat, "ns1", remote=False).table("events")
+    # A ValidationError, never a NotFoundError: a caller that creates on
+    # 404 must not create a third fold-equal name.
+    assert isinstance(err.value, ValidationError)
+    assert not isinstance(err.value, NotFoundError)
+    assert err.value.status_code == 422
+    assert "'Events' and 'EVENTS'" in (err.value.detail or "")
+
+
+def test_an_answer_for_another_name_is_refused(client, httpx_mock):
+    # The stored name is adopted only when it is the requested one after
+    # folding: anything else answers another object, and building paths
+    # from it would write there.
+    cat = _catalog(client, httpx_mock)
+    httpx_mock.add_response(
+        method="GET", url=f"{BASE}/v1/catalogs/cat/namespaces", json=[]
+    )
+    httpx_mock.add_response(
+        method="GET",
+        url=f"{BASE}/v1/catalogs/cat/namespaces/analytics",
+        json={"name": "billing", "namespace_id": 1},
+    )
+    with pytest.raises(MalformedResponseError, match="'billing'"):
+        cat.namespace("analytics")
+    from pyhoglake.client import Namespace
+
+    httpx_mock.add_response(
+        method="GET",
+        url=f"{BASE}/v1/catalogs/cat/namespaces/ns1/tables/events",
+        json=dict(TABLE_WIRE, namespace="ns2"),
+    )
+    with pytest.raises(MalformedResponseError, match="'ns2'"):
+        Namespace(cat, "ns1", remote=False).table("events")
+
+    # A table or view answered under another name is refused too, on a
+    # lookup and on a create: adopting it would commit to `billing` and
+    # upload under data/ns1/billing/.
+    ns = Namespace(cat, "ns1", remote=False)
+    view_wire = {
+        "name": "billing",
+        "namespace": "ns1",
+        "view_uuid": "9d2a2c40-58c8-45f2-8b39-8a8f5a4d9a01",
+        "dialect": "trino",
+        "sql": "SELECT 1",
+    }
+    httpx_mock.add_response(
+        method="GET",
+        url=f"{BASE}/v1/catalogs/cat/namespaces/ns1/tables/events",
+        json=dict(TABLE_WIRE, name="billing"),
+    )
+    with pytest.raises(MalformedResponseError, match="'billing'"):
+        ns.table("events")
+    httpx_mock.add_response(
+        method="POST",
+        url=f"{BASE}/v1/catalogs/cat/namespaces/ns1/tables",
+        json=dict(TABLE_WIRE, name="billing"),
+        status_code=201,
+    )
+    with pytest.raises(MalformedResponseError, match="'billing'"):
+        ns.create_table("events", pa.schema([pa.field("id", pa.int64())]))
+    httpx_mock.add_response(
+        method="GET",
+        url=f"{BASE}/v1/catalogs/cat/namespaces/ns1/views/v1",
+        json=view_wire,
+    )
+    with pytest.raises(MalformedResponseError, match="'billing'"):
+        ns.view("v1")
+    httpx_mock.add_response(
+        method="POST",
+        url=f"{BASE}/v1/catalogs/cat/namespaces/ns1/views",
+        json=view_wire,
+        status_code=201,
+    )
+    with pytest.raises(MalformedResponseError, match="'billing'"):
+        ns.create_view("v1", "SELECT 1")
+
+    # Fold-equal is the same name: adopted, in the stored spelling.
+    httpx_mock.add_response(
+        method="GET",
+        url=f"{BASE}/v1/catalogs/cat/namespaces/ns1/tables/EVENTS",
+        json=TABLE_WIRE,
+    )
+    t = ns.table("EVENTS")
+    assert t.name == "events"
+    # A head re-read adopts its answer as the table's shape, so it is held
+    # to the same rule.
+    httpx_mock.add_response(
+        method="GET",
+        url=f"{BASE}/v1/catalogs/cat/namespaces/ns1/tables/events",
+        json=dict(TABLE_WIRE, name="billing"),
+    )
+    with pytest.raises(MalformedResponseError, match="'billing'"):
+        t.info()
+    assert t.name == "events"
+
+
 def test_list_namespaces(client, httpx_mock):
     cat = _catalog(client, httpx_mock)
     httpx_mock.add_response(
@@ -269,10 +438,12 @@ def test_create_table_body_shape_for_nested_columns(client, httpx_mock):
     cat = _catalog(client, httpx_mock)
     from pyhoglake.client import Namespace
 
+    # The answer names the table created: a create answered under another
+    # name is refused (test_an_answer_for_another_name_is_refused).
     httpx_mock.add_response(
         method="POST",
         url=f"{BASE}/v1/catalogs/cat/namespaces/ns1/tables",
-        json=TABLE_WIRE,
+        json=dict(TABLE_WIRE, name="nested"),
         status_code=201,
     )
     schema = pa.schema(
@@ -942,6 +1113,142 @@ def test_files_and_scan_plan(client, httpx_mock):
     assert plan[0].delete_file is None
 
 
+PAGES_URL = f"{BASE}/v1/catalogs/cat/namespaces/ns1/tables/events/scan/pages"
+
+
+def _page(ids, token, snapshot=7):
+    return {
+        "snapshot_id": snapshot,
+        "table_uuid": TABLE_WIRE["table_uuid"],
+        "files": [{"data_file": dict(DATA_FILE_WIRE, data_file_id=i)} for i in ids],
+        "next_page_token": token,
+    }
+
+
+def test_scan_pages_follows_tokens_through_short_and_empty_pages(client, httpx_mock):
+    t = _table(client, httpx_mock)
+    httpx_mock.add_response(
+        method="GET", url=f"{PAGES_URL}?page_size=2&snapshot=7", json=_page([1, 2], "a")
+    )
+    # A short page and an empty page that still carry a token are not the end.
+    httpx_mock.add_response(
+        method="GET", url=f"{PAGES_URL}?page_token=a", json=_page([3], "b")
+    )
+    httpx_mock.add_response(
+        method="GET", url=f"{PAGES_URL}?page_token=b", json=_page([], "c")
+    )
+    httpx_mock.add_response(
+        method="GET", url=f"{PAGES_URL}?page_token=c", json=_page([4], None)
+    )
+    pages = list(t.scan_pages(snapshot=7, page_size=2))
+    assert [[f.data_file.data_file_id for f in p.files] for p in pages] == [
+        [1, 2],
+        [3],
+        [],
+        [4],
+    ]
+    assert [p.next_page_token for p in pages] == ["a", "b", "c", None]
+    assert {p.snapshot_id for p in pages} == {7}
+    assert len(httpx_mock.get_requests()) == 2 + 4  # catalog + table, then 4 pages
+
+
+def test_scan_pages_is_lazy_and_scan_files_flattens(client, httpx_mock):
+    t = _table(client, httpx_mock)
+    before = len(httpx_mock.get_requests())
+    files = t.scan_files(page_size=1)
+    assert len(httpx_mock.get_requests()) == before  # nothing sent until consumed
+    httpx_mock.add_response(
+        method="GET", url=f"{PAGES_URL}?page_size=1", json=_page([5], "n")
+    )
+    httpx_mock.add_response(
+        method="GET", url=f"{PAGES_URL}?page_token=n", json=_page([6], None)
+    )
+    assert [f.data_file.data_file_id for f in files] == [5, 6]
+
+
+@pytest.mark.parametrize("bad", [0, 50_001, -1, True, 2.0, "10", None])
+def test_scan_pages_refuses_a_bad_page_size_before_any_request(client, httpx_mock, bad):
+    t = _table(client, httpx_mock)
+    before = len(httpx_mock.get_requests())
+    with pytest.raises(ValueError, match="page_size"):
+        t.scan_pages(page_size=bad)
+    with pytest.raises(ValueError, match="page_size"):
+        t.scan_files(page_size=bad)
+    assert len(httpx_mock.get_requests()) == before
+
+
+def test_scan_pages_accepts_the_page_size_bounds(client, httpx_mock):
+    t = _table(client, httpx_mock)
+    for size in (1, 50_000):
+        httpx_mock.add_response(
+            method="GET", url=f"{PAGES_URL}?page_size={size}", json=_page([], None)
+        )
+        assert [p.files for p in t.scan_pages(page_size=size)] == [()]
+
+
+def test_scan_pages_expired_mid_iteration_raises_after_the_pages_read(
+    client, httpx_mock
+):
+    t = _table(client, httpx_mock)
+    httpx_mock.add_response(
+        method="GET", url=f"{PAGES_URL}?page_size=1", json=_page([1], "a")
+    )
+    httpx_mock.add_response(
+        method="GET",
+        url=f"{PAGES_URL}?page_token=a",
+        json={"error": "snapshot 7 has expired", "detail": "replan"},
+        status_code=410,
+    )
+    pages = t.scan_pages(page_size=1)
+    assert [f.data_file.data_file_id for f in next(pages).files] == [1]
+    with pytest.raises(ExpiredError):
+        next(pages)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {k: v for k, v in _page([1], None).items() if k != "next_page_token"},
+        dict(_page([1], None), next_page_token=7),
+        dict(_page([1], None), files=None),
+        dict(_page([1], None), files={}),
+    ],
+    ids=["token-missing", "token-not-a-string", "files-null", "files-not-an-array"],
+)
+def test_scan_pages_malformed_page_is_refused(client, httpx_mock, body):
+    # A missing token must not read as the last page: the plan would end silently short.
+    t = _table(client, httpx_mock)
+    httpx_mock.add_response(method="GET", url=f"{PAGES_URL}?page_size=1", json=body)
+    with pytest.raises(MalformedResponseError, match="ScanPage"):
+        list(t.scan_pages(page_size=1))
+
+
+def test_scan_pages_an_empty_token_is_not_the_end(client, httpx_mock):
+    # Only null ends the plan; an empty string is a token like any other.
+    t = _table(client, httpx_mock)
+    httpx_mock.add_response(
+        method="GET", url=f"{PAGES_URL}?page_size=1", json=_page([1], "")
+    )
+    httpx_mock.add_response(
+        method="GET", url=f"{PAGES_URL}?page_token=", json=_page([2], None)
+    )
+    assert [f.data_file.data_file_id for f in t.scan_files(page_size=1)] == [1, 2]
+
+
+def test_scan_pages_refuses_a_token_that_repeats_the_one_sent(client, httpx_mock):
+    t = _table(client, httpx_mock)
+    httpx_mock.add_response(
+        method="GET", url=f"{PAGES_URL}?page_size=1", json=_page([1], "a")
+    )
+    httpx_mock.add_response(
+        method="GET", url=f"{PAGES_URL}?page_token=a", json=_page([2], "a")
+    )
+    pages = t.scan_pages(page_size=1)
+    next(pages)
+    with pytest.raises(MalformedResponseError, match="repeats"):
+        next(pages)
+
+
 def test_changes_params_and_expired(client, httpx_mock):
     t = _table(client, httpx_mock)
     httpx_mock.add_response(
@@ -1126,6 +1433,14 @@ def test_reads_auto_pin_to_the_ddl_snapshot(client, httpx_mock):
         json=[{"data_file": DATA_FILE_WIRE}],
     )
     assert t.scan_plan()[0].data_file.data_file_id == 10
+
+    # scan_pages() pins its first page the same way.
+    httpx_mock.add_response(
+        method="GET",
+        url=f"{PAGES_URL}?page_size=3&snapshot=8",
+        json=_page([], None, snapshot=8),
+    )
+    assert [p.snapshot_id for p in t.scan_pages(page_size=3)] == [8]
 
     # An explicit snapshot still wins over the pin.
     httpx_mock.add_response(

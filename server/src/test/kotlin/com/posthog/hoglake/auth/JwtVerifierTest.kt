@@ -74,7 +74,113 @@ class JwtVerifierTest {
         assertThat(caller.orgId).isNull()
         assertThat(caller.visibleCatalogs()).isNull()
         assertThat(caller.knowsCatalog("any-catalog-at-all")).isTrue()
+        assertThat(caller.fleetWide).isTrue()
         assertThat(caller.actor).isEqualTo("operator:sa:bulk-loader")
+    }
+
+    @Test
+    fun `an operator token carrying cat is bound to those catalogs and is not fleet-wide`() {
+        val claims = TestTokens.operatorClaims().dropLast(1) + ""","org":"org-1","cat":{"lake":["admin"]}}"""
+        val caller = verifier().verify(mint(claims))
+        assertThat(caller.kind).isEqualTo(Caller.Kind.OPERATOR)
+        assertThat(caller.fleetWide).isFalse()
+        assertThat(caller.orgId).isEqualTo("org-1")
+        assertThat(caller.catalogScopes).isEqualTo(mapOf("lake" to setOf(Scope.ADMIN)))
+        assertThat(caller.visibleCatalogs()).containsExactly("lake")
+        // Its own catalog: an operator there, every scope held.
+        assertThat(caller.knowsCatalog("lake")).isTrue()
+        assertThat(caller.holds("lake", Scope.ADMIN)).isTrue()
+        // Any other: a catalog it does not know, as for a tenant.
+        assertThat(caller.knowsCatalog("other")).isFalse()
+        assertThat(caller.holds("other", Scope.READ)).isFalse()
+        assertThat(caller.actor).isEqualTo("operator:sa:bulk-loader")
+    }
+
+    @Test
+    fun `a bound operator must be granted admin on every catalog it names`() {
+        // A bound operator holds every scope on its catalog whatever the words
+        // say, so a binding spelled narrower than admin is refused rather than
+        // read as full authority: hoglite refuses the same token. MUTATION:
+        // drop the admin check and `read` verifies with holds(lake, ADMIN) true.
+        for (cat in listOf(
+            """{"lake":["read"]}""",
+            """{"lake":["maintenance"]}""",
+            """{"lake":["admin"],"pond":["write"]}""",
+        )) {
+            val claims = TestTokens.operatorClaims().dropLast(1) + ""","cat":$cat}"""
+            assertThatThrownBy { verifier().verify(mint(claims)) }
+                .describedAs(cat)
+                .isInstanceOf(JwtViolation::class.java)
+                .extracting("reason").isEqualTo(JwtViolation.MALFORMED)
+        }
+        // admin among other words is admin, as hoglite reads it.
+        val both = TestTokens.operatorClaims().dropLast(1) + ""","cat":{"lake":["read","admin"]}}"""
+        val bound = verifier().verify(mint(both))
+        assertThat(bound.fleetWide).isFalse()
+        assertThat(bound.holds("lake", Scope.ADMIN)).isTrue()
+        assertThat(bound.knowsCatalog("pond")).isFalse()
+    }
+
+    @Test
+    fun `a bound operator's cat naming no catalog is refused`() {
+        // MUTATION: read an empty binding as fleet-wide and these three verify
+        // with knowsCatalog true for every catalog.
+        for (cat in listOf("""{}""", """{"lake":[]}""", """{"lake":["bogus"]}""")) {
+            val claims = TestTokens.operatorClaims().dropLast(1) + ""","cat":$cat}"""
+            assertThatThrownBy { verifier().verify(mint(claims)) }
+                .describedAs(cat)
+                .isInstanceOf(JwtViolation::class.java)
+                .extracting("reason").isEqualTo(JwtViolation.MISSING_CLAIM)
+        }
+        val notAnObject = TestTokens.operatorClaims().dropLast(1) + ""","cat":["lake"]}"""
+        assertThatThrownBy { verifier().verify(mint(notAnObject)) }
+            .isInstanceOf(JwtViolation::class.java)
+            .extracting("reason").isEqualTo(JwtViolation.MALFORMED)
+    }
+
+    @Test
+    fun `an operator token carrying org but no binding is refused, not read as fleet-wide`() {
+        // hoglite accepts an unbound operator only when cat AND org are both
+        // empty; an org with no grants is a binding the issuer forgot to finish,
+        // and must not widen to the fleet with the org dropped. MUTATION: skip
+        // the check and it verifies fleet-wide with orgId null.
+        val claims = TestTokens.operatorClaims().dropLast(1) + ""","org":"org-1"}"""
+        assertThatThrownBy { verifier().verify(mint(claims)) }
+            .isInstanceOf(JwtViolation::class.java)
+            .extracting("reason").isEqualTo(JwtViolation.MALFORMED)
+        // The same org with a binding is the bound operator it reads as.
+        val bound = TestTokens.operatorClaims().dropLast(1) + ""","org":"org-1","cat":{"lake":["admin"]}}"""
+        assertThat(verifier().verify(mint(bound)).orgId).isEqualTo("org-1")
+    }
+
+    @Test
+    fun `an operator token carrying scope is refused, whatever its value`() {
+        // An operator token carries no scope: no issuer mints one and hoglite
+        // refuses any token carrying it, whatever the value, as hoglake does.
+        // MUTATION: drop the scope check and each of these verifies with
+        // fleetWide true, and the one beside a `cat` verifies bound by it.
+        for (scope in listOf(
+            "\"\"",
+            "\" \"",
+            "\"openid profile\"",
+            "\"openid\\thoglake:lake:admin\"",
+            "\"openid,hoglake:lake:admin\"",
+            "\"hoglake:lake:admin\"",
+            "null",
+            "[\"hoglake:lake:admin\"]",
+        )) {
+            val claims = TestTokens.operatorClaims().dropLast(1) + ""","scope":$scope}"""
+            assertThatThrownBy { verifier().verify(mint(claims)) }
+                .describedAs("scope $scope")
+                .isInstanceOf(JwtViolation::class.java)
+                .extracting("reason").isEqualTo(JwtViolation.MALFORMED)
+        }
+        // Beside a `cat` that binds it, too: the binding is spelled `cat` alone.
+        val withCat =
+            TestTokens.operatorClaims().dropLast(1) + ""","cat":{"lake":["admin"]},"scope":"hoglake:lake:admin"}"""
+        assertThatThrownBy { verifier().verify(mint(withCat)) }
+            .isInstanceOf(JwtViolation::class.java)
+            .extracting("reason").isEqualTo(JwtViolation.MALFORMED)
     }
 
     @Test
@@ -729,5 +835,157 @@ class JwtVerifierTest {
         assertThat(scopedReason(TestTokens.scopedClaims(catalogs = "{}"))).isEqualTo(JwtViolation.MISSING_CLAIM)
         assertThat(scopedReason(TestTokens.scopedClaims().replace(""""iat":1700000000,""", "")))
             .isEqualTo(JwtViolation.MISSING_CLAIM)
+    }
+
+    @Test
+    fun `append-only table token verifies with valid tab and strict pairing`() {
+        val table1 = "0190c1d2-e3f4-7a5b-8c9d-0e1f2a3b4c5d"
+        val table2 = "0190c1d2-e3f4-7a5b-8c9d-0e1f2a3b4c5e"
+        val claims =
+            """
+            {
+                "iss":"${TestTokens.ISSUER}",
+                "aud":"${TestTokens.AUDIENCE}",
+                "sub":"hlc_stream",
+                "jti":"jti-append-1",
+                "ten":"tenant",
+                "org":"org-1",
+                "cat":{"lake":["append"],"lake2":["append"]},
+                "tab":{"lake":["$table1"],"lake2":["$table2"]},
+                "cli":"stream-writer",
+                "dlg":true,
+                "iat":$now,
+                "exp":${now + 900}
+            }
+            """.trimIndent()
+        val caller = verifier().verify(mint(claims))
+        assertThat(caller.kind).isEqualTo(Caller.Kind.TENANT)
+        assertThat(caller.isAppendTableRestricted).isTrue()
+        assertThat(caller.requiresEnforcement()).isTrue()
+        assertThat(caller.delegates).isTrue()
+        assertThat(caller.catalogScopes).isEqualTo(mapOf("lake" to setOf(Scope.APPEND), "lake2" to setOf(Scope.APPEND)))
+        assertThat(caller.tables).isEqualTo(mapOf("lake" to setOf(table1), "lake2" to setOf(table2)))
+        assertThat(caller.allowsTable("lake", java.util.UUID.fromString(table1))).isTrue()
+        assertThat(caller.allowsTable("lake", java.util.UUID.fromString(table2))).isFalse()
+
+        // 200 distinct entries are accepted.
+        val twoHundred = (1..200).joinToString(",") { "\"0190c1d2-e3f4-7a5b-8c9d-%012x\"".format(it) }
+        val maxClaims =
+            """
+            {
+                "iss":"${TestTokens.ISSUER}",
+                "aud":"${TestTokens.AUDIENCE}",
+                "sub":"hlc_stream",
+                "jti":"jti-append-200",
+                "org":"org-1",
+                "cat":{"lake":["append"]},
+                "tab":{"lake":[$twoHundred]},
+                "iat":$now,
+                "exp":${now + 900}
+            }
+            """.trimIndent()
+        val maxCaller = verifier().verify(mint(maxClaims))
+        assertThat(maxCaller.tables["lake"]).hasSize(200)
+    }
+
+    @Test
+    fun `append-only table token refuses every invalid tab and pairing shape`() {
+        val uuid = "0190c1d2-e3f4-7a5b-8c9d-0e1f2a3b4c5d"
+        val uuid2 = "0190c1d2-e3f4-7a5b-8c9d-0e1f2a3b4c5e"
+        val twoHundredOne = (1..201).joinToString(",") { "\"0190c1d2-e3f4-7a5b-8c9d-%012x\"".format(it) }
+
+        fun appendClaims(
+            cat: String = """{"lake":["append"]}""",
+            tab: String? = """{"lake":["$uuid"]}""",
+            ten: String? = "tenant",
+            extra: String = "",
+            iat: Long? = now,
+            exp: Long = now + 900,
+        ): String =
+            buildString {
+                append(
+                    """{"iss":"${TestTokens.ISSUER}","aud":"${TestTokens.AUDIENCE}","sub":"hlc_stream","jti":"jti"""",
+                )
+                if (ten != null) append(""","ten":"$ten"""")
+                append(""","org":"org-1","cat":$cat""")
+                if (tab != null) append(""","tab":$tab""")
+                if (iat != null) append(""","iat":$iat""")
+                append(""","exp":$exp$extra}""")
+            }
+
+        val badTokens =
+            mapOf(
+                "tab beside write" to appendClaims(cat = """{"lake":["append","write"]}"""),
+                "tab without append" to appendClaims(cat = """{"lake":["read"]}"""),
+                "append without tab" to appendClaims(tab = null),
+                "tab empty object" to appendClaims(tab = "{}"),
+                "tab empty array" to appendClaims(tab = """{"lake":[]}"""),
+                "tab key without append" to appendClaims(tab = """{"lake":["$uuid"],"other":["$uuid2"]}"""),
+                "append beside read in another catalog" to
+                    appendClaims(cat = """{"lake":["append"],"other":["read"]}"""),
+                "tab on operator" to
+                    """{"iss":"${TestTokens.ISSUER}","aud":"${TestTokens.AUDIENCE}","sub":"ops",""" +
+                    """"jti":"jti","ten":"operator","tab":{"lake":["$uuid"]},""" +
+                    """"iat":$now,"exp":${now + 900}}""",
+                "tab on scoped" to
+                    TestTokens.scopedClaims(iat = now, exp = now + 900, extra = ""","tab":{"lake":["$uuid"]}"""),
+                "tab with rtg" to
+                    appendClaims(
+                        extra =
+                            ""","rtg":{"b":"hoglite","be":"7c9e2a14-3f51-4b8d-9e60-2d5a1f8c44aa","t":"t_1"}""",
+                    ),
+                "tab with scope" to appendClaims(extra = ""","scope":"openid""""),
+                "tab with prd" to appendClaims(extra = ""","prd":{"team_id":{"42":"read"}}"""),
+                "malformed uuid" to appendClaims(tab = """{"lake":["not-a-uuid"]}"""),
+                "uppercase uuid" to appendClaims(tab = """{"lake":["${uuid.uppercase()}"]}"""),
+                "non-string entry" to appendClaims(tab = """{"lake":[123]}"""),
+                "duplicate uuid" to appendClaims(tab = """{"lake":["$uuid","$uuid"]}"""),
+                "201 entries" to appendClaims(tab = """{"lake":[$twoHundredOne]}"""),
+                "201 total entries across two catalogs" to
+                    appendClaims(
+                        cat = """{"lake":["append"],"lake2":["append"]}""",
+                        tab =
+                            """{"lake":[${
+                                (1..101).joinToString(",") { "\"0190c1d2-e3f4-7a5b-8c9d-%012x\"".format(it) }
+                            }],"lake2":[${
+                                (1..100).joinToString(",") { "\"0190c1d2-e3f4-7a5b-8c9d-%012x\"".format(it) }
+                            }]}""",
+                    ),
+                "tab not an object" to appendClaims(tab = """["$uuid"]"""),
+                "lifetime exceeds cap" to appendClaims(exp = now + 901),
+                "signed long overflow iat" to appendClaims(iat = Long.MIN_VALUE, exp = now + 100),
+                "out of range iat integer" to
+                    """{"iss":"${TestTokens.ISSUER}","aud":"${TestTokens.AUDIENCE}","sub":"hlc_stream",""" +
+                    """"jti":"jti","ten":"tenant","org":"org-1","cat":{"lake":["append"]},""" +
+                    """"tab":{"lake":["$uuid"]},"iat":-99999999999999999999999,"exp":${now + 100}}""",
+                "operator cat admin with append" to
+                    """{"iss":"${TestTokens.ISSUER}","aud":"${TestTokens.AUDIENCE}","sub":"ops",""" +
+                    """"jti":"jti","ten":"operator","org":"org-1","cat":{"lake":["admin","append"]},""" +
+                    """"iat":$now,"exp":${now + 900}}""",
+                "scope hoglake:lake:append" to
+                    """{"iss":"${TestTokens.ISSUER}","aud":"${TestTokens.AUDIENCE}","sub":"hlc_stream",""" +
+                    """"jti":"jti","ten":"tenant","org":"org-1","scope":"hoglake:lake:append",""" +
+                    """"iat":$now,"exp":${now + 900}}""",
+            )
+        val v =
+            JwtVerifier(
+                TestTokens.ISSUER,
+                TestTokens.AUDIENCE,
+                StaticSigningKeys(TestTokens.KID, pair.public as java.security.interfaces.ECPublicKey),
+                60,
+                setOf("team_id"),
+            ) { now }
+        badTokens.forEach { (case, claims) ->
+            assertThatThrownBy { v.verify(mint(claims)) }
+                .describedAs(case)
+                .isInstanceOfSatisfying(JwtViolation::class.java) {
+                    assertThat(it.reason).describedAs(case).isEqualTo(JwtViolation.MALFORMED)
+                }
+        }
+        // Missing iat on an append token returns missing_claim.
+        assertThatThrownBy { v.verify(mint(appendClaims(iat = null))) }
+            .isInstanceOfSatisfying(JwtViolation::class.java) {
+                assertThat(it.reason).isEqualTo(JwtViolation.MISSING_CLAIM)
+            }
     }
 }

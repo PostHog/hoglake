@@ -16,6 +16,7 @@
 #include "duckdb/parser/parsed_data/create_table_info.hpp"
 #include "duckdb/parser/parsed_data/drop_info.hpp"
 #include "duckdb/planner/parsed_data/bound_create_table_info.hpp"
+#include "common/hoglake_names.hpp"
 #include "common/hoglake_types.hpp"
 #include "storage/hoglake_catalog.hpp"
 #include "storage/hoglake_table_entry.hpp"
@@ -53,6 +54,30 @@ HoglakeTransaction &HoglakeSchemaEntry::Transaction(CatalogTransaction &transact
 // server; see the header comment)
 //===--------------------------------------------------------------------===//
 
+bool HoglakeSchemaEntry::ServerResolvesNames() {
+	return !remote && catalog.Cast<HoglakeCatalog>().ResolvesNameCase();
+}
+
+//! Add `exact` to the index entry of its fold, once
+static void IndexName(case_insensitive_map_t<vector<string>> &index, const string &exact) {
+	auto &fold_equal = index[exact];
+	if (std::find(fold_equal.begin(), fold_equal.end(), exact) == fold_equal.end()) {
+		fold_equal.push_back(exact);
+	}
+}
+
+static void UnindexName(case_insensitive_map_t<vector<string>> &index, const string &exact) {
+	auto entry = index.find(exact);
+	if (entry == index.end()) {
+		return;
+	}
+	auto &fold_equal = entry->second;
+	fold_equal.erase(std::remove(fold_equal.begin(), fold_equal.end(), exact), fold_equal.end());
+	if (fold_equal.empty()) {
+		index.erase(entry);
+	}
+}
+
 void HoglakeSchemaEntry::EnsureTableNamesInternal(HoglakeTransaction &transaction) {
 	if (table_names_loaded) {
 		return;
@@ -64,32 +89,100 @@ void HoglakeSchemaEntry::EnsureTableNamesInternal(HoglakeTransaction &transactio
 		if (dropped_tables.find(summary.name) != dropped_tables.end()) {
 			continue;
 		}
-		table_names[summary.name].push_back(summary.name);
+		IndexName(table_names, summary.name);
 	}
 	table_names_loaded = true;
 }
 
-string HoglakeSchemaEntry::ResolveTableNameInternal(HoglakeTransaction &transaction, const string &typed_name) {
-	EnsureTableNamesInternal(transaction);
-	auto entry = table_names.find(typed_name);
-	if (entry == table_names.end() || entry->second.empty()) {
-		return string();
-	}
-	auto &candidates = entry->second;
-	if (candidates.size() > 1) {
-		// two server-side tables whose names differ only by case:
-		// DuckDB identifiers cannot distinguish them
-		throw CatalogException("hoglake: identifier \"%s\" is ambiguous in namespace \"%s\": the server holds "
-		                       "multiple tables whose names differ only by case (%s). Rename one via another "
-		                       "client to make the namespace addressable from DuckDB",
-		                       typed_name, name.GetIdentifierName(), StringUtil::Join(candidates, ", "));
-	}
-	return candidates[0];
+static void ThrowAmbiguousTable(const string &ns, const string &typed_name, const vector<string> &fold_equal) {
+	// two tables whose names differ only by case, neither spelled as typed:
+	// the server's rule refuses to pick one, and so does this
+	throw CatalogException("hoglake: identifier \"%s\" is ambiguous in namespace \"%s\": the server holds tables "
+	                       "whose names differ only by case (%s) and none is spelled \"%s\". Type one exactly as "
+	                       "stored",
+	                       typed_name, ns, StringUtil::Join(fold_equal, ", "), typed_name);
 }
 
-string HoglakeSchemaEntry::ResolveTableName(HoglakeTransaction &transaction, const string &typed_name) {
-	std::lock_guard<std::recursive_mutex> guard(entry_lock);
-	return ResolveTableNameInternal(transaction, typed_name);
+string HoglakeSchemaEntry::ResolveListedNameInternal(HoglakeTransaction &transaction, const string &typed_name) {
+	EnsureTableNamesInternal(transaction);
+	auto entry = table_names.find(typed_name);
+	if (entry == table_names.end()) {
+		return string();
+	}
+	bool ambiguous;
+	auto resolved = HoglakeNames::Resolve(entry->second, typed_name, ambiguous);
+	if (ambiguous) {
+		ThrowAmbiguousTable(name.GetIdentifierName(), typed_name, entry->second);
+	}
+	return resolved;
+}
+
+string HoglakeSchemaEntry::ResolveOwnNameInternal(const string &typed_name) {
+	auto entry = own_tables.find(typed_name);
+	if (entry == own_tables.end()) {
+		return string();
+	}
+	bool ambiguous;
+	auto resolved = HoglakeNames::Resolve(entry->second, typed_name, ambiguous);
+	if (ambiguous) {
+		ThrowAmbiguousTable(name.GetIdentifierName(), typed_name, entry->second);
+	}
+	return resolved;
+}
+
+string HoglakeSchemaEntry::HeadTableNameInternal(HoglakeTransaction &transaction, const string &typed_name,
+                                                 bool &ambiguous) {
+	ambiguous = false;
+	if (!ServerResolvesNames()) {
+		// the listing is head, kept in step with this transaction's DDL
+		EnsureTableNamesInternal(transaction);
+		auto entry = table_names.find(typed_name);
+		return entry == table_names.end() ? string() : HoglakeNames::Resolve(entry->second, typed_name, ambiguous);
+	}
+	// the server resolves the name at head, where this transaction's eager
+	// DDL already is
+	return transaction.Api().TryResolveTableName(name.GetIdentifierName(), typed_name, HoglakeTravel::Head(),
+	                                             ambiguous);
+}
+
+void HoglakeSchemaEntry::RecordOwnNameInternal(const string &exact) {
+	dropped_tables.erase(exact);
+	IndexName(own_tables, exact);
+	if (table_names_loaded) {
+		IndexName(table_names, exact);
+	}
+	table_lookups.clear();
+}
+
+void HoglakeSchemaEntry::ForgetNameInternal(const string &exact) {
+	dropped_tables.insert(exact);
+	UnindexName(own_tables, exact);
+	UnindexName(table_names, exact);
+	table_lookups.clear();
+}
+
+bool HoglakeSchemaEntry::DroppedFoldEqualInternal(const string &typed_name) {
+	for (auto &dropped : dropped_tables) {
+		if (StringUtil::CIEquals(dropped, typed_name)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+optional_ptr<CatalogEntry> HoglakeSchemaEntry::CachedTableInternal(const string &exact) {
+	auto existing = tables.find(exact);
+	if (existing != tables.end()) {
+		return existing->second.get();
+	}
+	auto unrepresentable = unrepresentable_tables.find(exact);
+	if (unrepresentable != unrepresentable_tables.end()) {
+		// a listing skipped this table with a targeted error; the
+		// direct lookup must surface THAT error (never "does not
+		// exist", and DROP IF EXISTS must not silently no-op)
+		throw CatalogException("%s", unrepresentable->second);
+	}
+	return nullptr;
 }
 
 //===--------------------------------------------------------------------===//
@@ -150,26 +243,78 @@ CatalogEntry &HoglakeSchemaEntry::CacheTableInternal(HoglakeTransaction &transac
 
 optional_ptr<CatalogEntry> HoglakeSchemaEntry::LookupTableInternal(HoglakeTransaction &transaction,
                                                                    const string &typed_name) {
-	auto resolved = ResolveTableNameInternal(transaction, typed_name);
+	auto ns = name.GetIdentifierName();
+	if (ServerResolvesNames()) {
+		// one GET for the typed name at the pin, never the listing, which
+		// grows with the namespace (DESIGN.md "Identifier case")
+		auto lookup = table_lookups.find(typed_name);
+		if (lookup != table_lookups.end()) {
+			return lookup->second.empty() ? nullptr : CachedTableInternal(lookup->second);
+		}
+		// what this transaction's own DDL made here postdates the pin
+		auto own = ResolveOwnNameInternal(typed_name);
+		if (!own.empty()) {
+			table_lookups[typed_name] = own;
+			return CachedTableInternal(own);
+		}
+		// the server resolves the name at the pin by its rule and answers
+		// the stored spelling (a 422 ambiguous_name is a CatalogException)
+		auto travel = transaction.Travel();
+		unique_ptr<HoglakeTableInfo> table_info;
+		bool past_own_ddl = false;
+		try {
+			table_info = transaction.Api().TryGetTable(ns, typed_name, travel);
+			past_own_ddl = table_info && dropped_tables.find(table_info->name) != dropped_tables.end();
+		} catch (CatalogException &) {
+			if (!DroppedFoldEqualInternal(typed_name)) {
+				throw;
+			}
+			past_own_ddl = true;
+		}
+		if (past_own_ddl) {
+			// the pin answered with, or could not choose past, a table this
+			// transaction dropped or renamed away. The listing is head, where
+			// that DDL already is, so the same rule over it decides among
+			// what this transaction still sees (a pair's survivor)
+			auto listed = ResolveListedNameInternal(transaction, typed_name);
+			table_info = listed.empty() ? nullptr : transaction.Api().TryGetTable(ns, listed, travel);
+		}
+		if (!table_info || dropped_tables.find(table_info->name) != dropped_tables.end()) {
+			// none at the pin, or this transaction dropped or renamed it
+			table_lookups[typed_name] = string();
+			return nullptr;
+		}
+		auto exact = table_info->name;
+		table_lookups[typed_name] = exact;
+		auto existing = CachedTableInternal(exact);
+		if (existing) {
+			// loaded through another spelling, or evolved by this
+			// transaction's own ALTER (which reads past the pin)
+			return existing;
+		}
+		try {
+			auto read_travel = HoglakeTransaction::EntryTravel(ns, remote, *table_info, travel);
+			return &CacheTableInternal(transaction, std::move(*table_info), read_travel, false);
+		} catch (CatalogException &ex) {
+			unrepresentable_tables[exact] = ErrorData(ex).RawMessage();
+			throw;
+		} catch (InvalidInputException &ex) {
+			unrepresentable_tables[exact] = ErrorData(ex).RawMessage();
+			throw;
+		}
+	}
+	auto resolved = ResolveListedNameInternal(transaction, typed_name);
 	if (resolved.empty()) {
 		return nullptr;
 	}
-	auto existing = tables.find(resolved);
-	if (existing != tables.end()) {
-		return existing->second.get();
-	}
-	auto unrepresentable = unrepresentable_tables.find(resolved);
-	if (unrepresentable != unrepresentable_tables.end()) {
-		// a listing skipped this table with a targeted error; the
-		// direct lookup must surface THAT error (never "does not
-		// exist", and DROP IF EXISTS must not silently no-op)
-		throw CatalogException("%s", unrepresentable->second);
+	auto existing = CachedTableInternal(resolved);
+	if (existing) {
+		return existing;
 	}
 	if (all_tables_loaded) {
 		// listed at head but not visible at the pinned travel
 		return nullptr;
 	}
-	auto ns = name.GetIdentifierName();
 	auto travel = remote ? transaction.RemoteFirstTravel(ns, nullptr) : transaction.Travel();
 	try {
 		auto table_info = transaction.Api().TryGetTable(ns, resolved, travel);
@@ -197,16 +342,18 @@ void HoglakeSchemaEntry::LoadAllTablesInternal(HoglakeTransaction &transaction) 
 		// mean" scan of every schema included, show none of its tables
 		return;
 	}
+	// every table, so the listing (SHOW TABLES, information_schema,
+	// "did you mean"), whether or not the server resolves names
 	EnsureTableNamesInternal(transaction);
 	auto ns = name.GetIdentifierName();
 	auto travel = remote ? transaction.RemoteFirstTravel(ns, nullptr) : transaction.Travel();
+	vector<string> listed;
 	for (auto &entry : table_names) {
-		if (entry.second.size() != 1) {
-			// CI-ambiguous pair: unaddressable from DuckDB (lookup
-			// throws); skip in listings for consistency
-			continue;
-		}
-		auto &exact = entry.second[0];
+		// both halves of a case-only pair: each is addressable by its
+		// exact spelling, which is also what is fetched here
+		listed.insert(listed.end(), entry.second.begin(), entry.second.end());
+	}
+	for (auto &exact : listed) {
 		if (tables.find(exact) != tables.end()) {
 			continue;
 		}
@@ -261,9 +408,10 @@ optional_ptr<CatalogEntry> HoglakeSchemaEntry::LookupEntry(CatalogTransaction tr
 optional_ptr<CatalogEntry> HoglakeSchemaEntry::LookupTableAtInternal(HoglakeTransaction &transaction,
                                                                      const string &typed_name,
                                                                      const HoglakeTravel &travel) {
-	// resolve via the head listing; fall back to the typed name for
-	// tables that no longer exist at head under that name
-	auto resolved = ResolveTableNameInternal(transaction, typed_name);
+	// a server that resolves names resolves the typed one at `travel`;
+	// otherwise resolve via the head listing, falling back to the typed
+	// name for tables that no longer exist at head under that name
+	auto resolved = ServerResolvesNames() ? string() : ResolveListedNameInternal(transaction, typed_name);
 	if (resolved.empty()) {
 		resolved = typed_name;
 	}
@@ -386,13 +534,18 @@ optional_ptr<CatalogEntry> HoglakeSchemaEntry::CreateTable(CatalogTransaction tr
 	auto ns = name.GetIdentifierName();
 
 	std::lock_guard<std::recursive_mutex> guard(entry_lock);
-	auto resolved = ResolveTableNameInternal(hoglake_transaction, table_name);
-	if (!resolved.empty()) {
+	// any table fold-equal to the name at head is a duplicate (the server
+	// refuses one too unless HOGLAKE_REFUSE_COLLIDING_NAMES=false)
+	bool ambiguous;
+	auto resolved = HeadTableNameInternal(hoglake_transaction, table_name, ambiguous);
+	if (!resolved.empty() || ambiguous) {
 		if (base_info.on_conflict == OnCreateConflict::IGNORE_ON_CONFLICT) {
 			return nullptr;
 		}
 		if (base_info.on_conflict == OnCreateConflict::ERROR_ON_CONFLICT) {
-			throw CatalogException("hoglake: table \"%s.%s\" already exists", ns, resolved);
+			throw CatalogException("hoglake: table \"%s.%s\" already exists%s", ns,
+			                       ambiguous ? table_name : resolved,
+			                       ambiguous ? " (as tables whose names differ only by case)" : "");
 		}
 		throw NotImplementedException("CREATE OR REPLACE TABLE is not supported for hoglake");
 	}
@@ -428,8 +581,7 @@ optional_ptr<CatalogEntry> HoglakeSchemaEntry::CreateTable(CatalogTransaction tr
 	// the transaction pin predates this create; the new entry reads at
 	// the snapshot this create just made, so same-transaction SELECTs work
 	auto read_travel = PostDDLTravel(hoglake_transaction, created);
-	dropped_tables.erase(created.name);
-	table_names[created.name].push_back(created.name);
+	RecordOwnNameInternal(created.name);
 	return &CacheTableInternal(hoglake_transaction, std::move(created), read_travel, false);
 }
 
@@ -454,14 +606,12 @@ void HoglakeSchemaEntry::DropEntry(ClientContext &context, DropInfo &info) {
 		// the entry's wire name is the server's exact name
 		auto &exact = entry->Cast<HoglakeTableEntry>().GetWireInfo().name;
 		transaction.RequireDDLAllowed(ns, exact, "DROP");
-		transaction.Api().DropTable(ns, exact);
+		// the incarnation this transaction bound: the server resolves the
+		// name again at head, where it may name another table by now
+		transaction.Api().DropTable(ns, exact, entry->Cast<HoglakeTableEntry>().GetTableUUID());
 		// forget the name: the pin predates the drop, so server reads
 		// would resurrect it without this
-		auto names_entry = table_names.find(exact);
-		if (names_entry != table_names.end()) {
-			table_names.erase(names_entry);
-		}
-		dropped_tables[exact] = true;
+		ForgetNameInternal(exact);
 		auto existing = tables.find(exact);
 		if (existing != tables.end()) {
 			retired.push_back(std::move(existing->second));
@@ -535,7 +685,7 @@ static HoglakePartitionField ParsePartitionExpression(const HoglakeTableInfo &wi
 			auto &col_ref = args[1].GetExpression().Cast<ColumnRefExpression>();
 			field.source_field_id = FindFieldId(wire, col_ref.GetColumnName().GetIdentifierName());
 			field.transform = "bucket";
-			auto bucket_count = BigIntValue::Get(n.GetValue().DefaultCastAs(LogicalType::BIGINT));
+			auto bucket_count = BigIntValue::Get(n.GetLiteral().ToValue().DefaultCastAs(LogicalType::BIGINT));
 			if (bucket_count < 1 || bucket_count > 2147483647) {
 				throw BinderException("hoglake: bucket count must be in [1, 2^31), got %lld", bucket_count);
 			}
@@ -595,16 +745,17 @@ void HoglakeSchemaEntry::Alter(CatalogTransaction transaction, AlterInfo &info) 
 		auto &rename = alter_table.Cast<RenameTableInfo>();
 		op.op = "rename_table";
 		op.new_name = rename.new_table_name.GetIdentifierName();
-		// CI-conflict check on the TARGET (the server checks exact-case
-		// only): renaming onto a name that CI-resolves to a DIFFERENT
-		// table would create a case-colliding pair the extension then
-		// reports ambiguous and hides — refuse up front. A CI-self
-		// resolve is a plain case-change rename and is fine.
-		auto target_resolved = ResolveTableNameInternal(hoglake_transaction, op.new_name);
-		if (!target_resolved.empty() && !StringUtil::CIEquals(target_resolved, exact_name)) {
+		// conflict check on the TARGET at head: renaming onto a name that
+		// resolves to a DIFFERENT table would make a case-colliding pair
+		// (the server refuses one too unless
+		// HOGLAKE_REFUSE_COLLIDING_NAMES=false) — refuse up front. A
+		// target that resolves to this table is a case-change rename.
+		bool ambiguous;
+		auto target_resolved = HeadTableNameInternal(hoglake_transaction, op.new_name, ambiguous);
+		if (ambiguous || (!target_resolved.empty() && target_resolved != exact_name)) {
 			throw CatalogException("hoglake: cannot rename table \"%s.%s\" to \"%s\": table \"%s\" already "
 			                       "exists (identifiers are case-insensitive)",
-			                       ns, exact_name, op.new_name, target_resolved);
+			                       ns, exact_name, op.new_name, ambiguous ? op.new_name : target_resolved);
 		}
 		new_entry_name = op.new_name;
 		break;
@@ -679,7 +830,10 @@ void HoglakeSchemaEntry::Alter(CatalogTransaction transaction, AlterInfo &info) 
 	}
 	case AlterTableType::ALTER_COLUMN_TYPE: {
 		auto &change = alter_table.Cast<ChangeColumnTypeInfo>();
-		auto typed_column = change.column_name.GetIdentifierName();
+		if (change.column_path.size() != 1) {
+			throw NotImplementedException("hoglake: changing the type of a nested field is not supported");
+		}
+		auto typed_column = change.column_path[0].GetIdentifierName();
 		if (change.expression && !IsSimpleCast(*change.expression, typed_column)) {
 			// promote_column is metadata-only: a USING expression would
 			// be silently dropped, leaving every row untransformed
@@ -725,11 +879,12 @@ void HoglakeSchemaEntry::Alter(CatalogTransaction transaction, AlterInfo &info) 
 	}
 
 	// eager DDL: one atomic /alter commit (its own server snapshot)
-	auto altered = hoglake_transaction.Api().AlterTable(ns, exact_name, {op});
+	auto altered = hoglake_transaction.Api().AlterTable(ns, exact_name, {op}, table.GetTableUUID());
 	// the table now carries a post-pin table_altered change: commits
 	// with deletes must not touch it (RequireDMLAllowed)
 	hoglake_transaction.RecordAlteredTable(ns, exact_name);
-	if (!StringUtil::CIEquals(new_entry_name, exact_name)) {
+	if (altered.name != exact_name) {
+		// a rename, a case change included: later DML names the new one
 		hoglake_transaction.RecordAlteredTable(ns, altered.name);
 	}
 
@@ -745,13 +900,12 @@ void HoglakeSchemaEntry::Alter(CatalogTransaction transaction, AlterInfo &info) 
 		retired.push_back(std::move(existing->second));
 		tables.erase(existing);
 	}
-	if (!StringUtil::CIEquals(new_entry_name, exact_name)) {
-		// rename: re-key the CI name index
-		auto names_entry = table_names.find(exact_name);
-		if (names_entry != table_names.end()) {
-			table_names.erase(names_entry);
-		}
-		table_names[altered_name].push_back(altered_name);
+	if (altered_name != exact_name) {
+		// a rename, a case change included: the old name is gone (the pin
+		// predates the rename, so server reads would resurrect it) and the
+		// new one is this transaction's
+		ForgetNameInternal(exact_name);
+		RecordOwnNameInternal(altered_name);
 	}
 	CacheTableInternal(hoglake_transaction, std::move(altered), read_travel, false);
 }

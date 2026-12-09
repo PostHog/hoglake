@@ -215,9 +215,13 @@ class HogliteTrustedDataPathIntegrationTest {
 
         // Cleanup deletes the catalog's own object and leaves the victim's
         // row queued, counted, with its object untouched.
-        val result =
-            RemovalStore(engine.config()).use { objects ->
-                HogliteCleanup(engine.config(), store, objects).runOnce(cat, 10, MaintenanceTrigger.MANUAL)
+        lateinit var result: com.posthog.hoglake.model.CleanupResult
+        val cleanupEvents =
+            audited {
+                result =
+                    RemovalStore(engine.config()).use { objects ->
+                        HogliteCleanup(engine.config(), store, objects).runOnce(cat, 10, MaintenanceTrigger.MANUAL)
+                    }
             }
         assertThat(result.removed).isEqualTo(1)
         assertThat(result.objectsRemoved).isEqualTo(1)
@@ -231,8 +235,11 @@ class HogliteTrustedDataPathIntegrationTest {
         }
         assertThat(rawRead(cat, "SELECT path, attempts FROM removals WHERE drained_at IS NULL").rows)
             .containsExactly(listOf(victimObject, 1))
-        assertThat(counter("hoglake_path_outside_data_path_total", "catalog", cat, "surface", "removal_store"))
-            .isEqualTo(1.0)
+        // Cleanup's own containment check (#756) refuses it before the
+        // bounded view would: audited, never deleted.
+        assertThat(
+            cleanupEvents.filter { it["action"].asText() == "cleanup_violation" }.map { it["object"].asText() },
+        ).containsExactly(victimObject)
 
         // The drop reports the manifest's prefix, not the row's.
         rawWrite(cat, "DELETE FROM removals")
@@ -374,6 +381,90 @@ class HogliteTrustedDataPathIntegrationTest {
         assertThat(store.dropCatalog(half, null, null).dataPath).isEqualTo(dataPathOf(half))
     }
 
+    /** HOGLAKE_HOGLITE_DATA_PATH_TEMPLATE placing every catalog of the engine's bucket at its name. */
+    private val template = "s3://${HogliteConformanceEngine.DATA_BUCKET}/{catalog}"
+
+    /** The three storage-acting jobs the template also bounds, on [on] (a store carrying [template]). */
+    private fun storageJobs(
+        on: HogliteCatalogStore,
+        cat: String,
+    ): Map<String, () -> Any> =
+        mapOf(
+            "cleanup" to {
+                RemovalStore(engine.config()).use { objects ->
+                    HogliteCleanup(engine.config(), on, objects).runOnce(cat, 10, MaintenanceTrigger.MANUAL)
+                }
+            },
+            "compaction" to {
+                ObjectStore(engine.config()).use { objects ->
+                    HogliteCompaction(
+                        on,
+                        objects,
+                        com.posthog.hoglake.compaction.CompactionConfig(
+                            targetBytes = 1L shl 30,
+                            minInputFiles = 2,
+                            maxInputFiles = 2,
+                            maxFanIn = 2,
+                            maxGroupsPerRun = 10,
+                        ),
+                    ).runOnce(cat, null, MaintenanceTrigger.MANUAL)
+                }
+            },
+            "hydrator" to {
+                ObjectStore(engine.config()).use { objects ->
+                    HogliteHydrator(on, { objects }).hydratePending(cat, null)
+                }
+            },
+        )
+
+    @Test
+    fun `under a data_path template the manifest and the template must both agree`() {
+        val templated = HogliteCatalogStore(client, HogliteConformanceEngine.TENANTS, dataPathTemplate = template)
+
+        // Served == placement, row rewritten: every job runs on the served path, and the row is audited.
+        val placed = HogliteConformanceEngine.uniqueName("placed")
+        templated.createCatalog(placed, dataPathOf(placed), null, null)
+        rawWrite(placed, "UPDATE meta SET data_path = ? WHERE id = 1", dataPathOf("victim-$placed"))
+        val agreed = audited { storageJobs(templated, placed).values.forEach { it() } }
+        assertThat(agreed.map { it["action"].asText() }).contains("data_path_mismatch")
+        assertThat(agreed.map { it["action"].asText() }).doesNotContain("data_path_placement_mismatch")
+        assertThat(counter("hoglake_hoglite_data_path_placement_mismatch_total", "catalog", placed)).isZero()
+
+        // Served != placement (a catalog created off it, before the template): every job is refused,
+        // audited and counted, though the row is rewritten to the placement.
+        val off = HogliteConformanceEngine.uniqueName("off")
+        val elsewhere = dataPathOf("elsewhere-$off")
+        store.createCatalog(off, elsewhere, null, null)
+        rawWrite(off, "UPDATE meta SET data_path = ? WHERE id = 1", dataPathOf(off))
+        val refused =
+            audited {
+                for ((name, run) in storageJobs(templated, off)) {
+                    assertThat(catchThrowable { run() })
+                        .describedAs(name)
+                        .hasMessageContaining("HOGLAKE_HOGLITE_DATA_PATH_TEMPLATE")
+                        .hasMessageContaining(elsewhere)
+                }
+            }
+        assertThat(
+            refused.filter { it["action"].asText() == "data_path_placement_mismatch" }.map { it["detail"].asText() },
+        )
+            .hasSize(3)
+            .allSatisfy { assertThat(it).contains(elsewhere).contains(dataPathOf(off)) }
+        for (surface in listOf("cleanup", "compaction", "hydrator")) {
+            assertThat(
+                counter("hoglake_hoglite_data_path_placement_mismatch_total", "catalog", off, "surface", surface),
+            )
+                .describedAs(surface)
+                .isEqualTo(1.0)
+        }
+        // The hydrator's refusal is its skipped run: recorded failed, naming both paths.
+        val lastHydratorRun =
+            rawRead(off, "SELECT status, error FROM maintenance_runs WHERE task = 'hydrator' ORDER BY id DESC LIMIT 1")
+                .firstRow()!!
+        assertThat(lastHydratorRun[0]).isEqualTo("failed")
+        assertThat(lastHydratorRun[1].asString()).contains(elsewhere)
+    }
+
     @Test
     fun `a legacy tenant is readable and refuses every storage-acting path`() {
         val cat = HogliteConformanceEngine.uniqueName("legacy")
@@ -442,6 +533,21 @@ class HogliteTrustedDataPathIntegrationTest {
                 .hasMessageContaining("no trusted data_path")
         }
         assertThat(rawRead(cat, "SELECT COUNT(*) FROM uploads").firstRow()!![0].asLong()).isZero()
+        // The template does not stand in for the manifest: its row IS the placement, and every
+        // storage-acting job is still the typed 409 (the hydrator's, a skipped run saying so).
+        val templated = HogliteCatalogStore(client, HogliteConformanceEngine.TENANTS, dataPathTemplate = template)
+        for ((name, run) in storageJobs(templated, cat)) {
+            val failure = catchThrowable { run() }
+            if (name == "hydrator") {
+                assertThat(failure).describedAs(name).hasMessageContaining("no trusted data_path")
+            } else {
+                assertThat(failure)
+                    .describedAs(name)
+                    .isInstanceOf(HoglakeException.DataPathUnverified::class.java)
+                    .hasMessageContaining("no trusted data_path")
+            }
+        }
+        assertThat(counter("hoglake_hoglite_data_path_placement_mismatch_total", "catalog", cat)).isZero()
 
         // Expiry, retirement and the expired-upload sweep only queue removal
         // rows (cleanup, refused above, is what deletes), so they run: a

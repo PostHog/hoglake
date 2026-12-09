@@ -14,7 +14,9 @@ import com.posthog.hoglake.auth.installAuth
 import com.posthog.hoglake.configureHoglakeWire
 import com.posthog.hoglake.hoglite.HogliteCatalogStore
 import com.posthog.hoglake.hoglite.HogliteClient
+import com.posthog.hoglake.hoglite.HogliteHydrator
 import com.posthog.hoglake.hoglite.HogliteMaintenanceStatus
+import com.posthog.hoglake.hoglite.HogliteRetirement
 import com.posthog.hoglake.model.HoglakeException
 import com.sun.net.httpserver.HttpServer
 import io.ktor.client.request.get
@@ -120,6 +122,47 @@ class CatalogStoreSelectorTest {
     }
 
     @Test
+    fun `hoglite expiry hands retirement the configured ceiling and batch`() {
+        val routing = Routing("lake", BackendKind.HOGLITE, id, "opaque_1")
+
+        fun handOff(cfg: Config): HogliteRetirement {
+            val store = CatalogStoreSelector(postgres, cfg).forPlacement(routing) as HogliteCatalogStore
+            assertThat(store.retirement.batchSize).isEqualTo(store.retirementBatch)
+            assertThat(store.retirement.queueCeiling).isEqualTo(store.retirementQueueCeiling)
+            assertThat(store.expiry.retirement).isSameAs(store.retirement)
+            return store.retirement
+        }
+        val set = handOff(config("none").copy(retirementBatch = 250, retirementQueueCeiling = 777))
+        assertThat(set.batchSize).isEqualTo(250)
+        assertThat(set.queueCeiling).isEqualTo(777)
+        // The PostgreSQL default of 8,000 is past one Hoglite transaction's batch, so it is capped there.
+        val defaults = handOff(config("none"))
+        assertThat(defaults.batchSize).isEqualTo(HogliteRetirement.DEFAULT_BATCH)
+        assertThat(defaults.queueCeiling).isEqualTo(Config().retirementQueueCeiling)
+    }
+
+    @Test
+    fun `a hoglite backend refuses a retirement ceiling or batch that would stop its hand-off`() {
+        // No interval turns Hoglite retirement off, so a ceiling of 0 is "never run" and a batch
+        // below 1 fails the expiry that builds it; both are refused at boot, not at the first expiry.
+        val hoglite = config("none")
+        for (ceiling in listOf(0L, -1L)) {
+            assertThatThrownBy { hoglite.copy(retirementQueueCeiling = ceiling) }
+                .isInstanceOf(IllegalArgumentException::class.java)
+                .hasMessageContaining("HOGLAKE_RETIREMENT_QUEUE_CEILING=$ceiling")
+                .hasMessageContaining("HOGLAKE_BACKENDS_FILE")
+        }
+        for (batch in listOf(0, -1)) {
+            assertThatThrownBy { hoglite.copy(retirementBatch = batch) }
+                .isInstanceOf(IllegalArgumentException::class.java)
+                .hasMessageContaining("HOGLAKE_RETIREMENT_BATCH=$batch")
+        }
+        hoglite.copy(retirementQueueCeiling = 1, retirementBatch = 1)
+        // Without a Hoglite backend the PostgreSQL loop's own pairing still decides.
+        Config(retirementIntervalMs = 0, retirementQueueCeiling = 0, retirementBatch = 0)
+    }
+
+    @Test
     fun `verified placements share backend admission without sharing request scoped stores`() =
         testApplication {
             val observed = CopyOnWriteArrayList<String?>()
@@ -193,10 +236,10 @@ class CatalogStoreSelectorTest {
                             selector.retirement(call, "lake") { error("must not construct PostgreSQL retirement") },
                             hoglite.retirement,
                         )
-                        assertView(
-                            selector.hydratorMaintenance(call, "lake") { error("must not build PostgreSQL hydrator") },
-                            hoglite.hydratorMaintenance,
-                        )
+                        val hydrator =
+                            selector.hydratorMaintenance(call, "lake") { error("must not build PostgreSQL hydrator") }
+                        assertThat(hydrator).isNotSameAs(hydrator.plain())
+                        assertThat(hydrator.plain()).isInstanceOf(HogliteHydrator::class.java)
                         val status =
                             selector.maintenanceStatus(call, "lake") { error("must not build PostgreSQL status") }
                         assertThat(status).isNotSameAs(status.plain())

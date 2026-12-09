@@ -3,6 +3,9 @@ package com.posthog.hoglake.api
 import com.fasterxml.jackson.annotation.JsonInclude
 import com.fasterxml.jackson.core.JacksonException
 import com.fasterxml.jackson.databind.DeserializationFeature
+import com.posthog.hoglake.auth.appendAllowedTables
+import com.posthog.hoglake.auth.appendTableRead
+import com.posthog.hoglake.auth.requireAppendTableUuid
 import com.posthog.hoglake.model.PartitionLookup
 import com.posthog.hoglake.model.PartitionLookupInvalidRequest
 import com.posthog.hoglake.model.PartitionLookupStatsState
@@ -66,18 +69,26 @@ fun Application.installPartitionLookupRoutes(
                     call.lookupScalar("limit")?.let {
                         it.toIntOrNull() ?: throw PartitionLookupInvalidRequest("limit must be an integer")
                     }
-                call.respond(
-                    lookups.lookup(
-                        call.catalog(),
-                        call.namespace(),
-                        call.table(),
-                        specId,
-                        parsePartitionLookupValues(call.receiveText()),
-                        snapshot,
-                        limit,
-                        call.lookupScalar("cursor"),
-                    ).toDto(),
-                )
+                val catalog = call.catalog()
+                val namespace = call.namespace()
+                val table = call.table()
+                val result =
+                    call.appendTableRead(catalog, namespace, table) {
+                        lookups.lookup(
+                            catalog,
+                            namespace,
+                            table,
+                            specId,
+                            parsePartitionLookupValues(call.receiveText()),
+                            snapshot,
+                            limit,
+                            call.lookupScalar("cursor"),
+                            allowedTableUuids = call.appendAllowedTables(catalog),
+                        )
+                    }
+                // Fail closed if a backend returned an unlisted UUID.
+                call.requireAppendTableUuid(catalog, namespace, table, result.tableUuid)
+                call.respond(result.toDto())
             }
         }
     }

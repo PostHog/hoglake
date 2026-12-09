@@ -3,7 +3,9 @@ package com.posthog.hoglake.api
 import com.fasterxml.jackson.databind.ObjectMapper
 import com.posthog.hoglake.App
 import com.posthog.hoglake.Config
+import com.posthog.hoglake.model.HoglakeException
 import com.posthog.hoglake.service.ScanService
+import com.posthog.hoglake.service.enforceScanColumnStatsEntryCap
 import com.posthog.hoglake.testing.PgTestSupport
 import io.ktor.client.HttpClient
 import io.ktor.client.request.get
@@ -17,6 +19,7 @@ import io.ktor.http.contentType
 import io.ktor.server.testing.ApplicationTestBuilder
 import io.ktor.server.testing.testApplication
 import org.assertj.core.api.Assertions.assertThat
+import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.jdbi.v3.core.kotlin.useHandleUnchecked
 import org.junit.jupiter.api.AfterAll
 import org.junit.jupiter.api.BeforeAll
@@ -151,6 +154,10 @@ class ScanColumnStatsCapApiTest {
             assertThat(body)
                 .describedAs("/scan has no range or page parameter; do not send the caller looking for one")
                 .doesNotContain("snapshot ranges")
+            assertThat(body)
+                .describedAs("the paged scan carries these statistics page by page; the 422 must say so")
+                .contains("GET .../scan/pages")
+                .doesNotContain("planned without bounds")
 
             // The refusal is the STATISTICS, not the plan: the same scan
             // without them is served, so a caller that cannot narrow can
@@ -285,6 +292,18 @@ class ScanColumnStatsCapApiTest {
                 .describedAs("the ten struct nodes must not count against the cap")
                 .isEqualTo(HttpStatusCode.OK)
         }
+
+    @Test
+    fun `a plan that cannot page is not sent to the paged scan`() {
+        // A served stream table's scoped plan answers whole even on /scan/pages.
+        val over = ScanService.SCAN_COLUMN_STATS_MAX_ENTRIES + 1
+        assertThatThrownBy {
+            enforceScanColumnStatsEntryCap(over, setOf(1L), ScanService.ColumnStatsRequest(), pageable = false)
+        }.isInstanceOf(HoglakeException.Validation::class.java)
+            .hasMessageContaining("stats_fields")
+            .hasMessageContaining("planned without bounds")
+            .hasMessageNotContaining("scan/pages")
+    }
 
     @Test
     fun `the cap is stated in the spec with the number the server enforces`() {

@@ -14,6 +14,7 @@ import {
   listSnapshots,
 } from "../api/client";
 import { addInt64, compareInt64 } from "../api/int64";
+import { useProxySession } from "../components/Auth";
 import { ClampedText } from "../components/ClampedText";
 import { ErrorBox } from "../components/ErrorBox";
 import { formatSeconds } from "../components/maintenance";
@@ -154,6 +155,7 @@ function CreateNamespaceForm({ catalog }: { catalog: string }) {
 }
 
 function NamespacesPanel({ catalog }: { catalog: string }) {
+  const { canWrite } = useProxySession();
   const { data, isPending, isError, error } = useQuery({
     queryKey: ["namespaces", catalog],
     queryFn: () => listNamespaces(catalog),
@@ -195,7 +197,7 @@ function NamespacesPanel({ catalog }: { catalog: string }) {
           )}
         </table>
       )}
-      <CreateNamespaceForm catalog={catalog} />
+      {canWrite && <CreateNamespaceForm catalog={catalog} />}
     </section>
   );
 }

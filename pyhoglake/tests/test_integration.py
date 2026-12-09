@@ -26,6 +26,7 @@ from pyhoglake import (
     ObjectPrefixViolationError,
     OffsetRegressionError,
     S3Config,
+    ValidationError,
     ops,
     parquet_write_options,
     variant,
@@ -555,6 +556,47 @@ def test_changes_correctness(catalog, ns):
     assert first == 0
 
 
+def test_scan_pages_reassemble_the_scan_plan(catalog, ns):
+    table = ns.create_table("paged", _events_schema())
+    for start in (0, 10, 20):
+        table.append(_events_data(10, start=start))
+    head = catalog.refresh().head_snapshot_id
+    middle = sorted(table.files(snapshot=head), key=lambda f: f.row_id_start)[1]
+    dv = catalog._commit(
+        {
+            "read_snapshot": head,
+            "deletes": [
+                {
+                    "namespace": "ns1",
+                    "table": "paged",
+                    "files": [
+                        {
+                            "data_file_id": middle.data_file_id,
+                            "path": f"s3://{BUCKET}/{RUN_ID}/fab/paged-dv.puffin",
+                            "delete_count": 3,
+                            "file_size_bytes": 10,
+                        }
+                    ],
+                }
+            ],
+        }
+    ).snapshot_id
+
+    pages = list(table.scan_pages(snapshot=dv, page_size=1))
+    assert [len(p.files) for p in pages] == [1, 1, 1]
+    assert [p.next_page_token is None for p in pages] == [False, False, True]
+    assert {(p.snapshot_id, p.table_uuid) for p in pages} == {(dv, table.table_uuid)}
+    # The union is the unpaged plan, in row-id order, the vector on its own file's page.
+    paged = [f for p in pages for f in p.files]
+    assert paged == sorted(
+        table.scan_plan(snapshot=dv), key=lambda f: f.data_file.row_id_start
+    )
+    assert [f.delete_file is not None for f in paged] == [False, True, False]
+    assert paged[1].data_file.data_file_id == middle.data_file_id
+    assert paged[1].delete_file.delete_count == 3
+    assert list(table.scan_files(snapshot=dv, page_size=2)) == paged
+
+
 def test_variant_declarations_round_trip_through_the_server(ns):
     """What pyhoglake declares, the server stores and returns: a declared
     and an undeclared variant through create_table, a declaration through
@@ -917,6 +959,78 @@ def test_views(catalog, ns):
     assert res.snapshot_id > 0
     with pytest.raises(NotFoundError):
         ns.view("v_events")
+
+
+# -- identifier case (docs/identifier-case.md) -------------------------------
+#
+# Need a server that resolves names after folding ASCII case. Against one
+# that compares names exactly, the first lookup in another spelling is a
+# 404 (NotFoundError), which is the failure these show until it ships.
+
+
+def test_names_resolve_by_fold_and_answer_the_stored_spelling(catalog):
+    assert "case-insensitive-names-v1" in catalog.info.capabilities
+    catalog.create_namespace("CaseNs").create_table(
+        "Events",
+        pa.schema([pa.field("UserId", pa.int64()), pa.field("Kind", pa.string())]),
+    )
+
+    # Another spelling finds each object, and the handle carries the
+    # stored names that every later URL, commit and path is built from.
+    ns = catalog.namespace("casens")
+    assert ns.name == "CaseNs"
+    table = ns.table("EVENTS")
+    assert (table.namespace, table.name) == ("CaseNs", "Events")
+    assert [c.name for c in table.columns] == ["UserId", "Kind"]
+
+    table.append(pa.table({"UserId": [1, 2], "Kind": ["a", "b"]}))
+    (data_file,) = table.files()
+    assert f"/{RUN_ID}/data/CaseNs/Events/" in data_file.path
+    assert _info_at_head(catalog, table).record_count == 2
+
+    # Arrow columns still match exactly; the refusal names the pair.
+    with pytest.raises(ValidationError, match="'userid' for table column 'UserId'"):
+        table.append(pa.table({"userid": [3], "Kind": ["c"]}))
+
+    ns.create_view("Daily", "SELECT 1")
+    assert catalog.namespace("CASENS").view("daily").name == "Daily"
+
+    # A destructive request through another spelling reaches the same
+    # object (the design's "Resolution").
+    catalog.namespace("CASENS").table("events").drop(
+        author="pyhoglake-tests", message="drop test fixture"
+    )
+    with pytest.raises(NotFoundError):
+        ns.table("Events")
+
+
+def test_a_fold_equal_name_is_refused_by_default(catalog):
+    # HOGLAKE_REFUSE_COLLIDING_NAMES is on by default, and the live stack
+    # does not set it, so this is the end-to-end check of that default: a
+    # name that differs from a live sibling only by case is refused with
+    # the 409 an exact duplicate gets, naming the stored spelling, and the
+    # name keeps resolving to the table that holds it. A legacy pair, and
+    # the 422 `ambiguous_name` it answers, are covered with the flag off
+    # by the server's suite and by test_client.py's mapping test.
+    ns = catalog.create_namespace("PairNs")
+    schema = pa.schema([pa.field("x", pa.int64())])
+    ns.create_table("Dup", schema)
+
+    with pytest.raises(AlreadyExistsError) as err:
+        ns.create_table("DUP", schema)
+    assert err.value.status_code == 409
+    assert "'Dup'" in (err.value.detail or "")
+
+    with pytest.raises(AlreadyExistsError) as err:
+        ns.create_view("dup", "SELECT 1")
+    assert "'Dup'" in (err.value.detail or "")
+
+    with pytest.raises(AlreadyExistsError):
+        catalog.create_namespace("PAIRNS")
+
+    assert ns.table("dup").name == "Dup"
+    assert ns.table("DUP").name == "Dup"
+    assert [t.name for t in ns.list_tables() if t.name.lower() == "dup"] == ["Dup"]
 
 
 def test_expire_and_cleanup(client):

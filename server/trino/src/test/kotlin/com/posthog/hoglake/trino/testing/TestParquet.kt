@@ -36,8 +36,8 @@ object TestParquet {
     @JvmStatic
     fun writeIntColumnParquet(): ByteArray {
         val schema = FileSchema.builder("ints")
-            .addColumn("id", PhysicalType.INT64, RepetitionType.REQUIRED)
-            .addColumn("n", PhysicalType.INT32, RepetitionType.OPTIONAL)
+            .primitive("id", PhysicalType.INT64, RepetitionType.REQUIRED)
+            .primitive("n", PhysicalType.INT32, RepetitionType.OPTIONAL)
             .build()
         val tmp = Files.createTempFile("hoglake-trino-int", ".parquet")
         try {
@@ -62,13 +62,14 @@ object TestParquet {
     @JvmStatic
     fun writeSampleParquet(): ByteArray {
         val schema = FileSchema.builder("events")
-            .addColumn("id", PhysicalType.INT64, RepetitionType.REQUIRED)
-            .addColumn("score", PhysicalType.DOUBLE, RepetitionType.OPTIONAL)
-            .addColumn("name", PhysicalType.BYTE_ARRAY, RepetitionType.OPTIONAL, LogicalType.StringType())
-            .addColumn(
-                "ts", PhysicalType.INT64, RepetitionType.OPTIONAL,
-                LogicalType.TimestampType(true, LogicalType.TimeUnit.MICROS),
-            )
+            .primitive("id", PhysicalType.INT64, RepetitionType.REQUIRED)
+            .primitive("score", PhysicalType.DOUBLE, RepetitionType.OPTIONAL)
+            .primitive("name", PhysicalType.BYTE_ARRAY, RepetitionType.OPTIONAL) {
+                it.logicalType(LogicalType.StringType())
+            }
+            .primitive("ts", PhysicalType.INT64, RepetitionType.OPTIONAL) {
+                it.logicalType(LogicalType.TimestampType(true, LogicalType.TimeUnit.MICROS))
+            }
             .build()
         val tmp = Files.createTempFile("hoglake-trino", ".parquet")
         try {

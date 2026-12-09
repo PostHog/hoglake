@@ -14,7 +14,10 @@ import com.posthog.hoglake.model.NamespaceContainment
 import com.posthog.hoglake.model.TableAppend
 import com.posthog.hoglake.model.TableInfo
 import com.posthog.hoglake.persistence.FileRepo
+import com.posthog.hoglake.persistence.TableRepo
 import com.posthog.hoglake.service.CatalogService
+import com.posthog.hoglake.service.CollidingNames
+import com.posthog.hoglake.service.ScanPageToken
 import com.posthog.hoglake.testing.PgTestSupport
 import com.posthog.hoglake.wireObjectMapper
 import io.ktor.server.engine.embeddedServer
@@ -53,7 +56,9 @@ import java.util.concurrent.atomic.AtomicBoolean
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 class ServedStreamIntegrationTest {
     private val db = PgTestSupport.freshDatabase()
-    private val catalogs = CatalogService(db.jdbi)
+
+    // HOGLAKE_REFUSE_COLLIDING_NAMES off: the fixture holds the legacy pair `events` / `EVENTS`.
+    private val catalogs = CatalogService(db.jdbi, CollidingNames.ACCEPT)
     private val commits = CommitService(db.jdbi)
     private val pair = TestTokens.keyPair()
     private val keyFile =
@@ -610,6 +615,33 @@ class ServedStreamIntegrationTest {
     }
 
     @Test
+    fun `the paged scan answers a stream table as one last page and pages an import through its store`() {
+        withHost { port, _ ->
+            val unpaged = json(get(port, "$ns/tables/events/scan", scoped()))
+            val page = json(get(port, "$ns/tables/events/scan/pages?page_size=1", scoped()))
+            assertThat(page["next_page_token"].isNull).isTrue()
+            assertThat(page["table_uuid"].asText()).isEqualTo(events.tableUuid.toString())
+            assertThat(ids(page["files"])).isEqualTo(ids(unpaged)).containsExactly(1L, 2L)
+            assertThat(teams(page["files"])).containsExactly(42L)
+
+            val import = json(get(port, "$ns/tables/pageviews/scan/pages", scoped()))
+            assertThat(import["files"].toString()).contains(importFile)
+            assertThat(import["next_page_token"].isNull).isTrue()
+            // an import's token past the source's head is a mismatch, as on a local catalog, and names no head
+            val past = ScanPageToken(import["snapshot_id"].asLong() + 5, -1, -1, 1, "0".repeat(64)).encode()
+            val forged = get(port, "$ns/tables/pageviews/scan/pages?page_token=$past", scoped())
+            assertThat(forged.statusCode()).describedAs(forged.body()).isEqualTo(400)
+            assertThat(code(forged)).isEqualTo("bad_request")
+            assertThat(forged.body()).doesNotContain("out of range")
+            // a stream table mints no token, so any well-formed one is another scan's
+            val token = ScanPageToken(page["snapshot_id"].asLong(), -1, -1, 1, "0".repeat(64)).encode()
+            val refused = get(port, "$ns/tables/events/scan/pages?page_token=$token", scoped())
+            assertThat(refused.statusCode()).isEqualTo(400)
+            assertThat(code(refused)).isEqualTo("bad_request")
+        }
+    }
+
+    @Test
     fun `a token holding two teams reads each team's stream rows in that team's schema only`() {
         val both = scoped(prd = """{"team_id":{"42":"read","43":"read"}}""")
         withHost { port, _ ->
@@ -677,6 +709,51 @@ class ServedStreamIntegrationTest {
                 .containsExactly(FileRepo.scopedColumnStatsSql(filtered = true).trim())
             assertThat(captured { json(get(port, "$ns/tables/events/scan", scoped())) })
                 .noneMatch { "hog_file_column_stats" in it }
+        }
+    }
+
+    @Test
+    fun `a stream table's scoped plan past the column_stats cap is not sent to the paged scan`() {
+        // 1,001 of team 42's provided files x 1,000 leaf columns: one file past the cap, in a namespace of its own.
+        catalogs.createNamespace(streamCatalog, "wide")
+        val wide =
+            catalogs.createTable(
+                streamCatalog,
+                "wide",
+                "events",
+                listOf(ColumnDef("team_id", ColType.LONG)) + (1..999).map { ColumnDef("c$it", ColType.LONG) },
+            )
+        val begun = streamHead()
+        db.jdbi.useHandle<Exception> { h ->
+            val catId = catalogId(h, streamCatalog)
+            layout(h, catId, wide, "team_id")
+            h.execute(
+                "INSERT INTO hog_data_file (catalog_id, data_file_id, table_id, begin_snapshot, end_snapshot, path, " +
+                    "record_count, file_size_bytes, row_id_start, spec_id, stats_state, prefix_quarantined) " +
+                    "SELECT ?, g, ?, ?, NULL, 's3://bucket/millrace/$streamCatalog/data/wide/events/team_id=42/w' " +
+                    "|| g || '.parquet', 10, 100, g * 10, 1, 'provided', false FROM generate_series(100001, 101001) g",
+                catId,
+                wide.tableId,
+                begun,
+            )
+            h.execute(
+                "INSERT INTO hog_file_partition_value (catalog_id, data_file_id, key_index, value) " +
+                    "SELECT ?, g, 0, '42' FROM generate_series(100001, 101001) g",
+                catId,
+            )
+        }
+        withHost(namespace = "wide") { port, _ ->
+            assertThat(json(get(port, "$ns/tables/events/scan", scoped())).size()).isEqualTo(1001)
+            // The stream answers whole on both routes, so the refusal names no paged scan.
+            for (route in listOf("scan", "scan/pages")) {
+                val refused = get(port, "$ns/tables/events/$route?include=column_stats", scoped())
+                assertThat(refused.statusCode()).describedAs(route).isEqualTo(422)
+                assertThat(refused.body())
+                    .describedAs(route)
+                    .contains("1001000 entries")
+                    .contains("planned without bounds")
+                    .doesNotContain("scan/pages")
+            }
         }
     }
 
@@ -887,7 +964,7 @@ class ServedStreamIntegrationTest {
     // ---- collision -----------------------------------------------------------
 
     @Test
-    fun `an import named as a stream table is hidden by it, in any ASCII case`() {
+    fun `an import named as a stream table is hidden by it, and the name in any ASCII case is the stream table`() {
         val token = scoped(prd = """{"team_id":{"43":"read"}}""")
         withHost { port, _ ->
             val listing = json(get(port, path("team_43", "/tables"), token))
@@ -900,11 +977,74 @@ class ServedStreamIntegrationTest {
             val scan = get(port, path("team_43", "/tables/events/scan"), token)
             assertThat(ids(json(scan))).containsExactly(3L)
             assertThat(scan.body()).doesNotContain(shadowedFile, "/$imports/")
+            // Every table name resolves by fold (docs/identifier-case.md), so a case variant is the stream
+            // table and never the import it hides. MUTATION: resolve the published name exactly and these 404.
             for (variant in listOf("EVENTS", "Events")) {
-                for (suffix in listOf("", "/scan")) {
-                    assertMissingTable(get(port, path("team_43", "/tables/$variant$suffix"), token), variant, "team_43")
+                val found = json(get(port, path("team_43", "/tables/$variant"), token))
+                assertThat(found["table_uuid"].asText()).describedAs(variant).isEqualTo(events.tableUuid.toString())
+                assertThat(found["name"].asText()).describedAs(variant).isEqualTo("events")
+                val scanned = get(port, path("team_43", "/tables/$variant/scan"), token)
+                assertThat(ids(json(scanned))).describedAs(variant).containsExactly(3L)
+                assertThat(scanned.body()).describedAs(variant).doesNotContain(shadowedFile, "/$imports/")
+            }
+        }
+    }
+
+    /** Rename the live stream table [from] to [to] in place, under the API: how a legacy spelling is made. */
+    private fun renameStreamTable(
+        from: String,
+        to: String,
+    ) = db.jdbi.useHandle<Exception> { h ->
+        h.execute(
+            "UPDATE hog_table_version SET name = ? WHERE end_snapshot IS NULL AND name = ? " +
+                "AND catalog_id = (SELECT catalog_id FROM hog_catalog WHERE name = ?)",
+            to,
+            from,
+            streamCatalog,
+        )
+    }
+
+    @Test
+    fun `a stream table stored in another case than its published name is served under its stored name`() {
+        // Every lookup resolves by fold (docs/identifier-case.md), so the published `persons` finds the stream
+        // table stored as `Persons`, and the answers carry the stored name.
+        renameStreamTable("persons", "Persons")
+        try {
+            withHost { port, _ ->
+                // MUTATION: find the stream table by exact name and every one of these is missing.
+                assertThat(names(json(get(port, "$ns/tables", scoped())))).contains("Persons").doesNotContain("persons")
+                for (spelling in listOf("persons", "Persons", "PERSONS")) {
+                    val table = json(get(port, "$ns/tables/$spelling", scoped()))
+                    assertThat(table["name"].asText()).describedAs(spelling).isEqualTo("Persons")
+                    assertThat(ids(json(get(port, "$ns/tables/$spelling/scan", scoped()))))
+                        .describedAs(spelling).containsExactly(7L)
                 }
             }
+        } finally {
+            renameStreamTable("Persons", "persons")
+        }
+    }
+
+    @Test
+    fun `a published name that resolves to a legacy pair is left out of the listing and is a missing table`() {
+        // `Persons` and `PERSONS`, and neither is the published `persons`: ambiguous, which a stream reader is
+        // never told (the refusal would name the stream namespace's tables).
+        // Both made in place by SQL, so the stream catalog's head does not move under the other tests.
+        renameStreamTable("persons", "Persons")
+        renameStreamTable("events_raw", "PERSONS")
+        try {
+            withHost { port, _ ->
+                // MUTATION: let the stream lookup throw AmbiguousName and the whole listing is a 404.
+                val listing = get(port, "$ns/tables", scoped())
+                assertThat(listing.statusCode()).describedAs(listing.body()).isEqualTo(200)
+                assertThat(names(json(listing))).contains("events").doesNotContain("persons", "Persons", "PERSONS")
+                for (suffix in listOf("", "/scan")) {
+                    assertMissingTable(get(port, "$ns/tables/persons$suffix", scoped()), "persons")
+                }
+            }
+        } finally {
+            renameStreamTable("PERSONS", "events_raw")
+            renameStreamTable("Persons", "persons")
         }
     }
 
@@ -1087,7 +1227,8 @@ class ServedStreamIntegrationTest {
             val moved = AtomicBoolean(false)
             // The head moves after the check has resolved its snapshot and before the definition is read.
             beforeStatement = { sql ->
-                if ("tv.namespace_id = :namespaceId AND tv.name = :name" in sql && moved.compareAndSet(false, true)) {
+                // The check's table read: TableRepo.FIND_AT_SQL, the stream table resolved at the read snapshot.
+                if (sql.trim() == TableRepo.FIND_AT_SQL.trim() && moved.compareAndSet(false, true)) {
                     catalogs.createNamespace(streamCatalog, "moved_on")
                 }
             }

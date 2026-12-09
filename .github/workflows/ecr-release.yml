@@ -233,7 +233,7 @@ jobs:
 
       - name: Configure AWS credentials
         if: needs.gate.outputs.dry-run != 'true'
-        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
         with:
           role-to-assume: ${{ secrets.HOGLAKE_AWS_ECR_PUBLISH_IAM_ROLE }}
           aws-region: ${{ env.AWS_REGION }}
@@ -243,7 +243,7 @@ jobs:
       - name: Log in to Amazon ECR
         if: needs.gate.outputs.dry-run != 'true'
         id: ecr
-        uses: aws-actions/amazon-ecr-login@03f1aad4c6c7ffd436567f42f9384779290529bd # v2.1.7
+        uses: aws-actions/amazon-ecr-login@7290e214a610b32bc0eef81748948b6d466a8783 # v2.2.0
 
       - name: Select the registry
         id: registry

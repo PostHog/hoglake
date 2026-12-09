@@ -9,6 +9,7 @@ import com.posthog.hoglake.model.ColType
 import com.posthog.hoglake.model.ColumnDef
 import com.posthog.hoglake.model.NamespaceContainment
 import com.posthog.hoglake.service.CatalogService
+import com.posthog.hoglake.service.ScanPageToken
 import com.posthog.hoglake.service.ViewService
 import com.posthog.hoglake.store.auditRefusals
 import com.posthog.hoglake.testing.PgTestSupport
@@ -150,6 +151,20 @@ class ScopedRouteHandlersIntegrationTest {
     }
 
     @Test
+    fun `a paged scan's token past head is refused as a mismatch for a scoped caller too`() {
+        // The grant resolves the snapshot before the store does; the refusal is still the token's.
+        val past = catalogs.getCatalog(cat).headSnapshotId + 5
+        val token = ScanPageToken(past, -1, -1, 1, "0".repeat(64)).encode()
+        val response =
+            withServer {
+                    port ->
+                exchange(port, scoped(), "GET", "/namespaces/$ns/tables/t/scan/pages?page_token=$token")
+            }
+        assertThat(response.statusCode()).describedAs(response.body()).isEqualTo(400)
+        assertThat(response.body()).contains("\"bad_request\"").doesNotContain("out of range")
+    }
+
+    @Test
     fun `a replacement that ends another namespace's files is refused by the route's own check`() {
         val (response, lines) =
             auditRefusals {
@@ -210,6 +225,7 @@ class ScopedRouteHandlersIntegrationTest {
                 "/namespaces/{namespace}/tables" to "/namespaces/$ns/tables",
                 table to "/namespaces/$ns/tables/t",
                 "$table/scan" to "/namespaces/$ns/tables/t/scan",
+                "$table/scan/pages" to "/namespaces/$ns/tables/t/scan/pages",
                 "$table/files" to "/namespaces/$ns/tables/t/files",
                 "$table/files/{fileId}/stats" to "/namespaces/$ns/tables/t/files/$fileId/stats",
                 "$table/partitions" to "/namespaces/$ns/tables/t/partitions",

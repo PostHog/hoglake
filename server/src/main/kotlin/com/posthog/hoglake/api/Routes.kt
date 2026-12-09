@@ -1,23 +1,43 @@
 package com.posthog.hoglake.api
 
 import com.posthog.hoglake.BuildInfo
+import com.posthog.hoglake.auth.AuthServiceKey
 import com.posthog.hoglake.auth.AuthState
 import com.posthog.hoglake.auth.Caller
+import com.posthog.hoglake.auth.ReadSessionProfile
+import com.posthog.hoglake.auth.ReadSessionTarget
+import com.posthog.hoglake.auth.RouteMatch
+import com.posthog.hoglake.auth.RouteMatchKey
 import com.posthog.hoglake.auth.Scope
 import com.posthog.hoglake.auth.actorOrRefuse
+import com.posthog.hoglake.auth.appendAllowedTables
+import com.posthog.hoglake.auth.appendTableRead
+import com.posthog.hoglake.auth.auditAppendRefusal
+import com.posthog.hoglake.auth.countRefusal
 import com.posthog.hoglake.auth.hoglakeAuth
+import com.posthog.hoglake.auth.isAppendTableCaller
+import com.posthog.hoglake.auth.localOnlySelection
+import com.posthog.hoglake.auth.requireAppendCommitBody
+import com.posthog.hoglake.auth.requireAppendTableUuid
+import com.posthog.hoglake.auth.requireCatalogEntitlement
 import com.posthog.hoglake.auth.requireScopedNamespaces
 import com.posthog.hoglake.auth.resolveActor
+import com.posthog.hoglake.auth.resolveAppendTableSnapshot
+import com.posthog.hoglake.auth.verifiedBackendAuthority
 import com.posthog.hoglake.model.HoglakeException
 import com.posthog.hoglake.model.NamespaceContainment
 import com.posthog.hoglake.observability.CatalogTotals
 import com.posthog.hoglake.observability.InstanceTotals
+import com.posthog.hoglake.observability.Metrics
 import com.posthog.hoglake.observability.instanceTotalsFor
 import com.posthog.hoglake.persistence.FileRepo
 import com.posthog.hoglake.service.ColumnTrees
 import com.posthog.hoglake.service.Identifiers
 import com.posthog.hoglake.service.OperatorTeamNamespaces
 import com.posthog.hoglake.service.ReservedNamespaces
+import com.posthog.hoglake.service.ScanPageLimits
+import com.posthog.hoglake.service.ScanPageToken
+import com.posthog.hoglake.service.ScanPaging
 import com.posthog.hoglake.service.ScanService
 import com.posthog.hoglake.store.CatalogBinding
 import com.posthog.hoglake.store.CatalogStore
@@ -25,14 +45,21 @@ import com.posthog.hoglake.store.CatalogStoreSelector
 import com.posthog.hoglake.store.MountNames
 import com.posthog.hoglake.store.remoteSchemaRefusal
 import com.posthog.hoglake.store.servedNamespaceRefusal
+import io.ktor.http.ContentType
+import io.ktor.http.HttpHeaders
+import io.ktor.http.HttpMethod
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.Parameters
 import io.ktor.server.application.Application
 import io.ktor.server.application.ApplicationCall
 import io.ktor.server.plugins.BadRequestException
+import io.ktor.server.request.httpMethod
 import io.ktor.server.request.receive
+import io.ktor.server.request.receiveChannel
+import io.ktor.server.request.uri
 import io.ktor.server.request.userAgent
 import io.ktor.server.response.respond
+import io.ktor.server.response.respondText
 import io.ktor.server.routing.RoutingCall
 import io.ktor.server.routing.RoutingPipelineCall
 import io.ktor.server.routing.delete
@@ -41,6 +68,9 @@ import io.ktor.server.routing.post
 import io.ktor.server.routing.put
 import io.ktor.server.routing.route
 import io.ktor.server.routing.routing
+import io.ktor.utils.io.readAvailable
+import kotlinx.coroutines.runInterruptible
+import kotlinx.coroutines.withTimeoutOrNull
 import java.time.Instant
 import java.time.format.DateTimeParseException
 import java.util.UUID
@@ -78,6 +108,47 @@ fun Application.installApiRoutes(
     // CommitConflictSpecParityTest and CatalogDropSpecParityTest count call
     // sites by these names. Both names refer to the one CatalogStore.
     routing {
+        // The local-only routes serve only the typed routes that the auth plugin selected. They never relay.
+        get(LOCAL_ONLY_NAMESPACES_ROUTE) {
+            handleLocalOnlyForward(call, selector, HttpMethod.Get, ReadSessionProfile.NAMESPACES_PATTERN)
+        }
+        post(LOCAL_ONLY_NAMESPACES_ROUTE) {
+            handleLocalOnlyForward(
+                call,
+                selector,
+                HttpMethod.Post,
+                ReadSessionProfile.NAMESPACES_PATTERN,
+                isCreateNamespace = true,
+            )
+        }
+        get(LOCAL_ONLY_NAMESPACE_ROUTE) {
+            handleLocalOnlyNamespaceGet(call, selector)
+        }
+        delete(LOCAL_ONLY_NAMESPACE_ROUTE) {
+            handleLocalOnlyForward(call, selector, HttpMethod.Delete, ReadSessionProfile.NAMESPACE_PATTERN)
+        }
+        get(LOCAL_ONLY_TABLES_ROUTE) {
+            handleLocalOnlyForward(call, selector, HttpMethod.Get, ReadSessionProfile.TABLES_PATTERN)
+        }
+        post(LOCAL_ONLY_TABLES_ROUTE) {
+            handleLocalOnlyForward(call, selector, HttpMethod.Post, ReadSessionProfile.TABLES_PATTERN)
+        }
+        get(LOCAL_ONLY_TABLE_ROUTE) {
+            val target = call.localOnlyTarget(ReadSessionProfile::matchesTable)
+            handleScopedTableGet(call, selector, target, ReadSessionProfile.LOCAL_ONLY_PREFIX)
+        }
+        delete(LOCAL_ONLY_TABLE_ROUTE) {
+            handleLocalOnlyForward(call, selector, HttpMethod.Delete, ReadSessionProfile.TABLE_PATTERN)
+        }
+        post(LOCAL_ONLY_COMMIT_ROUTE) {
+            handleLocalOnlyForward(
+                call,
+                selector,
+                HttpMethod.Post,
+                ReadSessionProfile.COMMIT_PATTERN,
+                isCommit = true,
+            )
+        }
         get("/v1/info") {
             // Totals come from the metrics sampler's last pass — never
             // computed here (a live-manifest sum per request would tax
@@ -159,6 +230,11 @@ fun Application.installApiRoutes(
             }
             post {
                 val req = call.receive<CreateCatalogRequestDto>()
+                // The token first: a catalog-bound operator gets the 404 of a
+                // catalog it does not name for every other name, a reserved
+                // one included, never the reserved name's 422 (docs/auth.md
+                // "Scoped tokens, exactly"). The selector asks again, counting once.
+                call.requireCatalogEntitlement(req.name)
                 // Before placement picks a backend, so no backend can create
                 // a catalog that shares a name with a mount.
                 if (MountNames.isReserved(req.name)) {
@@ -253,11 +329,16 @@ fun Application.installApiRoutes(
                         val req = call.receive<CreateNamespaceRequestDto>()
                         // Before the store: the only path that creates a namespace, on every backend.
                         reservedNamespaces.refuse(req.name)
-                        // Auth off has no callers to tell apart: it is the operator, as for a drop.
-                        val operator = call.hoglakeAuth.callerOrNull?.kind?.isOperator() ?: true
-                        operatorTeamNamespaces.refuse(call.catalog(), req.name, operator)
+                        val auth = call.hoglakeAuth
+                        val verifiedOperator = auth.callerOrNull?.kind?.hasOperatorWriteAccess() == true
+                        operatorTeamNamespaces.refuse(
+                            call.catalog(),
+                            req.name,
+                            auth is AuthState.Off || verifiedOperator,
+                        )
                         // The mark is the operator's alone (PUT .../containment is OPERATOR in AuthPolicy), and
                         // this route is WRITE, so the body decides.
+                        val operator = auth.callerOrNull == null || verifiedOperator
                         if (req.containment != null && !operator) {
                             throw com.posthog.hoglake.model.HoglakeException.Forbidden(
                                 "only an operator may create a namespace with a containment mark",
@@ -277,7 +358,8 @@ fun Application.installApiRoutes(
                     get("/{namespace}") {
                         when (val binding = selector.resolve(call, call.catalog())) {
                             is CatalogBinding.RemoteSchema -> binding.host.schemaNamespace(call, binding)
-                            is CatalogBinding.Served ->
+                            is CatalogBinding.Served -> {
+                                if (call.isReadSession) requireReadSessionListingQuery(call)
                                 call.respond(
                                     // No id: it is a counter of the shared source catalog.
                                     NamespaceDto(
@@ -289,6 +371,7 @@ fun Application.installApiRoutes(
                                             ).name,
                                     ),
                                 )
+                            }
                             is CatalogBinding.Local ->
                                 call.respond(binding.store.getNamespace(call.catalog(), call.namespace()).toDto())
                         }
@@ -304,7 +387,8 @@ fun Application.installApiRoutes(
                                 call.request.queryParameters["message"],
                                 // Auth off, or an operator: a contained
                                 // namespace may be dropped. A tenant may not.
-                                mayDropContained = call.hoglakeAuth.callerOrNull?.kind?.isOperator() ?: true,
+                                mayDropContained =
+                                    call.hoglakeAuth.callerOrNull?.kind?.hasOperatorWriteAccess() ?: true,
                             ).toDto(),
                         )
                     }
@@ -336,13 +420,20 @@ fun Application.installApiRoutes(
                         get {
                             when (val binding = selector.resolve(call, call.catalog())) {
                                 is CatalogBinding.RemoteSchema -> binding.host.schemaTables(call, binding)
-                                is CatalogBinding.Served ->
-                                    call.respond(
+                                is CatalogBinding.Served -> {
+                                    if (call.isReadSession) requireReadSessionListingQuery(call)
+                                    val tables =
                                         binding.reader.tables(
                                             call.longQuery("snapshot"),
                                             call.instantQuery("at_timestamp"),
-                                        ).map { it.toDto() },
-                                    )
+                                        )
+                                    if (call.isReadSession) {
+                                        // No totals: they are not computed from grant-checked files.
+                                        call.respond(tables.map { it.toReadSessionDto() })
+                                    } else {
+                                        call.respond(tables.map { it.toDto() })
+                                    }
+                                }
                                 is CatalogBinding.Local ->
                                     call.respond(
                                         binding.store.listTables(
@@ -372,37 +463,89 @@ fun Application.installApiRoutes(
 
                         route("/{table}") {
                             get {
+                                val catalog = call.catalog()
+                                val namespace = call.namespace()
+                                val table = call.table()
+                                if (selector.isReadSessionTableRoute(call, catalog, namespace, table) &&
+                                    ReadSessionProfile.matchesTable(
+                                        call.request.httpMethod,
+                                        call.attributes.getOrNull(RouteMatchKey),
+                                    )
+                                ) {
+                                    handleScopedTableGet(call, selector, ReadSessionTarget(catalog, namespace, table))
+                                    return@get
+                                }
                                 when (val binding = selector.resolve(call, call.catalog())) {
                                     is CatalogBinding.RemoteSchema ->
                                         binding.host.schemaTable(call, binding, call.table())
                                     // The one table answer that says remote: its
                                     // read_snapshot_id is the holding catalog's.
-                                    is CatalogBinding.Served ->
-                                        call.respond(
+                                    is CatalogBinding.Served -> {
+                                        val readSession = call.isReadSession
+                                        if (readSession) requireReadSessionTableQuery(call)
+                                        val served =
                                             binding.reader.table(
                                                 call.table(),
                                                 call.longQuery("snapshot"),
                                                 call.instantQuery("at_timestamp"),
-                                            ).toDto().copy(remote = true),
-                                        )
-                                    is CatalogBinding.Local ->
-                                        call.respond(
-                                            binding.store.getTable(
-                                                call.catalog(),
-                                                call.namespace(),
-                                                call.table(),
-                                                call.longQuery("snapshot"),
-                                                call.instantQuery("at_timestamp"),
-                                                // Defaults TRUE: the field set a
-                                                // client already gets does not
-                                                // shrink because a parameter was
-                                                // added. `totals=false` is the
-                                                // identity read (#232), which no
-                                                // client in this tree sends yet —
-                                                // see CatalogService.getTable.
-                                                totals = call.boolQuery("totals") ?: true,
-                                            ).toDto(),
-                                        )
+                                                totals = !readSession,
+                                            ).toDto().copy(remote = true)
+                                        call.respond(if (readSession) served.withoutTotals() else served)
+                                    }
+                                    is CatalogBinding.Local -> {
+                                        val reqSnapshot = call.longQuery("snapshot")
+                                        val reqAt = call.instantQuery("at_timestamp")
+                                        // Defaults TRUE: the field set a
+                                        // client already gets does not
+                                        // shrink because a parameter was
+                                        // added. `totals=false` is the
+                                        // identity read (#232), which no
+                                        // client in this tree sends yet —
+                                        // see CatalogService.getTable.
+                                        val wantTotals = call.boolQuery("totals") ?: true
+                                        val info =
+                                            if (call.isAppendTableCaller && wantTotals) {
+                                                // Authorize the resolved table_uuid via a totals-free
+                                                // identity read before computing table totals.
+                                                val pinned =
+                                                    call.resolveAppendTableSnapshot(
+                                                        binding.store,
+                                                        catalog,
+                                                        namespace,
+                                                        table,
+                                                        reqSnapshot,
+                                                        reqAt,
+                                                    )
+                                                // Keep unpinned reads unpinned so PostgreSQL uses fast
+                                                // sampled totals instead of full time-travel aggregation;
+                                                // requireAppendTableUuid below re-checks the returned UUID.
+                                                val totalsSnapshot =
+                                                    if (reqSnapshot == null && reqAt == null) null else pinned
+                                                call.appendTableRead(catalog, namespace, table) {
+                                                    binding.store.getTable(
+                                                        catalog,
+                                                        namespace,
+                                                        table,
+                                                        totalsSnapshot,
+                                                        null,
+                                                        totals = true,
+                                                    )
+                                                }
+                                            } else {
+                                                call.appendTableRead(catalog, namespace, table) {
+                                                    binding.store.getTable(
+                                                        catalog,
+                                                        namespace,
+                                                        table,
+                                                        reqSnapshot,
+                                                        reqAt,
+                                                        totals = wantTotals,
+                                                    )
+                                                }
+                                            }
+                                        call.requireAppendTableUuid(catalog, namespace, table, info.tableUuid)
+                                        call.respond(info.toDto())
+                                    }
                                 }
                             }
                             delete {
@@ -517,13 +660,27 @@ fun Application.installApiRoutes(
                                             }
                                             keyIndex to v
                                         } ?: emptyMap()
+                                val catalog = call.catalog()
+                                val namespace = call.namespace()
+                                val table = call.table()
+                                val reqSnapshot = call.longQuery("snapshot")
+                                val reqAt = call.instantQuery("at_timestamp")
+                                val pinnedSnapshot =
+                                    call.resolveAppendTableSnapshot(
+                                        catalogs,
+                                        catalog,
+                                        namespace,
+                                        table,
+                                        reqSnapshot,
+                                        reqAt,
+                                    )
                                 call.respond(
                                     catalogs.listFiles(
-                                        call.catalog(),
-                                        call.namespace(),
-                                        call.table(),
-                                        call.longQuery("snapshot"),
-                                        call.instantQuery("at_timestamp"),
+                                        catalog,
+                                        namespace,
+                                        table,
+                                        pinnedSnapshot,
+                                        if (call.isAppendTableCaller) null else reqAt,
                                         sort = sort,
                                         desc = desc,
                                         limit = limit,
@@ -533,44 +690,83 @@ fun Application.installApiRoutes(
                                 )
                             }
                             get("/partitions/values") {
-                                val catalogs = selector.forCatalog(call, call.catalog())
+                                val catalog = call.catalog()
+                                val namespace = call.namespace()
+                                val table = call.table()
+                                val catalogs = selector.forCatalog(call, catalog)
+                                val reqSnapshot = call.longQuery("snapshot")
+                                val reqAt = call.instantQuery("at_timestamp")
+                                val pinnedSnapshot =
+                                    call.resolveAppendTableSnapshot(
+                                        catalogs,
+                                        catalog,
+                                        namespace,
+                                        table,
+                                        reqSnapshot,
+                                        reqAt,
+                                    )
                                 call.respond(
                                     catalogs.partitionValues(
-                                        call.catalog(),
-                                        call.namespace(),
-                                        call.table(),
-                                        call.longQuery("snapshot"),
-                                        call.instantQuery("at_timestamp"),
+                                        catalog,
+                                        namespace,
+                                        table,
+                                        pinnedSnapshot,
+                                        if (call.isAppendTableCaller) null else reqAt,
                                     ).toDto(),
                                 )
                             }
                             get("/files/{fileId}/stats") {
-                                val catalogs = selector.forCatalog(call, call.catalog())
+                                val catalog = call.catalog()
+                                val namespace = call.namespace()
+                                val table = call.table()
+                                val catalogs = selector.forCatalog(call, catalog)
+                                val reqSnapshot = call.longQuery("snapshot")
+                                val reqAt = call.instantQuery("at_timestamp")
+                                val pinnedSnapshot =
+                                    call.resolveAppendTableSnapshot(
+                                        catalogs,
+                                        catalog,
+                                        namespace,
+                                        table,
+                                        reqSnapshot,
+                                        reqAt,
+                                    )
                                 call.respond(
                                     catalogs.fileStats(
-                                        call.catalog(),
-                                        call.namespace(),
-                                        call.table(),
+                                        catalog,
+                                        namespace,
+                                        table,
                                         call.longPath("fileId"),
-                                        call.longQuery("snapshot"),
-                                        call.instantQuery("at_timestamp"),
+                                        pinnedSnapshot,
+                                        if (call.isAppendTableCaller) null else reqAt,
                                     ).toDto(),
                                 )
                             }
                             get("/changes") {
-                                val catalogs = selector.forCatalog(call, call.catalog())
+                                val catalog = call.catalog()
+                                val namespace = call.namespace()
+                                val table = call.table()
+                                val catalogs = selector.forCatalog(call, catalog)
                                 val from =
                                     call.longQuery("from_snapshot")
                                         ?: throw BadRequestException(
                                             "missing required query parameter 'from_snapshot'",
                                         )
+                                val toSnapshot =
+                                    call.resolveAppendTableSnapshot(
+                                        catalogs,
+                                        catalog,
+                                        namespace,
+                                        table,
+                                        call.longQuery("to_snapshot"),
+                                    )
                                 call.respond(
                                     catalogs.changes(
-                                        call.catalog(),
-                                        call.namespace(),
-                                        call.table(),
+                                        catalog,
+                                        namespace,
+                                        table,
                                         from,
-                                        call.longQuery("to_snapshot"),
+                                        toSnapshot,
                                     ).toDto(),
                                 )
                             }
@@ -599,14 +795,22 @@ fun Application.installApiRoutes(
                 // Dedicated endpoint prevents old servers silently ignoring the
                 // new request key and degrading retries to at-least-once.
                 post("/commit/prepared") {
-                    val commits = selector.forCatalog(call, call.catalog())
+                    val catalog = call.catalog()
+                    val commits = selector.forCatalog(call, catalog)
                     val req = call.receiveCommit()
                     if (req.idempotencyKey == null) {
                         throw com.posthog.hoglake.model.HoglakeException.Validation("idempotency_key is required")
                     }
-                    call.respond(
-                        commits.commit(call.catalog(), req.toModel(), call.request.userAgent()).toDto(),
-                    )
+                    val res =
+                        call.auditAppendValidation(catalog) {
+                            commits.commit(
+                                catalog,
+                                req.toModel(),
+                                call.request.userAgent(),
+                                allowedAppendTableUuids = call.appendAllowedTables(catalog),
+                            )
+                        }
+                    call.respond(res.toDto())
                 }
 
                 // Ends whole live files and appends in ONE snapshot. A dedicated
@@ -734,11 +938,19 @@ fun Application.installApiRoutes(
                 }
 
                 post("/commit") {
-                    val commits = selector.forCatalog(call, call.catalog())
+                    val catalog = call.catalog()
+                    val commits = selector.forCatalog(call, catalog)
                     val req = call.receiveCommit()
-                    call.respond(
-                        commits.commit(call.catalog(), req.toModel(), call.request.userAgent()).toDto(),
-                    )
+                    val res =
+                        call.auditAppendValidation(catalog) {
+                            commits.commit(
+                                catalog,
+                                req.toModel(),
+                                call.request.userAgent(),
+                                allowedAppendTableUuids = call.appendAllowedTables(catalog),
+                            )
+                        }
+                    call.respond(res.toDto())
                 }
 
                 get("/consumers") {
@@ -828,32 +1040,63 @@ private fun ApplicationCall.refuseHiddenTable(
  */
 fun Application.installScanRoutes(selector: CatalogStoreSelector) {
     routing {
+        // The local-only pinned scan: only the typed scan that the auth plugin selected. It never relays.
+        get("$LOCAL_ONLY_TABLE_ROUTE/scan") {
+            val target = call.localOnlyTarget(ReadSessionProfile::matchesScan)
+            handleScopedScanGet(call, selector, target, ReadSessionProfile.LOCAL_ONLY_PREFIX)
+        }
         get("/v1/catalogs/{catalog}/namespaces/{namespace}/tables/{table}/scan") {
+            val catalog = call.catalog()
+            val namespace = call.namespace()
+            val table = call.table()
+            if (selector.isReadSessionTableRoute(call, catalog, namespace, table) &&
+                ReadSessionProfile.matchesScan(call.request.httpMethod, call.attributes.getOrNull(RouteMatchKey))
+            ) {
+                handleScopedScanGet(call, selector, ReadSessionTarget(catalog, namespace, table))
+                return@get
+            }
             // getAll, joined: Parameters[...] is only the FIRST occurrence,
             // so a repeated `stats_fields=3&stats_fields=7` would silently
             // drop field 7's bounds and a second, misspelt `include` would
             // be ignored rather than refused.
+
             fun joined(name: String) = call.request.queryParameters.getAll(name)?.joinToString(",")
             // A remote schema's scan is relayed as it came (plan row 1.3c):
             // the Host parses it, plans the scoped scan and applies its caps.
             selector.remoteSchema(call, call.catalog())?.let { schema ->
                 return@get schema.host.schemaScan(call, schema, call.table())
             }
+            if (call.isReadSession) {
+                handleServedReadSessionScan(call, selector)
+                return@get
+            }
             val request = parseScanRequest(joined("include"), joined("stats_fields"))
             val files =
                 when (val binding = selector.resolve(call, call.catalog())) {
                     is CatalogBinding.RemoteSchema ->
                         error("a remote binding is relayed before the scan is parsed")
-                    is CatalogBinding.Local ->
+                    is CatalogBinding.Local -> {
+                        val reqSnapshot = call.longQuery("snapshot")
+                        val reqAt = call.instantQuery("at_timestamp")
+                        val pinnedSnapshot =
+                            call.resolveAppendTableSnapshot(
+                                binding.store,
+                                catalog,
+                                namespace,
+                                table,
+                                reqSnapshot,
+                                reqAt,
+                            )
                         binding.store.planScan(
-                            call.catalog(),
-                            call.namespace(),
-                            call.table(),
-                            call.longQuery("snapshot"),
-                            call.instantQuery("at_timestamp"),
+                            catalog,
+                            namespace,
+                            table,
+                            pinnedSnapshot,
+                            if (call.isAppendTableCaller) null else reqAt,
                             columnStats = request.columnStats,
                             splitOffsets = request.splitOffsets,
                         )
+                    }
                     is CatalogBinding.Served ->
                         binding.reader.scan(
                             call.table(),
@@ -863,9 +1106,109 @@ fun Application.installScanRoutes(selector: CatalogStoreSelector) {
                             splitOffsets = request.splitOffsets,
                         )
                 }
+            Metrics.scanServed("unpaged", files.size)
             call.respond(files.map { it.toDto() })
         }
+        // The paged plan (openapi planScanPages). A read session's token is verified
+        // only on the unpaged scan's path (ReadSessionProfile), never here.
+        get("/v1/catalogs/{catalog}/namespaces/{namespace}/tables/{table}/scan/pages") {
+            fun joined(name: String) = call.request.queryParameters.getAll(name)?.joinToString(",")
+            selector.remoteSchema(call, call.catalog())?.let { schema ->
+                return@get schema.host.schemaScanPages(call, schema, call.table())
+            }
+            val request = parseScanRequest(joined("include"), joined("stats_fields"))
+            val snapshot = call.longQuery("snapshot")
+            val atTimestamp = call.instantQuery("at_timestamp")
+            var token: ScanPageToken? = null
+            val page =
+                try {
+                    val paging =
+                        parseScanPaging(
+                            call.request.queryParameters.getAll("page_size"),
+                            call.request.queryParameters.getAll("page_token"),
+                        )
+                    token = paging.token
+                    if (token != null && atTimestamp != null) {
+                        throw BadRequestException(
+                            "at_timestamp cannot be sent with page_token; the token pins the snapshot",
+                        )
+                    }
+                    if (token != null && snapshot != null && snapshot != token.snapshot) {
+                        throw HoglakeException.ScanPageTokenInvalid(
+                            "mismatch",
+                            "snapshot $snapshot is not the snapshot of page_token; plan again from the first page",
+                        )
+                    }
+                    planPage(call, selector, token?.snapshot ?: snapshot, atTimestamp, request, paging)
+                } catch (e: HoglakeException.ScanPageTokenInvalid) {
+                    Metrics.scanPageTokenRefused(e.reason)
+                    throw e
+                } catch (e: HoglakeException.Expired) {
+                    // A continuation's 410 is the pinned snapshot expiring between pages.
+                    if (token != null) Metrics.scanPageTokenRefused("expired")
+                    throw e
+                }
+            Metrics.scanServed(if (token == null) "first" else "continuation", page.files.size)
+            call.respond(page.toDto())
+        }
     }
+}
+
+/** One page of the paged plan, from the catalog's local store or its served namespace. */
+private fun planPage(
+    call: ApplicationCall,
+    selector: CatalogStoreSelector,
+    readAt: Long?,
+    atTimestamp: Instant?,
+    request: ScanRequest,
+    paging: ScanPaging,
+) = when (val binding = selector.resolve(call, call.catalog())) {
+    is CatalogBinding.RemoteSchema ->
+        error("a remote binding is relayed before the scan is parsed")
+    is CatalogBinding.Local ->
+        binding.store.planScanPage(
+            call.catalog(),
+            call.namespace(),
+            call.table(),
+            readAt,
+            atTimestamp,
+            columnStats = request.columnStats,
+            splitOffsets = request.splitOffsets,
+            paging = paging,
+        )
+    is CatalogBinding.Served ->
+        binding.reader.scanPage(
+            call.table(),
+            readAt,
+            atTimestamp,
+            columnStats = request.columnStats,
+            splitOffsets = request.splitOffsets,
+            paging = paging,
+        )
+}
+
+/**
+ * `page_size` and `page_token` of GET .../scan/pages. Each at most once:
+ * a repeated one is refused rather than read at its first occurrence.
+ * `page_size` is decimal digits only, in 1..[ScanPageLimits.MAX_PAGE_SIZE_CEILING];
+ * a server serves at most its configured maximum per page whatever is
+ * asked. A token that does not parse is 400 `bad_request`.
+ */
+internal fun parseScanPaging(
+    pageSizes: List<String>?,
+    pageTokens: List<String>?,
+): ScanPaging {
+    if ((pageSizes?.size ?: 0) > 1) throw BadRequestException("page_size may be sent at most once")
+    if ((pageTokens?.size ?: 0) > 1) throw BadRequestException("page_token may be sent at most once")
+    val pageSize =
+        pageSizes?.single()?.let { raw ->
+            raw.takeIf { it.isNotEmpty() && it.all { c -> c in '0'..'9' } && it.length <= 5 }?.toInt()
+                ?.takeIf { it in 1..ScanPageLimits.MAX_PAGE_SIZE_CEILING }
+                ?: throw BadRequestException(
+                    "page_size must be an integer in 1..${ScanPageLimits.MAX_PAGE_SIZE_CEILING}",
+                )
+        }
+    return ScanPaging(pageSize, pageTokens?.single()?.let(ScanPageToken::parse))
 }
 
 /**
@@ -1170,6 +1513,21 @@ internal fun parseExpectedTableUuid(raw: String): UUID =
 internal suspend fun ApplicationCall.receiveCommit(): CommitRequestDto =
     receive<CommitRequestDto>().attributed(hoglakeAuth).also { req ->
         requireScopedNamespaces(catalog(), req.appends.map { it.namespace } + req.deletes.map { it.namespace })
+        requireAppendCommitBody(catalog(), req)
+    }
+
+private inline fun <T> ApplicationCall.auditAppendValidation(
+    catalog: String,
+    block: () -> T,
+): T =
+    try {
+        block()
+    } catch (e: HoglakeException.Validation) {
+        e.auditAt?.let { auditAppendRefusal(e, catalog, it) }
+        throw e
+    } catch (e: HoglakeException.NotFound) {
+        e.auditAt?.let { auditAppendRefusal(e, catalog, it) }
+        throw e
     }
 
 /**
@@ -1186,3 +1544,406 @@ internal suspend fun ApplicationCall.receiveReplacement(): ReplacementRequestDto
     }
 
 internal fun CommitRequestDto.attributed(auth: AuthState): CommitRequestDto = copy(author = resolveActor(auth, author))
+
+private val CANONICAL_SNAPSHOT = Regex("^(0|[1-9][0-9]{0,18})$")
+private val CANONICAL_POSITIVE_ID = Regex("^[1-9][0-9]{0,18}$")
+private val LOCAL_ONLY_AFTER_CURSOR = Regex(Identifiers.PATTERN)
+
+/**
+ * Strictly parse and allowlist query parameters for forwarded `/v1/local-only/...`
+ * routes. Rejects empty `?`, duplicate keys, unexpected parameters, and non-canonical
+ * values with 400 Bad Request, returning a reconstructed canonical query string.
+ */
+private fun parseLocalOnlyForwardQuery(
+    method: HttpMethod,
+    pattern: String,
+    rawQuery: String?,
+): String? {
+    if (rawQuery == null) return null
+    if (rawQuery.isEmpty()) throw BadRequestException("invalid scoped metadata request")
+    val parts = rawQuery.split('&')
+    if (parts.size != 1) throw BadRequestException("invalid scoped metadata request")
+    val part = parts[0]
+    val separator = part.indexOf('=')
+    if (separator <= 0) throw BadRequestException("invalid scoped metadata request")
+    val key = part.substring(0, separator)
+    val value = part.substring(separator + 1)
+    return when (method to pattern) {
+        HttpMethod.Get to ReadSessionProfile.NAMESPACES_PATTERN,
+        HttpMethod.Get to ReadSessionProfile.TABLES_PATTERN,
+        -> {
+            if (key != "after" || !LOCAL_ONLY_AFTER_CURSOR.matches(value)) {
+                throw BadRequestException("invalid scoped metadata request")
+            }
+            "after=$value"
+        }
+        HttpMethod.Delete to ReadSessionProfile.NAMESPACE_PATTERN -> {
+            if (key != "namespace_id" || !CANONICAL_POSITIVE_ID.matches(value) || value.toLongOrNull() == null) {
+                throw BadRequestException("invalid scoped metadata request")
+            }
+            "namespace_id=$value"
+        }
+        HttpMethod.Delete to ReadSessionProfile.TABLE_PATTERN -> {
+            if (key != "table_uuid") throw BadRequestException("invalid scoped metadata request")
+            val uuid =
+                runCatching { UUID.fromString(value) }.getOrNull()?.takeIf { it.toString() == value }
+                    ?: throw BadRequestException("invalid scoped metadata request")
+            "table_uuid=$uuid"
+        }
+        else -> throw BadRequestException("invalid scoped metadata request")
+    }
+}
+
+private suspend fun requireEmptyScopedBody(
+    call: ApplicationCall,
+    message: String,
+) {
+    val lengths = call.request.headers.getAll(HttpHeaders.ContentLength)
+    if ((lengths != null && lengths != listOf("0")) ||
+        call.request.headers.getAll(HttpHeaders.TransferEncoding) != null
+    ) {
+        throw BadRequestException(message)
+    }
+    val empty =
+        withTimeoutOrNull(5_000) {
+            call.request.receiveChannel().readAvailable(ByteArray(1), 0, 1) == -1
+        }
+    if (empty != true) throw BadRequestException(message)
+}
+
+private const val LOCAL_ONLY_NAMESPACES_ROUTE =
+    "${ReadSessionProfile.LOCAL_ONLY_PREFIX}/catalogs/{catalog}/namespaces"
+private const val LOCAL_ONLY_NAMESPACE_ROUTE =
+    "$LOCAL_ONLY_NAMESPACES_ROUTE/{namespace}"
+private const val LOCAL_ONLY_TABLES_ROUTE = "$LOCAL_ONLY_NAMESPACE_ROUTE/tables"
+private const val LOCAL_ONLY_TABLE_ROUTE = "$LOCAL_ONLY_TABLES_ROUTE/{table}"
+private const val LOCAL_ONLY_COMMIT_ROUTE = "$LOCAL_ONLY_TABLE_ROUTE/commit"
+private const val MAX_LOCAL_ONLY_BODY_BYTES = 256 * 1024
+
+private suspend fun handleLocalOnlyForward(
+    call: ApplicationCall,
+    selector: CatalogStoreSelector,
+    method: HttpMethod,
+    pattern: String,
+    isCommit: Boolean = false,
+    isCreateNamespace: Boolean = false,
+) {
+    call.response.headers.append(HttpHeaders.CacheControl, "no-store")
+    val target = call.localOnlyTarget { m, route -> m == method && route?.pattern == pattern }
+    val subpath =
+        when (pattern) {
+            ReadSessionProfile.NAMESPACES_PATTERN -> "/namespaces"
+            ReadSessionProfile.NAMESPACE_PATTERN -> "/namespaces/${target.namespace}"
+            ReadSessionProfile.TABLES_PATTERN -> "/namespaces/${target.namespace}/tables"
+            ReadSessionProfile.TABLE_PATTERN -> "/namespaces/${target.namespace}/tables/${target.table}"
+            ReadSessionProfile.COMMIT_PATTERN -> "/namespaces/${target.namespace}/tables/${target.table}/commit"
+            else -> throw HoglakeException.NotFound("namespace")
+        }
+    val expectedPath = "${ReadSessionProfile.LOCAL_ONLY_PREFIX}/catalogs/${target.catalog}$subpath"
+    val uri = call.request.uri
+    val queryIndex = uri.indexOf('?')
+    val rawPath = if (queryIndex == -1) uri else uri.substring(0, queryIndex)
+    val rawQuery = if (queryIndex == -1) null else uri.substring(queryIndex + 1)
+    if (rawPath != expectedPath) throw BadRequestException("invalid scoped metadata request")
+    val canonicalQuery = parseLocalOnlyForwardQuery(method, pattern, rawQuery)
+    val requestBody =
+        if (method == HttpMethod.Post) {
+            val bytes = readBoundedLocalOnlyBody(call)
+            if (bytes.isEmpty() || bytes.size > MAX_LOCAL_ONLY_BODY_BYTES) {
+                throw BadRequestException("invalid scoped metadata body")
+            }
+            bytes
+        } else {
+            requireEmptyScopedBody(call, "invalid scoped metadata request")
+            null
+        }
+    val forwarded =
+        runInterruptible {
+            selector.forwardLocalOnlyMetadata(
+                call = call,
+                method = method.value,
+                target = target,
+                subpath = subpath,
+                query = canonicalQuery,
+                requestBody = requestBody,
+                isCommit = isCommit,
+                isCreateNamespace = isCreateNamespace,
+            )
+        }
+    if (forwarded.statusCode >= 400) {
+        val status = HttpStatusCode.fromValue(forwarded.statusCode)
+        val errorCode =
+            when (forwarded.statusCode) {
+                400 -> "bad_request"
+                403 -> "forbidden"
+                404 -> "not_found"
+                409 -> "conflict"
+                else -> "backend_unavailable"
+            }
+        call.respond(status, ApiErrorDto(error = errorCode, detail = status.description))
+        return
+    }
+    call.respondText(
+        text = forwarded.body,
+        contentType = ContentType.Application.Json,
+        status = HttpStatusCode.fromValue(forwarded.statusCode),
+    )
+}
+
+private suspend fun readBoundedLocalOnlyBody(call: ApplicationCall): ByteArray =
+    withTimeoutOrNull(5_000L) {
+        val channel = call.request.receiveChannel()
+        val out = java.io.ByteArrayOutputStream()
+        val buf = ByteArray(8192)
+        while (out.size() <= MAX_LOCAL_ONLY_BODY_BYTES) {
+            val n = channel.readAvailable(buf, 0, buf.size)
+            if (n <= 0) break
+            out.write(buf, 0, n)
+        }
+        out.toByteArray()
+    } ?: throw BadRequestException("scoped metadata body read timed out")
+
+/**
+ * The target that the auth plugin selected for this local-only route with the
+ * read-session verifier. Without that proof, or for another route shape, the
+ * answer is absence.
+ */
+private fun ApplicationCall.localOnlyTarget(shape: (HttpMethod, RouteMatch?) -> Boolean): ReadSessionTarget {
+    val target = localOnlySelection?.target ?: throw HoglakeException.NotFound("namespace")
+    if (!shape(request.httpMethod, attributes.getOrNull(RouteMatchKey)) ||
+        verifiedBackendAuthority?.isReadSession != true
+    ) {
+        throw HoglakeException.NotFound("namespace")
+    }
+    return target
+}
+
+/** The local-only namespace read: the gate's typed read, on the raw local-only path. */
+private suspend fun handleLocalOnlyNamespaceGet(
+    call: ApplicationCall,
+    selector: CatalogStoreSelector,
+) {
+    val target = call.localOnlyTarget(ReadSessionProfile::matchesNamespace)
+    val required = checkNotNull(call.localOnlySelection).decision.required
+    val expected =
+        "${ReadSessionProfile.LOCAL_ONLY_PREFIX}/catalogs/${target.catalog}/namespaces/${target.namespace}"
+    if (call.request.uri != expected) throw BadRequestException("invalid scoped namespace request")
+    requireEmptyScopedBody(call, "invalid scoped namespace request")
+    val result =
+        try {
+            runInterruptible { selector.readScopedNamespace(call, target) }
+        } catch (failure: HoglakeException.NotFound) {
+            recordScopedRefusal(call, failure)
+            throw failure
+        }
+    val caller = call.hoglakeAuth.callerOrNull
+    val mark = result?.containment
+    if (result == null || caller == null ||
+        (mark != null && !caller.mayUseContained(target.catalog, mark.field, mark.value, null, required))
+    ) {
+        val refusal = HoglakeException.NotFound("namespace")
+        recordScopedRefusal(call, refusal)
+        throw refusal
+    }
+    recordScopedSuccess(call)
+    call.respond(result)
+}
+
+private suspend fun handleScopedTableGet(
+    call: ApplicationCall,
+    selector: CatalogStoreSelector,
+    target: ReadSessionTarget,
+    prefix: String = "/v1",
+) {
+    call.response.headers.append(HttpHeaders.CacheControl, "no-store")
+    val expectedPath = "$prefix/catalogs/${target.catalog}/namespaces/${target.namespace}/tables/${target.table}"
+    val uri = call.request.uri
+    val queryIndex = uri.indexOf('?')
+    val rawPath = if (queryIndex == -1) uri else uri.substring(0, queryIndex)
+    val rawQuery = if (queryIndex == -1) null else uri.substring(queryIndex + 1)
+    if (rawPath != expectedPath || (rawQuery != null && rawQuery != "totals=false")) {
+        throw BadRequestException("invalid scoped table request")
+    }
+    requireEmptyScopedBody(call, "invalid scoped table request")
+    val table =
+        try {
+            runInterruptible { selector.readScopedTable(call, target) }
+        } catch (failure: HoglakeException) {
+            if (failure is HoglakeException.NotFound || failure is HoglakeException.Forbidden) {
+                recordScopedRefusal(call, failure)
+            }
+            throw failure
+        }
+    recordScopedSuccess(call)
+    call.respond(table)
+}
+
+private suspend fun handleScopedScanGet(
+    call: ApplicationCall,
+    selector: CatalogStoreSelector,
+    target: ReadSessionTarget,
+    prefix: String = "/v1",
+) {
+    call.response.headers.append(HttpHeaders.CacheControl, "no-store")
+    val expectedPath =
+        "$prefix/catalogs/${target.catalog}/namespaces/${target.namespace}/tables/${target.table}/scan"
+    val uri = call.request.uri
+    val queryIndex = uri.indexOf('?')
+    if (queryIndex == -1) throw BadRequestException("invalid scoped scan request")
+    val rawPath = uri.substring(0, queryIndex)
+    val rawQuery = uri.substring(queryIndex + 1)
+    if (rawPath != expectedPath || rawQuery.isEmpty()) {
+        throw BadRequestException("invalid scoped scan request")
+    }
+    val (snapshot, tableUuid) = parseScopedScanQuery(rawQuery)
+    requireEmptyScopedBody(call, "invalid scoped scan request")
+    val files =
+        try {
+            runInterruptible {
+                selector.readScopedScan(call, target, snapshot, tableUuid)
+            }
+        } catch (failure: HoglakeException) {
+            if (failure is HoglakeException.NotFound || failure is HoglakeException.Forbidden) {
+                recordScopedRefusal(call, failure)
+            }
+            throw failure
+        }
+    recordScopedSuccess(call)
+    call.respond(files)
+}
+
+/** Whether the request holds a verified dedicated read session. */
+private val ApplicationCall.isReadSession: Boolean
+    get() = verifiedBackendAuthority?.isReadSession == true
+
+/** A read session's table list entry: the identity fields, and no totals. */
+private data class ReadSessionTableSummaryDto(
+    val name: String,
+    val tableUuid: UUID,
+    val comment: String? = null,
+    val earliestSnapshotId: Long? = null,
+)
+
+private fun com.posthog.hoglake.model.TableSummaryInfo.toReadSessionDto() =
+    ReadSessionTableSummaryDto(
+        name,
+        tableUuid,
+        comment,
+        earliestSnapshotId,
+    )
+
+private fun TableDto.withoutTotals() =
+    copy(recordCount = null, fileCount = null, fileSizeBytes = null, totalsSnapshotId = null, totalsAsOf = null)
+
+/** A read session's table `GET` on a served namespace: no query, or exactly `totals=false`. */
+private fun requireReadSessionTableQuery(call: ApplicationCall) {
+    call.response.headers.append(HttpHeaders.CacheControl, "no-store")
+    val uri = call.request.uri
+    val queryIndex = uri.indexOf('?')
+    if (queryIndex != -1 && uri.substring(queryIndex + 1) != "totals=false") {
+        throw BadRequestException("invalid scoped table request")
+    }
+}
+
+/**
+ * A read session's namespace `GET` and table list take no query: a session
+ * reads the current state only, so `snapshot`, `at_timestamp` and every other
+ * parameter is refused before anything is read.
+ */
+private fun requireReadSessionListingQuery(call: ApplicationCall) {
+    call.response.headers.append(HttpHeaders.CacheControl, "no-store")
+    if (call.request.uri.contains('?')) {
+        throw BadRequestException("invalid scoped namespace request")
+    }
+}
+
+/**
+ * A read session's scan of a served namespace (docs/auth.md, "Read sessions
+ * on a remote schema"). The query is exactly a canonical `snapshot` and
+ * `table_uuid`. The table this server resolves at that snapshot must have
+ * that UUID, or the answer is the 404 of a missing table. Every data file
+ * and deletion vector must be inside a grant of the two remote targets, or
+ * the whole answer is a redacted 403.
+ */
+private suspend fun handleServedReadSessionScan(
+    call: ApplicationCall,
+    selector: CatalogStoreSelector,
+) {
+    call.response.headers.append(HttpHeaders.CacheControl, "no-store")
+    val uri = call.request.uri
+    val queryIndex = uri.indexOf('?')
+    if (queryIndex == -1) throw BadRequestException("invalid scoped scan request")
+    val (snapshot, tableUuid) = parseScopedScanQuery(uri.substring(queryIndex + 1))
+    requireEmptyScopedBody(call, "invalid scoped scan request")
+    val catalog = call.catalog()
+    val table = call.table()
+    val missing = HoglakeException.NotFound("table '${call.namespace()}.$table' in catalog '$catalog'")
+    val grants = call.verifiedBackendAuthority?.storageGrants ?: throw missing
+    val binding = selector.resolve(call, catalog) as? CatalogBinding.Served ?: throw missing
+    if (binding.reader.table(table, snapshot, null, totals = false).tableUuid != tableUuid) throw missing
+    val files = binding.reader.scan(table, snapshot, null, columnStats = null, splitOffsets = false)
+    for (file in files) {
+        val vector = file.deleteFile
+        if (!grants.allowsRemoteTargetObject(file.dataFile.path) ||
+            (vector != null && !grants.allowsRemoteTargetObject(vector.path))
+        ) {
+            throw HoglakeException.Forbidden("access denied")
+        }
+    }
+    Metrics.scanServed("read_session", files.size)
+    call.respond(files.map { it.toDto() })
+}
+
+private fun parseScopedScanQuery(rawQuery: String): Pair<Long, UUID> {
+    val parts = rawQuery.split('&')
+    if (parts.size != 2) throw BadRequestException("invalid scoped scan query")
+    var rawSnapshot: String? = null
+    var rawTableUuid: String? = null
+    for (part in parts) {
+        val separator = part.indexOf('=')
+        if (separator <= 0) throw BadRequestException("invalid scoped scan query")
+        val key = part.substring(0, separator)
+        val value = part.substring(separator + 1)
+        when (key) {
+            "snapshot" -> {
+                if (rawSnapshot != null) throw BadRequestException("invalid scoped scan query")
+                rawSnapshot = value
+            }
+            "table_uuid" -> {
+                if (rawTableUuid != null) throw BadRequestException("invalid scoped scan query")
+                rawTableUuid = value
+            }
+            else -> throw BadRequestException("invalid scoped scan query")
+        }
+    }
+    if (rawSnapshot == null || rawTableUuid == null || !CANONICAL_SNAPSHOT.matches(rawSnapshot)) {
+        throw BadRequestException("invalid scoped scan query")
+    }
+    val snapshot = rawSnapshot.toLongOrNull() ?: throw BadRequestException("invalid scoped scan query")
+    val uuid =
+        runCatching { UUID.fromString(rawTableUuid) }.getOrNull()?.takeIf { it.toString() == rawTableUuid }
+            ?: throw BadRequestException("invalid scoped scan query")
+    return snapshot to uuid
+}
+
+private fun recordScopedSuccess(call: ApplicationCall) {
+    call.application.attributes.getOrNull(AuthServiceKey)?.let { service ->
+        Metrics.authRequest(service.mode.wire, service.listener, "ok", service.clientClass(call))
+    }
+}
+
+private fun recordScopedRefusal(
+    call: ApplicationCall,
+    failure: HoglakeException,
+) {
+    call.application.attributes.getOrNull(AuthServiceKey)?.let { service ->
+        countRefusal(
+            service,
+            service.clientClass(call),
+            call.hoglakeAuth.callerOrNull,
+            call.attributes.getOrNull(RouteMatchKey),
+            failure,
+            enforced = true,
+        )
+    }
+}

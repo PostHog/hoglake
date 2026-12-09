@@ -1,6 +1,8 @@
 package com.posthog.hoglake.hydrator
 
 import com.fasterxml.jackson.databind.ObjectMapper
+import com.posthog.hoglake.model.BOUND_WIDENING_TYPES
+import com.posthog.hoglake.model.BoundReencode
 import com.posthog.hoglake.model.ColType
 import com.posthog.hoglake.model.ColumnStats
 import com.posthog.hoglake.model.HoglakeException
@@ -11,31 +13,26 @@ import com.posthog.hoglake.model.ObjectPrefix
 import com.posthog.hoglake.model.ObjectPrefixLayout
 import com.posthog.hoglake.model.RehydrateResult
 import com.posthog.hoglake.model.SplitOffsets
+import com.posthog.hoglake.model.boundReencodeFor
 import com.posthog.hoglake.observability.Audit
 import com.posthog.hoglake.observability.Metrics
 import com.posthog.hoglake.persistence.CatalogRepo
 import com.posthog.hoglake.persistence.LayoutRepo
+import com.posthog.hoglake.persistence.Locks
 import com.posthog.hoglake.persistence.MaintenanceRunStore
 import com.posthog.hoglake.persistence.NamespaceRepo
 import com.posthog.hoglake.persistence.SpecRepo
 import com.posthog.hoglake.persistence.TableRepo
 import com.posthog.hoglake.persistence.bindBigintArrayOrNull
 import com.posthog.hoglake.service.HydratorMaintenanceBackend
-import com.posthog.hoglake.storage.PathOutsidePrefixException
+import com.posthog.hoglake.stats.IcebergSingleValue
 import com.posthog.hoglake.storage.StorageAccess
 import io.github.oshai.kotlinlogging.KotlinLogging
 import org.apache.parquet.hadoop.metadata.ParquetMetadata
-import org.apache.parquet.io.InputFile
-import org.apache.parquet.io.SeekableInputStream
 import org.jdbi.v3.core.Handle
 import org.jdbi.v3.core.Jdbi
 import org.jdbi.v3.core.kotlin.inTransactionUnchecked
 import org.jdbi.v3.core.statement.Update
-import software.amazon.awssdk.services.s3.model.NoSuchKeyException
-import software.amazon.awssdk.services.s3.model.S3Exception
-import java.io.EOFException
-import java.io.IOException
-import java.nio.ByteBuffer
 import java.sql.Types
 import java.time.Instant
 
@@ -85,6 +82,10 @@ import java.time.Instant
  * `hoglake_hydrator_transient_errors_total` are emitted immediately: they
  * record an object-store event that happened whether or not the sweep
  * commits, so a rolled-back sweep still shows the throttle storm (#488).
+ * A file with narrow bounds left pending by the promote stats fence or
+ * the staged-entry budget ([MAX_STAGED_NARROW_ENTRIES]) counts there too,
+ * as `promote_fence` or `staged_budget`, deferred to the COMMIT: that is
+ * the sweep's own outcome.
  * STRUCTURAL failures (object missing, unparseable footer,
  * registration mismatch, over-cap) mark it 'failed'. 'failed' is
  * terminal to the sweep but operator-recoverable: [rehydrateFailed]
@@ -159,9 +160,16 @@ class Hydrator(
      * fixtures keep their rows; `App` passes the configured floor.
      */
     private val minFileBytes: Long = 0,
+    /**
+     * Most stats entries a sweep holds for [writeNarrow] at once
+     * ([MAX_STAGED_NARROW_ENTRIES]). A parameter only so a test can
+     * reach the budget without a footer of a quarter million columns.
+     */
+    private val maxStagedNarrowEntries: Int = MAX_STAGED_NARROW_ENTRIES,
 ) : HydratorMaintenanceBackend {
     init {
         require(minFileBytes >= 0) { "minFileBytes=$minFileBytes must not be negative" }
+        require(maxStagedNarrowEntries > 0) { "maxStagedNarrowEntries=$maxStagedNarrowEntries must be positive" }
     }
 
     private val log = KotlinLogging.logger {}
@@ -190,8 +198,23 @@ class Hydrator(
      */
     private data class PrefixClaim(val fieldId: Long, val rawValue: String?)
 
-    /** A retryable object-store failure: the file must STAY pending. */
-    private class TransientFetchException(message: String, cause: Throwable) : RuntimeException(message, cause)
+    /**
+     * One claimed file's footer, read and resolved by [prepare] and not
+     * yet written; [write] upserts its stats rows and flips it to
+     * `provided`. [narrow] is field id -> the type a 4-byte bound of
+     * [aggs] was encoded in, for each a promote could still widen
+     * ([BOUND_WIDENING_TYPES]); a file with any is written last, by
+     * [writeNarrow].
+     */
+    private data class Prepared(
+        val file: PendingFile,
+        val missingFieldIds: Boolean,
+        val aggs: List<FooterStats.ColumnAgg>,
+        val splitOffsets: List<Long>?,
+        val mismatch: String?,
+        val belowFloor: Boolean,
+        val narrow: Map<Long, ColType>,
+    )
 
     /**
      * The sweep's claim, PER CATALOG with a fair share of [limit] (#269).
@@ -406,50 +429,55 @@ class Hydrator(
                     val stores = HashMap<Long, ObjectStore>()
                     val prefixFields = prefixFields(h, pending)
                     val keyIndexes = HashMap<Triple<Long, Long, Long>, Int?>()
+                    // Files with bounds a promote could still widen: read,
+                    // resolved, and written last, by [writeNarrow]. Held
+                    // up to [maxStagedNarrowEntries] entries; past that a
+                    // narrow file is left pending ([MAX_STAGED_NARROW_ENTRIES]),
+                    // and so, unread, is every later file of its table
+                    // over the floor ([deferred]).
+                    val narrow = ArrayList<Prepared>()
+                    var staged = 0L
+                    val overBudget = HashMap<Long, Int>()
+                    val deferred = HashSet<Pair<Long, Long>>()
                     for (file in pending) {
-                        // [claimed, hydrated, failed, transient, stats skipped below floor, quarantined]
-                        val tally = tallies.getValue(file.catalogId)
-                        h.savepoint(FILE_SAVEPOINT)
-                        try {
+                        attempt(h, file, tallies.getValue(file.catalogId), signals) {
+                            if ((file.catalogId to file.tableId) in deferred && file.fileSizeBytes >= minFileBytes) {
+                                tallies.getValue(file.catalogId)[3]++
+                                overBudget.merge(file.catalogId, 1, Int::plus)
+                                return@attempt null
+                            }
                             val prefix =
                                 prefixFields[file.catalogId to file.tableId]?.let { fieldId ->
                                     PrefixClaim(fieldId, prefixValue(h, file, fieldId, keyIndexes))
                                 }
-                            val outcome = hydrate(h, file, prefix, storeFor(h, file.catalogId, stores), signals)
-                            if (outcome == Outcome.FAILED) {
-                                tally[2]++
+                            val prepared =
+                                prepare(h, file, prefix, storeFor(h, file.catalogId, stores), signals)
+                                    ?: return@attempt Outcome.FAILED
+                            val entries = prepared.aggs.size + (prepared.splitOffsets?.size ?: 0)
+                            if (prepared.narrow.isEmpty()) {
+                                write(h, prepared, signals)
+                            } else if (staged > 0 && staged + entries > maxStagedNarrowEntries) {
+                                tallies.getValue(file.catalogId)[3]++
+                                overBudget.merge(file.catalogId, 1, Int::plus)
+                                deferred += file.catalogId to file.tableId
+                                null
                             } else {
-                                tally[1]++
-                                if (outcome.withoutStats) tally[4]++
-                                if (outcome.quarantined) tally[5]++
+                                staged += entries
+                                narrow += prepared
+                                null
                             }
-                        } catch (e: TransientFetchException) {
-                            h.rollbackToSavepoint(FILE_SAVEPOINT)
-                            // Transient: the file STAYS pending; the next sweep
-                            // retries it. The counter and the warning describe an
-                            // object-store event (a throttle or 5xx), not database
-                            // state: the attempt really happened, so they are
-                            // immediate and a rolled-back sweep still shows the
-                            // throttle storm (#488).
-                            Metrics.hydratorTransientError()
-                            log.warn(e) {
-                                "transient object-store failure hydrating file ${file.dataFileId} " +
-                                    "(${file.path}); leaving pending for the next sweep"
-                            }
-                            tally[3]++
-                        } catch (e: Exception) {
-                            h.rollbackToSavepoint(FILE_SAVEPOINT)
-                            // Structural: one bad file must not wedge the sweep.
-                            signals.afterCommit {
-                                log.error(e) {
-                                    "hydration failed for file ${file.dataFileId} (${file.path}); marking failed " +
-                                        "(sweep started ${signals.sweepStartedAt})"
-                                }
-                            }
-                            markFailed(h, file, signals = signals)
-                            tally[2]++
                         }
                     }
+                    for ((catalogId, count) in overBudget) {
+                        signals.afterCommit {
+                            Metrics.hydratorTransientError("staged_budget", count.toLong())
+                            log.info {
+                                "$count file(s) in catalog $catalogId left pending for the next sweep: " +
+                                    "the sweep's staged narrow bounds reached $maxStagedNarrowEntries stats entries"
+                            }
+                        }
+                    }
+                    writeNarrow(h, narrow, tallies, signals)
                     pending.size
                 }
             } catch (e: Throwable) {
@@ -482,6 +510,59 @@ class Hydrator(
         // skipped because a deferred signal threw.
         signals.emit()
         return processed
+    }
+
+    /**
+     * [step] for [file] under its own savepoint, its [Outcome] counted in
+     * [tally] ([claimed, hydrated, failed, transient, stats skipped below
+     * floor, quarantined]); a null outcome counts nothing here (the file
+     * is [writeNarrow]'s, or [step] left it pending and counted it). A
+     * transient object-store failure leaves the file pending; any other
+     * failure rolls back its writes and marks it failed, so one bad file
+     * never wedges the sweep.
+     */
+    private fun attempt(
+        h: Handle,
+        file: PendingFile,
+        tally: MutableList<Long>,
+        signals: CommittedSignals,
+        step: () -> Outcome?,
+    ) {
+        h.savepoint(FILE_SAVEPOINT)
+        try {
+            val outcome = step() ?: return
+            if (outcome == Outcome.FAILED) {
+                tally[2]++
+            } else {
+                tally[1]++
+                if (outcome.withoutStats) tally[4]++
+                if (outcome.quarantined) tally[5]++
+            }
+        } catch (e: TransientFetchException) {
+            h.rollbackToSavepoint(FILE_SAVEPOINT)
+            // Transient: the file STAYS pending; the next sweep
+            // retries it. The counter and the warning describe an
+            // object-store event (a throttle or 5xx), not database
+            // state: the attempt really happened, so they are
+            // immediate and a rolled-back sweep still shows the
+            // throttle storm (#488).
+            Metrics.hydratorTransientError("object_store")
+            log.warn(e) {
+                "transient object-store failure hydrating file ${file.dataFileId} " +
+                    "(${file.path}); leaving pending for the next sweep"
+            }
+            tally[3]++
+        } catch (e: Exception) {
+            h.rollbackToSavepoint(FILE_SAVEPOINT)
+            signals.afterCommit {
+                log.error(e) {
+                    "hydration failed for file ${file.dataFileId} (${file.path}); marking failed " +
+                        "(sweep started ${signals.sweepStartedAt})"
+                }
+            }
+            markFailed(h, file, signals = signals)
+            tally[2]++
+        }
     }
 
     /**
@@ -540,59 +621,6 @@ class Hydrator(
             .mapTo(String::class.java)
             .findOne()
             .orElse(null)
-    }
-
-    /**
-     * Why [aggs], a file's footer aggregates, do not prove that every row
-     * holds the value [prefix] names, or null when they do: the commit's
-     * rule for inline stats ([ObjectPrefix.checkFieldStats]: both bounds
-     * present and equal to the value's encoding, null_count 0), applied to
-     * the footer. FAIL-CLOSED — everything it cannot establish is a
-     * mismatch, never an error that fails the file or the sweep:
-     *
-     *  - no value (no spec, no single identity key, a missing or NULL
-     *    row), or one not canonical for the column's type;
-     *  - the field not among [columns]: a table dropped after the claim
-     *    has no live columns, though its layout row is still live;
-     *  - no aggregate for the field: the file lacks the column, a chunk
-     *    omitted a nullable column's null_count, or [FooterStats] refused
-     *    the whole file over a duplicate field id or sibling name;
-     *  - bounds the aggregate could not state (one chunk with unusable
-     *    statistics makes the file's unknown), nulls present (an all-null
-     *    chunk adds to null_count), or lower != upper: one row group of
-     *    another value's rows is enough.
-     */
-    private fun prefixMismatch(
-        prefix: PrefixClaim,
-        columns: List<CatalogColumn>,
-        aggs: List<FooterStats.ColumnAgg>,
-    ): String? {
-        val column =
-            columns.firstOrNull { it.fieldId == prefix.fieldId }
-                ?: return "field ${prefix.fieldId} is not a live column of the table"
-        val value =
-            ObjectPrefix.parseValue(prefix.rawValue, column.type)
-                ?: return "registered value ${prefix.rawValue?.let { "'${it.take(64)}'" } ?: "none"} " +
-                    "is not a canonical ${column.type.wire}"
-        val stats =
-            aggs.firstOrNull { it.fieldId == prefix.fieldId }?.let {
-                ColumnStats(
-                    it.fieldId,
-                    it.valueCount,
-                    it.nullCount,
-                    it.nanCount,
-                    it.sizeBytes,
-                    it.lowerBound,
-                    it.upperBound,
-                )
-            }
-        val verdict =
-            ObjectPrefix.checkFieldStats(
-                ObjectPrefixLayout(column.fieldId, column.name, column.type),
-                value,
-                stats,
-            )
-        return if (verdict == ObjectPrefix.Verdict.OK) null else "$verdict for '${column.name}' = $value"
     }
 
     /**
@@ -679,7 +707,7 @@ class Hydrator(
             }
         }
 
-    /** How one claimed file resolved; see [hydrate]. Every outcome but [FAILED] is `provided`. */
+    /** How one claimed file resolved; see [prepare] and [write]. Every outcome but [FAILED] is `provided`. */
     private enum class Outcome(val withoutStats: Boolean = false, val quarantined: Boolean = false) {
         HYDRATED,
         HYDRATED_WITHOUT_STATS(withoutStats = true),
@@ -689,21 +717,22 @@ class Hydrator(
     }
 
     /**
-     * Read [file]'s footer and resolve it: `provided` with its stats rows,
-     * `provided` with none when it is under [minFileBytes] (class KDoc),
-     * or `failed`. Everything but the row inserts is the same for both
+     * Read [file]'s footer and resolve it, writing nothing but a `failed`
+     * flip: null when it failed, else what [write] makes `provided` with
+     * its stats rows, or with none when it is under [minFileBytes] (class
+     * KDoc). Everything but the row inserts is the same for both
      * `provided` outcomes — the field-id verdict, the split offsets, and
      * the aggregate itself, whose structural refusals still fail a file
      * of any size. [prefix] is non-null on a table with the object-prefix
      * layout, and a file its footer does not prove is quarantined.
      */
-    private fun hydrate(
+    private fun prepare(
         h: Handle,
         file: PendingFile,
         prefix: PrefixClaim?,
         objects: ObjectStore,
         signals: CommittedSignals,
-    ): Outcome {
+    ): Prepared? {
         val footer = readFooter(file, objects)
         // The field-id contract check rides the footer we already hold.
         val missingFieldIds = FooterStats.missingFieldIds(footer.fileMetaData.schema)
@@ -718,7 +747,7 @@ class Hydrator(
                 }
             }
             markFailed(h, file, missingFieldIds, signals)
-            return Outcome.FAILED
+            return null
         }
         // Column binding: id-bearing files map by field id, a stable
         // identity — the LIVE column set is correct at any time. Id-less
@@ -727,6 +756,10 @@ class Hydrator(
         // never live-at-hydration: a drop+add-same-name between commit and
         // this sweep would otherwise land the old incarnation's stats
         // under the NEW field id, poisoning pruning on the new column.
+        // Their TYPES are each field id's latest ([catalogColumns] joins
+        // them by field id): a promote after the commit must not leave this
+        // file's bounds in the old width. A promote after THIS read is
+        // [writeNarrow]'s.
         val columns =
             if (FooterStats.usesFieldIds(footer.fileMetaData.schema)) {
                 catalogColumns(h, file, at = null)
@@ -741,13 +774,11 @@ class Hydrator(
         val aggs = FooterStats.aggregate(footer, columns, file.path)
         // THE OBJECT-PREFIX PROOF, ahead of the floor: a file under it
         // skips its stats rows, never the check of its tenant boundary.
-        val mismatch = prefix?.let { prefixMismatch(it, columns, aggs) }
-        val quarantined = mismatch != null
+        val mismatch = prefix?.let { prefixMismatch(it.fieldId, it.rawValue, columns, aggs) }
         // THE SIZE FLOOR (#432): below it the aggregate is computed and
         // discarded. Strictly below: a file of exactly [minFileBytes]
         // gets its rows.
         val belowFloor = file.fileSizeBytes < minFileBytes
-        if (!belowFloor) for (agg in aggs) upsertStats(h, file, agg)
         // Row-group start offsets ride the same footer and the same flip,
         // so a file is never `provided` in one statement and offset-less
         // in the next. The FOOTER is authoritative: it overwrites any
@@ -766,6 +797,37 @@ class Hydrator(
                 }
             }
         }
+        // Bounds a promote could still widen before the sweep commits:
+        // this file is then [writeNarrow]'s.
+        val narrow =
+            if (belowFloor) {
+                emptyMap()
+            } else {
+                val widenable = widenableTypes(columns)
+                aggs.filter { it.lowerBound?.size == 4 || it.upperBound?.size == 4 }
+                    .mapNotNull { agg -> widenable[agg.fieldId]?.let { agg.fieldId to it } }
+                    .toMap()
+            }
+        return Prepared(file, missingFieldIds, aggs, splitOffsets, mismatch, belowFloor, narrow)
+    }
+
+    /**
+     * [prepared]'s writes: its stats rows (none under the floor) and the
+     * flip to `provided`, with its split offsets, field-id verdict and
+     * quarantine flag.
+     */
+    private fun write(
+        h: Handle,
+        prepared: Prepared,
+        signals: CommittedSignals,
+    ): Outcome {
+        val file = prepared.file
+        val aggs = prepared.aggs
+        val belowFloor = prepared.belowFloor
+        val mismatch = prepared.mismatch
+        val quarantined = mismatch != null
+        val missingFieldIds = prepared.missingFieldIds
+        if (!belowFloor) for (agg in aggs) upsertStats(h, file, agg)
         val flipped =
             h.createUpdate(
                 """
@@ -777,7 +839,7 @@ class Hydrator(
                 """,
             )
                 .bind("missingFieldIds", missingFieldIds)
-                .bindBigintArrayOrNull("splitOffsets", splitOffsets)
+                .bindBigintArrayOrNull("splitOffsets", prepared.splitOffsets)
                 .bind("quarantined", quarantined)
                 .bind("catalogId", file.catalogId)
                 .bind("dataFileId", file.dataFileId)
@@ -856,6 +918,142 @@ class Hydrator(
             .bindNullableBytes("lowerBound", agg.lowerBound)
             .bindNullableBytes("upperBound", agg.upperBound)
             .execute()
+    }
+
+    /**
+     * Field id -> type for [columns]' leaves (at any depth) whose 4-byte
+     * bounds a promote can widen ([BOUND_WIDENING_TYPES]).
+     */
+    private fun widenableTypes(columns: List<CatalogColumn>): Map<Long, ColType> {
+        val out = HashMap<Long, ColType>()
+
+        fun walk(cols: List<CatalogColumn>) {
+            for (c in cols) {
+                if (c.type in BOUND_WIDENING_TYPES) out[c.fieldId] = c.type
+                walk(c.children)
+            }
+        }
+        walk(columns)
+        return out
+    }
+
+    /**
+     * THE PROMOTE RACE (#729). A file's bounds are encoded in the type
+     * [prepare] read, and a width-changing promote re-encodes only the
+     * stats rows its own scan can see. One that commits after that read
+     * and before this sweep does sees none of this sweep's rows, so
+     * without this they would commit 4-byte bounds under a live 8-byte
+     * type, the file `provided` and never revisited.
+     *
+     * So the files with such bounds ([narrow]) are written last, per
+     * catalog, under the promote stats fence taken SHARED
+     * ([Locks.tryAcquirePromoteStatsFenceShared]): read each narrow
+     * field's latest type, widen each bound whose type has since been
+     * promoted ([IcebergSingleValue.widen], the promote's own rule), then
+     * [write] the file. The fence is held to the COMMIT, so a promote
+     * either committed before the read here (which sees its type) or
+     * waits for this sweep's COMMIT (and its scan sees these rows). The
+     * sweep takes it only for these statements, never across a footer
+     * read, so that wait is short.
+     *
+     * TRIED, NOT AWAITED. A promote holds the fence to its own COMMIT,
+     * under its catalog's commit lock; a sweep waiting there would hold
+     * every other catalog's claimed files and fences behind that one
+     * catalog's DDL, and a promote in a catalog whose fence the sweep
+     * already held would queue behind it in turn. A catalog whose fence
+     * is taken leaves its narrow files pending for the next sweep instead
+     * (counted `transient`); its other files, and every other catalog's,
+     * are written as usual.
+     *
+     * The LATEST type, not the live one: a promote then a drop leaves no
+     * live row, but a snapshot pinned between them still reads the field
+     * as the promoted type, and the file is in that snapshot.
+     *
+     * Cost when nothing was promoted: per catalog with narrow bounds, one
+     * try-lock and one read of `hog_column` for those fields' latest
+     * rows, then the writes [write] would have made anyway.
+     */
+    private fun writeNarrow(
+        h: Handle,
+        narrow: List<Prepared>,
+        tallies: Map<Long, MutableList<Long>>,
+        signals: CommittedSignals,
+    ) {
+        for ((catalogId, files) in narrow.groupBy { it.file.catalogId }) {
+            val tally = tallies.getValue(catalogId)
+            if (!Locks.tryAcquirePromoteStatsFenceShared(h, catalogId)) {
+                tally[3] += files.size.toLong()
+                signals.afterCommit {
+                    Metrics.hydratorTransientError("promote_fence", files.size.toLong())
+                    log.info {
+                        "${files.size} file(s) in catalog $catalogId left pending for the next sweep: " +
+                            "a promote holds the catalog's promote stats fence"
+                    }
+                }
+                continue
+            }
+            val latest = latestTypes(h, catalogId, files)
+            var widened = 0
+            for (prepared in files) {
+                var widenedHere = 0
+                val aggs =
+                    prepared.aggs.map { agg ->
+                        val from = prepared.narrow[agg.fieldId] ?: return@map agg
+                        val now = latest[prepared.file.tableId to agg.fieldId] ?: return@map agg
+                        val reencode = boundReencodeFor(from, now)
+                        if (reencode == BoundReencode.NONE) return@map agg
+                        widenedHere++
+                        agg.copy(
+                            lowerBound = agg.lowerBound?.let { IcebergSingleValue.widen(reencode, it) },
+                            upperBound = agg.upperBound?.let { IcebergSingleValue.widen(reencode, it) },
+                        )
+                    }
+                attempt(h, prepared.file, tally, signals) {
+                    write(h, prepared.copy(aggs = aggs), signals).also { widened += widenedHere }
+                }
+            }
+            if (widened > 0) {
+                signals.afterCommit {
+                    log.info { "widened $widened bound row(s) in catalog $catalogId after a concurrent promote" }
+                }
+            }
+        }
+    }
+
+    /**
+     * (table, field id) -> the type of that field's LATEST `hog_column`
+     * row, live or dropped, for the narrow fields of [files]: the
+     * primary key's last row per field id.
+     */
+    private fun latestTypes(
+        h: Handle,
+        catalogId: Long,
+        files: List<Prepared>,
+    ): Map<Pair<Long, Long>, ColType> {
+        val wanted = files.flatMap { p -> p.narrow.keys.map { p.file.tableId to it } }.distinct()
+        // The exact pairs, each probing its own newest row: separate table
+        // and field lists would match every combination of the two, and
+        // read each match's history, while the fence is held.
+        return h.createQuery(
+            """
+            SELECT w.table_id, w.field_id, l.col_type
+            FROM unnest(:tableIds::bigint[], :fieldIds::bigint[]) AS w(table_id, field_id)
+            CROSS JOIN LATERAL (
+                SELECT col_type FROM hog_column
+                WHERE catalog_id = :catalogId AND table_id = w.table_id AND field_id = w.field_id
+                ORDER BY begin_snapshot DESC
+                LIMIT 1
+            ) l
+            """,
+        )
+            .bind("catalogId", catalogId)
+            .bindArray("tableIds", Long::class.javaObjectType, wanted.map { it.first })
+            .bindArray("fieldIds", Long::class.javaObjectType, wanted.map { it.second })
+            .map { rs, _ ->
+                (rs.getLong("table_id") to rs.getLong("field_id")) to ColType.fromWire(rs.getString("col_type"))
+            }
+            .list()
+            .toMap()
     }
 
     /**
@@ -949,7 +1147,15 @@ class Hydrator(
      * The table's catalog columns for stats binding: [at] null = the LIVE
      * set (end_snapshot IS NULL — field-id binding); [at] non-null = the
      * set visible at that snapshot (the versioned-row rule — name-fallback
-     * binding at the file's begin_snapshot).
+     * binding at the file's begin_snapshot), each with the type and scale
+     * of its field id's LATEST row (a promote is the only change that
+     * keeps a field id and changes its type). Latest, not live: a field
+     * promoted and then dropped has no live row, but a snapshot between
+     * the two reads it as the promoted type, and this file is in that
+     * snapshot. One query either way: the latest row is a lateral probe
+     * of the primary key per field id. The Hoglite hydrator binds the
+     * same types through
+     * [com.posthog.hoglake.hoglite.HogliteCatalogStore.columnsAt].
      */
     private fun catalogColumns(
         h: Handle,
@@ -970,12 +1176,19 @@ class Hydrator(
                     """
                 } else {
                     """
-                    SELECT field_id, parent_field_id, ordinal, name, col_type,
-                           type_params::text AS type_params
-                    FROM hog_column
-                    WHERE catalog_id = :catalogId AND table_id = :tableId
-                      AND begin_snapshot <= :at
-                      AND (end_snapshot IS NULL OR :at < end_snapshot)
+                    SELECT c.field_id, c.parent_field_id, c.ordinal, c.name,
+                           l.col_type, l.type_params::text AS type_params
+                    FROM hog_column c
+                    CROSS JOIN LATERAL (
+                        SELECT col_type, type_params FROM hog_column
+                        WHERE catalog_id = c.catalog_id AND table_id = c.table_id
+                          AND field_id = c.field_id
+                        ORDER BY begin_snapshot DESC
+                        LIMIT 1
+                    ) l
+                    WHERE c.catalog_id = :catalogId AND c.table_id = :tableId
+                      AND c.begin_snapshot <= :at
+                      AND (c.end_snapshot IS NULL OR :at < c.end_snapshot)
                     """
                 },
             )
@@ -1024,7 +1237,7 @@ class Hydrator(
      * catalog's `data_path` (and, under `broker`, on its own read grant),
      * resolved once per catalog per sweep. Every provider goes through
      * the view: a file row whose path lies outside the prefix is refused
-     * before the fetch, and marked `failed` (see [classifyFetchFailure]).
+     * before the fetch, and marked `failed` ([FooterFetch]'s classification).
      * The lookup runs inside the sweep transaction, under the file's
      * savepoint, so the one way it can fail — a row that vanished after
      * the claim, which the claim's locks rule out — marks that file and
@@ -1045,193 +1258,69 @@ class Hydrator(
         }
     }
 
+    private val footers = FooterFetch(maxWholeObjectBytes)
+
     private fun readFooter(
         file: PendingFile,
         objects: ObjectStore,
-    ): ParquetMetadata {
-        val footerSize = file.footerSize
-        if (footerSize != null && footerSize > 0 && footerSize + FOOTER_SUFFIX < file.fileSizeBytes) {
-            try {
-                val tailStart = file.fileSizeBytes - footerSize - FOOTER_SUFFIX
-                // Fetch failures are classified HERE, not swallowed into the
-                // whole-object fallback: a throttled tail GET must surface as
-                // transient (stay pending), and a 404 as structural — falling
-                // back would turn an S3 blip into a whole-object fetch that
-                // can trip the size cap and wrongly fail a good registration.
-                val tail =
-                    try {
-                        objects.getTail(file.path, tailStart)
-                    } catch (e: Exception) {
-                        throw classifyFetchFailure(e, file.path)
-                    }
-                return parseFooter(
-                    RegionInputFile(file.fileSizeBytes, tailStart, tail, file.path),
-                )
-            } catch (e: TransientFetchException) {
-                throw e
-            } catch (e: Exception) {
-                if (isMissingObject(e)) throw e
-                // The tail PARSED wrong (registered footer_size too small,
-                // region misses) — the whole-object fallback is for exactly
-                // this case.
-                log.debug(e) {
-                    "tail read of ${file.path} (footer_size=$footerSize) insufficient; " +
-                        "falling back to whole-object GET"
-                }
-            }
-        }
-        // The whole-object fallback buffers the object on the heap; the cap
-        // is the OOM guard. Over-cap without a usable footer_size is
-        // STRUCTURAL: retrying cannot shrink the file. file_size_bytes is
-        // the registered size — the only pre-GET signal we have.
-        if (file.fileSizeBytes > maxWholeObjectBytes) {
-            throw IllegalStateException(
-                "cannot hydrate ${file.path}: no usable footer_size and file_size_bytes " +
-                    "${file.fileSizeBytes} exceeds the whole-object fallback cap " +
-                    "$maxWholeObjectBytes bytes (HOGLAKE_HYDRATOR_MAX_WHOLE_OBJECT_BYTES); " +
-                    "re-register with a correct footer_size or raise the cap, then rehydrate",
-            )
-        }
-        val bytes =
-            try {
-                objects.get(file.path)
-            } catch (e: Exception) {
-                throw classifyFetchFailure(e, file.path)
-            }
-        return parseFooter(RegionInputFile(bytes.size.toLong(), 0, bytes, file.path))
-    }
-
-    /**
-     * Structural iff the object is definitively absent (NoSuchKey / bare
-     * 404) or its path lies outside the catalog's data_path (the store
-     * view refused it before any fetch; no retry changes a path);
-     * everything else the store can throw — throttle, 5xx, auth
-     * hiccups, connection resets, timeouts — is transient: retrying is
-     * free (the file just stays pending) and correct once the condition
-     * clears, whereas a terminal 'failed' would permanently de-stat every
-     * file swept through one throttle storm.
-     */
-    private fun classifyFetchFailure(
-        e: Exception,
-        path: String,
-    ): Exception =
-        if (isMissingObject(e) || e is PathOutsidePrefixException) {
-            e
-        } else {
-            TransientFetchException("transient object-store failure fetching $path", e)
-        }
-
-    private fun isMissingObject(e: Throwable): Boolean =
-        generateSequence(e) { it.cause }.any {
-            it is NoSuchKeyException || (it is S3Exception && it.statusCode() == 404)
-        }
-
-    /**
-     * [FooterParse] rather than ParquetFileReader directly: it translates
-     * everything parquet-java lets escape that is not an IOException into
-     * a typed refusal, so a corrupt footer reaches the sweep's structural
-     * branch as a refusal and not as a bare NPE (three fuzzer-found
-     * escapes so far; see FooterParse's note).
-     */
-    private fun parseFooter(input: InputFile): ParquetMetadata = FooterParse.parse(input)
-
-    /**
-     * A parquet-java [InputFile] over one cached byte region of the
-     * object (the footer tail, or the whole object): serves reads that
-     * fall entirely inside the region and refuses everything else with
-     * [IOException] so the caller can fall back to a whole-object read.
-     * The footer parse only touches the tail (footer length + magic,
-     * then the thrift footer), so a correct footer_size never leaves
-     * the region.
-     */
-    private class RegionInputFile(
-        private val totalLength: Long,
-        private val regionStart: Long,
-        private val region: ByteArray,
-        private val uri: String,
-    ) : InputFile {
-        override fun getLength(): Long = totalLength
-
-        override fun newStream(): SeekableInputStream = RegionStream()
-
-        private inner class RegionStream : SeekableInputStream() {
-            private var pos = 0L
-
-            private fun regionOffset(
-                offset: Long,
-                len: Int,
-            ): Int {
-                if (offset < regionStart || offset + len > regionStart + region.size) {
-                    throw IOException(
-                        "range [$offset, +$len) outside cached region " +
-                            "[$regionStart, ${regionStart + region.size}) of $uri",
-                    )
-                }
-                return Math.toIntExact(offset - regionStart)
-            }
-
-            override fun getPos(): Long = pos
-
-            override fun seek(newPos: Long) {
-                pos = newPos
-            }
-
-            override fun read(): Int {
-                if (pos >= totalLength) return -1
-                val idx = regionOffset(pos, 1)
-                pos += 1
-                return region[idx].toInt() and 0xFF
-            }
-
-            override fun read(
-                b: ByteArray,
-                off: Int,
-                len: Int,
-            ): Int {
-                if (len == 0) return 0
-                if (pos >= totalLength) return -1
-                val n = Math.toIntExact(minOf(len.toLong(), totalLength - pos))
-                val idx = regionOffset(pos, n)
-                System.arraycopy(region, idx, b, off, n)
-                pos += n
-                return n
-            }
-
-            override fun readFully(bytes: ByteArray) = readFully(bytes, 0, bytes.size)
-
-            override fun readFully(
-                bytes: ByteArray,
-                start: Int,
-                len: Int,
-            ) {
-                if (pos + len > totalLength) throw EOFException("read past end of $uri")
-                val idx = regionOffset(pos, len)
-                System.arraycopy(region, idx, bytes, start, len)
-                pos += len
-            }
-
-            override fun read(buf: ByteBuffer): Int {
-                val len = buf.remaining()
-                if (len == 0) return 0
-                if (pos >= totalLength) return -1
-                val n = Math.toIntExact(minOf(len.toLong(), totalLength - pos))
-                val idx = regionOffset(pos, n)
-                buf.put(region, idx, n)
-                pos += n
-                return n
-            }
-
-            override fun readFully(buf: ByteBuffer) {
-                val len = buf.remaining()
-                if (pos + len > totalLength) throw EOFException("read past end of $uri")
-                val idx = regionOffset(pos, len)
-                buf.put(region, idx, len)
-                pos += len
-            }
-        }
-    }
+    ): ParquetMetadata = footers.read(FooterFetch.Target(file.path, file.fileSizeBytes, file.footerSize), objects)
 
     companion object {
+        /**
+         * Why [aggs], a file's footer aggregates, do not prove that every row
+         * holds the raw value [rawValue] registered for the prefix field
+         * [fieldId] names, or null when they do: the commit's
+         * rule for inline stats ([ObjectPrefix.checkFieldStats]: both bounds
+         * present and equal to the value's encoding, null_count 0), applied to
+         * the footer. FAIL-CLOSED — everything it cannot establish is a
+         * mismatch, never an error that fails the file or the sweep:
+         *
+         *  - no value (no spec, no single identity key, a missing or NULL
+         *    row), or one not canonical for the column's type;
+         *  - the field not among [columns]: a table dropped after the claim
+         *    has no live columns, though its layout row is still live;
+         *  - no aggregate for the field: the file lacks the column, a chunk
+         *    omitted a nullable column's null_count, or [FooterStats] refused
+         *    the whole file over a duplicate field id or sibling name;
+         *  - bounds the aggregate could not state (one chunk with unusable
+         *    statistics makes the file's unknown), nulls present (an all-null
+         *    chunk adds to null_count), or lower != upper: one row group of
+         *    another value's rows is enough.
+         */
+        internal fun prefixMismatch(
+            fieldId: Long,
+            rawValue: String?,
+            columns: List<CatalogColumn>,
+            aggs: List<FooterStats.ColumnAgg>,
+        ): String? {
+            val column =
+                columns.firstOrNull { it.fieldId == fieldId }
+                    ?: return "field $fieldId is not a live column of the table"
+            val value =
+                ObjectPrefix.parseValue(rawValue, column.type)
+                    ?: return "registered value ${rawValue?.let { "'${it.take(64)}'" } ?: "none"} " +
+                        "is not a canonical ${column.type.wire}"
+            val stats =
+                aggs.firstOrNull { it.fieldId == fieldId }?.let {
+                    ColumnStats(
+                        it.fieldId,
+                        it.valueCount,
+                        it.nullCount,
+                        it.nanCount,
+                        it.sizeBytes,
+                        it.lowerBound,
+                        it.upperBound,
+                    )
+                }
+            val verdict =
+                ObjectPrefix.checkFieldStats(
+                    ObjectPrefixLayout(column.fieldId, column.name, column.type),
+                    value,
+                    stats,
+                )
+            return if (verdict == ObjectPrefix.Verdict.OK) null else "$verdict for '${column.name}' = $value"
+        }
+
         /**
          * The sweep's claim, `internal` so the plan test EXPLAINs the
          * SQL PRODUCTION runs rather than a lookalike (AGENT.md: V14's
@@ -1348,6 +1437,34 @@ class Hydrator(
         const val DEFAULT_SWEEP_LIMIT = 1_000
 
         /**
+         * [Hydrator.maxStagedNarrowEntries]'s default: the most entries
+         * of narrow files a sweep holds until [writeNarrow], each stats
+         * entry ([FooterStats.ColumnAgg]) and each split offset counting
+         * one. A file without narrow bounds is written and dropped at
+         * once, but a narrow file's whole aggregate and offset list wait
+         * for the last footer read, and [DEFAULT_SWEEP_LIMIT] files of up
+         * to 10,000 leaves each is ten million entries (#729 review P2).
+         * An offset is far smaller than a stats entry; counting it as one
+         * overstates the held bytes, never understates them.
+         *
+         * At a few hundred bytes an entry, 250,000 is tens of MiB, and a
+         * full sweep of tables 250 columns wide never reaches it. Past it
+         * a narrow file is left pending (counted `transient`) for the next
+         * sweep, its footer read wasted, rather than its bounds written
+         * early: [writeNarrow]'s fence is held to the COMMIT, so writing
+         * one mid-sweep would hold a promote behind every footer read
+         * after it. The later files of that file's table over the floor
+         * are left pending UNREAD: they bind against the same columns, so
+         * they would be narrow too, and reading them only to discard them
+         * would cost a footer per file the backlog drains (a file of that
+         * table that would not have been narrow waits a sweep). The first
+         * narrow file is always staged, however wide, so every sweep makes
+         * progress; a catalog's claim starts at its lowest pending id, so
+         * the next sweep claims the files it left first.
+         */
+        const val MAX_STAGED_NARROW_ENTRIES = 250_000
+
+        /**
          * Config's default size floor, 1 MiB (#432): files under it hydrate
          * without stats rows. The production files it covers are
          * millrace-prod-us's ~13 KB files and millpond's ~0.1 MB stray-day
@@ -1355,9 +1472,6 @@ class Hydrator(
          * arithmetic.
          */
         const val DEFAULT_MIN_FILE_BYTES: Long = 1L shl 20
-
-        /** 4-byte footer length + 4-byte "PAR1" magic at the end of the file. */
-        private const val FOOTER_SUFFIX = 8L
 
         /** Default whole-object fallback cap: 256 MiB. */
         const val DEFAULT_MAX_WHOLE_OBJECT_BYTES: Long = 256L * 1024 * 1024

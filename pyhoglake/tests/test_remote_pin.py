@@ -180,6 +180,27 @@ def test_every_read_sends_the_pin(cat, httpx_mock, body):
     ]
 
 
+def _page(token):
+    return {
+        "snapshot_id": 9001,
+        "table_uuid": REMOTE_TABLE["table_uuid"],
+        "files": SCAN,
+        "next_page_token": token,
+    }
+
+
+def test_scan_pages_sends_the_pin_on_the_first_page_only(cat, httpx_mock):
+    _, table = _remote_table(cat, httpx_mock)
+    pages = EVENTS + "/scan/pages"
+    _get(httpx_mock, pages, _page("p2"), params={"page_size": 1, "snapshot": 9001})
+    _get(httpx_mock, pages, _page(None), params={"page_token": "p2"})
+    assert [f.data_file.data_file_id for f in table.scan_files(page_size=1)] == [10, 10]
+    assert _lines(httpx_mock)[-2:] == [
+        f"GET {pages}?page_size=1&snapshot=9001",
+        f"GET {pages}?page_token=p2",
+    ]
+
+
 def test_a_second_table_call_takes_a_new_pin(cat, httpx_mock):
     ns, first = _remote_table(cat, httpx_mock)
     _get(httpx_mock, EVENTS, {**REMOTE_TABLE, "read_snapshot_id": 9002})
@@ -203,10 +224,11 @@ def test_a_second_table_call_takes_a_new_pin(cat, httpx_mock):
         (lambda ns, t: t.scan_plan(snapshot=5), "at_timestamp"),
         (lambda ns, t: t.files(snapshot=5), "at_timestamp"),
         (lambda ns, t: t.info(snapshot=5), "at_timestamp"),
+        (lambda ns, t: t.scan_pages(snapshot=5), "at_timestamp"),
         (lambda ns, t: ns.list_tables(snapshot=5), "at_timestamp"),
         (lambda ns, t: t.changes(from_snapshot=0), "changes"),
     ],
-    ids=["scan_plan", "files", "info", "list_tables", "changes"],
+    ids=["scan_plan", "files", "info", "scan_pages", "list_tables", "changes"],
 )
 def test_snapshot_ids_of_this_catalog_are_refused_with_no_request(
     cat, httpx_mock, call, names
@@ -225,11 +247,15 @@ def test_at_timestamp_passes_through_alone(cat, httpx_mock):
     _get(httpx_mock, EVENTS + "/files", [DATA_FILE], params=at)
     _get(httpx_mock, EVENTS, {**REMOTE_TABLE, "read_snapshot_id": 8000}, params=at)
     _get(httpx_mock, "/namespaces/team_42/tables", [], params=at)
+    _get(httpx_mock, EVENTS + "/scan/pages", _page(None), params={**at, "page_size": 9})
     table.scan_plan(at_timestamp=TS)
     table.files(at_timestamp=TS)
     table.info(at_timestamp=TS)
     ns.list_tables(at_timestamp=TS)
-    assert [dict(r.url.params) for r in httpx_mock.get_requests()[3:]] == [at] * 4
+    list(table.scan_pages(at_timestamp=TS, page_size=9))
+    assert [dict(r.url.params) for r in httpx_mock.get_requests()[3:]] == [at] * 4 + [
+        {**at, "page_size": "9"}
+    ]
     _get(httpx_mock, EVENTS + "/scan", SCAN, params={"snapshot": 9001})
     table.scan_plan()  # the pin is untouched
     _get(httpx_mock, "/namespaces/team_42/tables", [])

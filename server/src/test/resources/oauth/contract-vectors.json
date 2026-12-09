@@ -5,6 +5,7 @@
     "An issuer conforms by minting each vector's client/operator input at issued_at and matching header and claims; hoglake's suite checks every token against its verifier and the vector's expect.",
     "A vector with a mutation field is verifier-only: its input minted as usual, then changed as the mutation says. No conforming issuer produces it; an issuer's suite skips it.",
     "expect is the verdict at verify_at for HOGLAKE_AUTH_ISSUER=issuer, HOGLAKE_AUTH_AUDIENCE=hoglake, HOGLAKE_AUTH_PREDICATE_FIELDS=team_id, the default scoped lifetime cap (900s), the rtg backends configured as hoglite, and HOGLAKE_AUTH_SESSION_PROFILE=off (the default).",
+    "backend_expect, on a vector routed to hoglite, is the verdict of a hoglite whose issuer is issuer and whose backend id is rtg.be, on a tenant route, when hoglake forwards the token: accept, or refuse with hoglite's status and the error hoglake answers the caller (docs/auth.md, \"Backends that verify the token themselves\"). hoglite's rules are stricter than hoglake's, so a token can be hoglake's accept and hoglite's refuse.",
     "The session profile's own vectors, verified with HOGLAKE_AUTH_SESSION_PROFILE=on, are in session-profile-vectors.json beside this file.",
     "ES256 signatures are randomised: re-minting gives the same header and claims segments, a different signature.",
     "The key is a test constant; test_private_key_d is published on purpose."
@@ -28,6 +29,214 @@
   "test_private_key_d": "KioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKio",
   "vectors": [
     {
+      "name": "operator_read_only",
+      "description": "A read-only operator token for the catalog API.",
+      "operator": {
+        "subject": "user:123",
+        "client": "console",
+        "read_only": true
+      },
+      "audience": "hoglake-console-test",
+      "jti": "00000000-0000-4000-8000-000000000019",
+      "expect": {
+        "verdict": "accept",
+        "kind": "operator_read_only"
+      },
+      "token": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImNjMTBiNWFiNjQ5YzM0YTQiLCJ0eXAiOiJKV1QifQ.eyJpc3MiOiJodHRwczovL2hvZ2xha2UuY29udHJhY3QudGVzdCIsImF1ZCI6ImhvZ2xha2UtY29uc29sZS10ZXN0Iiwic3ViIjoidXNlcjoxMjMiLCJqdGkiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMTkiLCJ0ZW4iOiJvcGVyYXRvcl9yZWFkX29ubHkiLCJjbGkiOiJjb25zb2xlIiwiZXhwIjoxNzY3MjI1NjYwLCJpYXQiOjE3NjcyMjU2MDAsIm5iZiI6MTc2NzIyNTYwMH0.q9dwS2fucJ2PSwBgs9inNa8H1swG_XO3tE7XeogxesEAWA5Wa_7VuzgGe59L4-X7AuGvlLjaGmypqhZ53ZF48A",
+      "header": {
+        "alg": "ES256",
+        "kid": "cc10b5ab649c34a4",
+        "typ": "JWT"
+      },
+      "claims": {
+        "aud": "hoglake-console-test",
+        "cli": "console",
+        "exp": 1767225660,
+        "iat": 1767225600,
+        "iss": "https://hoglake.contract.test",
+        "jti": "00000000-0000-4000-8000-000000000019",
+        "nbf": 1767225600,
+        "sub": "user:123",
+        "ten": "operator_read_only"
+      }
+    },
+    {
+      "name": "operator_read_only_with_scope",
+      "description": "A read-only operator token cannot carry scope.",
+      "operator": {
+        "subject": "user:123",
+        "client": "console",
+        "read_only": true
+      },
+      "audience": "hoglake-console-test",
+      "jti": "00000000-0000-4000-8000-000000000020",
+      "mutation": "add scope",
+      "expect": {
+        "verdict": "refuse",
+        "reason": "invalid_token"
+      },
+      "token": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImNjMTBiNWFiNjQ5YzM0YTQiLCJ0eXAiOiJKV1QifQ.eyJpc3MiOiJodHRwczovL2hvZ2xha2UuY29udHJhY3QudGVzdCIsImF1ZCI6ImhvZ2xha2UtY29uc29sZS10ZXN0Iiwic3ViIjoidXNlcjoxMjMiLCJqdGkiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMjAiLCJ0ZW4iOiJvcGVyYXRvcl9yZWFkX29ubHkiLCJjbGkiOiJjb25zb2xlIiwic2NvcGUiOiJob2dsYWtlOmV4YW1wbGU6YWRtaW4iLCJleHAiOjE3NjcyMjU2NjAsImlhdCI6MTc2NzIyNTYwMCwibmJmIjoxNzY3MjI1NjAwfQ.-jmj4LFJo5UzQhB2jpv_78YTu1pFWjEM4Je-wtKro7Br7GGXrHVm-pxg0M8BTwp2i3gIjayQpZxUUlDxKdGxLQ",
+      "header": {
+        "alg": "ES256",
+        "kid": "cc10b5ab649c34a4",
+        "typ": "JWT"
+      },
+      "claims": {
+        "aud": "hoglake-console-test",
+        "cli": "console",
+        "exp": 1767225660,
+        "iat": 1767225600,
+        "iss": "https://hoglake.contract.test",
+        "jti": "00000000-0000-4000-8000-000000000020",
+        "nbf": 1767225600,
+        "scope": "hoglake:example:admin",
+        "sub": "user:123",
+        "ten": "operator_read_only"
+      }
+    },
+    {
+      "name": "operator_read_only_with_cat",
+      "description": "A read-only operator token cannot carry a catalog grant.",
+      "operator": {
+        "subject": "user:123",
+        "client": "console",
+        "read_only": true
+      },
+      "audience": "hoglake-console-test",
+      "jti": "00000000-0000-4000-8000-000000000021",
+      "mutation": "add cat",
+      "expect": {
+        "verdict": "refuse",
+        "reason": "invalid_token"
+      },
+      "token": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImNjMTBiNWFiNjQ5YzM0YTQiLCJ0eXAiOiJKV1QifQ.eyJpc3MiOiJodHRwczovL2hvZ2xha2UuY29udHJhY3QudGVzdCIsImF1ZCI6ImhvZ2xha2UtY29uc29sZS10ZXN0Iiwic3ViIjoidXNlcjoxMjMiLCJqdGkiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMjEiLCJ0ZW4iOiJvcGVyYXRvcl9yZWFkX29ubHkiLCJjbGkiOiJjb25zb2xlIiwiY2F0Ijp7ImV4YW1wbGUiOlsiYWRtaW4iXX0sImV4cCI6MTc2NzIyNTY2MCwiaWF0IjoxNzY3MjI1NjAwLCJuYmYiOjE3NjcyMjU2MDB9.npyz6Mi_DTAhIer0wsalGPG6gCjwl8znc-slkZdvMlqUjraFXwXXUl_U0KTWr4_nEQOE3pfqszn4C8OmW8AaDw",
+      "header": {
+        "alg": "ES256",
+        "kid": "cc10b5ab649c34a4",
+        "typ": "JWT"
+      },
+      "claims": {
+        "aud": "hoglake-console-test",
+        "cat": {
+          "example": [
+            "admin"
+          ]
+        },
+        "cli": "console",
+        "exp": 1767225660,
+        "iat": 1767225600,
+        "iss": "https://hoglake.contract.test",
+        "jti": "00000000-0000-4000-8000-000000000021",
+        "nbf": 1767225600,
+        "sub": "user:123",
+        "ten": "operator_read_only"
+      }
+    },
+    {
+      "name": "operator_read_write",
+      "description": "A read-write console operator token for local catalog API access.",
+      "operator": {
+        "subject": "user:123",
+        "client": "console",
+        "read_write": true
+      },
+      "audience": "hoglake-console-rw-test",
+      "jti": "00000000-0000-4000-8000-000000000030",
+      "expect": {
+        "verdict": "accept",
+        "kind": "operator_read_write"
+      },
+      "token": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImNjMTBiNWFiNjQ5YzM0YTQiLCJ0eXAiOiJKV1QifQ.eyJpc3MiOiJodHRwczovL2hvZ2xha2UuY29udHJhY3QudGVzdCIsImF1ZCI6ImhvZ2xha2UtY29uc29sZS1ydy10ZXN0Iiwic3ViIjoidXNlcjoxMjMiLCJqdGkiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMzAiLCJ0ZW4iOiJvcGVyYXRvcl9yZWFkX3dyaXRlIiwiY2xpIjoiY29uc29sZSIsImV4cCI6MTc2NzIyNTY2MCwiaWF0IjoxNzY3MjI1NjAwLCJuYmYiOjE3NjcyMjU2MDB9.2tk_esPc7cPXUQUmXNr42W1TbikocVrlvxnigr-yD-iflU7UqdSGH5zfIdVoAotjr01l6knsTSkW-wgNfVwcsg",
+      "header": {
+        "alg": "ES256",
+        "kid": "cc10b5ab649c34a4",
+        "typ": "JWT"
+      },
+      "claims": {
+        "aud": "hoglake-console-rw-test",
+        "cli": "console",
+        "exp": 1767225660,
+        "iat": 1767225600,
+        "iss": "https://hoglake.contract.test",
+        "jti": "00000000-0000-4000-8000-000000000030",
+        "nbf": 1767225600,
+        "sub": "user:123",
+        "ten": "operator_read_write"
+      }
+    },
+    {
+      "name": "operator_read_write_with_scope",
+      "description": "A read-write operator token cannot carry scope.",
+      "operator": {
+        "subject": "user:123",
+        "client": "console",
+        "read_write": true
+      },
+      "audience": "hoglake-console-rw-test",
+      "jti": "00000000-0000-4000-8000-000000000031",
+      "mutation": "add scope",
+      "expect": {
+        "verdict": "refuse",
+        "reason": "invalid_token"
+      },
+      "token": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImNjMTBiNWFiNjQ5YzM0YTQiLCJ0eXAiOiJKV1QifQ.eyJpc3MiOiJodHRwczovL2hvZ2xha2UuY29udHJhY3QudGVzdCIsImF1ZCI6ImhvZ2xha2UtY29uc29sZS1ydy10ZXN0Iiwic3ViIjoidXNlcjoxMjMiLCJqdGkiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMzEiLCJ0ZW4iOiJvcGVyYXRvcl9yZWFkX3dyaXRlIiwiY2xpIjoiY29uc29sZSIsInNjb3BlIjoiaG9nbGFrZTpleGFtcGxlOmFkbWluIiwiZXhwIjoxNzY3MjI1NjYwLCJpYXQiOjE3NjcyMjU2MDAsIm5iZiI6MTc2NzIyNTYwMH0.aV9DEk6abgrvgv9xeV2HyJPatQCwURKsdegcJcV4fcPTUCrZwerfQmkTKBNRdtmt-RTMYIcZrk5ecK0LJgzREQ",
+      "header": {
+        "alg": "ES256",
+        "kid": "cc10b5ab649c34a4",
+        "typ": "JWT"
+      },
+      "claims": {
+        "aud": "hoglake-console-rw-test",
+        "cli": "console",
+        "exp": 1767225660,
+        "iat": 1767225600,
+        "iss": "https://hoglake.contract.test",
+        "jti": "00000000-0000-4000-8000-000000000031",
+        "nbf": 1767225600,
+        "scope": "hoglake:example:admin",
+        "sub": "user:123",
+        "ten": "operator_read_write"
+      }
+    },
+    {
+      "name": "operator_read_write_with_cat",
+      "description": "A read-write operator token cannot carry a catalog grant.",
+      "operator": {
+        "subject": "user:123",
+        "client": "console",
+        "read_write": true
+      },
+      "audience": "hoglake-console-rw-test",
+      "jti": "00000000-0000-4000-8000-000000000032",
+      "mutation": "add cat",
+      "expect": {
+        "verdict": "refuse",
+        "reason": "invalid_token"
+      },
+      "token": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImNjMTBiNWFiNjQ5YzM0YTQiLCJ0eXAiOiJKV1QifQ.eyJpc3MiOiJodHRwczovL2hvZ2xha2UuY29udHJhY3QudGVzdCIsImF1ZCI6ImhvZ2xha2UtY29uc29sZS1ydy10ZXN0Iiwic3ViIjoidXNlcjoxMjMiLCJqdGkiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMzIiLCJ0ZW4iOiJvcGVyYXRvcl9yZWFkX3dyaXRlIiwiY2xpIjoiY29uc29sZSIsImNhdCI6eyJleGFtcGxlIjpbImFkbWluIl19LCJleHAiOjE3NjcyMjU2NjAsImlhdCI6MTc2NzIyNTYwMCwibmJmIjoxNzY3MjI1NjAwfQ.KXgDj7OLlIMG_3R0dVjw7GrJKTnYSQpHZZxHl81nTfFKywwcVYFEmVKki0XQRpnJb6TzMPVJScTSLyEKRUcw6w",
+      "header": {
+        "alg": "ES256",
+        "kid": "cc10b5ab649c34a4",
+        "typ": "JWT"
+      },
+      "claims": {
+        "aud": "hoglake-console-rw-test",
+        "cat": {
+          "example": [
+            "admin"
+          ]
+        },
+        "cli": "console",
+        "exp": 1767225660,
+        "iat": 1767225600,
+        "iss": "https://hoglake.contract.test",
+        "jti": "00000000-0000-4000-8000-000000000032",
+        "nbf": 1767225600,
+        "sub": "user:123",
+        "ten": "operator_read_write"
+      }
+    },
+    {
       "name": "tenant_read",
       "description": "A customer's read credential, default audience.",
       "client": {
@@ -43,7 +252,7 @@
         "verdict": "accept",
         "kind": "tenant"
       },
-      "token": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImNjMTBiNWFiNjQ5YzM0YTQiLCJ0eXAiOiJKV1QifQ.eyJpc3MiOiJodHRwczovL2hvZ2xha2UuY29udHJhY3QudGVzdCIsImF1ZCI6ImhvZ2xha2UiLCJzdWIiOiJobGNfMDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3IiwianRpIjoiMDAwMDAwMDAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwMDAxIiwidGVuIjoidGVuYW50Iiwib3JnIjoiMDE5MGExYjItYzNkNC03ZTVmLThhOWItMGMxZDJlM2Y0YTViIiwiY2F0Ijp7IjAxOTBhMWIyLWMzZDQtN2U1Zi04YTliLTBjMWQyZTNmNGE1YiI6WyJyZWFkIl19LCJjbGkiOiJweWhvZ2xha2UtcmVhZGVyIiwiZXhwIjoxNzY3MjI2NTAwLCJpYXQiOjE3NjcyMjU2MDAsIm5iZiI6MTc2NzIyNTYwMH0.ZDpYDmaIZObgtH0NZBUrHSsue6LyWWNTP0sozMUDe_3rN3CT2xuvNqi9RjK7H8VZDF2MKAOdPt6C5IoxNjuwwg",
+      "token": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImNjMTBiNWFiNjQ5YzM0YTQiLCJ0eXAiOiJKV1QifQ.eyJpc3MiOiJodHRwczovL2hvZ2xha2UuY29udHJhY3QudGVzdCIsImF1ZCI6ImhvZ2xha2UiLCJzdWIiOiJobGNfMDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3IiwianRpIjoiMDAwMDAwMDAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwMDAxIiwidGVuIjoidGVuYW50Iiwib3JnIjoiMDE5MGExYjItYzNkNC03ZTVmLThhOWItMGMxZDJlM2Y0YTViIiwiY2F0Ijp7IjAxOTBhMWIyLWMzZDQtN2U1Zi04YTliLTBjMWQyZTNmNGE1YiI6WyJyZWFkIl19LCJjbGkiOiJweWhvZ2xha2UtcmVhZGVyIiwiZXhwIjoxNzY3MjI2NTAwLCJpYXQiOjE3NjcyMjU2MDAsIm5iZiI6MTc2NzIyNTYwMH0.5vcYChXFJQa_SwNtj6M1XB5Q64FS7AxhOWfAYeJ-FeBsd4aGbwIv2AOTLtg0eP_fObDKuo6Meeq-6-feU-7XkA",
       "header": {
         "alg": "ES256",
         "kid": "cc10b5ab649c34a4",
@@ -83,7 +292,7 @@
         "verdict": "accept",
         "kind": "tenant"
       },
-      "token": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImNjMTBiNWFiNjQ5YzM0YTQiLCJ0eXAiOiJKV1QifQ.eyJpc3MiOiJodHRwczovL2hvZ2xha2UuY29udHJhY3QudGVzdCIsImF1ZCI6ImhvZ2xha2UiLCJzdWIiOiJobGNfODlhYmNkZWYwMTIzNDU2Nzg5YWJjZGVmIiwianRpIjoiMDAwMDAwMDAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwMDAyIiwidGVuIjoidGVuYW50Iiwib3JnIjoiMDE5MGExYjItYzNkNC03ZTVmLThhOWItMGMxZDJlM2Y0YTViIiwiY2F0Ijp7IjAxOTBhMWIyLWMzZDQtN2U1Zi04YTliLTBjMWQyZTNmNGE1YiI6WyJ3cml0ZSJdfSwiY2xpIjoidHJpbm8tcG9vbCIsImRsZyI6dHJ1ZSwiZXhwIjoxNzY3MjI2NTAwLCJpYXQiOjE3NjcyMjU2MDAsIm5iZiI6MTc2NzIyNTYwMH0.Vqgbvsw0IKWF6e9ufjqlpCHspYK5T73S8dBqVRpLBfekI6kJ4dKwqXCx4Z_nRNVuv8q6ZIREX5tkPyJOq7hUHQ",
+      "token": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImNjMTBiNWFiNjQ5YzM0YTQiLCJ0eXAiOiJKV1QifQ.eyJpc3MiOiJodHRwczovL2hvZ2xha2UuY29udHJhY3QudGVzdCIsImF1ZCI6ImhvZ2xha2UiLCJzdWIiOiJobGNfODlhYmNkZWYwMTIzNDU2Nzg5YWJjZGVmIiwianRpIjoiMDAwMDAwMDAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwMDAyIiwidGVuIjoidGVuYW50Iiwib3JnIjoiMDE5MGExYjItYzNkNC03ZTVmLThhOWItMGMxZDJlM2Y0YTViIiwiY2F0Ijp7IjAxOTBhMWIyLWMzZDQtN2U1Zi04YTliLTBjMWQyZTNmNGE1YiI6WyJ3cml0ZSJdfSwiY2xpIjoidHJpbm8tcG9vbCIsImRsZyI6dHJ1ZSwiZXhwIjoxNzY3MjI2NTAwLCJpYXQiOjE3NjcyMjU2MDAsIm5iZiI6MTc2NzIyNTYwMH0.ocDZguZ5XOSg8xntPHcdr3GHeWYow5NNBGunCIkYHXYhSMT0kQ-fc5y8RZHf5Nxr-W1chfQwmY2phQojk_4TTw",
       "header": {
         "alg": "ES256",
         "kid": "cc10b5ab649c34a4",
@@ -124,7 +333,7 @@
         "verdict": "refuse",
         "reason": "invalid_audience"
       },
-      "token": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImNjMTBiNWFiNjQ5YzM0YTQiLCJ0eXAiOiJKV1QifQ.eyJpc3MiOiJodHRwczovL2hvZ2xha2UuY29udHJhY3QudGVzdCIsImF1ZCI6Im90aGVyLXNlcnZpY2UiLCJzdWIiOiJobGNfZmVkY2JhOTg3NjU0MzIxMGZlZGNiYTk4IiwianRpIjoiMDAwMDAwMDAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwMDAzIiwidGVuIjoidGVuYW50Iiwib3JnIjoiMDE5MGExYjItYzNkNC03ZTVmLThhOWItMGMxZDJlM2Y0YTViIiwiY2F0Ijp7IjAxOTBhMWIyLWMzZDQtN2U1Zi04YTliLTBjMWQyZTNmNGE1YiI6WyJ3cml0ZSJdfSwiY2xpIjoiZHVja2RiLWNsaWVudCIsImV4cCI6MTc2NzIyNjUwMCwiaWF0IjoxNzY3MjI1NjAwLCJuYmYiOjE3NjcyMjU2MDB9.sIoRx7fCyHug6VMmG9X4EFoSb6QUWQPYJUb2lQIyUAohbL7UXsklhop09ZIJFmneJq2S4kJ6pjeJXOn5O1-QjQ",
+      "token": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImNjMTBiNWFiNjQ5YzM0YTQiLCJ0eXAiOiJKV1QifQ.eyJpc3MiOiJodHRwczovL2hvZ2xha2UuY29udHJhY3QudGVzdCIsImF1ZCI6Im90aGVyLXNlcnZpY2UiLCJzdWIiOiJobGNfZmVkY2JhOTg3NjU0MzIxMGZlZGNiYTk4IiwianRpIjoiMDAwMDAwMDAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwMDAzIiwidGVuIjoidGVuYW50Iiwib3JnIjoiMDE5MGExYjItYzNkNC03ZTVmLThhOWItMGMxZDJlM2Y0YTViIiwiY2F0Ijp7IjAxOTBhMWIyLWMzZDQtN2U1Zi04YTliLTBjMWQyZTNmNGE1YiI6WyJ3cml0ZSJdfSwiY2xpIjoiZHVja2RiLWNsaWVudCIsImV4cCI6MTc2NzIyNjUwMCwiaWF0IjoxNzY3MjI1NjAwLCJuYmYiOjE3NjcyMjU2MDB9._5eNPCVKl5yfbVBnWTWFbosn_z6WH-H-Q2Jflz63I-05BPIKKaCxJNIhdrig7TIuIZR0RRMbd3AbWibpuzgdsg",
       "header": {
         "alg": "ES256",
         "kid": "cc10b5ab649c34a4",
@@ -161,7 +370,7 @@
         "verdict": "accept",
         "kind": "operator"
       },
-      "token": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImNjMTBiNWFiNjQ5YzM0YTQiLCJ0eXAiOiJKV1QifQ.eyJpc3MiOiJodHRwczovL2hvZ2xha2UuY29udHJhY3QudGVzdCIsImF1ZCI6WyJob2dsYWtlIiwiaG9nbGl0ZSJdLCJzdWIiOiJpc3N1ZXI6cHJvdmlzaW9uZXIiLCJqdGkiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDQiLCJ0ZW4iOiJvcGVyYXRvciIsImNsaSI6InByb3Zpc2lvbmVyIiwiZXhwIjoxNzY3MjI1OTAwLCJpYXQiOjE3NjcyMjU2MDAsIm5iZiI6MTc2NzIyNTYwMH0.EgBFp2D_2s6EM78q3bJCrI9Q6PLl3iAcnopdzdUSfg6BqBjEwDNd2A-40gi6HbjpjhHOZD3eXPfSEYpdI9OODQ",
+      "token": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImNjMTBiNWFiNjQ5YzM0YTQiLCJ0eXAiOiJKV1QifQ.eyJpc3MiOiJodHRwczovL2hvZ2xha2UuY29udHJhY3QudGVzdCIsImF1ZCI6WyJob2dsYWtlIiwiaG9nbGl0ZSJdLCJzdWIiOiJpc3N1ZXI6cHJvdmlzaW9uZXIiLCJqdGkiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDQiLCJ0ZW4iOiJvcGVyYXRvciIsImNsaSI6InByb3Zpc2lvbmVyIiwiZXhwIjoxNzY3MjI1OTAwLCJpYXQiOjE3NjcyMjU2MDAsIm5iZiI6MTc2NzIyNTYwMH0.4hfENbSlBp6oTqD-1-_7BPzRs4y8FwetnyUajJoICWKVd7sHZKcaiqyrZ8eZlz1qKuVipOgvHjdAw2-6BKM2qQ",
       "header": {
         "alg": "ES256",
         "kid": "cc10b5ab649c34a4",
@@ -203,7 +412,7 @@
         "verdict": "accept",
         "kind": "scoped"
       },
-      "token": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImNjMTBiNWFiNjQ5YzM0YTQiLCJ0eXAiOiJKV1QifQ.eyJpc3MiOiJodHRwczovL2hvZ2xha2UuY29udHJhY3QudGVzdCIsImF1ZCI6ImhvZ2xha2UiLCJzdWIiOiJobGNfMDAxMTIyMzM0NDU1NjY3Nzg4OTlhYWJiIiwianRpIjoiMDAwMDAwMDAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwMDA1IiwidGVuIjoic2NvcGVkIiwib3JnIjoiMDE5MGExYjItYzNkNC03ZTVmLThhOWItMGMxZDJlM2Y0YTViIiwiY2F0Ijp7IjAxOTBhMWIyLWMzZDQtN2U1Zi04YTliLTBjMWQyZTNmNGE1YiI6WyJ3cml0ZSJdfSwicHJkIjp7InRlYW1faWQiOnsiNDIiOiJ3cml0ZSIsIjciOiJyZWFkIn19LCJjbGkiOiJsYXB0b3AiLCJ1c3IiOiIwMTkwYTFiMi1jM2Q0LTdlNWYtOGE5Yi0wMDAwMDAwMDAwNDIiLCJleHAiOjE3NjcyMjY1MDAsImlhdCI6MTc2NzIyNTYwMCwibmJmIjoxNzY3MjI1NjAwfQ.D2aNn2QdgB0RS1VMUvW0x0laxT5qqIGKHSGZyCqbxAK1TGMJOuibvenUoUU_zPnyMepTBYl-K6qAsizj0nkDDA",
+      "token": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImNjMTBiNWFiNjQ5YzM0YTQiLCJ0eXAiOiJKV1QifQ.eyJpc3MiOiJodHRwczovL2hvZ2xha2UuY29udHJhY3QudGVzdCIsImF1ZCI6ImhvZ2xha2UiLCJzdWIiOiJobGNfMDAxMTIyMzM0NDU1NjY3Nzg4OTlhYWJiIiwianRpIjoiMDAwMDAwMDAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwMDA1IiwidGVuIjoic2NvcGVkIiwib3JnIjoiMDE5MGExYjItYzNkNC03ZTVmLThhOWItMGMxZDJlM2Y0YTViIiwiY2F0Ijp7IjAxOTBhMWIyLWMzZDQtN2U1Zi04YTliLTBjMWQyZTNmNGE1YiI6WyJ3cml0ZSJdfSwicHJkIjp7InRlYW1faWQiOnsiNDIiOiJ3cml0ZSIsIjciOiJyZWFkIn19LCJjbGkiOiJsYXB0b3AiLCJ1c3IiOiIwMTkwYTFiMi1jM2Q0LTdlNWYtOGE5Yi0wMDAwMDAwMDAwNDIiLCJleHAiOjE3NjcyMjY1MDAsImlhdCI6MTc2NzIyNTYwMCwibmJmIjoxNzY3MjI1NjAwfQ.kOYxeeUSubtOrmv_G4fjWI6I7Zk-FaTHgi9evKy0DhfWQVrRmY4s7XISqT8dVvLMJ-Z3l-amWBZI7BjbWKMUOQ",
       "header": {
         "alg": "ES256",
         "kid": "cc10b5ab649c34a4",
@@ -256,7 +465,10 @@
         "verdict": "accept",
         "kind": "tenant"
       },
-      "token": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImNjMTBiNWFiNjQ5YzM0YTQiLCJ0eXAiOiJKV1QifQ.eyJpc3MiOiJodHRwczovL2hvZ2xha2UuY29udHJhY3QudGVzdCIsImF1ZCI6WyJob2dsYWtlIiwiaG9nbGl0ZSJdLCJzdWIiOiJobGNfMDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3IiwianRpIjoiMDAwMDAwMDAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwMDA2IiwidGVuIjoidGVuYW50Iiwib3JnIjoiMDE5MGExYjItYzNkNC03ZTVmLThhOWItMGMxZDJlM2Y0YTViIiwiY2F0Ijp7IjAxOTBhMWIyLWMzZDQtN2U1Zi04YTliLTBjMWQyZTNmNGE1YiI6WyJyZWFkIl19LCJjbGkiOiJweWhvZ2xha2UtcmVhZGVyIiwicnRnIjp7ImIiOiJob2dsaXRlIiwiYmUiOiI3YzllMmExNC0zZjUxLTRiOGQtOWU2MC0yZDVhMWY4YzQ0YWEiLCJ0IjoidF8zZmE4YzFkOWUyXzEifSwiZXhwIjoxNzY3MjI2NTAwLCJpYXQiOjE3NjcyMjU2MDAsIm5iZiI6MTc2NzIyNTYwMH0.9leBPrwVkp4yoJnd9D3Kp6ccrhMWPQ2VbGDLd5CtTTFM3007h8fkhy_u3IDO090ExJaZ6CyoVye-sZmHN_W4wg",
+      "backend_expect": {
+        "verdict": "accept"
+      },
+      "token": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImNjMTBiNWFiNjQ5YzM0YTQiLCJ0eXAiOiJKV1QifQ.eyJpc3MiOiJodHRwczovL2hvZ2xha2UuY29udHJhY3QudGVzdCIsImF1ZCI6WyJob2dsYWtlIiwiaG9nbGl0ZSJdLCJzdWIiOiJobGNfMDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3IiwianRpIjoiMDAwMDAwMDAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwMDA2IiwidGVuIjoidGVuYW50Iiwib3JnIjoiMDE5MGExYjItYzNkNC03ZTVmLThhOWItMGMxZDJlM2Y0YTViIiwiY2F0Ijp7IjAxOTBhMWIyLWMzZDQtN2U1Zi04YTliLTBjMWQyZTNmNGE1YiI6WyJyZWFkIl19LCJjbGkiOiJweWhvZ2xha2UtcmVhZGVyIiwicnRnIjp7ImIiOiJob2dsaXRlIiwiYmUiOiI3YzllMmExNC0zZjUxLTRiOGQtOWU2MC0yZDVhMWY4YzQ0YWEiLCJ0IjoidF8zZmE4YzFkOWUyXzEifSwiZXhwIjoxNzY3MjI2NTAwLCJpYXQiOjE3NjcyMjU2MDAsIm5iZiI6MTc2NzIyNTYwMH0.JxkbuWmRZhb88e5iJDAwcdm5it4BRcv7YWIpZ50F_PDqFU8GsKkiqsySzZgWWbg-M7WDPRKZA90yx-ycQy8VCQ",
       "header": {
         "alg": "ES256",
         "kid": "cc10b5ab649c34a4",
@@ -315,7 +527,12 @@
         "verdict": "accept",
         "kind": "scoped"
       },
-      "token": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImNjMTBiNWFiNjQ5YzM0YTQiLCJ0eXAiOiJKV1QifQ.eyJpc3MiOiJodHRwczovL2hvZ2xha2UuY29udHJhY3QudGVzdCIsImF1ZCI6WyJob2dsYWtlIiwiaG9nbGl0ZSJdLCJzdWIiOiJobGNfMDAxMTIyMzM0NDU1NjY3Nzg4OTlhYWJiIiwianRpIjoiMDAwMDAwMDAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwMDA3IiwidGVuIjoic2NvcGVkIiwib3JnIjoiMDE5MGExYjItYzNkNC03ZTVmLThhOWItMGMxZDJlM2Y0YTViIiwiY2F0Ijp7IjAxOTBhMWIyLWMzZDQtN2U1Zi04YTliLTBjMWQyZTNmNGE1YiI6WyJ3cml0ZSJdfSwicHJkIjp7InRlYW1faWQiOnsiNDIiOiJ3cml0ZSIsIjciOiJyZWFkIn19LCJjbGkiOiJsYXB0b3AiLCJ1c3IiOiIwMTkwYTFiMi1jM2Q0LTdlNWYtOGE5Yi0wMDAwMDAwMDAwNDIiLCJydGciOnsiYiI6ImhvZ2xpdGUiLCJiZSI6IjdjOWUyYTE0LTNmNTEtNGI4ZC05ZTYwLTJkNWExZjhjNDRhYSIsInQiOiJ0XzNmYThjMWQ5ZTJfMSJ9LCJleHAiOjE3NjcyMjY1MDAsImlhdCI6MTc2NzIyNTYwMCwibmJmIjoxNzY3MjI1NjAwfQ.4cV5JwAlohsq5FxXo5NnvWatOs-QsanXAH5vNxjljabmYK72Y38CdBStKycPVtXpuaqPNXJezauJQsR3iSP4GA",
+      "backend_expect": {
+        "verdict": "refuse",
+        "status": 403,
+        "error": "forbidden"
+      },
+      "token": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImNjMTBiNWFiNjQ5YzM0YTQiLCJ0eXAiOiJKV1QifQ.eyJpc3MiOiJodHRwczovL2hvZ2xha2UuY29udHJhY3QudGVzdCIsImF1ZCI6WyJob2dsYWtlIiwiaG9nbGl0ZSJdLCJzdWIiOiJobGNfMDAxMTIyMzM0NDU1NjY3Nzg4OTlhYWJiIiwianRpIjoiMDAwMDAwMDAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwMDA3IiwidGVuIjoic2NvcGVkIiwib3JnIjoiMDE5MGExYjItYzNkNC03ZTVmLThhOWItMGMxZDJlM2Y0YTViIiwiY2F0Ijp7IjAxOTBhMWIyLWMzZDQtN2U1Zi04YTliLTBjMWQyZTNmNGE1YiI6WyJ3cml0ZSJdfSwicHJkIjp7InRlYW1faWQiOnsiNDIiOiJ3cml0ZSIsIjciOiJyZWFkIn19LCJjbGkiOiJsYXB0b3AiLCJ1c3IiOiIwMTkwYTFiMi1jM2Q0LTdlNWYtOGE5Yi0wMDAwMDAwMDAwNDIiLCJydGciOnsiYiI6ImhvZ2xpdGUiLCJiZSI6IjdjOWUyYTE0LTNmNTEtNGI4ZC05ZTYwLTJkNWExZjhjNDRhYSIsInQiOiJ0XzNmYThjMWQ5ZTJfMSJ9LCJleHAiOjE3NjcyMjY1MDAsImlhdCI6MTc2NzIyNTYwMCwibmJmIjoxNzY3MjI1NjAwfQ.NqGC1EE2ttv3Yew1yBFxQxPW1L0N360m7lyhjD2-oWSK9kjrZbB-liw62qv230fOHZohJuQ6ziy_t8zOAfdfOw",
       "header": {
         "alg": "ES256",
         "kid": "cc10b5ab649c34a4",
@@ -375,7 +592,10 @@
         "verdict": "accept",
         "kind": "operator"
       },
-      "token": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImNjMTBiNWFiNjQ5YzM0YTQiLCJ0eXAiOiJKV1QifQ.eyJpc3MiOiJodHRwczovL2hvZ2xha2UuY29udHJhY3QudGVzdCIsImF1ZCI6WyJob2dsYWtlIiwiaG9nbGl0ZSJdLCJzdWIiOiJpc3N1ZXI6cHJvdmlzaW9uZXIiLCJqdGkiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDgiLCJ0ZW4iOiJvcGVyYXRvciIsIm9yZyI6IjAxOTBhMWIyLWMzZDQtN2U1Zi04YTliLTBjMWQyZTNmNGE1YiIsImNhdCI6eyIwMTkwYTFiMi1jM2Q0LTdlNWYtOGE5Yi0wYzFkMmUzZjRhNWIiOlsiYWRtaW4iXX0sImNsaSI6InByb3Zpc2lvbmVyIiwicnRnIjp7ImIiOiJob2dsaXRlIiwiYmUiOiI3YzllMmExNC0zZjUxLTRiOGQtOWU2MC0yZDVhMWY4YzQ0YWEiLCJ0IjoidF8zZmE4YzFkOWUyXzEifSwiZXhwIjoxNzY3MjI1OTAwLCJpYXQiOjE3NjcyMjU2MDAsIm5iZiI6MTc2NzIyNTYwMH0.vhbPoWIhNQvEDsfKj7Z6KOvd5rmhooaGqxO3OJkkabgOQBL2juR2aKPUhePHQm60Pnub29PrRdJEs9oqX5aKKw",
+      "backend_expect": {
+        "verdict": "accept"
+      },
+      "token": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImNjMTBiNWFiNjQ5YzM0YTQiLCJ0eXAiOiJKV1QifQ.eyJpc3MiOiJodHRwczovL2hvZ2xha2UuY29udHJhY3QudGVzdCIsImF1ZCI6WyJob2dsYWtlIiwiaG9nbGl0ZSJdLCJzdWIiOiJpc3N1ZXI6cHJvdmlzaW9uZXIiLCJqdGkiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDgiLCJ0ZW4iOiJvcGVyYXRvciIsIm9yZyI6IjAxOTBhMWIyLWMzZDQtN2U1Zi04YTliLTBjMWQyZTNmNGE1YiIsImNhdCI6eyIwMTkwYTFiMi1jM2Q0LTdlNWYtOGE5Yi0wYzFkMmUzZjRhNWIiOlsiYWRtaW4iXX0sImNsaSI6InByb3Zpc2lvbmVyIiwicnRnIjp7ImIiOiJob2dsaXRlIiwiYmUiOiI3YzllMmExNC0zZjUxLTRiOGQtOWU2MC0yZDVhMWY4YzQ0YWEiLCJ0IjoidF8zZmE4YzFkOWUyXzEifSwiZXhwIjoxNzY3MjI1OTAwLCJpYXQiOjE3NjcyMjU2MDAsIm5iZiI6MTc2NzIyNTYwMH0.gG0H94rdOWRLFGe9luH5gSVCq7EerFH1tGPGoU7YmCRsYNcMsQrUYAsU92ftU55mU-YCe2RgK_yd3oNcg7gsyw",
       "header": {
         "alg": "ES256",
         "kid": "cc10b5ab649c34a4",
@@ -424,7 +644,7 @@
         "verdict": "accept",
         "kind": "tenant"
       },
-      "token": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImNjMTBiNWFiNjQ5YzM0YTQiLCJ0eXAiOiJKV1QifQ.eyJpc3MiOiJodHRwczovL2hvZ2xha2UuY29udHJhY3QudGVzdCIsImF1ZCI6ImhvZ2xha2UiLCJzdWIiOiJobGNfMDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3IiwianRpIjoiMDAwMDAwMDAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwMDA5Iiwib3JnIjoiMDE5MGExYjItYzNkNC03ZTVmLThhOWItMGMxZDJlM2Y0YTViIiwiY2F0Ijp7IjAxOTBhMWIyLWMzZDQtN2U1Zi04YTliLTBjMWQyZTNmNGE1YiI6WyJyZWFkIl19LCJjbGkiOiJweWhvZ2xha2UtcmVhZGVyIiwiZXhwIjoxNzY3MjI2NTAwLCJpYXQiOjE3NjcyMjU2MDAsIm5iZiI6MTc2NzIyNTYwMH0.K8BvUQNzBwr6IODyalyLCtO8RblWjI1W9DKzKqidGIE_6MWO72xKPMKroQHVOibGZWk5z9Cnt-UXwhmfN8gEGw",
+      "token": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImNjMTBiNWFiNjQ5YzM0YTQiLCJ0eXAiOiJKV1QifQ.eyJpc3MiOiJodHRwczovL2hvZ2xha2UuY29udHJhY3QudGVzdCIsImF1ZCI6ImhvZ2xha2UiLCJzdWIiOiJobGNfMDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3IiwianRpIjoiMDAwMDAwMDAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwMDA5Iiwib3JnIjoiMDE5MGExYjItYzNkNC03ZTVmLThhOWItMGMxZDJlM2Y0YTViIiwiY2F0Ijp7IjAxOTBhMWIyLWMzZDQtN2U1Zi04YTliLTBjMWQyZTNmNGE1YiI6WyJyZWFkIl19LCJjbGkiOiJweWhvZ2xha2UtcmVhZGVyIiwiZXhwIjoxNzY3MjI2NTAwLCJpYXQiOjE3NjcyMjU2MDAsIm5iZiI6MTc2NzIyNTYwMH0.CSeA1KpHWJFn1Mlg0cDytMqEjo1fkTcKwT6jndCcnXwZBhOck2GbR0b8te0dvBc5k5v_xMuYLA6Yb5fDggImJA",
       "header": {
         "alg": "ES256",
         "kid": "cc10b5ab649c34a4",
@@ -469,7 +689,7 @@
         "verdict": "refuse",
         "reason": "invalid_token"
       },
-      "token": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImNjMTBiNWFiNjQ5YzM0YTQiLCJ0eXAiOiJKV1QifQ.eyJpc3MiOiJodHRwczovL2hvZ2xha2UuY29udHJhY3QudGVzdCIsImF1ZCI6ImhvZ2xha2UiLCJzdWIiOiJobGNfMDAxMTIyMzM0NDU1NjY3Nzg4OTlhYWJiIiwianRpIjoiMDAwMDAwMDAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwMDEwIiwib3JnIjoiMDE5MGExYjItYzNkNC03ZTVmLThhOWItMGMxZDJlM2Y0YTViIiwiY2F0Ijp7IjAxOTBhMWIyLWMzZDQtN2U1Zi04YTliLTBjMWQyZTNmNGE1YiI6WyJ3cml0ZSJdfSwicHJkIjp7InRlYW1faWQiOnsiNDIiOiJ3cml0ZSIsIjciOiJyZWFkIn19LCJjbGkiOiJsYXB0b3AiLCJ1c3IiOiIwMTkwYTFiMi1jM2Q0LTdlNWYtOGE5Yi0wMDAwMDAwMDAwNDIiLCJleHAiOjE3NjcyMjY1MDAsImlhdCI6MTc2NzIyNTYwMCwibmJmIjoxNzY3MjI1NjAwfQ.AZEwm0RUvXhmZw6xljMj9NVLP6H4Zhg-pqtfZy9FaLFHr94p1Q_YGu__sa3XnqRRbgfrJANRUZrs1XwcX_NdOw",
+      "token": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImNjMTBiNWFiNjQ5YzM0YTQiLCJ0eXAiOiJKV1QifQ.eyJpc3MiOiJodHRwczovL2hvZ2xha2UuY29udHJhY3QudGVzdCIsImF1ZCI6ImhvZ2xha2UiLCJzdWIiOiJobGNfMDAxMTIyMzM0NDU1NjY3Nzg4OTlhYWJiIiwianRpIjoiMDAwMDAwMDAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwMDEwIiwib3JnIjoiMDE5MGExYjItYzNkNC03ZTVmLThhOWItMGMxZDJlM2Y0YTViIiwiY2F0Ijp7IjAxOTBhMWIyLWMzZDQtN2U1Zi04YTliLTBjMWQyZTNmNGE1YiI6WyJ3cml0ZSJdfSwicHJkIjp7InRlYW1faWQiOnsiNDIiOiJ3cml0ZSIsIjciOiJyZWFkIn19LCJjbGkiOiJsYXB0b3AiLCJ1c3IiOiIwMTkwYTFiMi1jM2Q0LTdlNWYtOGE5Yi0wMDAwMDAwMDAwNDIiLCJleHAiOjE3NjcyMjY1MDAsImlhdCI6MTc2NzIyNTYwMCwibmJmIjoxNzY3MjI1NjAwfQ.DCUFfiggqC7gudISRvOW4N7aYWj2OFBPKO9XG4o03uQZIQ5LL3VaPbw2b5MjlT4NcnCmNgkKMAfKXqzVi338bQ",
       "header": {
         "alg": "ES256",
         "kid": "cc10b5ab649c34a4",
@@ -513,7 +733,7 @@
         "verdict": "refuse",
         "reason": "missing_claim"
       },
-      "token": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImNjMTBiNWFiNjQ5YzM0YTQiLCJ0eXAiOiJKV1QifQ.eyJpc3MiOiJodHRwczovL2hvZ2xha2UuY29udHJhY3QudGVzdCIsImF1ZCI6WyJob2dsYWtlIiwiaG9nbGl0ZSJdLCJzdWIiOiJpc3N1ZXI6cHJvdmlzaW9uZXIiLCJqdGkiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMTEiLCJjbGkiOiJwcm92aXNpb25lciIsImV4cCI6MTc2NzIyNTkwMCwiaWF0IjoxNzY3MjI1NjAwLCJuYmYiOjE3NjcyMjU2MDB9.h8-G2WdsvdO_LAjiyQbd2tIfJe3CusYWcIusw0NtaNBFIuEPHltcsfTP6CMq-PN_l3XS8hwgoLz6M29XuddOwA",
+      "token": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImNjMTBiNWFiNjQ5YzM0YTQiLCJ0eXAiOiJKV1QifQ.eyJpc3MiOiJodHRwczovL2hvZ2xha2UuY29udHJhY3QudGVzdCIsImF1ZCI6WyJob2dsYWtlIiwiaG9nbGl0ZSJdLCJzdWIiOiJpc3N1ZXI6cHJvdmlzaW9uZXIiLCJqdGkiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMTEiLCJjbGkiOiJwcm92aXNpb25lciIsImV4cCI6MTc2NzIyNTkwMCwiaWF0IjoxNzY3MjI1NjAwLCJuYmYiOjE3NjcyMjU2MDB9.6ivrd3jhh6Gfu8KiKflfiWLyINnHo1aC7zz4gzWMeiLYOVloSOok4_t562PPiUbyYP4ivStuRg6fONV2UUSTIQ",
       "header": {
         "alg": "ES256",
         "kid": "cc10b5ab649c34a4",
@@ -555,7 +775,7 @@
         "verdict": "refuse",
         "reason": "invalid_token"
       },
-      "token": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImNjMTBiNWFiNjQ5YzM0YTQiLCJ0eXAiOiJKV1QifQ.eyJpc3MiOiJodHRwczovL2hvZ2xha2UuY29udHJhY3QudGVzdCIsImF1ZCI6ImhvZ2xha2UiLCJzdWIiOiJobGNfMDAxMTIyMzM0NDU1NjY3Nzg4OTlhYWJiIiwianRpIjoiMDAwMDAwMDAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwMDEyIiwidGVuIjoic2NvcGVkIiwib3JnIjoiMDE5MGExYjItYzNkNC03ZTVmLThhOWItMGMxZDJlM2Y0YTViIiwiY2F0Ijp7IjAxOTBhMWIyLWMzZDQtN2U1Zi04YTliLTBjMWQyZTNmNGE1YiI6WyJ3cml0ZSJdfSwicHJkIjp7InRlYW1faWQiOnsiNDIiOiJ3cml0ZSIsIjciOiJyZWFkIn19LCJjbGkiOiJsYXB0b3AiLCJ1c3IiOiIwMTkwYTFiMi1jM2Q0LTdlNWYtOGE5Yi0wMDAwMDAwMDAwNDIiLCJleHAiOjE3NjcyMjY1MDEsImlhdCI6MTc2NzIyNTYwMCwibmJmIjoxNzY3MjI1NjAwfQ.Q8W6PDfvKG3NQUGSXllr66HCguTT8xAxUUpFFjw-vX7U0ngHxsK3wDh9UtvBHngtvCbUrRQTrbFP9eJesz0xnA",
+      "token": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImNjMTBiNWFiNjQ5YzM0YTQiLCJ0eXAiOiJKV1QifQ.eyJpc3MiOiJodHRwczovL2hvZ2xha2UuY29udHJhY3QudGVzdCIsImF1ZCI6ImhvZ2xha2UiLCJzdWIiOiJobGNfMDAxMTIyMzM0NDU1NjY3Nzg4OTlhYWJiIiwianRpIjoiMDAwMDAwMDAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwMDEyIiwidGVuIjoic2NvcGVkIiwib3JnIjoiMDE5MGExYjItYzNkNC03ZTVmLThhOWItMGMxZDJlM2Y0YTViIiwiY2F0Ijp7IjAxOTBhMWIyLWMzZDQtN2U1Zi04YTliLTBjMWQyZTNmNGE1YiI6WyJ3cml0ZSJdfSwicHJkIjp7InRlYW1faWQiOnsiNDIiOiJ3cml0ZSIsIjciOiJyZWFkIn19LCJjbGkiOiJsYXB0b3AiLCJ1c3IiOiIwMTkwYTFiMi1jM2Q0LTdlNWYtOGE5Yi0wMDAwMDAwMDAwNDIiLCJleHAiOjE3NjcyMjY1MDEsImlhdCI6MTc2NzIyNTYwMCwibmJmIjoxNzY3MjI1NjAwfQ.4kDgJvyo8rvRg8MOkywvxQyecJ4mK7WVC4owrkMKAK0WAXKJgft_YDPqmRgP7qEKFIZicZfjm9gcoFK3VwIbJg",
       "header": {
         "alg": "ES256",
         "kid": "cc10b5ab649c34a4",
@@ -603,7 +823,7 @@
         "verdict": "refuse",
         "reason": "profile_not_enabled"
       },
-      "token": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImNjMTBiNWFiNjQ5YzM0YTQiLCJ0eXAiOiJKV1QifQ.eyJpc3MiOiJodHRwczovL2hvZ2xha2UuY29udHJhY3QudGVzdCIsImF1ZCI6ImhvZ2xha2UiLCJzdWIiOiJobGNfMDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3IiwianRpIjoiMDAwMDAwMDAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwMDEzIiwidGVuIjoidGVuYW50Iiwib3JnIjoiMDE5MGExYjItYzNkNC03ZTVmLThhOWItMGMxZDJlM2Y0YTViIiwiY2F0Ijp7IjAxOTBhMWIyLWMzZDQtN2U1Zi04YTliLTBjMWQyZTNmNGE1YiI6WyJyZWFkIl19LCJjbGkiOiJweWhvZ2xha2UtcmVhZGVyIiwicHJvZmlsZSI6InN0b3JhZ2Utc2Vzc2lvbiIsInZlcnNpb24iOjEsInB1cnBvc2UiOiJ1c2VyLXNlc3Npb24iLCJwcmltYXJ5X2NhdGFsb2ciOiIwMTkwYTFiMi1jM2Q0LTdlNWYtOGE5Yi0wYzFkMmUzZjRhNWIiLCJyZW1vdGVfc2NoZW1hcyI6eyJzaGFyZWQiOlsicmVhZCJdLCJpbXBvcnRzIjpbInJlYWQiXX0sImF3cyI6eyJhY2Nlc3Nfa2V5X2lkIjoiRklDVElPTkFMX0FDQ0VTU19LRVlfSUQiLCJzZWNyZXRfYWNjZXNzX2tleSI6IkZJQ1RJT05BTF9TRUNSRVRfQUNDRVNTX0tFWSIsInNlc3Npb25fdG9rZW4iOiJGSUNUSU9OQUxfU0VTU0lPTl9UT0tFTiIsInJlZ2lvbiI6InVzLWVhc3QtMSIsImV4cGlyZXNfYXQiOjE3NjcyMjY4MDB9LCJleHAiOjE3NjcyMjY1MDAsImlhdCI6MTc2NzIyNTYwMCwibmJmIjoxNzY3MjI1NjAwfQ.RjVbk0sHACXDEoKDJ_Pe_RGb41cOLcrIYnuAABDj5L7ehsd1k1V3tQ0moyhVe69KjCZHUxiklHOZmXEstMFsAg",
+      "token": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImNjMTBiNWFiNjQ5YzM0YTQiLCJ0eXAiOiJKV1QifQ.eyJpc3MiOiJodHRwczovL2hvZ2xha2UuY29udHJhY3QudGVzdCIsImF1ZCI6ImhvZ2xha2UiLCJzdWIiOiJobGNfMDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3IiwianRpIjoiMDAwMDAwMDAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwMDEzIiwidGVuIjoidGVuYW50Iiwib3JnIjoiMDE5MGExYjItYzNkNC03ZTVmLThhOWItMGMxZDJlM2Y0YTViIiwiY2F0Ijp7IjAxOTBhMWIyLWMzZDQtN2U1Zi04YTliLTBjMWQyZTNmNGE1YiI6WyJyZWFkIl19LCJjbGkiOiJweWhvZ2xha2UtcmVhZGVyIiwicHJvZmlsZSI6InN0b3JhZ2Utc2Vzc2lvbiIsInZlcnNpb24iOjEsInB1cnBvc2UiOiJ1c2VyLXNlc3Npb24iLCJwcmltYXJ5X2NhdGFsb2ciOiIwMTkwYTFiMi1jM2Q0LTdlNWYtOGE5Yi0wYzFkMmUzZjRhNWIiLCJyZW1vdGVfc2NoZW1hcyI6eyJzaGFyZWQiOlsicmVhZCJdLCJpbXBvcnRzIjpbInJlYWQiXX0sImF3cyI6eyJhY2Nlc3Nfa2V5X2lkIjoiRklDVElPTkFMX0FDQ0VTU19LRVlfSUQiLCJzZWNyZXRfYWNjZXNzX2tleSI6IkZJQ1RJT05BTF9TRUNSRVRfQUNDRVNTX0tFWSIsInNlc3Npb25fdG9rZW4iOiJGSUNUSU9OQUxfU0VTU0lPTl9UT0tFTiIsInJlZ2lvbiI6InVzLWVhc3QtMSIsImV4cGlyZXNfYXQiOjE3NjcyMjY4MDB9LCJleHAiOjE3NjcyMjY1MDAsImlhdCI6MTc2NzIyNTYwMCwibmJmIjoxNzY3MjI1NjAwfQ.Fw43nCwHjzY_n30YJl52JPQsP7WiZF4EY8DRL2sYwhfM6x6zCJ5VcYq6QRBqg3ItrsjB8yhoqnVn4rG_NtRO0w",
       "header": {
         "alg": "ES256",
         "kid": "cc10b5ab649c34a4",
@@ -644,6 +864,1751 @@
         "sub": "hlc_0123456789abcdef01234567",
         "ten": "tenant",
         "version": 1
+      }
+    },
+    {
+      "name": "operator_routed_without_admin",
+      "description": "A routed operator whose cat grants read, not admin: a bound operator holds every scope on its catalog whatever the words say, so a binding narrower than admin is refused as malformed, never read as a reader and never as an operator. hoglite refuses the same token.",
+      "operator": {
+        "subject": "issuer:provisioner",
+        "client": "provisioner",
+        "org": "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b",
+        "catalog": "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b",
+        "placement": {
+          "backend_type": "hoglite",
+          "backend_id": "7c9e2a14-3f51-4b8d-9e60-2d5a1f8c44aa",
+          "tenant_id": "t_3fa8c1d9e2",
+          "incarnation": 1
+        }
+      },
+      "audience": "hoglake",
+      "jti": "00000000-0000-4000-8000-000000000014",
+      "mutation": "cat grants read instead of admin",
+      "expect": {
+        "verdict": "refuse",
+        "reason": "invalid_token"
+      },
+      "token": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImNjMTBiNWFiNjQ5YzM0YTQiLCJ0eXAiOiJKV1QifQ.eyJpc3MiOiJodHRwczovL2hvZ2xha2UuY29udHJhY3QudGVzdCIsImF1ZCI6WyJob2dsYWtlIiwiaG9nbGl0ZSJdLCJzdWIiOiJpc3N1ZXI6cHJvdmlzaW9uZXIiLCJqdGkiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMTQiLCJ0ZW4iOiJvcGVyYXRvciIsIm9yZyI6IjAxOTBhMWIyLWMzZDQtN2U1Zi04YTliLTBjMWQyZTNmNGE1YiIsImNhdCI6eyIwMTkwYTFiMi1jM2Q0LTdlNWYtOGE5Yi0wYzFkMmUzZjRhNWIiOlsicmVhZCJdfSwiY2xpIjoicHJvdmlzaW9uZXIiLCJydGciOnsiYiI6ImhvZ2xpdGUiLCJiZSI6IjdjOWUyYTE0LTNmNTEtNGI4ZC05ZTYwLTJkNWExZjhjNDRhYSIsInQiOiJ0XzNmYThjMWQ5ZTJfMSJ9LCJleHAiOjE3NjcyMjU5MDAsImlhdCI6MTc2NzIyNTYwMCwibmJmIjoxNzY3MjI1NjAwfQ.M1Azj_A8TZVch1q6s6Bt_B0QrQ9QP_bxUNTZ758sKUPdcLqbVpXwSKiZk4dGRDcHmYIBfhrzE0bJLWHa1hoD9w",
+      "header": {
+        "alg": "ES256",
+        "kid": "cc10b5ab649c34a4",
+        "typ": "JWT"
+      },
+      "claims": {
+        "aud": [
+          "hoglake",
+          "hoglite"
+        ],
+        "cat": {
+          "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b": [
+            "read"
+          ]
+        },
+        "cli": "provisioner",
+        "exp": 1767225900,
+        "iat": 1767225600,
+        "iss": "https://hoglake.contract.test",
+        "jti": "00000000-0000-4000-8000-000000000014",
+        "nbf": 1767225600,
+        "org": "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b",
+        "rtg": {
+          "b": "hoglite",
+          "be": "7c9e2a14-3f51-4b8d-9e60-2d5a1f8c44aa",
+          "t": "t_3fa8c1d9e2_1"
+        },
+        "sub": "issuer:provisioner",
+        "ten": "operator"
+      }
+    },
+    {
+      "name": "operator_org_without_binding",
+      "description": "An operator token carrying org but no cat: refused as malformed, never read as a fleet-wide operator with its org dropped. hoglite accepts an unbound operator only when cat and org are both absent.",
+      "operator": {
+        "subject": "issuer:provisioner",
+        "client": "provisioner",
+        "org": "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"
+      },
+      "audience": "hoglake",
+      "jti": "00000000-0000-4000-8000-000000000015",
+      "mutation": "org is set with no cat",
+      "expect": {
+        "verdict": "refuse",
+        "reason": "invalid_token"
+      },
+      "token": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImNjMTBiNWFiNjQ5YzM0YTQiLCJ0eXAiOiJKV1QifQ.eyJpc3MiOiJodHRwczovL2hvZ2xha2UuY29udHJhY3QudGVzdCIsImF1ZCI6WyJob2dsYWtlIiwiaG9nbGl0ZSJdLCJzdWIiOiJpc3N1ZXI6cHJvdmlzaW9uZXIiLCJqdGkiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMTUiLCJ0ZW4iOiJvcGVyYXRvciIsIm9yZyI6IjAxOTBhMWIyLWMzZDQtN2U1Zi04YTliLTBjMWQyZTNmNGE1YiIsImNsaSI6InByb3Zpc2lvbmVyIiwiZXhwIjoxNzY3MjI1OTAwLCJpYXQiOjE3NjcyMjU2MDAsIm5iZiI6MTc2NzIyNTYwMH0.NutmFOZt5WWNuMU-n2dczbs5C5s_xGQ3C-ANkGri6wDNh7tO_-jxTFIaAA_GiSqJodeUlAEAKLmovPhfzps1lw",
+      "header": {
+        "alg": "ES256",
+        "kid": "cc10b5ab649c34a4",
+        "typ": "JWT"
+      },
+      "claims": {
+        "aud": [
+          "hoglake",
+          "hoglite"
+        ],
+        "cli": "provisioner",
+        "exp": 1767225900,
+        "iat": 1767225600,
+        "iss": "https://hoglake.contract.test",
+        "jti": "00000000-0000-4000-8000-000000000015",
+        "nbf": 1767225600,
+        "org": "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b",
+        "sub": "issuer:provisioner",
+        "ten": "operator"
+      }
+    },
+    {
+      "name": "operator_scope",
+      "description": "An operator token whose binding is spelled in scope rather than cat: refused as malformed, never read as bound or as fleet-wide. An operator token carries no scope; hoglite refuses any token carrying one.",
+      "operator": {
+        "subject": "issuer:provisioner",
+        "client": "provisioner"
+      },
+      "audience": "hoglake",
+      "jti": "00000000-0000-4000-8000-000000000016",
+      "mutation": "scope carries hoglake:<org>:admin with no cat",
+      "expect": {
+        "verdict": "refuse",
+        "reason": "invalid_token"
+      },
+      "token": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImNjMTBiNWFiNjQ5YzM0YTQiLCJ0eXAiOiJKV1QifQ.eyJpc3MiOiJodHRwczovL2hvZ2xha2UuY29udHJhY3QudGVzdCIsImF1ZCI6WyJob2dsYWtlIiwiaG9nbGl0ZSJdLCJzdWIiOiJpc3N1ZXI6cHJvdmlzaW9uZXIiLCJqdGkiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMTYiLCJ0ZW4iOiJvcGVyYXRvciIsInNjb3BlIjoiaG9nbGFrZTowMTkwYTFiMi1jM2Q0LTdlNWYtOGE5Yi0wYzFkMmUzZjRhNWI6YWRtaW4iLCJjbGkiOiJwcm92aXNpb25lciIsImV4cCI6MTc2NzIyNTkwMCwiaWF0IjoxNzY3MjI1NjAwLCJuYmYiOjE3NjcyMjU2MDB9.rbJvPRF5s7vGl5MvE8SplCHQ9SfDaMdI_EQmRzUmBV1EcWvFy-SMzvNbog-cPrEeMRsTOx7chAT1Hbyrvzm90A",
+      "header": {
+        "alg": "ES256",
+        "kid": "cc10b5ab649c34a4",
+        "typ": "JWT"
+      },
+      "claims": {
+        "aud": [
+          "hoglake",
+          "hoglite"
+        ],
+        "cli": "provisioner",
+        "exp": 1767225900,
+        "iat": 1767225600,
+        "iss": "https://hoglake.contract.test",
+        "jti": "00000000-0000-4000-8000-000000000016",
+        "nbf": 1767225600,
+        "scope": "hoglake:0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b:admin",
+        "sub": "issuer:provisioner",
+        "ten": "operator"
+      }
+    },
+    {
+      "name": "operator_blank_scope",
+      "description": "An operator token whose scope is empty and which carries no cat: refused as malformed, never read as a fleet-wide operator. An operator token carries no scope, whatever its value; hoglite refuses any token carrying one.",
+      "operator": {
+        "subject": "issuer:provisioner",
+        "client": "provisioner"
+      },
+      "audience": "hoglake",
+      "jti": "00000000-0000-4000-8000-000000000017",
+      "mutation": "scope is set to the empty string with no cat",
+      "expect": {
+        "verdict": "refuse",
+        "reason": "invalid_token"
+      },
+      "token": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImNjMTBiNWFiNjQ5YzM0YTQiLCJ0eXAiOiJKV1QifQ.eyJpc3MiOiJodHRwczovL2hvZ2xha2UuY29udHJhY3QudGVzdCIsImF1ZCI6WyJob2dsYWtlIiwiaG9nbGl0ZSJdLCJzdWIiOiJpc3N1ZXI6cHJvdmlzaW9uZXIiLCJqdGkiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMTciLCJ0ZW4iOiJvcGVyYXRvciIsInNjb3BlIjoiIiwiY2xpIjoicHJvdmlzaW9uZXIiLCJleHAiOjE3NjcyMjU5MDAsImlhdCI6MTc2NzIyNTYwMCwibmJmIjoxNzY3MjI1NjAwfQ.pzr1dily0TcQsit0ltJpY58JtHz6DnXHg5S3oJo4zMPwXe6dp0o-aTGYeYm7wUHPAXp5u6wiahn-rY2bn2_7eg",
+      "header": {
+        "alg": "ES256",
+        "kid": "cc10b5ab649c34a4",
+        "typ": "JWT"
+      },
+      "claims": {
+        "aud": [
+          "hoglake",
+          "hoglite"
+        ],
+        "cli": "provisioner",
+        "exp": 1767225900,
+        "iat": 1767225600,
+        "iss": "https://hoglake.contract.test",
+        "jti": "00000000-0000-4000-8000-000000000017",
+        "nbf": 1767225600,
+        "scope": "",
+        "sub": "issuer:provisioner",
+        "ten": "operator"
+      }
+    },
+    {
+      "name": "tenant_routed_third_audience",
+      "description": "A routed token with a third audience: hoglake needs its own in aud, hoglite exactly two.",
+      "client": {
+        "credential_id": "hlc_0123456789abcdef01234567",
+        "name": "pyhoglake-reader",
+        "org": "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b",
+        "scope": "read",
+        "delegates": false,
+        "placement": {
+          "backend_type": "hoglite",
+          "backend_id": "7c9e2a14-3f51-4b8d-9e60-2d5a1f8c44aa",
+          "tenant_id": "t_3fa8c1d9e2",
+          "incarnation": 1
+        }
+      },
+      "audience": "hoglake",
+      "jti": "00000000-0000-4000-8000-000000000018",
+      "mutation": "aud gains a third value, other-service",
+      "expect": {
+        "verdict": "accept",
+        "kind": "tenant"
+      },
+      "backend_expect": {
+        "verdict": "refuse",
+        "status": 401,
+        "error": "backend_refused_authority"
+      },
+      "token": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImNjMTBiNWFiNjQ5YzM0YTQiLCJ0eXAiOiJKV1QifQ.eyJpc3MiOiJodHRwczovL2hvZ2xha2UuY29udHJhY3QudGVzdCIsImF1ZCI6WyJob2dsYWtlIiwiaG9nbGl0ZSIsIm90aGVyLXNlcnZpY2UiXSwic3ViIjoiaGxjXzAxMjM0NTY3ODlhYmNkZWYwMTIzNDU2NyIsImp0aSI6IjAwMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAxOCIsInRlbiI6InRlbmFudCIsIm9yZyI6IjAxOTBhMWIyLWMzZDQtN2U1Zi04YTliLTBjMWQyZTNmNGE1YiIsImNhdCI6eyIwMTkwYTFiMi1jM2Q0LTdlNWYtOGE5Yi0wYzFkMmUzZjRhNWIiOlsicmVhZCJdfSwiY2xpIjoicHlob2dsYWtlLXJlYWRlciIsInJ0ZyI6eyJiIjoiaG9nbGl0ZSIsImJlIjoiN2M5ZTJhMTQtM2Y1MS00YjhkLTllNjAtMmQ1YTFmOGM0NGFhIiwidCI6InRfM2ZhOGMxZDllMl8xIn0sImV4cCI6MTc2NzIyNjUwMCwiaWF0IjoxNzY3MjI1NjAwLCJuYmYiOjE3NjcyMjU2MDB9.m8nYIZLX6v3ceOwsZ-B8nC2uSPXepmusPNesxoVFvhq2NA8553KRDQGPoxJGxNsa0rbkolDFRS1gV3-q3lXzuA",
+      "header": {
+        "alg": "ES256",
+        "kid": "cc10b5ab649c34a4",
+        "typ": "JWT"
+      },
+      "claims": {
+        "aud": [
+          "hoglake",
+          "hoglite",
+          "other-service"
+        ],
+        "cat": {
+          "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b": [
+            "read"
+          ]
+        },
+        "cli": "pyhoglake-reader",
+        "exp": 1767226500,
+        "iat": 1767225600,
+        "iss": "https://hoglake.contract.test",
+        "jti": "00000000-0000-4000-8000-000000000018",
+        "nbf": 1767225600,
+        "org": "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b",
+        "rtg": {
+          "b": "hoglite",
+          "be": "7c9e2a14-3f51-4b8d-9e60-2d5a1f8c44aa",
+          "t": "t_3fa8c1d9e2_1"
+        },
+        "sub": "hlc_0123456789abcdef01234567",
+        "ten": "tenant"
+      }
+    },
+    {
+      "name": "tenant_routed_string_iat",
+      "description": "A routed token whose iat is a string: hoglake reads only an integer iat, hoglite refuses any other.",
+      "client": {
+        "credential_id": "hlc_0123456789abcdef01234567",
+        "name": "pyhoglake-reader",
+        "org": "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b",
+        "scope": "read",
+        "delegates": false,
+        "placement": {
+          "backend_type": "hoglite",
+          "backend_id": "7c9e2a14-3f51-4b8d-9e60-2d5a1f8c44aa",
+          "tenant_id": "t_3fa8c1d9e2",
+          "incarnation": 1
+        }
+      },
+      "audience": "hoglake",
+      "jti": "00000000-0000-4000-8000-000000000019",
+      "mutation": "iat is the string form of issued_at",
+      "expect": {
+        "verdict": "accept",
+        "kind": "tenant"
+      },
+      "backend_expect": {
+        "verdict": "refuse",
+        "status": 401,
+        "error": "backend_refused_authority"
+      },
+      "token": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImNjMTBiNWFiNjQ5YzM0YTQiLCJ0eXAiOiJKV1QifQ.eyJpc3MiOiJodHRwczovL2hvZ2xha2UuY29udHJhY3QudGVzdCIsImF1ZCI6WyJob2dsYWtlIiwiaG9nbGl0ZSJdLCJzdWIiOiJobGNfMDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3IiwianRpIjoiMDAwMDAwMDAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwMDE5IiwidGVuIjoidGVuYW50Iiwib3JnIjoiMDE5MGExYjItYzNkNC03ZTVmLThhOWItMGMxZDJlM2Y0YTViIiwiY2F0Ijp7IjAxOTBhMWIyLWMzZDQtN2U1Zi04YTliLTBjMWQyZTNmNGE1YiI6WyJyZWFkIl19LCJjbGkiOiJweWhvZ2xha2UtcmVhZGVyIiwicnRnIjp7ImIiOiJob2dsaXRlIiwiYmUiOiI3YzllMmExNC0zZjUxLTRiOGQtOWU2MC0yZDVhMWY4YzQ0YWEiLCJ0IjoidF8zZmE4YzFkOWUyXzEifSwiaWF0IjoiMTc2NzIyNTYwMCIsImV4cCI6MTc2NzIyNjUwMCwibmJmIjoxNzY3MjI1NjAwfQ.hSWmOfGmSMl-s7gsLA0RXt7jYn8tcMy3QjyoymBE0Zuw6EWB3yo3IgeKV5XizQbIG8CnmLgyf5wIrwUEw3PI8g",
+      "header": {
+        "alg": "ES256",
+        "kid": "cc10b5ab649c34a4",
+        "typ": "JWT"
+      },
+      "claims": {
+        "aud": [
+          "hoglake",
+          "hoglite"
+        ],
+        "cat": {
+          "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b": [
+            "read"
+          ]
+        },
+        "cli": "pyhoglake-reader",
+        "exp": 1767226500,
+        "iat": "1767225600",
+        "iss": "https://hoglake.contract.test",
+        "jti": "00000000-0000-4000-8000-000000000019",
+        "nbf": 1767225600,
+        "org": "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b",
+        "rtg": {
+          "b": "hoglite",
+          "be": "7c9e2a14-3f51-4b8d-9e60-2d5a1f8c44aa",
+          "t": "t_3fa8c1d9e2_1"
+        },
+        "sub": "hlc_0123456789abcdef01234567",
+        "ten": "tenant"
+      }
+    },
+    {
+      "name": "operator_routed_without_org",
+      "description": "A routed operator token with no org: hoglake reads org only to log it, hoglite requires it.",
+      "operator": {
+        "subject": "issuer:provisioner",
+        "client": "provisioner",
+        "catalog": "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b",
+        "placement": {
+          "backend_type": "hoglite",
+          "backend_id": "7c9e2a14-3f51-4b8d-9e60-2d5a1f8c44aa",
+          "tenant_id": "t_3fa8c1d9e2",
+          "incarnation": 1
+        }
+      },
+      "audience": "hoglake",
+      "jti": "00000000-0000-4000-8000-000000000020",
+      "mutation": "the org claim is omitted",
+      "expect": {
+        "verdict": "accept",
+        "kind": "operator"
+      },
+      "backend_expect": {
+        "verdict": "refuse",
+        "status": 401,
+        "error": "backend_refused_authority"
+      },
+      "token": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImNjMTBiNWFiNjQ5YzM0YTQiLCJ0eXAiOiJKV1QifQ.eyJpc3MiOiJodHRwczovL2hvZ2xha2UuY29udHJhY3QudGVzdCIsImF1ZCI6WyJob2dsYWtlIiwiaG9nbGl0ZSJdLCJzdWIiOiJpc3N1ZXI6cHJvdmlzaW9uZXIiLCJqdGkiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMjAiLCJ0ZW4iOiJvcGVyYXRvciIsImNhdCI6eyIwMTkwYTFiMi1jM2Q0LTdlNWYtOGE5Yi0wYzFkMmUzZjRhNWIiOlsiYWRtaW4iXX0sImNsaSI6InByb3Zpc2lvbmVyIiwicnRnIjp7ImIiOiJob2dsaXRlIiwiYmUiOiI3YzllMmExNC0zZjUxLTRiOGQtOWU2MC0yZDVhMWY4YzQ0YWEiLCJ0IjoidF8zZmE4YzFkOWUyXzEifSwiZXhwIjoxNzY3MjI1OTAwLCJpYXQiOjE3NjcyMjU2MDAsIm5iZiI6MTc2NzIyNTYwMH0.S_GJ5lHx9xhnWGa5SwDfUPZbDmhLTP5qGQAxW76BUvHPcJoqETG49W7kDlAoYC0hiayjSWDHVz-ZyV5B7Rs2-Q",
+      "header": {
+        "alg": "ES256",
+        "kid": "cc10b5ab649c34a4",
+        "typ": "JWT"
+      },
+      "claims": {
+        "aud": [
+          "hoglake",
+          "hoglite"
+        ],
+        "cat": {
+          "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b": [
+            "admin"
+          ]
+        },
+        "cli": "provisioner",
+        "exp": 1767225900,
+        "iat": 1767225600,
+        "iss": "https://hoglake.contract.test",
+        "jti": "00000000-0000-4000-8000-000000000020",
+        "nbf": 1767225600,
+        "rtg": {
+          "b": "hoglite",
+          "be": "7c9e2a14-3f51-4b8d-9e60-2d5a1f8c44aa",
+          "t": "t_3fa8c1d9e2_1"
+        },
+        "sub": "issuer:provisioner",
+        "ten": "operator"
+      }
+    },
+    {
+      "name": "operator_routed_empty_sub",
+      "description": "A routed operator token whose sub is the empty string: hoglake needs a string, hoglite a non-empty one.",
+      "operator": {
+        "subject": "issuer:provisioner",
+        "client": "provisioner",
+        "org": "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b",
+        "catalog": "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b",
+        "placement": {
+          "backend_type": "hoglite",
+          "backend_id": "7c9e2a14-3f51-4b8d-9e60-2d5a1f8c44aa",
+          "tenant_id": "t_3fa8c1d9e2",
+          "incarnation": 1
+        }
+      },
+      "audience": "hoglake",
+      "jti": "00000000-0000-4000-8000-000000000021",
+      "mutation": "sub is the empty string",
+      "expect": {
+        "verdict": "accept",
+        "kind": "operator"
+      },
+      "backend_expect": {
+        "verdict": "refuse",
+        "status": 401,
+        "error": "backend_refused_authority"
+      },
+      "token": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImNjMTBiNWFiNjQ5YzM0YTQiLCJ0eXAiOiJKV1QifQ.eyJpc3MiOiJodHRwczovL2hvZ2xha2UuY29udHJhY3QudGVzdCIsImF1ZCI6WyJob2dsYWtlIiwiaG9nbGl0ZSJdLCJzdWIiOiIiLCJqdGkiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMjEiLCJ0ZW4iOiJvcGVyYXRvciIsIm9yZyI6IjAxOTBhMWIyLWMzZDQtN2U1Zi04YTliLTBjMWQyZTNmNGE1YiIsImNhdCI6eyIwMTkwYTFiMi1jM2Q0LTdlNWYtOGE5Yi0wYzFkMmUzZjRhNWIiOlsiYWRtaW4iXX0sImNsaSI6InByb3Zpc2lvbmVyIiwicnRnIjp7ImIiOiJob2dsaXRlIiwiYmUiOiI3YzllMmExNC0zZjUxLTRiOGQtOWU2MC0yZDVhMWY4YzQ0YWEiLCJ0IjoidF8zZmE4YzFkOWUyXzEifSwiZXhwIjoxNzY3MjI1OTAwLCJpYXQiOjE3NjcyMjU2MDAsIm5iZiI6MTc2NzIyNTYwMH0.E8kvkNPM-kMmWBnZWtvjKD8S07Unna3X3meohiPmJmFJEx4mnwbGkuHLteERagngg7efkKzi0tYZsSU89srhBw",
+      "header": {
+        "alg": "ES256",
+        "kid": "cc10b5ab649c34a4",
+        "typ": "JWT"
+      },
+      "claims": {
+        "aud": [
+          "hoglake",
+          "hoglite"
+        ],
+        "cat": {
+          "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b": [
+            "admin"
+          ]
+        },
+        "cli": "provisioner",
+        "exp": 1767225900,
+        "iat": 1767225600,
+        "iss": "https://hoglake.contract.test",
+        "jti": "00000000-0000-4000-8000-000000000021",
+        "nbf": 1767225600,
+        "org": "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b",
+        "rtg": {
+          "b": "hoglite",
+          "be": "7c9e2a14-3f51-4b8d-9e60-2d5a1f8c44aa",
+          "t": "t_3fa8c1d9e2_1"
+        },
+        "sub": "",
+        "ten": "operator"
+      }
+    },
+    {
+      "name": "tenant_routed_without_ten",
+      "description": "A routed token that omits ten: hoglake reads it as tenant, hoglite requires ten to say so.",
+      "client": {
+        "credential_id": "hlc_0123456789abcdef01234567",
+        "name": "pyhoglake-reader",
+        "org": "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b",
+        "scope": "read",
+        "delegates": false,
+        "placement": {
+          "backend_type": "hoglite",
+          "backend_id": "7c9e2a14-3f51-4b8d-9e60-2d5a1f8c44aa",
+          "tenant_id": "t_3fa8c1d9e2",
+          "incarnation": 1
+        }
+      },
+      "audience": "hoglake",
+      "jti": "00000000-0000-4000-8000-000000000022",
+      "mutation": "the ten claim is omitted",
+      "expect": {
+        "verdict": "accept",
+        "kind": "tenant"
+      },
+      "backend_expect": {
+        "verdict": "refuse",
+        "status": 403,
+        "error": "forbidden"
+      },
+      "token": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImNjMTBiNWFiNjQ5YzM0YTQiLCJ0eXAiOiJKV1QifQ.eyJpc3MiOiJodHRwczovL2hvZ2xha2UuY29udHJhY3QudGVzdCIsImF1ZCI6WyJob2dsYWtlIiwiaG9nbGl0ZSJdLCJzdWIiOiJobGNfMDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3IiwianRpIjoiMDAwMDAwMDAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwMDIyIiwib3JnIjoiMDE5MGExYjItYzNkNC03ZTVmLThhOWItMGMxZDJlM2Y0YTViIiwiY2F0Ijp7IjAxOTBhMWIyLWMzZDQtN2U1Zi04YTliLTBjMWQyZTNmNGE1YiI6WyJyZWFkIl19LCJjbGkiOiJweWhvZ2xha2UtcmVhZGVyIiwicnRnIjp7ImIiOiJob2dsaXRlIiwiYmUiOiI3YzllMmExNC0zZjUxLTRiOGQtOWU2MC0yZDVhMWY4YzQ0YWEiLCJ0IjoidF8zZmE4YzFkOWUyXzEifSwiZXhwIjoxNzY3MjI2NTAwLCJpYXQiOjE3NjcyMjU2MDAsIm5iZiI6MTc2NzIyNTYwMH0.xaKd4N7cWJ_H-tUC5tHaZP5BA9uPhy0hT9YAA9FKh8uTb56ktAjSakSGyvVRGWZn3c75UmJ0DUNpQLWmhdCtYg",
+      "header": {
+        "alg": "ES256",
+        "kid": "cc10b5ab649c34a4",
+        "typ": "JWT"
+      },
+      "claims": {
+        "aud": [
+          "hoglake",
+          "hoglite"
+        ],
+        "cat": {
+          "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b": [
+            "read"
+          ]
+        },
+        "cli": "pyhoglake-reader",
+        "exp": 1767226500,
+        "iat": 1767225600,
+        "iss": "https://hoglake.contract.test",
+        "jti": "00000000-0000-4000-8000-000000000022",
+        "nbf": 1767225600,
+        "org": "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b",
+        "rtg": {
+          "b": "hoglite",
+          "be": "7c9e2a14-3f51-4b8d-9e60-2d5a1f8c44aa",
+          "t": "t_3fa8c1d9e2_1"
+        },
+        "sub": "hlc_0123456789abcdef01234567"
+      }
+    },
+    {
+      "name": "tenant_routed_extra_rtg_key",
+      "description": "A routed token whose rtg carries a key besides b, be and t: refused here, as hoglite refuses it.",
+      "client": {
+        "credential_id": "hlc_0123456789abcdef01234567",
+        "name": "pyhoglake-reader",
+        "org": "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b",
+        "scope": "read",
+        "delegates": false,
+        "placement": {
+          "backend_type": "hoglite",
+          "backend_id": "7c9e2a14-3f51-4b8d-9e60-2d5a1f8c44aa",
+          "tenant_id": "t_3fa8c1d9e2",
+          "incarnation": 1
+        }
+      },
+      "audience": "hoglake",
+      "jti": "00000000-0000-4000-8000-000000000023",
+      "mutation": "rtg gains a key, x",
+      "expect": {
+        "verdict": "refuse",
+        "reason": "invalid_token"
+      },
+      "token": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImNjMTBiNWFiNjQ5YzM0YTQiLCJ0eXAiOiJKV1QifQ.eyJpc3MiOiJodHRwczovL2hvZ2xha2UuY29udHJhY3QudGVzdCIsImF1ZCI6WyJob2dsYWtlIiwiaG9nbGl0ZSJdLCJzdWIiOiJobGNfMDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3IiwianRpIjoiMDAwMDAwMDAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwMDIzIiwidGVuIjoidGVuYW50Iiwib3JnIjoiMDE5MGExYjItYzNkNC03ZTVmLThhOWItMGMxZDJlM2Y0YTViIiwiY2F0Ijp7IjAxOTBhMWIyLWMzZDQtN2U1Zi04YTliLTBjMWQyZTNmNGE1YiI6WyJyZWFkIl19LCJjbGkiOiJweWhvZ2xha2UtcmVhZGVyIiwicnRnIjp7ImIiOiJob2dsaXRlIiwiYmUiOiI3YzllMmExNC0zZjUxLTRiOGQtOWU2MC0yZDVhMWY4YzQ0YWEiLCJ0IjoidF8zZmE4YzFkOWUyXzEiLCJ4IjoiMSJ9LCJleHAiOjE3NjcyMjY1MDAsImlhdCI6MTc2NzIyNTYwMCwibmJmIjoxNzY3MjI1NjAwfQ.zYOZrkFVEnlH3Q_JX6W-NqMlHVOMFgHDzz0X6jRU7mXvgKd_bexXDiX89KZanZ8gVxb7jA0vkdkeR2jxlQkPyg",
+      "header": {
+        "alg": "ES256",
+        "kid": "cc10b5ab649c34a4",
+        "typ": "JWT"
+      },
+      "claims": {
+        "aud": [
+          "hoglake",
+          "hoglite"
+        ],
+        "cat": {
+          "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b": [
+            "read"
+          ]
+        },
+        "cli": "pyhoglake-reader",
+        "exp": 1767226500,
+        "iat": 1767225600,
+        "iss": "https://hoglake.contract.test",
+        "jti": "00000000-0000-4000-8000-000000000023",
+        "nbf": 1767225600,
+        "org": "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b",
+        "rtg": {
+          "b": "hoglite",
+          "be": "7c9e2a14-3f51-4b8d-9e60-2d5a1f8c44aa",
+          "t": "t_3fa8c1d9e2_1",
+          "x": "1"
+        },
+        "sub": "hlc_0123456789abcdef01234567",
+        "ten": "tenant"
+      }
+    },
+    {
+      "name": "tenant_routed_empty_org",
+      "description": "A routed token whose org is the empty string: hoglake needs a string, hoglite a non-empty one.",
+      "client": {
+        "credential_id": "hlc_0123456789abcdef01234567",
+        "name": "pyhoglake-reader",
+        "org": "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b",
+        "scope": "read",
+        "delegates": false,
+        "placement": {
+          "backend_type": "hoglite",
+          "backend_id": "7c9e2a14-3f51-4b8d-9e60-2d5a1f8c44aa",
+          "tenant_id": "t_3fa8c1d9e2",
+          "incarnation": 1
+        }
+      },
+      "audience": "hoglake",
+      "jti": "00000000-0000-4000-8000-000000000024",
+      "mutation": "org is the empty string",
+      "expect": {
+        "verdict": "accept",
+        "kind": "tenant"
+      },
+      "backend_expect": {
+        "verdict": "refuse",
+        "status": 401,
+        "error": "backend_refused_authority"
+      },
+      "token": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImNjMTBiNWFiNjQ5YzM0YTQiLCJ0eXAiOiJKV1QifQ.eyJpc3MiOiJodHRwczovL2hvZ2xha2UuY29udHJhY3QudGVzdCIsImF1ZCI6WyJob2dsYWtlIiwiaG9nbGl0ZSJdLCJzdWIiOiJobGNfMDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3IiwianRpIjoiMDAwMDAwMDAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwMDI0IiwidGVuIjoidGVuYW50Iiwib3JnIjoiIiwiY2F0Ijp7IjAxOTBhMWIyLWMzZDQtN2U1Zi04YTliLTBjMWQyZTNmNGE1YiI6WyJyZWFkIl19LCJjbGkiOiJweWhvZ2xha2UtcmVhZGVyIiwicnRnIjp7ImIiOiJob2dsaXRlIiwiYmUiOiI3YzllMmExNC0zZjUxLTRiOGQtOWU2MC0yZDVhMWY4YzQ0YWEiLCJ0IjoidF8zZmE4YzFkOWUyXzEifSwiZXhwIjoxNzY3MjI2NTAwLCJpYXQiOjE3NjcyMjU2MDAsIm5iZiI6MTc2NzIyNTYwMH0.MsaLO7CVbFT0t2190DcA0n8wgvVIzcQa0tCs5kQp9kVUT123RWBkyabYcF_8pd2U1Usvq7tMMWIDGWEFC4Is1Q",
+      "header": {
+        "alg": "ES256",
+        "kid": "cc10b5ab649c34a4",
+        "typ": "JWT"
+      },
+      "claims": {
+        "aud": [
+          "hoglake",
+          "hoglite"
+        ],
+        "cat": {
+          "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b": [
+            "read"
+          ]
+        },
+        "cli": "pyhoglake-reader",
+        "exp": 1767226500,
+        "iat": 1767225600,
+        "iss": "https://hoglake.contract.test",
+        "jti": "00000000-0000-4000-8000-000000000024",
+        "nbf": 1767225600,
+        "org": "",
+        "rtg": {
+          "b": "hoglite",
+          "be": "7c9e2a14-3f51-4b8d-9e60-2d5a1f8c44aa",
+          "t": "t_3fa8c1d9e2_1"
+        },
+        "sub": "hlc_0123456789abcdef01234567",
+        "ten": "tenant"
+      }
+    },
+    {
+      "name": "tenant_routed_empty_jti",
+      "description": "A routed token whose jti is the empty string: hoglake needs a string, hoglite a non-empty one.",
+      "client": {
+        "credential_id": "hlc_0123456789abcdef01234567",
+        "name": "pyhoglake-reader",
+        "org": "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b",
+        "scope": "read",
+        "delegates": false,
+        "placement": {
+          "backend_type": "hoglite",
+          "backend_id": "7c9e2a14-3f51-4b8d-9e60-2d5a1f8c44aa",
+          "tenant_id": "t_3fa8c1d9e2",
+          "incarnation": 1
+        }
+      },
+      "audience": "hoglake",
+      "jti": "00000000-0000-4000-8000-000000000025",
+      "mutation": "jti is the empty string",
+      "expect": {
+        "verdict": "accept",
+        "kind": "tenant"
+      },
+      "backend_expect": {
+        "verdict": "refuse",
+        "status": 401,
+        "error": "backend_refused_authority"
+      },
+      "token": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImNjMTBiNWFiNjQ5YzM0YTQiLCJ0eXAiOiJKV1QifQ.eyJpc3MiOiJodHRwczovL2hvZ2xha2UuY29udHJhY3QudGVzdCIsImF1ZCI6WyJob2dsYWtlIiwiaG9nbGl0ZSJdLCJzdWIiOiJobGNfMDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3IiwianRpIjoiIiwidGVuIjoidGVuYW50Iiwib3JnIjoiMDE5MGExYjItYzNkNC03ZTVmLThhOWItMGMxZDJlM2Y0YTViIiwiY2F0Ijp7IjAxOTBhMWIyLWMzZDQtN2U1Zi04YTliLTBjMWQyZTNmNGE1YiI6WyJyZWFkIl19LCJjbGkiOiJweWhvZ2xha2UtcmVhZGVyIiwicnRnIjp7ImIiOiJob2dsaXRlIiwiYmUiOiI3YzllMmExNC0zZjUxLTRiOGQtOWU2MC0yZDVhMWY4YzQ0YWEiLCJ0IjoidF8zZmE4YzFkOWUyXzEifSwiZXhwIjoxNzY3MjI2NTAwLCJpYXQiOjE3NjcyMjU2MDAsIm5iZiI6MTc2NzIyNTYwMH0.oEwAz_YbvjveITyVqQJ80n4elfdguydM0OKf3oTzG3cfNVbrNd6kG89Z47lmAWXGIkLeagzIUTZnJRE3JBXcbg",
+      "header": {
+        "alg": "ES256",
+        "kid": "cc10b5ab649c34a4",
+        "typ": "JWT"
+      },
+      "claims": {
+        "aud": [
+          "hoglake",
+          "hoglite"
+        ],
+        "cat": {
+          "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b": [
+            "read"
+          ]
+        },
+        "cli": "pyhoglake-reader",
+        "exp": 1767226500,
+        "iat": 1767225600,
+        "iss": "https://hoglake.contract.test",
+        "jti": "",
+        "nbf": 1767225600,
+        "org": "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b",
+        "rtg": {
+          "b": "hoglite",
+          "be": "7c9e2a14-3f51-4b8d-9e60-2d5a1f8c44aa",
+          "t": "t_3fa8c1d9e2_1"
+        },
+        "sub": "hlc_0123456789abcdef01234567",
+        "ten": "tenant"
+      }
+    },
+    {
+      "name": "tenant_routed_string_nbf",
+      "description": "A routed token whose nbf is a string: hoglake reads only an integer nbf, hoglite refuses any other.",
+      "client": {
+        "credential_id": "hlc_0123456789abcdef01234567",
+        "name": "pyhoglake-reader",
+        "org": "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b",
+        "scope": "read",
+        "delegates": false,
+        "placement": {
+          "backend_type": "hoglite",
+          "backend_id": "7c9e2a14-3f51-4b8d-9e60-2d5a1f8c44aa",
+          "tenant_id": "t_3fa8c1d9e2",
+          "incarnation": 1
+        }
+      },
+      "audience": "hoglake",
+      "jti": "00000000-0000-4000-8000-000000000026",
+      "mutation": "nbf is the string form of issued_at",
+      "expect": {
+        "verdict": "accept",
+        "kind": "tenant"
+      },
+      "backend_expect": {
+        "verdict": "refuse",
+        "status": 401,
+        "error": "backend_refused_authority"
+      },
+      "token": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImNjMTBiNWFiNjQ5YzM0YTQiLCJ0eXAiOiJKV1QifQ.eyJpc3MiOiJodHRwczovL2hvZ2xha2UuY29udHJhY3QudGVzdCIsImF1ZCI6WyJob2dsYWtlIiwiaG9nbGl0ZSJdLCJzdWIiOiJobGNfMDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3IiwianRpIjoiMDAwMDAwMDAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwMDI2IiwidGVuIjoidGVuYW50Iiwib3JnIjoiMDE5MGExYjItYzNkNC03ZTVmLThhOWItMGMxZDJlM2Y0YTViIiwiY2F0Ijp7IjAxOTBhMWIyLWMzZDQtN2U1Zi04YTliLTBjMWQyZTNmNGE1YiI6WyJyZWFkIl19LCJjbGkiOiJweWhvZ2xha2UtcmVhZGVyIiwicnRnIjp7ImIiOiJob2dsaXRlIiwiYmUiOiI3YzllMmExNC0zZjUxLTRiOGQtOWU2MC0yZDVhMWY4YzQ0YWEiLCJ0IjoidF8zZmE4YzFkOWUyXzEifSwibmJmIjoiMTc2NzIyNTYwMCIsImV4cCI6MTc2NzIyNjUwMCwiaWF0IjoxNzY3MjI1NjAwfQ.yPguWNR3taNDK8gb55E-ose3VmCzLmWtZUalmsYvKTbye-_gvepbIGiiOUgPB_nJYIDdu7VQ0udnRcxr5cqVmA",
+      "header": {
+        "alg": "ES256",
+        "kid": "cc10b5ab649c34a4",
+        "typ": "JWT"
+      },
+      "claims": {
+        "aud": [
+          "hoglake",
+          "hoglite"
+        ],
+        "cat": {
+          "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b": [
+            "read"
+          ]
+        },
+        "cli": "pyhoglake-reader",
+        "exp": 1767226500,
+        "iat": 1767225600,
+        "iss": "https://hoglake.contract.test",
+        "jti": "00000000-0000-4000-8000-000000000026",
+        "nbf": "1767225600",
+        "org": "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b",
+        "rtg": {
+          "b": "hoglite",
+          "be": "7c9e2a14-3f51-4b8d-9e60-2d5a1f8c44aa",
+          "t": "t_3fa8c1d9e2_1"
+        },
+        "sub": "hlc_0123456789abcdef01234567",
+        "ten": "tenant"
+      }
+    },
+    {
+      "name": "tenant_routed_with_scope",
+      "description": "A routed token that also carries scope, with no hoglake value in it: hoglake ignores it, hoglite refuses any scope claim.",
+      "client": {
+        "credential_id": "hlc_0123456789abcdef01234567",
+        "name": "pyhoglake-reader",
+        "org": "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b",
+        "scope": "read",
+        "delegates": false,
+        "placement": {
+          "backend_type": "hoglite",
+          "backend_id": "7c9e2a14-3f51-4b8d-9e60-2d5a1f8c44aa",
+          "tenant_id": "t_3fa8c1d9e2",
+          "incarnation": 1
+        }
+      },
+      "audience": "hoglake",
+      "jti": "00000000-0000-4000-8000-000000000027",
+      "mutation": "scope openid is added",
+      "expect": {
+        "verdict": "accept",
+        "kind": "tenant"
+      },
+      "backend_expect": {
+        "verdict": "refuse",
+        "status": 403,
+        "error": "forbidden"
+      },
+      "token": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImNjMTBiNWFiNjQ5YzM0YTQiLCJ0eXAiOiJKV1QifQ.eyJpc3MiOiJodHRwczovL2hvZ2xha2UuY29udHJhY3QudGVzdCIsImF1ZCI6WyJob2dsYWtlIiwiaG9nbGl0ZSJdLCJzdWIiOiJobGNfMDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3IiwianRpIjoiMDAwMDAwMDAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwMDI3IiwidGVuIjoidGVuYW50Iiwib3JnIjoiMDE5MGExYjItYzNkNC03ZTVmLThhOWItMGMxZDJlM2Y0YTViIiwiY2F0Ijp7IjAxOTBhMWIyLWMzZDQtN2U1Zi04YTliLTBjMWQyZTNmNGE1YiI6WyJyZWFkIl19LCJjbGkiOiJweWhvZ2xha2UtcmVhZGVyIiwicnRnIjp7ImIiOiJob2dsaXRlIiwiYmUiOiI3YzllMmExNC0zZjUxLTRiOGQtOWU2MC0yZDVhMWY4YzQ0YWEiLCJ0IjoidF8zZmE4YzFkOWUyXzEifSwic2NvcGUiOiJvcGVuaWQiLCJleHAiOjE3NjcyMjY1MDAsImlhdCI6MTc2NzIyNTYwMCwibmJmIjoxNzY3MjI1NjAwfQ.gyhsxi1-t0TTyUxifcc9n4k2rHqfxqikXxJEAFn6ax57zt9PorLqtCj851CoAZioKRLFlXQy2YsoZosSMiw4sg",
+      "header": {
+        "alg": "ES256",
+        "kid": "cc10b5ab649c34a4",
+        "typ": "JWT"
+      },
+      "claims": {
+        "aud": [
+          "hoglake",
+          "hoglite"
+        ],
+        "cat": {
+          "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b": [
+            "read"
+          ]
+        },
+        "cli": "pyhoglake-reader",
+        "exp": 1767226500,
+        "iat": 1767225600,
+        "iss": "https://hoglake.contract.test",
+        "jti": "00000000-0000-4000-8000-000000000027",
+        "nbf": 1767225600,
+        "org": "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b",
+        "rtg": {
+          "b": "hoglite",
+          "be": "7c9e2a14-3f51-4b8d-9e60-2d5a1f8c44aa",
+          "t": "t_3fa8c1d9e2_1"
+        },
+        "scope": "openid",
+        "sub": "hlc_0123456789abcdef01234567",
+        "ten": "tenant"
+      }
+    },
+    {
+      "name": "tenant_routed_with_usr",
+      "description": "A routed tenant token that carries usr: hoglake ignores it, hoglite refuses any usr claim.",
+      "client": {
+        "credential_id": "hlc_0123456789abcdef01234567",
+        "name": "pyhoglake-reader",
+        "org": "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b",
+        "scope": "read",
+        "delegates": false,
+        "placement": {
+          "backend_type": "hoglite",
+          "backend_id": "7c9e2a14-3f51-4b8d-9e60-2d5a1f8c44aa",
+          "tenant_id": "t_3fa8c1d9e2",
+          "incarnation": 1
+        }
+      },
+      "audience": "hoglake",
+      "jti": "00000000-0000-4000-8000-000000000028",
+      "mutation": "usr is added",
+      "expect": {
+        "verdict": "accept",
+        "kind": "tenant"
+      },
+      "backend_expect": {
+        "verdict": "refuse",
+        "status": 403,
+        "error": "forbidden"
+      },
+      "token": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImNjMTBiNWFiNjQ5YzM0YTQiLCJ0eXAiOiJKV1QifQ.eyJpc3MiOiJodHRwczovL2hvZ2xha2UuY29udHJhY3QudGVzdCIsImF1ZCI6WyJob2dsYWtlIiwiaG9nbGl0ZSJdLCJzdWIiOiJobGNfMDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3IiwianRpIjoiMDAwMDAwMDAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwMDI4IiwidGVuIjoidGVuYW50Iiwib3JnIjoiMDE5MGExYjItYzNkNC03ZTVmLThhOWItMGMxZDJlM2Y0YTViIiwiY2F0Ijp7IjAxOTBhMWIyLWMzZDQtN2U1Zi04YTliLTBjMWQyZTNmNGE1YiI6WyJyZWFkIl19LCJjbGkiOiJweWhvZ2xha2UtcmVhZGVyIiwicnRnIjp7ImIiOiJob2dsaXRlIiwiYmUiOiI3YzllMmExNC0zZjUxLTRiOGQtOWU2MC0yZDVhMWY4YzQ0YWEiLCJ0IjoidF8zZmE4YzFkOWUyXzEifSwidXNyIjoiMDE5MGExYjItYzNkNC03ZTVmLThhOWItMDAwMDAwMDAwMDQyIiwiZXhwIjoxNzY3MjI2NTAwLCJpYXQiOjE3NjcyMjU2MDAsIm5iZiI6MTc2NzIyNTYwMH0.47KUHrIoPYHDFeOwUzxI6gK2jfc1Q2lRA9GL8cNjfuSv11BWAwn7Ftkdq-ioc4VW9l2Wv3AedMCt0-PEBBVFPQ",
+      "header": {
+        "alg": "ES256",
+        "kid": "cc10b5ab649c34a4",
+        "typ": "JWT"
+      },
+      "claims": {
+        "aud": [
+          "hoglake",
+          "hoglite"
+        ],
+        "cat": {
+          "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b": [
+            "read"
+          ]
+        },
+        "cli": "pyhoglake-reader",
+        "exp": 1767226500,
+        "iat": 1767225600,
+        "iss": "https://hoglake.contract.test",
+        "jti": "00000000-0000-4000-8000-000000000028",
+        "nbf": 1767225600,
+        "org": "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b",
+        "rtg": {
+          "b": "hoglite",
+          "be": "7c9e2a14-3f51-4b8d-9e60-2d5a1f8c44aa",
+          "t": "t_3fa8c1d9e2_1"
+        },
+        "sub": "hlc_0123456789abcdef01234567",
+        "ten": "tenant",
+        "usr": "0190a1b2-c3d4-7e5f-8a9b-000000000042"
+      }
+    },
+    {
+      "name": "tenant_routed_with_prd",
+      "description": "A routed token whose ten is tenant and that carries prd: hoglake ignores it, hoglite refuses any prd claim.",
+      "client": {
+        "credential_id": "hlc_0123456789abcdef01234567",
+        "name": "pyhoglake-reader",
+        "org": "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b",
+        "scope": "read",
+        "delegates": false,
+        "placement": {
+          "backend_type": "hoglite",
+          "backend_id": "7c9e2a14-3f51-4b8d-9e60-2d5a1f8c44aa",
+          "tenant_id": "t_3fa8c1d9e2",
+          "incarnation": 1
+        }
+      },
+      "audience": "hoglake",
+      "jti": "00000000-0000-4000-8000-000000000029",
+      "mutation": "prd is added",
+      "expect": {
+        "verdict": "accept",
+        "kind": "tenant"
+      },
+      "backend_expect": {
+        "verdict": "refuse",
+        "status": 403,
+        "error": "forbidden"
+      },
+      "token": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImNjMTBiNWFiNjQ5YzM0YTQiLCJ0eXAiOiJKV1QifQ.eyJpc3MiOiJodHRwczovL2hvZ2xha2UuY29udHJhY3QudGVzdCIsImF1ZCI6WyJob2dsYWtlIiwiaG9nbGl0ZSJdLCJzdWIiOiJobGNfMDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3IiwianRpIjoiMDAwMDAwMDAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwMDI5IiwidGVuIjoidGVuYW50Iiwib3JnIjoiMDE5MGExYjItYzNkNC03ZTVmLThhOWItMGMxZDJlM2Y0YTViIiwiY2F0Ijp7IjAxOTBhMWIyLWMzZDQtN2U1Zi04YTliLTBjMWQyZTNmNGE1YiI6WyJyZWFkIl19LCJjbGkiOiJweWhvZ2xha2UtcmVhZGVyIiwicnRnIjp7ImIiOiJob2dsaXRlIiwiYmUiOiI3YzllMmExNC0zZjUxLTRiOGQtOWU2MC0yZDVhMWY4YzQ0YWEiLCJ0IjoidF8zZmE4YzFkOWUyXzEifSwicHJkIjp7InRlYW1faWQiOnsiNDIiOiJ3cml0ZSIsIjciOiJyZWFkIn19LCJleHAiOjE3NjcyMjY1MDAsImlhdCI6MTc2NzIyNTYwMCwibmJmIjoxNzY3MjI1NjAwfQ.OiDqHvbOIncqLgtP864R0QZ-vGI2Pqfx5WzoDs7RNDbHg1tGnUPdgwMc714SocCRsUKJnMCtwqrGVIyJWY1_yQ",
+      "header": {
+        "alg": "ES256",
+        "kid": "cc10b5ab649c34a4",
+        "typ": "JWT"
+      },
+      "claims": {
+        "aud": [
+          "hoglake",
+          "hoglite"
+        ],
+        "cat": {
+          "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b": [
+            "read"
+          ]
+        },
+        "cli": "pyhoglake-reader",
+        "exp": 1767226500,
+        "iat": 1767225600,
+        "iss": "https://hoglake.contract.test",
+        "jti": "00000000-0000-4000-8000-000000000029",
+        "nbf": 1767225600,
+        "org": "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b",
+        "prd": {
+          "team_id": {
+            "42": "write",
+            "7": "read"
+          }
+        },
+        "rtg": {
+          "b": "hoglite",
+          "be": "7c9e2a14-3f51-4b8d-9e60-2d5a1f8c44aa",
+          "t": "t_3fa8c1d9e2_1"
+        },
+        "sub": "hlc_0123456789abcdef01234567",
+        "ten": "tenant"
+      }
+    },
+    {
+      "name": "tenant_append_table",
+      "description": "An append-only table token paired with tab: grants append on one catalog and names its table UUID.",
+      "client": {
+        "credential_id": "hlc_append0123456789abcdef",
+        "name": "stream-writer",
+        "org": "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b",
+        "scope": "append",
+        "delegates": false,
+        "tables": {
+          "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b": [
+            "0190c1d2-e3f4-7a5b-8c9d-0e1f2a3b4c5d"
+          ]
+        }
+      },
+      "audience": "hoglake",
+      "jti": "00000000-0000-4000-8000-000000000033",
+      "expect": {
+        "verdict": "accept",
+        "kind": "tenant"
+      },
+      "token": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImNjMTBiNWFiNjQ5YzM0YTQiLCJ0eXAiOiJKV1QifQ.eyJpc3MiOiJodHRwczovL2hvZ2xha2UuY29udHJhY3QudGVzdCIsImF1ZCI6ImhvZ2xha2UiLCJzdWIiOiJobGNfYXBwZW5kMDEyMzQ1Njc4OWFiY2RlZiIsImp0aSI6IjAwMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAzMyIsInRlbiI6InRlbmFudCIsIm9yZyI6IjAxOTBhMWIyLWMzZDQtN2U1Zi04YTliLTBjMWQyZTNmNGE1YiIsImNhdCI6eyIwMTkwYTFiMi1jM2Q0LTdlNWYtOGE5Yi0wYzFkMmUzZjRhNWIiOlsiYXBwZW5kIl19LCJ0YWIiOnsiMDE5MGExYjItYzNkNC03ZTVmLThhOWItMGMxZDJlM2Y0YTViIjpbIjAxOTBjMWQyLWUzZjQtN2E1Yi04YzlkLTBlMWYyYTNiNGM1ZCJdfSwiY2xpIjoic3RyZWFtLXdyaXRlciIsImV4cCI6MTc2NzIyNjUwMCwiaWF0IjoxNzY3MjI1NjAwLCJuYmYiOjE3NjcyMjU2MDB9.93NzF3YhThgWoIB0peGSIvd4buIlzHAuq9HjAewsyQCA6eoigd1FJ8ptCAWOiRksSEMV67gURbR-XljikbiMmg",
+      "header": {
+        "alg": "ES256",
+        "kid": "cc10b5ab649c34a4",
+        "typ": "JWT"
+      },
+      "claims": {
+        "aud": "hoglake",
+        "cat": {
+          "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b": [
+            "append"
+          ]
+        },
+        "cli": "stream-writer",
+        "exp": 1767226500,
+        "iat": 1767225600,
+        "iss": "https://hoglake.contract.test",
+        "jti": "00000000-0000-4000-8000-000000000033",
+        "nbf": 1767225600,
+        "org": "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b",
+        "sub": "hlc_append0123456789abcdef",
+        "tab": {
+          "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b": [
+            "0190c1d2-e3f4-7a5b-8c9d-0e1f2a3b4c5d"
+          ]
+        },
+        "ten": "tenant"
+      }
+    },
+    {
+      "name": "tenant_tab_beside_write",
+      "description": "A tenant token with tab and both append and write in cat is refused as invalid_token.",
+      "client": {
+        "credential_id": "hlc_append0123456789abcdef",
+        "name": "stream-writer",
+        "org": "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b",
+        "scope": "append",
+        "delegates": false,
+        "tables": {
+          "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b": [
+            "0190c1d2-e3f4-7a5b-8c9d-0e1f2a3b4c5d"
+          ]
+        }
+      },
+      "audience": "hoglake",
+      "jti": "00000000-0000-4000-8000-000000000034",
+      "mutation": "write is added beside append in cat",
+      "expect": {
+        "verdict": "refuse",
+        "reason": "invalid_token"
+      },
+      "token": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImNjMTBiNWFiNjQ5YzM0YTQiLCJ0eXAiOiJKV1QifQ.eyJpc3MiOiJodHRwczovL2hvZ2xha2UuY29udHJhY3QudGVzdCIsImF1ZCI6ImhvZ2xha2UiLCJzdWIiOiJobGNfYXBwZW5kMDEyMzQ1Njc4OWFiY2RlZiIsImp0aSI6IjAwMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAzNCIsInRlbiI6InRlbmFudCIsIm9yZyI6IjAxOTBhMWIyLWMzZDQtN2U1Zi04YTliLTBjMWQyZTNmNGE1YiIsInRhYiI6eyIwMTkwYTFiMi1jM2Q0LTdlNWYtOGE5Yi0wYzFkMmUzZjRhNWIiOlsiMDE5MGMxZDItZTNmNC03YTViLThjOWQtMGUxZjJhM2I0YzVkIl19LCJjbGkiOiJzdHJlYW0td3JpdGVyIiwiY2F0Ijp7IjAxOTBhMWIyLWMzZDQtN2U1Zi04YTliLTBjMWQyZTNmNGE1YiI6WyJhcHBlbmQiLCJ3cml0ZSJdfSwiZXhwIjoxNzY3MjI2NTAwLCJpYXQiOjE3NjcyMjU2MDAsIm5iZiI6MTc2NzIyNTYwMH0.CtOjwfl1eKmWJXET06KjNJLGJomLju-sHzrVWJF6Vtr7cEFHMXAlh4wMBdrwKaUa2Qyl_mv-cb5a-YLffNpNAQ",
+      "header": {
+        "alg": "ES256",
+        "kid": "cc10b5ab649c34a4",
+        "typ": "JWT"
+      },
+      "claims": {
+        "aud": "hoglake",
+        "cat": {
+          "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b": [
+            "append",
+            "write"
+          ]
+        },
+        "cli": "stream-writer",
+        "exp": 1767226500,
+        "iat": 1767225600,
+        "iss": "https://hoglake.contract.test",
+        "jti": "00000000-0000-4000-8000-000000000034",
+        "nbf": 1767225600,
+        "org": "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b",
+        "sub": "hlc_append0123456789abcdef",
+        "tab": {
+          "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b": [
+            "0190c1d2-e3f4-7a5b-8c9d-0e1f2a3b4c5d"
+          ]
+        },
+        "ten": "tenant"
+      }
+    },
+    {
+      "name": "tenant_tab_without_append",
+      "description": "A tenant token carrying tab with read scope instead of append is refused as invalid_token.",
+      "client": {
+        "credential_id": "hlc_append0123456789abcdef",
+        "name": "stream-writer",
+        "org": "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b",
+        "scope": "append",
+        "delegates": false,
+        "tables": {
+          "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b": [
+            "0190c1d2-e3f4-7a5b-8c9d-0e1f2a3b4c5d"
+          ]
+        }
+      },
+      "audience": "hoglake",
+      "jti": "00000000-0000-4000-8000-000000000035",
+      "mutation": "cat scope is changed from append to read",
+      "expect": {
+        "verdict": "refuse",
+        "reason": "invalid_token"
+      },
+      "token": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImNjMTBiNWFiNjQ5YzM0YTQiLCJ0eXAiOiJKV1QifQ.eyJpc3MiOiJodHRwczovL2hvZ2xha2UuY29udHJhY3QudGVzdCIsImF1ZCI6ImhvZ2xha2UiLCJzdWIiOiJobGNfYXBwZW5kMDEyMzQ1Njc4OWFiY2RlZiIsImp0aSI6IjAwMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAzNSIsInRlbiI6InRlbmFudCIsIm9yZyI6IjAxOTBhMWIyLWMzZDQtN2U1Zi04YTliLTBjMWQyZTNmNGE1YiIsInRhYiI6eyIwMTkwYTFiMi1jM2Q0LTdlNWYtOGE5Yi0wYzFkMmUzZjRhNWIiOlsiMDE5MGMxZDItZTNmNC03YTViLThjOWQtMGUxZjJhM2I0YzVkIl19LCJjbGkiOiJzdHJlYW0td3JpdGVyIiwiY2F0Ijp7IjAxOTBhMWIyLWMzZDQtN2U1Zi04YTliLTBjMWQyZTNmNGE1YiI6WyJyZWFkIl19LCJleHAiOjE3NjcyMjY1MDAsImlhdCI6MTc2NzIyNTYwMCwibmJmIjoxNzY3MjI1NjAwfQ.snYDgxnTxD2HgKLbzcX17VBm5HVVAIdlfTzZX9LJM5M6VCQBygSDmBbXDjLk-4YFXrOx6Gq2SRonBcXQdB51og",
+      "header": {
+        "alg": "ES256",
+        "kid": "cc10b5ab649c34a4",
+        "typ": "JWT"
+      },
+      "claims": {
+        "aud": "hoglake",
+        "cat": {
+          "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b": [
+            "read"
+          ]
+        },
+        "cli": "stream-writer",
+        "exp": 1767226500,
+        "iat": 1767225600,
+        "iss": "https://hoglake.contract.test",
+        "jti": "00000000-0000-4000-8000-000000000035",
+        "nbf": 1767225600,
+        "org": "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b",
+        "sub": "hlc_append0123456789abcdef",
+        "tab": {
+          "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b": [
+            "0190c1d2-e3f4-7a5b-8c9d-0e1f2a3b4c5d"
+          ]
+        },
+        "ten": "tenant"
+      }
+    },
+    {
+      "name": "tenant_append_without_tab",
+      "description": "A tenant token granting append without a tab claim is refused as invalid_token.",
+      "client": {
+        "credential_id": "hlc_append0123456789abcdef",
+        "name": "stream-writer",
+        "org": "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b",
+        "scope": "append",
+        "delegates": false,
+        "tables": {
+          "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b": [
+            "0190c1d2-e3f4-7a5b-8c9d-0e1f2a3b4c5d"
+          ]
+        }
+      },
+      "audience": "hoglake",
+      "jti": "00000000-0000-4000-8000-000000000036",
+      "mutation": "tab is removed",
+      "expect": {
+        "verdict": "refuse",
+        "reason": "invalid_token"
+      },
+      "token": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImNjMTBiNWFiNjQ5YzM0YTQiLCJ0eXAiOiJKV1QifQ.eyJpc3MiOiJodHRwczovL2hvZ2xha2UuY29udHJhY3QudGVzdCIsImF1ZCI6ImhvZ2xha2UiLCJzdWIiOiJobGNfYXBwZW5kMDEyMzQ1Njc4OWFiY2RlZiIsImp0aSI6IjAwMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAzNiIsInRlbiI6InRlbmFudCIsIm9yZyI6IjAxOTBhMWIyLWMzZDQtN2U1Zi04YTliLTBjMWQyZTNmNGE1YiIsImNhdCI6eyIwMTkwYTFiMi1jM2Q0LTdlNWYtOGE5Yi0wYzFkMmUzZjRhNWIiOlsiYXBwZW5kIl19LCJjbGkiOiJzdHJlYW0td3JpdGVyIiwiZXhwIjoxNzY3MjI2NTAwLCJpYXQiOjE3NjcyMjU2MDAsIm5iZiI6MTc2NzIyNTYwMH0.3E3I0nO1YBwFYRQnIwEuePLytr_d_DDukzj1fH6HW6ezqdsSnlwfY3jmnpWqVLE5wcD_BHGYPGZb3MLk3u_FUQ",
+      "header": {
+        "alg": "ES256",
+        "kid": "cc10b5ab649c34a4",
+        "typ": "JWT"
+      },
+      "claims": {
+        "aud": "hoglake",
+        "cat": {
+          "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b": [
+            "append"
+          ]
+        },
+        "cli": "stream-writer",
+        "exp": 1767226500,
+        "iat": 1767225600,
+        "iss": "https://hoglake.contract.test",
+        "jti": "00000000-0000-4000-8000-000000000036",
+        "nbf": 1767225600,
+        "org": "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b",
+        "sub": "hlc_append0123456789abcdef",
+        "ten": "tenant"
+      }
+    },
+    {
+      "name": "tenant_tab_empty",
+      "description": "A tenant token with append and an empty tab object is refused as invalid_token.",
+      "client": {
+        "credential_id": "hlc_append0123456789abcdef",
+        "name": "stream-writer",
+        "org": "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b",
+        "scope": "append",
+        "delegates": false,
+        "tables": {
+          "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b": [
+            "0190c1d2-e3f4-7a5b-8c9d-0e1f2a3b4c5d"
+          ]
+        }
+      },
+      "audience": "hoglake",
+      "jti": "00000000-0000-4000-8000-000000000037",
+      "mutation": "tab is replaced with an empty object",
+      "expect": {
+        "verdict": "refuse",
+        "reason": "invalid_token"
+      },
+      "token": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImNjMTBiNWFiNjQ5YzM0YTQiLCJ0eXAiOiJKV1QifQ.eyJpc3MiOiJodHRwczovL2hvZ2xha2UuY29udHJhY3QudGVzdCIsImF1ZCI6ImhvZ2xha2UiLCJzdWIiOiJobGNfYXBwZW5kMDEyMzQ1Njc4OWFiY2RlZiIsImp0aSI6IjAwMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAzNyIsInRlbiI6InRlbmFudCIsIm9yZyI6IjAxOTBhMWIyLWMzZDQtN2U1Zi04YTliLTBjMWQyZTNmNGE1YiIsImNhdCI6eyIwMTkwYTFiMi1jM2Q0LTdlNWYtOGE5Yi0wYzFkMmUzZjRhNWIiOlsiYXBwZW5kIl19LCJjbGkiOiJzdHJlYW0td3JpdGVyIiwidGFiIjp7fSwiZXhwIjoxNzY3MjI2NTAwLCJpYXQiOjE3NjcyMjU2MDAsIm5iZiI6MTc2NzIyNTYwMH0.VDt_MLR7eJWPGYDHsEA1q75tQTcPykGt0Xti1ZiUAD1znz0tBMWOT1o1efroHP5KuDCPhItgfnVhhV8a2XnOzw",
+      "header": {
+        "alg": "ES256",
+        "kid": "cc10b5ab649c34a4",
+        "typ": "JWT"
+      },
+      "claims": {
+        "aud": "hoglake",
+        "cat": {
+          "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b": [
+            "append"
+          ]
+        },
+        "cli": "stream-writer",
+        "exp": 1767226500,
+        "iat": 1767225600,
+        "iss": "https://hoglake.contract.test",
+        "jti": "00000000-0000-4000-8000-000000000037",
+        "nbf": 1767225600,
+        "org": "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b",
+        "sub": "hlc_append0123456789abcdef",
+        "tab": { },
+        "ten": "tenant"
+      }
+    },
+    {
+      "name": "tenant_tab_key_without_append",
+      "description": "A tenant token whose tab names a catalog not granted append in cat is refused as invalid_token.",
+      "client": {
+        "credential_id": "hlc_append0123456789abcdef",
+        "name": "stream-writer",
+        "org": "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b",
+        "scope": "append",
+        "delegates": false,
+        "tables": {
+          "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b": [
+            "0190c1d2-e3f4-7a5b-8c9d-0e1f2a3b4c5d"
+          ]
+        }
+      },
+      "audience": "hoglake",
+      "jti": "00000000-0000-4000-8000-000000000038",
+      "mutation": "extra catalog added to tab",
+      "expect": {
+        "verdict": "refuse",
+        "reason": "invalid_token"
+      },
+      "token": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImNjMTBiNWFiNjQ5YzM0YTQiLCJ0eXAiOiJKV1QifQ.eyJpc3MiOiJodHRwczovL2hvZ2xha2UuY29udHJhY3QudGVzdCIsImF1ZCI6ImhvZ2xha2UiLCJzdWIiOiJobGNfYXBwZW5kMDEyMzQ1Njc4OWFiY2RlZiIsImp0aSI6IjAwMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAzOCIsInRlbiI6InRlbmFudCIsIm9yZyI6IjAxOTBhMWIyLWMzZDQtN2U1Zi04YTliLTBjMWQyZTNmNGE1YiIsImNhdCI6eyIwMTkwYTFiMi1jM2Q0LTdlNWYtOGE5Yi0wYzFkMmUzZjRhNWIiOlsiYXBwZW5kIl19LCJjbGkiOiJzdHJlYW0td3JpdGVyIiwidGFiIjp7IjAxOTBhMWIyLWMzZDQtN2U1Zi04YTliLTBjMWQyZTNmNGE1YiI6WyIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wZTFmMmEzYjRjNWQiXSwib3RoZXIiOlsiMDE5MGMxZDItZTNmNC03YTViLThjOWQtMGUxZjJhM2I0YzVlIl19LCJleHAiOjE3NjcyMjY1MDAsImlhdCI6MTc2NzIyNTYwMCwibmJmIjoxNzY3MjI1NjAwfQ.Xr9BmAw2iNgEA55AwPoqmKrl0_q-KRfbad3-Kb1Ybu42DhVEcOKxUEsKSeAtt-T0KKCaMcElHQxcG5Q9-hYa7g",
+      "header": {
+        "alg": "ES256",
+        "kid": "cc10b5ab649c34a4",
+        "typ": "JWT"
+      },
+      "claims": {
+        "aud": "hoglake",
+        "cat": {
+          "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b": [
+            "append"
+          ]
+        },
+        "cli": "stream-writer",
+        "exp": 1767226500,
+        "iat": 1767225600,
+        "iss": "https://hoglake.contract.test",
+        "jti": "00000000-0000-4000-8000-000000000038",
+        "nbf": 1767225600,
+        "org": "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b",
+        "sub": "hlc_append0123456789abcdef",
+        "tab": {
+          "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b": [
+            "0190c1d2-e3f4-7a5b-8c9d-0e1f2a3b4c5d"
+          ],
+          "other": [
+            "0190c1d2-e3f4-7a5b-8c9d-0e1f2a3b4c5e"
+          ]
+        },
+        "ten": "tenant"
+      }
+    },
+    {
+      "name": "tenant_append_beside_read",
+      "description": "A tenant token mixing append in one catalog with read in another is refused as invalid_token.",
+      "client": {
+        "credential_id": "hlc_append0123456789abcdef",
+        "name": "stream-writer",
+        "org": "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b",
+        "scope": "append",
+        "delegates": false,
+        "tables": {
+          "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b": [
+            "0190c1d2-e3f4-7a5b-8c9d-0e1f2a3b4c5d"
+          ]
+        }
+      },
+      "audience": "hoglake",
+      "jti": "00000000-0000-4000-8000-000000000039",
+      "mutation": "second catalog with read added to cat",
+      "expect": {
+        "verdict": "refuse",
+        "reason": "invalid_token"
+      },
+      "token": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImNjMTBiNWFiNjQ5YzM0YTQiLCJ0eXAiOiJKV1QifQ.eyJpc3MiOiJodHRwczovL2hvZ2xha2UuY29udHJhY3QudGVzdCIsImF1ZCI6ImhvZ2xha2UiLCJzdWIiOiJobGNfYXBwZW5kMDEyMzQ1Njc4OWFiY2RlZiIsImp0aSI6IjAwMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAzOSIsInRlbiI6InRlbmFudCIsIm9yZyI6IjAxOTBhMWIyLWMzZDQtN2U1Zi04YTliLTBjMWQyZTNmNGE1YiIsInRhYiI6eyIwMTkwYTFiMi1jM2Q0LTdlNWYtOGE5Yi0wYzFkMmUzZjRhNWIiOlsiMDE5MGMxZDItZTNmNC03YTViLThjOWQtMGUxZjJhM2I0YzVkIl19LCJjbGkiOiJzdHJlYW0td3JpdGVyIiwiY2F0Ijp7IjAxOTBhMWIyLWMzZDQtN2U1Zi04YTliLTBjMWQyZTNmNGE1YiI6WyJhcHBlbmQiXSwib3RoZXIiOlsicmVhZCJdfSwiZXhwIjoxNzY3MjI2NTAwLCJpYXQiOjE3NjcyMjU2MDAsIm5iZiI6MTc2NzIyNTYwMH0.O8o3C8hm11g7dlcodqVhDzz5spyuVViGNurPgrjFhX9-USMY3TMHQmyd2YbcgpQQFsx2QjT0m_zbSVjg1UC1Mg",
+      "header": {
+        "alg": "ES256",
+        "kid": "cc10b5ab649c34a4",
+        "typ": "JWT"
+      },
+      "claims": {
+        "aud": "hoglake",
+        "cat": {
+          "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b": [
+            "append"
+          ],
+          "other": [
+            "read"
+          ]
+        },
+        "cli": "stream-writer",
+        "exp": 1767226500,
+        "iat": 1767225600,
+        "iss": "https://hoglake.contract.test",
+        "jti": "00000000-0000-4000-8000-000000000039",
+        "nbf": 1767225600,
+        "org": "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b",
+        "sub": "hlc_append0123456789abcdef",
+        "tab": {
+          "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b": [
+            "0190c1d2-e3f4-7a5b-8c9d-0e1f2a3b4c5d"
+          ]
+        },
+        "ten": "tenant"
+      }
+    },
+    {
+      "name": "scoped_with_tab",
+      "description": "A scoped token carrying tab is refused as invalid_token.",
+      "client": {
+        "credential_id": "hlc_scoped",
+        "name": "scoped-client",
+        "org": "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b",
+        "scope": "write",
+        "delegates": false,
+        "teams": {
+          "42": "write",
+          "7": "read"
+        }
+      },
+      "audience": "hoglake",
+      "jti": "00000000-0000-4000-8000-000000000040",
+      "mutation": "tab is added to a scoped token",
+      "expect": {
+        "verdict": "refuse",
+        "reason": "invalid_token"
+      },
+      "token": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImNjMTBiNWFiNjQ5YzM0YTQiLCJ0eXAiOiJKV1QifQ.eyJpc3MiOiJodHRwczovL2hvZ2xha2UuY29udHJhY3QudGVzdCIsImF1ZCI6ImhvZ2xha2UiLCJzdWIiOiJobGNfc2NvcGVkIiwianRpIjoiMDAwMDAwMDAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwMDQwIiwidGVuIjoic2NvcGVkIiwib3JnIjoiMDE5MGExYjItYzNkNC03ZTVmLThhOWItMGMxZDJlM2Y0YTViIiwiY2F0Ijp7IjAxOTBhMWIyLWMzZDQtN2U1Zi04YTliLTBjMWQyZTNmNGE1YiI6WyJ3cml0ZSJdfSwidGFiIjp7IjAxOTBhMWIyLWMzZDQtN2U1Zi04YTliLTBjMWQyZTNmNGE1YiI6WyIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wZTFmMmEzYjRjNWQiXX0sImNsaSI6InNjb3BlZC1jbGllbnQiLCJwcmQiOnsidGVhbV9pZCI6eyI0MiI6IndyaXRlIiwiNyI6InJlYWQifX0sImV4cCI6MTc2NzIyNjUwMCwiaWF0IjoxNzY3MjI1NjAwLCJuYmYiOjE3NjcyMjU2MDB9._nThLWR_zezs-P20Pl9XmB2ewqC_C_cHDjy2erNlOyOBeyOZ5AtkRE-x8kRZBJujyRm7SIUbhDgsXkhaRV0dVQ",
+      "header": {
+        "alg": "ES256",
+        "kid": "cc10b5ab649c34a4",
+        "typ": "JWT"
+      },
+      "claims": {
+        "aud": "hoglake",
+        "cat": {
+          "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b": [
+            "write"
+          ]
+        },
+        "cli": "scoped-client",
+        "exp": 1767226500,
+        "iat": 1767225600,
+        "iss": "https://hoglake.contract.test",
+        "jti": "00000000-0000-4000-8000-000000000040",
+        "nbf": 1767225600,
+        "org": "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b",
+        "prd": {
+          "team_id": {
+            "42": "write",
+            "7": "read"
+          }
+        },
+        "sub": "hlc_scoped",
+        "tab": {
+          "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b": [
+            "0190c1d2-e3f4-7a5b-8c9d-0e1f2a3b4c5d"
+          ]
+        },
+        "ten": "scoped"
+      }
+    },
+    {
+      "name": "tenant_tab_with_rtg",
+      "description": "An append-only table token carrying rtg is refused as invalid_token.",
+      "client": {
+        "credential_id": "hlc_append0123456789abcdef",
+        "name": "stream-writer",
+        "org": "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b",
+        "scope": "append",
+        "delegates": false,
+        "tables": {
+          "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b": [
+            "0190c1d2-e3f4-7a5b-8c9d-0e1f2a3b4c5d"
+          ]
+        }
+      },
+      "audience": "hoglake",
+      "jti": "00000000-0000-4000-8000-000000000041",
+      "mutation": "rtg is added",
+      "expect": {
+        "verdict": "refuse",
+        "reason": "invalid_token"
+      },
+      "token": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImNjMTBiNWFiNjQ5YzM0YTQiLCJ0eXAiOiJKV1QifQ.eyJpc3MiOiJodHRwczovL2hvZ2xha2UuY29udHJhY3QudGVzdCIsImF1ZCI6ImhvZ2xha2UiLCJzdWIiOiJobGNfYXBwZW5kMDEyMzQ1Njc4OWFiY2RlZiIsImp0aSI6IjAwMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDA0MSIsInRlbiI6InRlbmFudCIsIm9yZyI6IjAxOTBhMWIyLWMzZDQtN2U1Zi04YTliLTBjMWQyZTNmNGE1YiIsImNhdCI6eyIwMTkwYTFiMi1jM2Q0LTdlNWYtOGE5Yi0wYzFkMmUzZjRhNWIiOlsiYXBwZW5kIl19LCJ0YWIiOnsiMDE5MGExYjItYzNkNC03ZTVmLThhOWItMGMxZDJlM2Y0YTViIjpbIjAxOTBjMWQyLWUzZjQtN2E1Yi04YzlkLTBlMWYyYTNiNGM1ZCJdfSwiY2xpIjoic3RyZWFtLXdyaXRlciIsInJ0ZyI6eyJiIjoiaG9nbGl0ZSIsImJlIjoiN2M5ZTJhMTQtM2Y1MS00YjhkLTllNjAtMmQ1YTFmOGM0NGFhIiwidCI6InRfM2ZhOGMxZDllMl8xIn0sImV4cCI6MTc2NzIyNjUwMCwiaWF0IjoxNzY3MjI1NjAwLCJuYmYiOjE3NjcyMjU2MDB9.Q7_ZmY4TgZZZZsJ3HMIGsrb3L7wL4ouvs3_RFe1pNDGssHe8ptLS9FB1XVgcEmnVYsX8Y9WdCqtrs2PFYPuZ1A",
+      "header": {
+        "alg": "ES256",
+        "kid": "cc10b5ab649c34a4",
+        "typ": "JWT"
+      },
+      "claims": {
+        "aud": "hoglake",
+        "cat": {
+          "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b": [
+            "append"
+          ]
+        },
+        "cli": "stream-writer",
+        "exp": 1767226500,
+        "iat": 1767225600,
+        "iss": "https://hoglake.contract.test",
+        "jti": "00000000-0000-4000-8000-000000000041",
+        "nbf": 1767225600,
+        "org": "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b",
+        "rtg": {
+          "b": "hoglite",
+          "be": "7c9e2a14-3f51-4b8d-9e60-2d5a1f8c44aa",
+          "t": "t_3fa8c1d9e2_1"
+        },
+        "sub": "hlc_append0123456789abcdef",
+        "tab": {
+          "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b": [
+            "0190c1d2-e3f4-7a5b-8c9d-0e1f2a3b4c5d"
+          ]
+        },
+        "ten": "tenant"
+      }
+    },
+    {
+      "name": "tenant_tab_with_scope",
+      "description": "An append-only table token carrying scope is refused as invalid_token.",
+      "client": {
+        "credential_id": "hlc_append0123456789abcdef",
+        "name": "stream-writer",
+        "org": "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b",
+        "scope": "append",
+        "delegates": false,
+        "tables": {
+          "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b": [
+            "0190c1d2-e3f4-7a5b-8c9d-0e1f2a3b4c5d"
+          ]
+        }
+      },
+      "audience": "hoglake",
+      "jti": "00000000-0000-4000-8000-000000000042",
+      "mutation": "scope openid is added",
+      "expect": {
+        "verdict": "refuse",
+        "reason": "invalid_token"
+      },
+      "token": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImNjMTBiNWFiNjQ5YzM0YTQiLCJ0eXAiOiJKV1QifQ.eyJpc3MiOiJodHRwczovL2hvZ2xha2UuY29udHJhY3QudGVzdCIsImF1ZCI6ImhvZ2xha2UiLCJzdWIiOiJobGNfYXBwZW5kMDEyMzQ1Njc4OWFiY2RlZiIsImp0aSI6IjAwMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDA0MiIsInRlbiI6InRlbmFudCIsIm9yZyI6IjAxOTBhMWIyLWMzZDQtN2U1Zi04YTliLTBjMWQyZTNmNGE1YiIsImNhdCI6eyIwMTkwYTFiMi1jM2Q0LTdlNWYtOGE5Yi0wYzFkMmUzZjRhNWIiOlsiYXBwZW5kIl19LCJ0YWIiOnsiMDE5MGExYjItYzNkNC03ZTVmLThhOWItMGMxZDJlM2Y0YTViIjpbIjAxOTBjMWQyLWUzZjQtN2E1Yi04YzlkLTBlMWYyYTNiNGM1ZCJdfSwiY2xpIjoic3RyZWFtLXdyaXRlciIsInNjb3BlIjoib3BlbmlkIiwiZXhwIjoxNzY3MjI2NTAwLCJpYXQiOjE3NjcyMjU2MDAsIm5iZiI6MTc2NzIyNTYwMH0.Y1T0Vr2zVR-e4POdSUY_SNpqfm1JCPNdC0vfn6Shh-IGUhaXkMa12jPP4HcWyQv_u5j2CI8HbnAiCPE9JluH8w",
+      "header": {
+        "alg": "ES256",
+        "kid": "cc10b5ab649c34a4",
+        "typ": "JWT"
+      },
+      "claims": {
+        "aud": "hoglake",
+        "cat": {
+          "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b": [
+            "append"
+          ]
+        },
+        "cli": "stream-writer",
+        "exp": 1767226500,
+        "iat": 1767225600,
+        "iss": "https://hoglake.contract.test",
+        "jti": "00000000-0000-4000-8000-000000000042",
+        "nbf": 1767225600,
+        "org": "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b",
+        "scope": "openid",
+        "sub": "hlc_append0123456789abcdef",
+        "tab": {
+          "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b": [
+            "0190c1d2-e3f4-7a5b-8c9d-0e1f2a3b4c5d"
+          ]
+        },
+        "ten": "tenant"
+      }
+    },
+    {
+      "name": "tenant_tab_malformed_uuid",
+      "description": "An append-only table token with a non-UUID entry in tab is refused as invalid_token.",
+      "client": {
+        "credential_id": "hlc_append0123456789abcdef",
+        "name": "stream-writer",
+        "org": "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b",
+        "scope": "append",
+        "delegates": false,
+        "tables": {
+          "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b": [
+            "0190c1d2-e3f4-7a5b-8c9d-0e1f2a3b4c5d"
+          ]
+        }
+      },
+      "audience": "hoglake",
+      "jti": "00000000-0000-4000-8000-000000000043",
+      "mutation": "tab entry replaced with non-UUID string",
+      "expect": {
+        "verdict": "refuse",
+        "reason": "invalid_token"
+      },
+      "token": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImNjMTBiNWFiNjQ5YzM0YTQiLCJ0eXAiOiJKV1QifQ.eyJpc3MiOiJodHRwczovL2hvZ2xha2UuY29udHJhY3QudGVzdCIsImF1ZCI6ImhvZ2xha2UiLCJzdWIiOiJobGNfYXBwZW5kMDEyMzQ1Njc4OWFiY2RlZiIsImp0aSI6IjAwMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDA0MyIsInRlbiI6InRlbmFudCIsIm9yZyI6IjAxOTBhMWIyLWMzZDQtN2U1Zi04YTliLTBjMWQyZTNmNGE1YiIsImNhdCI6eyIwMTkwYTFiMi1jM2Q0LTdlNWYtOGE5Yi0wYzFkMmUzZjRhNWIiOlsiYXBwZW5kIl19LCJjbGkiOiJzdHJlYW0td3JpdGVyIiwidGFiIjp7IjAxOTBhMWIyLWMzZDQtN2U1Zi04YTliLTBjMWQyZTNmNGE1YiI6WyJub3QtYS11dWlkIl19LCJleHAiOjE3NjcyMjY1MDAsImlhdCI6MTc2NzIyNTYwMCwibmJmIjoxNzY3MjI1NjAwfQ.DyHc0Tem2XDLsgZ0geDOPfAZaaBvj5vDo4O-gKaWLIFF4EmB1kG4NqW7zmW7Z5863VtyKCmBc2Obr7DnCIDNsA",
+      "header": {
+        "alg": "ES256",
+        "kid": "cc10b5ab649c34a4",
+        "typ": "JWT"
+      },
+      "claims": {
+        "aud": "hoglake",
+        "cat": {
+          "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b": [
+            "append"
+          ]
+        },
+        "cli": "stream-writer",
+        "exp": 1767226500,
+        "iat": 1767225600,
+        "iss": "https://hoglake.contract.test",
+        "jti": "00000000-0000-4000-8000-000000000043",
+        "nbf": 1767225600,
+        "org": "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b",
+        "sub": "hlc_append0123456789abcdef",
+        "tab": {
+          "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b": [
+            "not-a-uuid"
+          ]
+        },
+        "ten": "tenant"
+      }
+    },
+    {
+      "name": "tenant_tab_too_many_entries",
+      "description": "An append-only table token with 201 entries in tab is refused as invalid_token.",
+      "client": {
+        "credential_id": "hlc_append0123456789abcdef",
+        "name": "stream-writer",
+        "org": "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b",
+        "scope": "append",
+        "delegates": false,
+        "tables": {
+          "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b": [
+            "0190c1d2-e3f4-7a5b-8c9d-0e1f2a3b4c5d"
+          ]
+        }
+      },
+      "audience": "hoglake",
+      "jti": "00000000-0000-4000-8000-000000000044",
+      "mutation": "tab populated with 201 distinct UUIDs",
+      "expect": {
+        "verdict": "refuse",
+        "reason": "invalid_token"
+      },
+      "token": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImNjMTBiNWFiNjQ5YzM0YTQiLCJ0eXAiOiJKV1QifQ.eyJpc3MiOiJodHRwczovL2hvZ2xha2UuY29udHJhY3QudGVzdCIsImF1ZCI6ImhvZ2xha2UiLCJzdWIiOiJobGNfYXBwZW5kMDEyMzQ1Njc4OWFiY2RlZiIsImp0aSI6IjAwMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDA0NCIsInRlbiI6InRlbmFudCIsIm9yZyI6IjAxOTBhMWIyLWMzZDQtN2U1Zi04YTliLTBjMWQyZTNmNGE1YiIsImNhdCI6eyIwMTkwYTFiMi1jM2Q0LTdlNWYtOGE5Yi0wYzFkMmUzZjRhNWIiOlsiYXBwZW5kIl19LCJjbGkiOiJzdHJlYW0td3JpdGVyIiwidGFiIjp7IjAxOTBhMWIyLWMzZDQtN2U1Zi04YTliLTBjMWQyZTNmNGE1YiI6WyIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwMDEiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwMDIiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwMDMiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwMDQiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwMDUiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwMDYiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwMDciLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwMDgiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwMDkiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwMGEiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwMGIiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwMGMiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwMGQiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwMGUiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwMGYiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwMTAiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwMTEiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwMTIiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwMTMiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwMTQiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwMTUiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwMTYiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwMTciLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwMTgiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwMTkiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwMWEiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwMWIiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwMWMiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwMWQiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwMWUiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwMWYiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwMjAiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwMjEiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwMjIiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwMjMiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwMjQiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwMjUiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwMjYiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwMjciLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwMjgiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwMjkiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwMmEiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwMmIiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwMmMiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwMmQiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwMmUiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwMmYiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwMzAiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwMzEiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwMzIiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwMzMiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwMzQiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwMzUiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwMzYiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwMzciLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwMzgiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwMzkiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwM2EiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwM2IiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwM2MiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwM2QiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwM2UiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwM2YiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwNDAiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwNDEiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwNDIiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwNDMiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwNDQiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwNDUiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwNDYiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwNDciLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwNDgiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwNDkiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwNGEiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwNGIiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwNGMiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwNGQiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwNGUiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwNGYiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwNTAiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwNTEiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwNTIiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwNTMiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwNTQiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwNTUiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwNTYiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwNTciLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwNTgiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwNTkiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwNWEiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwNWIiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwNWMiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwNWQiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwNWUiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwNWYiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwNjAiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwNjEiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwNjIiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwNjMiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwNjQiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwNjUiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwNjYiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwNjciLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwNjgiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwNjkiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwNmEiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwNmIiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwNmMiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwNmQiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwNmUiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwNmYiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwNzAiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwNzEiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwNzIiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwNzMiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwNzQiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwNzUiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwNzYiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwNzciLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwNzgiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwNzkiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwN2EiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwN2IiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwN2MiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwN2QiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwN2UiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwN2YiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwODAiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwODEiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwODIiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwODMiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwODQiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwODUiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwODYiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwODciLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwODgiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwODkiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwOGEiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwOGIiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwOGMiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwOGQiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwOGUiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwOGYiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwOTAiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwOTEiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwOTIiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwOTMiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwOTQiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwOTUiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwOTYiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwOTciLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwOTgiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwOTkiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwOWEiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwOWIiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwOWMiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwOWQiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwOWUiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwOWYiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwYTAiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwYTEiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwYTIiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwYTMiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwYTQiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwYTUiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwYTYiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwYTciLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwYTgiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwYTkiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwYWEiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwYWIiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwYWMiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwYWQiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwYWUiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwYWYiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwYjAiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwYjEiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwYjIiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwYjMiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwYjQiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwYjUiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwYjYiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwYjciLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwYjgiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwYjkiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwYmEiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwYmIiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwYmMiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwYmQiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwYmUiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwYmYiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwYzAiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwYzEiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwYzIiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwYzMiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwYzQiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwYzUiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwYzYiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwYzciLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwYzgiLCIwMTkwYzFkMi1lM2Y0LTdhNWItOGM5ZC0wMDAwMDAwMDAwYzkiXX0sImV4cCI6MTc2NzIyNjUwMCwiaWF0IjoxNzY3MjI1NjAwLCJuYmYiOjE3NjcyMjU2MDB9.rOmztZ_OJpoGqVbwKc1bck7zF_VNNVAoC5nn2xLdy16m9XlXfysJj42upBsagXoUDyF_HoYpQ-Ua0tP2_OE9Cg",
+      "header": {
+        "alg": "ES256",
+        "kid": "cc10b5ab649c34a4",
+        "typ": "JWT"
+      },
+      "claims": {
+        "aud": "hoglake",
+        "cat": {
+          "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b": [
+            "append"
+          ]
+        },
+        "cli": "stream-writer",
+        "exp": 1767226500,
+        "iat": 1767225600,
+        "iss": "https://hoglake.contract.test",
+        "jti": "00000000-0000-4000-8000-000000000044",
+        "nbf": 1767225600,
+        "org": "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b",
+        "sub": "hlc_append0123456789abcdef",
+        "tab": {
+          "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b": [
+            "0190c1d2-e3f4-7a5b-8c9d-000000000001",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000002",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000003",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000004",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000005",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000006",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000007",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000008",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000009",
+            "0190c1d2-e3f4-7a5b-8c9d-00000000000a",
+            "0190c1d2-e3f4-7a5b-8c9d-00000000000b",
+            "0190c1d2-e3f4-7a5b-8c9d-00000000000c",
+            "0190c1d2-e3f4-7a5b-8c9d-00000000000d",
+            "0190c1d2-e3f4-7a5b-8c9d-00000000000e",
+            "0190c1d2-e3f4-7a5b-8c9d-00000000000f",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000010",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000011",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000012",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000013",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000014",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000015",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000016",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000017",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000018",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000019",
+            "0190c1d2-e3f4-7a5b-8c9d-00000000001a",
+            "0190c1d2-e3f4-7a5b-8c9d-00000000001b",
+            "0190c1d2-e3f4-7a5b-8c9d-00000000001c",
+            "0190c1d2-e3f4-7a5b-8c9d-00000000001d",
+            "0190c1d2-e3f4-7a5b-8c9d-00000000001e",
+            "0190c1d2-e3f4-7a5b-8c9d-00000000001f",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000020",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000021",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000022",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000023",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000024",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000025",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000026",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000027",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000028",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000029",
+            "0190c1d2-e3f4-7a5b-8c9d-00000000002a",
+            "0190c1d2-e3f4-7a5b-8c9d-00000000002b",
+            "0190c1d2-e3f4-7a5b-8c9d-00000000002c",
+            "0190c1d2-e3f4-7a5b-8c9d-00000000002d",
+            "0190c1d2-e3f4-7a5b-8c9d-00000000002e",
+            "0190c1d2-e3f4-7a5b-8c9d-00000000002f",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000030",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000031",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000032",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000033",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000034",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000035",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000036",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000037",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000038",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000039",
+            "0190c1d2-e3f4-7a5b-8c9d-00000000003a",
+            "0190c1d2-e3f4-7a5b-8c9d-00000000003b",
+            "0190c1d2-e3f4-7a5b-8c9d-00000000003c",
+            "0190c1d2-e3f4-7a5b-8c9d-00000000003d",
+            "0190c1d2-e3f4-7a5b-8c9d-00000000003e",
+            "0190c1d2-e3f4-7a5b-8c9d-00000000003f",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000040",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000041",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000042",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000043",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000044",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000045",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000046",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000047",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000048",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000049",
+            "0190c1d2-e3f4-7a5b-8c9d-00000000004a",
+            "0190c1d2-e3f4-7a5b-8c9d-00000000004b",
+            "0190c1d2-e3f4-7a5b-8c9d-00000000004c",
+            "0190c1d2-e3f4-7a5b-8c9d-00000000004d",
+            "0190c1d2-e3f4-7a5b-8c9d-00000000004e",
+            "0190c1d2-e3f4-7a5b-8c9d-00000000004f",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000050",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000051",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000052",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000053",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000054",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000055",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000056",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000057",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000058",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000059",
+            "0190c1d2-e3f4-7a5b-8c9d-00000000005a",
+            "0190c1d2-e3f4-7a5b-8c9d-00000000005b",
+            "0190c1d2-e3f4-7a5b-8c9d-00000000005c",
+            "0190c1d2-e3f4-7a5b-8c9d-00000000005d",
+            "0190c1d2-e3f4-7a5b-8c9d-00000000005e",
+            "0190c1d2-e3f4-7a5b-8c9d-00000000005f",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000060",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000061",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000062",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000063",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000064",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000065",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000066",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000067",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000068",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000069",
+            "0190c1d2-e3f4-7a5b-8c9d-00000000006a",
+            "0190c1d2-e3f4-7a5b-8c9d-00000000006b",
+            "0190c1d2-e3f4-7a5b-8c9d-00000000006c",
+            "0190c1d2-e3f4-7a5b-8c9d-00000000006d",
+            "0190c1d2-e3f4-7a5b-8c9d-00000000006e",
+            "0190c1d2-e3f4-7a5b-8c9d-00000000006f",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000070",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000071",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000072",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000073",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000074",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000075",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000076",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000077",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000078",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000079",
+            "0190c1d2-e3f4-7a5b-8c9d-00000000007a",
+            "0190c1d2-e3f4-7a5b-8c9d-00000000007b",
+            "0190c1d2-e3f4-7a5b-8c9d-00000000007c",
+            "0190c1d2-e3f4-7a5b-8c9d-00000000007d",
+            "0190c1d2-e3f4-7a5b-8c9d-00000000007e",
+            "0190c1d2-e3f4-7a5b-8c9d-00000000007f",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000080",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000081",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000082",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000083",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000084",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000085",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000086",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000087",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000088",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000089",
+            "0190c1d2-e3f4-7a5b-8c9d-00000000008a",
+            "0190c1d2-e3f4-7a5b-8c9d-00000000008b",
+            "0190c1d2-e3f4-7a5b-8c9d-00000000008c",
+            "0190c1d2-e3f4-7a5b-8c9d-00000000008d",
+            "0190c1d2-e3f4-7a5b-8c9d-00000000008e",
+            "0190c1d2-e3f4-7a5b-8c9d-00000000008f",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000090",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000091",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000092",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000093",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000094",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000095",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000096",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000097",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000098",
+            "0190c1d2-e3f4-7a5b-8c9d-000000000099",
+            "0190c1d2-e3f4-7a5b-8c9d-00000000009a",
+            "0190c1d2-e3f4-7a5b-8c9d-00000000009b",
+            "0190c1d2-e3f4-7a5b-8c9d-00000000009c",
+            "0190c1d2-e3f4-7a5b-8c9d-00000000009d",
+            "0190c1d2-e3f4-7a5b-8c9d-00000000009e",
+            "0190c1d2-e3f4-7a5b-8c9d-00000000009f",
+            "0190c1d2-e3f4-7a5b-8c9d-0000000000a0",
+            "0190c1d2-e3f4-7a5b-8c9d-0000000000a1",
+            "0190c1d2-e3f4-7a5b-8c9d-0000000000a2",
+            "0190c1d2-e3f4-7a5b-8c9d-0000000000a3",
+            "0190c1d2-e3f4-7a5b-8c9d-0000000000a4",
+            "0190c1d2-e3f4-7a5b-8c9d-0000000000a5",
+            "0190c1d2-e3f4-7a5b-8c9d-0000000000a6",
+            "0190c1d2-e3f4-7a5b-8c9d-0000000000a7",
+            "0190c1d2-e3f4-7a5b-8c9d-0000000000a8",
+            "0190c1d2-e3f4-7a5b-8c9d-0000000000a9",
+            "0190c1d2-e3f4-7a5b-8c9d-0000000000aa",
+            "0190c1d2-e3f4-7a5b-8c9d-0000000000ab",
+            "0190c1d2-e3f4-7a5b-8c9d-0000000000ac",
+            "0190c1d2-e3f4-7a5b-8c9d-0000000000ad",
+            "0190c1d2-e3f4-7a5b-8c9d-0000000000ae",
+            "0190c1d2-e3f4-7a5b-8c9d-0000000000af",
+            "0190c1d2-e3f4-7a5b-8c9d-0000000000b0",
+            "0190c1d2-e3f4-7a5b-8c9d-0000000000b1",
+            "0190c1d2-e3f4-7a5b-8c9d-0000000000b2",
+            "0190c1d2-e3f4-7a5b-8c9d-0000000000b3",
+            "0190c1d2-e3f4-7a5b-8c9d-0000000000b4",
+            "0190c1d2-e3f4-7a5b-8c9d-0000000000b5",
+            "0190c1d2-e3f4-7a5b-8c9d-0000000000b6",
+            "0190c1d2-e3f4-7a5b-8c9d-0000000000b7",
+            "0190c1d2-e3f4-7a5b-8c9d-0000000000b8",
+            "0190c1d2-e3f4-7a5b-8c9d-0000000000b9",
+            "0190c1d2-e3f4-7a5b-8c9d-0000000000ba",
+            "0190c1d2-e3f4-7a5b-8c9d-0000000000bb",
+            "0190c1d2-e3f4-7a5b-8c9d-0000000000bc",
+            "0190c1d2-e3f4-7a5b-8c9d-0000000000bd",
+            "0190c1d2-e3f4-7a5b-8c9d-0000000000be",
+            "0190c1d2-e3f4-7a5b-8c9d-0000000000bf",
+            "0190c1d2-e3f4-7a5b-8c9d-0000000000c0",
+            "0190c1d2-e3f4-7a5b-8c9d-0000000000c1",
+            "0190c1d2-e3f4-7a5b-8c9d-0000000000c2",
+            "0190c1d2-e3f4-7a5b-8c9d-0000000000c3",
+            "0190c1d2-e3f4-7a5b-8c9d-0000000000c4",
+            "0190c1d2-e3f4-7a5b-8c9d-0000000000c5",
+            "0190c1d2-e3f4-7a5b-8c9d-0000000000c6",
+            "0190c1d2-e3f4-7a5b-8c9d-0000000000c7",
+            "0190c1d2-e3f4-7a5b-8c9d-0000000000c8",
+            "0190c1d2-e3f4-7a5b-8c9d-0000000000c9"
+          ]
+        },
+        "ten": "tenant"
+      }
+    },
+    {
+      "name": "tenant_scope_append",
+      "description": "An OAuth scope claim granting hoglake:lake:append is refused as invalid_token.",
+      "client": {
+        "credential_id": "hlc_append0123456789abcdef",
+        "name": "stream-writer",
+        "org": "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b",
+        "scope": "append",
+        "delegates": false,
+        "tables": {
+          "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b": [
+            "0190c1d2-e3f4-7a5b-8c9d-0e1f2a3b4c5d"
+          ]
+        }
+      },
+      "audience": "hoglake",
+      "jti": "00000000-0000-4000-8000-000000000045",
+      "mutation": "cat and tab replaced with OAuth scope hoglake:lake:append",
+      "expect": {
+        "verdict": "refuse",
+        "reason": "invalid_token"
+      },
+      "token": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImNjMTBiNWFiNjQ5YzM0YTQiLCJ0eXAiOiJKV1QifQ.eyJpc3MiOiJodHRwczovL2hvZ2xha2UuY29udHJhY3QudGVzdCIsImF1ZCI6ImhvZ2xha2UiLCJzdWIiOiJobGNfYXBwZW5kMDEyMzQ1Njc4OWFiY2RlZiIsImp0aSI6IjAwMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDA0NSIsInRlbiI6InRlbmFudCIsIm9yZyI6IjAxOTBhMWIyLWMzZDQtN2U1Zi04YTliLTBjMWQyZTNmNGE1YiIsInNjb3BlIjoiaG9nbGFrZTpsYWtlOmFwcGVuZCIsImNsaSI6InN0cmVhbS13cml0ZXIiLCJleHAiOjE3NjcyMjY1MDAsImlhdCI6MTc2NzIyNTYwMCwibmJmIjoxNzY3MjI1NjAwfQ.wtY22c0oml_d2JCatf06Q_20djqVGPHGtpj57n5bhWRAUM0E4leI5MvAm2gMAALG0so7y67iLs_Ko2Qyd8rSbA",
+      "header": {
+        "alg": "ES256",
+        "kid": "cc10b5ab649c34a4",
+        "typ": "JWT"
+      },
+      "claims": {
+        "aud": "hoglake",
+        "cli": "stream-writer",
+        "exp": 1767226500,
+        "iat": 1767225600,
+        "iss": "https://hoglake.contract.test",
+        "jti": "00000000-0000-4000-8000-000000000045",
+        "nbf": 1767225600,
+        "org": "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b",
+        "scope": "hoglake:lake:append",
+        "sub": "hlc_append0123456789abcdef",
+        "ten": "tenant"
       }
     }
   ]

@@ -16,6 +16,7 @@ import com.posthog.hoglake.model.NamespaceContainment
 import com.posthog.hoglake.model.NamespaceInfo
 import com.posthog.hoglake.model.PartitionValues
 import com.posthog.hoglake.model.ScanFile
+import com.posthog.hoglake.model.ScanPage
 import com.posthog.hoglake.model.Snapshot
 import com.posthog.hoglake.model.SnapshotResolution
 import com.posthog.hoglake.model.StorageUsage
@@ -23,6 +24,7 @@ import com.posthog.hoglake.model.TableInfo
 import com.posthog.hoglake.model.TableSummaryInfo
 import com.posthog.hoglake.persistence.FileRepo
 import com.posthog.hoglake.service.CatalogService
+import com.posthog.hoglake.service.ScanPaging
 import com.posthog.hoglake.service.ScanService
 import org.jdbi.v3.core.Jdbi
 import java.time.Instant
@@ -44,9 +46,9 @@ class PostgresCatalogStore(
         this({ catalogs }, { commits }, { scans })
 
     constructor(jdbi: () -> Jdbi, cfg: Config) : this(
-        { CatalogService(jdbi()) },
+        { CatalogService(jdbi(), com.posthog.hoglake.service.CollidingNames(cfg.refuseCollidingNames)) },
         { CommitService(jdbi(), cfg.commitLockTimeoutMs, cfg.refuseBlindPartitionedAppends) },
-        { ScanService(jdbi()) },
+        { ScanService(jdbi(), cfg.scanPageLimits, cfg.scanUnpagedMaxFiles) },
     )
 
     private val catalogs by lazy(catalogProvider)
@@ -63,6 +65,9 @@ class PostgresCatalogStore(
     override fun getCatalog(name: String): CatalogInfo = catalogs.getCatalog(name)
 
     override fun listCatalogs(visible: Set<String>?): List<CatalogInfo> = catalogs.listCatalogs(visible)
+
+    /** [CatalogService.listCatalogsWithin]: every catalog, its socket reads bounded. */
+    fun listCatalogsWithin(networkTimeoutMs: Int): List<CatalogInfo> = catalogs.listCatalogsWithin(networkTimeoutMs)
 
     override fun dropCatalog(
         catalog: String,
@@ -111,6 +116,18 @@ class PostgresCatalogStore(
         catalog: String,
         namespace: String,
     ): NamespaceContainment? = catalogs.liveContainment(catalog, namespace)
+
+    override fun liveContainedNamespace(
+        catalog: String,
+        namespace: String,
+    ): NamespaceInfo? = catalogs.liveContainedNamespace(catalog, namespace)
+
+    override fun namespaceIdAt(
+        catalog: String,
+        namespace: String,
+        snapshot: Long?,
+        atTimestamp: Instant?,
+    ): Long? = catalogs.namespaceIdAt(catalog, namespace, snapshot, atTimestamp)
 
     override fun liveContainedFor(
         catalog: String,
@@ -216,7 +233,8 @@ class PostgresCatalogStore(
         catalog: String,
         request: CommitRequest,
         userAgent: String?,
-    ): CommitResult = commits.commit(catalog, request, userAgent)
+        allowedAppendTableUuids: Set<String>?,
+    ): CommitResult = commits.commit(catalog, request, userAgent, allowedAppendTableUuids)
 
     override fun receipt(
         catalog: String,
@@ -232,6 +250,27 @@ class PostgresCatalogStore(
         columnStats: ScanService.ColumnStatsRequest?,
         splitOffsets: Boolean,
     ): List<ScanFile> = scans.planScan(catalog, namespace, table, snapshot, atTimestamp, columnStats, splitOffsets)
+
+    override fun planScanPage(
+        catalog: String,
+        namespace: String,
+        table: String,
+        snapshot: Long?,
+        atTimestamp: Instant?,
+        columnStats: ScanService.ColumnStatsRequest?,
+        splitOffsets: Boolean,
+        paging: ScanPaging,
+    ): ScanPage =
+        scans.planScanPage(
+            catalog,
+            namespace,
+            table,
+            snapshot,
+            atTimestamp,
+            columnStats,
+            splitOffsets,
+            paging,
+        )
 
     override fun listConsumers(catalog: String): List<ConsumerTableOffset> = catalogs.listConsumers(catalog)
 

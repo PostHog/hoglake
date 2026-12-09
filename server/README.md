@@ -157,6 +157,79 @@ store bug, never a client error. Tenants have no migrations, so a schema
 change (this one included) means dropping and recreating every
 development tenant.
 
+Every hoglite write is one engine transaction under a fresh txid, and
+one whose answer is lost after it may have applied surfaces as 503
+`commit_outcome_unknown` (`HogliteClient` KDoc, "Retry taxonomy"). The
+server itself retries that txid exactly-once within its budget; an API
+caller's retry is a new transaction, so whether the 503 invites one with
+`Retry-After` is decided per write at its `runTx` call (`WriteReplay`,
+#682). The rule: a write is replay-safe by default, and names itself
+replay-unsafe when a blind replay would not converge. The replay runs
+after the original applied AND after whatever another writer did in
+between, so it converges only when it is a no-op against both.
+Replay-unsafe, so no `Retry-After` and a detail that says to read before
+deciding: a commit WITHOUT an `idempotency_key` (duplicate paths are
+legal, so a replay registers the same files a second time; the detail
+says to send a key next time); a write that sets a value without a guard
+on the one it replaces, whose replay undoes a later write or is refused
+by it: an options patch (a patch that disabled `consumer_floor`
+disables the floor another operator re-enabled in between), a
+containment mark or clear (a clear clears a mark set in between), an
+offset commit (behind an offset another worker committed in between it
+answers 409 `offset_regression` for a write that applied); and every
+DDL, whose replay applies a second time (a truncate ends the files
+committed in between, a sort-order change re-applies, a catalog drop
+deletes the catalog another operator recreated under the name after the
+drop finished: the request names the catalog, not the incarnation) or is
+refused as already applied (a create 409, a drop 404, an add-column 422
+"already exists"): a catalog create and drop, namespace, table and view
+create and drop, truncate, alter. A catalog drop's failure after its
+fence applied (the release or the tenant delete, whatever it answered
+short of an authority refusal) is the fence's unknown outcome too. An
+authority refusal there (a token that expired inside the drop, #680)
+keeps its 401 or 403, and its detail says the catalog is fenced, unless
+a tenant DELETE whose answer was lost (a timeout or 504 the client
+retried) came before it: that DELETE may have removed the tenant, so the
+refusal is the unknown outcome too (as is a DELETE answered 500 or 502,
+an engine or proxy failure that may follow the delete), and its detail
+says a GET that answers 404 means the drop finished, and that otherwise
+a namespace
+create (POST, a write that reaches the catalog's fence) tells the two
+apart: only a 404 whose detail says "being dropped" means this catalog,
+still fenced, and DELETE again finishes the drop. Any other answer (a
+201, or a 409 because the namespace already exists) means a replacement:
+do not DELETE the catalog, and drop the probe namespace only if the
+probe answered 201. No other write tells: both catalogs are empty, so a
+table- or namespace-scoped write answers 404 on either, and a placement
+template gives a replacement the same `data_path`. The probe and the
+DELETE are not atomic: if another request finishes the drop and creates
+a replacement in between, the DELETE refuses it only if it is not empty
+(409 `catalog_not_empty`); the drop checks the name and emptiness, not
+which catalog it is. A read of the catalog does not show the fence, so
+every such detail names what does: a namespace create (a write that
+reaches the catalog's fence) answers 404 "being dropped", and DELETE
+again finishes that drop. Everything else keeps the header: a commit under its
+`idempotency_key` (the receipt is replayed), an upload claim (keyed by
+its upload id), renewal, abandonment or sweep, a table creation's
+prepare, publish or abort (keyed by its operation id), and the
+maintenance tasks, whose replay runs the NEXT batch (an expiry with
+`batch=1` plans from the floor the lost run advanced; a
+`schedule-expired` with `limit=1` fences the next eligible claim): work
+the next run would do anyway. A renewal's replay is likewise a fresh
+renewal, not a repeat: it extends the owner's claims that are active
+when it runs by 24 hours from then, including claims made since the
+lost one, which is what the owner's next renewal would do. Every DDL reads its answer IN its transaction (an
+alter's totals and a catalog create's meta row included), as
+PostgreSQL's `AlterService` does: a read after the commit could spend
+its retry budget and answer `backend_unavailable` with `Retry-After` for
+a DDL that applied. PostgreSQL's lost acknowledgement is a 500 and
+invites nothing either. Neither backend accepts an idempotency key on a
+DDL route, so this is part of #682, not all of it: withholding the
+header protects only a client that honours it, and a truncate whose
+outcome is unknown still cannot be retried exactly-once. The optional
+key on the DDL and offset routes that the issue also asks for stays
+open under #682 itself.
+
 ## Feature walkthroughs
 
 ### Commits and concurrency control
@@ -329,7 +402,13 @@ upsert makes a re-hydration idempotent) — not yet an endpoint.
 Hydration failure has a **two-class taxonomy**. Transient fetch errors
 (S3 5xx/SlowDown, timeouts, connection resets) leave the file
 `pending` — logged and counted
-(`hoglake_hydrator_transient_errors_total`), retried on the next sweep.
+(`hoglake_hydrator_transient_errors_total{reason="object_store"}`),
+retried on the next sweep. A Hoglite catalog read the engine's result
+cap refuses does the same (`reason="backend_result_too_large"`), as do,
+on PostgreSQL, a sweep's files with bounds a promote could widen while a
+promote holds the catalog's promote stats fence (`reason="promote_fence"`)
+or past the sweep's budget of their stats entries
+(`reason="staged_budget"`); those two count when the sweep commits.
 Structural errors (object missing, unparseable footer, footer
 contradicting the registration) go to `failed` — terminal to the sweep
 but operator-recoverable: `POST /maintenance/rehydrate` flips
@@ -341,7 +420,9 @@ fall back to a whole-object read **capped** at
 file fails structurally with a fix-then-rehydrate message instead of
 becoming an OOM vector), and the sweep claims its batch
 `FOR UPDATE SKIP LOCKED`, so concurrent replicas hydrate disjoint sets
-instead of amplifying S3 GETs against the same head.
+instead of amplifying S3 GETs against the same head. The Hoglite
+rehydrate sweep (below) also holds its reads to the registration, which
+there the tenant writes; this hydrator does not.
 
 The footer read doubles as the **field-id audit**: any leaf without a
 `PARQUET:field_id` flags the row (`hog_data_file.missing_field_ids`,
@@ -350,7 +431,28 @@ gauged as `hoglake_missing_field_id_files{catalog}`; the reserved
 columns by name, so while a FLAGGED file is LIVE the table's
 `add_column` and `rename_column` fail with 409 `idless_files_present` —
 renaming would silently NULL that column's history in readers, and an
-added name could adopt an old column's values. The flag is an
+added name could adopt an old column's values — in any spelling of the
+name, since the case-insensitive step below binds them: over an id-less
+`UserId`, dropping column `UserId` and adding `userid` has compaction
+copy the old values into the new column. A name is matched
+exactly first, and then by the one id-less field that differs from it
+only in ASCII case (`UserId` in a footer for column `userid`), which is
+how truffle matches it. The two steps are two phases under each parent:
+every column first binds by id or exact name and takes its field, and
+only the untaken id-less fields and the columns still unbound enter the
+case-insensitive step, so a case twin bound exactly is neither a
+candidate nor a rival there. truffle also matches a few non-ASCII
+spellings (it lowercases with `Locale.ENGLISH` and compares ignoring
+case, so a footer's `\u212Aey`, `\u017Fid` and `\u0131d` (Kelvin
+sign, long s, dotless i) read as `key`, `sid` and `id`); the server's
+fold stays ASCII, and such a column binds nothing here either, with the
+same consequences as below, rather than null-filling what Trino reads.
+When two candidates remain on either side (two
+such fields, or two columns still unbound for one field) nothing binds: the
+hydrator records no stats for that column, and compaction skips the
+group as `unconvertible_schema` instead of null-filling the column
+([identifier-case.md](../docs/identifier-case.md), "Ingestion and file
+registration"). The flag is an
 after-the-fact audit, not a timely guard: a file is trusted until the
 sweep reaches it, and the sweep is a queue (each catalog's pending
 files in `data_file_id` order, `Hydrator.DEFAULT_SWEEP_LIMIT` per
@@ -444,17 +546,19 @@ it:
   x requested visible leaf columns, at a measured 106 bytes an entry,
   which is 66 MB for a 20,000-file 30-column table. It is capped at
   `ScanService.SCAN_COLUMN_STATS_MAX_ENTRIES` (1,000,000 entries,
-  ~100 MB) and a request past that is a 422 naming `stats_fields` as
-  the way back under it, decided from file and column metadata before
+  ~100 MB) and a request past that is a 422 naming `stats_fields` and
+  the paged scan as the ways back under it, decided from file and column metadata before
   a statistics row is read. **`stats_fields` divides only the second
   factor**, so a table with more than a million files carrying
   statistics is past the cap at every narrowing — one column still
   costs one entry per file — and `include=column_stats` is unreachable
-  for it: the engine plans without bounds. That is reachable at the top
-  of the fleet, where 3M files x 15 columns is 45x the cap and one
-  column of it is still 3x. The fix when a table needs it is a paged or
-  filtered statistics surface, not a bigger number here, because the
-  number bounds a response the server builds in memory;
+  for it on `/scan`. That is reachable at the top of the fleet, where 3M
+  files x 15 columns is 45x the cap and one column of it is still 3x.
+  Such a table is planned with `GET .../scan/pages` (below), whose pages
+  carry its statistics under a per-page bound; the 422 says so. A served
+  namespace's stream table is the exception: it answers whole on both
+  routes, so it keeps the cap and its 422 names no paged scan. The cap
+  stays, because it bounds a response the server builds in memory;
 - **the cap bounds the PAYLOAD, not the read.** A narrowed request
   returns fewer entries; the statement still reads the catalog's whole
   statistics relation to find them, because `hog_file_column_stats`
@@ -465,7 +569,8 @@ it:
 - **the plan's file list is uncapped**, deliberately and unchanged: a
   scan returning some of a table's files would be a wrong answer, where
   one returning all of them without bounds is a slow one. Only the
-  statistics are bounded;
+  statistics are bounded, unless `HOGLAKE_SCAN_UNPAGED_MAX_FILES`
+  (below) is set, which refuses a plan past it whole, never truncated;
 - **the counts and bounds are pre-deletion-vector.** The plan hands
   you the file's live DV alongside and nothing subtracts it. Pruning
   stays sound (deletions only shrink the live set); answering
@@ -491,6 +596,83 @@ carries no property and is cut evenly. The offsets live on the file row
 plan. Like `column_stats`, it is a scan-plan-only property: the files
 listing and the changefeed never carry it. Where the lists come from is
 under "File registration" above.
+
+**Paged scan planning**, `GET .../scan/pages`, returns the same plan one
+page at a time: the same files, DVs, partition values, `column_stats`
+and `split_offsets`, in `(row_id_start, data_file_id)` order, every page
+read at the snapshot the first page pinned (`ScanService.planScanPage`,
+`HogliteCatalogStore.planScanPage`). None of `/scan`'s whole-plan caps
+apply, so a table past the `column_stats` cap above is planned page by
+page with its statistics. A page closes at the first of:
+
+| Bound | Default | Setting |
+|---|---|---|
+| files (`page_size`, at most this) | 50,000 | `HOGLAKE_SCAN_PAGE_MAX_SIZE` (lower only) |
+| `column_stats` entries (files x requested visible leaf columns) | 250,000 | `HOGLAKE_SCAN_PAGE_STATS_ENTRIES` |
+| estimated response bytes (`ScanPageBudget.estimate`, an upper bound) | 32 MiB | `HOGLAKE_SCAN_PAGE_TARGET_BYTES` |
+| Rows not visible at the snapshot passed by one page | 10,000 | `HOGLAKE_SCAN_PAGE_SKIP_ALLOWANCE` |
+
+A file that alone exceeds the byte target is a page of its own. A page
+may also hold no file and still continue (on either backend, after a
+run of rows not visible at the snapshot), so only `next_page_token = null`
+ends the plan. Both backends close a page at
+the same files: each file is charged its estimate whole, in key order.
+On PostgreSQL a page's statements walk `hog_data_file_maintenance_scan`,
+each reading back the payload, DV, partition values and statistics of at
+most a chunk of visible rows (1,000, then twice the last, up to the
+page's size) and examining at most one more chunk of rows the snapshot
+does not see, so a page the byte target closes early reads back about
+twice the files it returns; on Hoglite each keyset statement examines at
+most 256 rows more than it wants, and returns its rows and where its
+window ends together. A `split_offsets` list longer than
+`HOGLAKE_SCAN_PAGE_INLINE_SPLIT_OFFSETS` (4,096, lowered for a page of
+many files so its inline lists fit the byte target) is read by id
+afterwards (`ScanPagePlanIntegrationTest`). No schema change on either
+backend.
+
+The page token is unsigned base64url carrying the snapshot, the last
+key the page consumed, the page size and a SHA-256 of the request
+(catalog and table incarnation, snapshot, page size, `include`,
+`stats_fields`). A later page must repeat the first page's `include`
+and `stats_fields` (`page_size` it may omit or repeat); anything else,
+or a token this server did not issue, is 400
+`bad_request`. There is no lease: the floor is read after each page, and
+a snapshot that expired since the first page is a 410, so **a paged scan
+must finish within the catalog's retention** and then plans again.
+Lowering `HOGLAKE_SCAN_PAGE_MAX_SIZE` shrinks the pages of a scan in
+progress without refusing its token. A served namespace's stream table
+answers its whole plan as one page, read sessions plan with `/scan`
+only, and a remote schema relays the request to its host: upgrade Hosts
+before Guests, since a Host without the route answers 401 or 403 when it
+enforces auth, which the Guest relays as its caller's own refusal, and
+otherwise a 404 that the Guest reports as an invalid answer. Metrics:
+`hoglake_scan_requests_total{mode}` and the summary
+`hoglake_scan_files{mode}`, exported as `hoglake_scan_files_count`,
+`_sum` and `_max` (`unpaged`, `first`, `continuation`, `read_session`), and
+`hoglake_scan_page_token_refusals_total{reason}` (`malformed`,
+`mismatch`, `expired`).
+
+`HOGLAKE_SCAN_UNPAGED_MAX_FILES` caps an unpaged PostgreSQL plan: past
+it, `/scan` is a 422 naming `/scan/pages`, decided after reading one
+file past the cap (the statement takes a bound `LIMIT` of cap + 1) rather than the
+whole plan. The default, 0, is no cap, and it ships off; the most it
+takes is 2,147,483,647. A read session's served plan and a served
+import table's are capped too; a stream table's scoped plan is bounded
+by `HOGLAKE_MOUNT_SCAN_FILE_BUDGET` instead. A read session cannot page,
+so set the cap only above the largest plan served over an observation
+window that covers every caller's cycle, across replicas:
+
+```promql
+max(max_over_time(hoglake_scan_files_max{mode=~"unpaged|read_session"}[7d]))
+```
+
+and only when
+`sum(increase(hoglake_scan_requests_total{mode=~"unpaged|read_session"}[7d]))`
+shows such plans were served in that window: no data does not show the
+cap is safe. `_max` holds a plan for two to three minutes (Micrometer
+rotates one of its three buckets every one-minute `PrometheusConfig.DEFAULT`
+step), so the check sees every peak only when scraped at least every two
+minutes. Hoglite keeps its own fixed caps.
 
 ### Partitioning
 
@@ -773,7 +955,8 @@ the token's placement. Each call runs one bounded sweep for that catalog.
 The operation advances the retention floor, purges expired metadata,
 and queues ended files in the removal ledger. It does not delete objects.
 `HOGLAKE_EXPIRY_PURGE_PAGE` and `HOGLAKE_EXPIRY_PURGE_BUDGET_MS` bound the
-purge. PostgreSQL keeps its background sweeps. Hoglite has no background
+purge; on Hoglite the purge starts no page after 10 s whatever the budget, to leave
+the retirement that follows its window. PostgreSQL keeps its background sweeps. Hoglite has no background
 sweep, catalog registry, or loop lease.
 
 The lineage is **recorded, not derived**: V14 adds
@@ -1043,6 +1226,13 @@ says so). Such catalogs exist in dev only, none in prod; the procedure is to
 drop and recreate them: have an operator delete the catalog's objects by hand
 and remove its tenant with hoglite's `DELETE /v1/tenants/{tid}`, then create
 the catalog again. A legacy catalog with nothing queued drops as any other.
+With `HOGLAKE_HOGLITE_DATA_PATH_TEMPLATE` set, cleanup, compaction and the
+hydrator also require the trusted `data_path` to be the catalog's placement
+under the template: both must agree. A catalog whose manifest holds another
+prefix (created before the template) is refused by each, audited
+(`data_path_placement_mismatch`) and counted
+(`hoglake_hoglite_data_path_placement_mismatch_total{catalog,surface}`); a
+legacy catalog is still 409 `data_path_unverified`, template or not.
 
 Hoglite supports `POST /v1/catalogs/{catalog}/maintenance/compact` for the
 catalog in the token's placement. Its `CompactionStorage` adapter uses the same
@@ -1452,6 +1642,113 @@ COMPACTION's draw, not the foreground's. Such a workload should set
 `HOGLAKE_REQUEST_THREADS` below the pool by the number of loops it
 runs.
 
+**Hoglite shares that dispatcher, behind a bulkhead** (#679). A Hoglite
+call borrows no connection but can hold its request thread for the
+backend's whole `retry_budget_ms` (8 s), an operation makes several,
+and the dispatcher cannot tell a PostgreSQL request from a Hoglite one.
+Without a bound, one stalled tenant or an owner failover across many
+takes every request thread and the PostgreSQL catalogs — whose database
+is fine — stop being served. Each backend entry in
+`HOGLAKE_BACKENDS_FILE` therefore has a **`max_concurrent_calls`**: the
+most request threads that backend may hold at once doing its work (one
+request more may wait for a permit, below). The default is half
+of `HOGLAKE_REQUEST_THREADS` (at least one) while this process serves
+PostgreSQL — the default backend (`HOGLAKE_DEFAULT_BACKEND=postgres`,
+the env default, opens it at boot) or a routed one
+(`HOGLAKE_POSTGRES_BACKEND_ID`) — and the whole dispatcher when nothing
+but Hoglite is served (`HOGLAKE_DEFAULT_BACKEND=none` and no PostgreSQL
+id). A cap that, with the one request it lets wait (below), reaches
+`HOGLAKE_REQUEST_THREADS` beside PostgreSQL (one or two request
+threads, or an explicit key within one of the width) shields nothing
+and boots with a warning that says so; a key above the dispatcher's
+width is warned about on any pod. A request holds one permit for each OPERATION,
+however many calls it makes: it is taken before the first call and kept
+to the last, so an operation is refused before it starts or not at all
+— a create that has committed its boot transaction is never refused the
+read after it, a drop that has fenced is never refused its release and
+delete. A list is one operation too, its parallel chunk and retry reads
+included: they run on a worker pool while the request thread waits for
+them, so they run under the request's permit and budget rather than as
+background work, and a request thread interrupted mid-wait keeps the
+permit until those reads have finished rather than leaving them running
+under a released one. A manual maintenance sweep (`POST
+.../maintenance/compact`, `expire`, `cleanup`) is one operation from
+its first call to its ledger write, rewrites and object-store work
+included (its parallel group workers carry the request's admission,
+and an interrupted sweep's thread keeps the permit until the workers in
+flight have finished), so N concurrent sweeps hold N request threads
+inside the bulkhead, not beside it. The typed scoped reads of a scoped
+read session take the same permit and the same cap (on
+`read_timeout_ms`, less the permit wait): the namespace gate's
+namespace read, and the table and pinned-scan reads (`GET
+.../namespaces/{namespace}/tables/{table}` and `.../scan`), which run on
+the dispatcher with no gate lookup before them. The `/v1/local-only/...`
+metadata forwards take the same permit; their lists take the cap too,
+their creates, commits and deletes do not, for the write transaction's
+reason (below). Every path to the engine on a request's behalf is
+gated: every catalog operation, list and maintenance sweep, every bare
+call outside one, those three reads and the local-only forwards; only
+the readiness probe, which bypasses the dispatcher, is not. A request that finds the backend full waits at most
+200 ms (a burst one over the cap is served; a stall is not waited on)
+and is then refused with the typed 503 `backend_unavailable` +
+Retry-After, having sent nothing — so a refused commit is never
+outcome-unknown — and is counted as
+`hoglake_hoglite_bulkhead_refusals_total`. Only ONE request waits at a
+time; the next to find the backend full is refused at once. A waiter
+holds a request thread and the dispatcher is FIFO and backend-blind, so
+were every arrival let wait, each refusal would cost a thread 200 ms
+and Hoglite traffic above (spare threads ÷ 0.2 s) during a stall would
+fill the dispatcher's queue and shed the PostgreSQL requests behind it.
+A backend therefore holds at most `max_concurrent_calls` + 1 request
+threads whatever its arrival rate: 6 of 10 at the defaults. It bounds request threads,
+so only a dispatched request's work is gated; a background loop's holds
+no request thread and is not. The cap is per backend: two Hoglite
+backends may together hold more than half, and an operator who needs
+isolation BETWEEN Hoglite backends sets the key lower on each.
+
+Two companions keep the bound honest. Each Hoglite call a request makes
+runs under the smaller of the backend's `retry_budget_ms` and what the
+request has left of `HOGLAKE_COMMIT_LOCK_TIMEOUT_MS` after its QUEUE
+WAIT (frozen at admission and floored, as the lock bound is), so a
+request that queued for 25 s of a 30 s bound does not then spend 8 s
+more holding a thread for a caller that has gone. Only the queue wait is
+charged, not the handler's own elapsed time — `POST
+.../maintenance/compact` on a Hoglite catalog runs its sweep on the
+handler thread, and a remainder that shrank with the sweep would fail
+its later calls with a 503 blaming a queue wait that never happened — so
+the cap engages only when the queue wait exceeded `bound - retry
+budget` (22 s at the defaults) and an operation of several calls can
+still spend several retry budgets; the bulkhead is what bounds the
+threads it holds while it does. The cap applies to every call but a
+write transaction, which keeps the full `retry_budget_ms`: one cut
+short after it was sent would end 503 `commit_outcome_unknown`, and
+refusing it before sending instead would refuse every write the cap
+engages for (an uncapped attempt already gets no more than the 8 s
+budget, below the 10 s `commit_timeout_ms`), where PostgreSQL still
+tries the same late commit with a shortened lock wait and never cuts
+the commit itself. Nor does it apply to a drop's release and tenant
+delete after its fence has committed: they carry no txid but are not
+reads, and one cut to the 1 s floor would leave the catalog fenced
+against writes until the drop was retried. A write still takes the
+bulkhead's permit. A service attempt the cap cuts short that times out
+does not count toward the pool's circuit breaker — the timeout is the
+late request's, not the pool's, and a burst of late requests would
+otherwise open the breaker over a service that answers fresh ones — and
+while the breaker is open such an attempt is refused rather than
+spending the half-open trial, which goes to an attempt with the normal
+timeout. A call also skips its 200 ms retry backoff when no retry could
+start after it. And a
+transport failure against an
+owner-pinned pod clears the pin and retries through the service without
+feeding the pool's circuit breaker: one dead pod under enough stale pins
+used to open the standard breaker and fail every tenant for
+`circuit_open_ms`. Nor does an owner's ANSWER close or reset the
+breaker — live owners of pinned tenants would otherwise keep a dead
+service's breaker from tripping, and the unpinned tenants would pay a
+full timeout per attempt — and nor does an owner-pinned attempt, or a
+call refused before sending because its budget is spent, spend an open
+breaker's half-open trial, which belongs to the service's next attempt.
+
 Compaction's own commits now pass `HOGLAKE_COMMIT_LOCK_TIMEOUT_MS` like
 every other acquirer of that lock. It is transaction-local, so it bounds
 the whole commit tail rather than only the advisory lock: a group whose
@@ -1790,10 +2087,12 @@ trusted-row maxima before allocating larger heads. Spill profiles and
 measured row maxima replace their metadata estimates.
 
 The spill estimate includes packed scratch for the producer's 20,000-row
-pages and fixed column/page objects. An eleven-leaf run now estimates
-19,216,564 bytes. Four runs reserve 76,866,256 bytes, compared with
-76,385,594 observed bytes. This remains an estimate, not a universal
-page-count or dictionary bound.
+pages and fixed column/page objects, plus 2% rounded-up headroom for
+observed calibration variation. An eleven-leaf run estimates 19,600,896
+bytes; four runs reserve 78,403,584 bytes. Previous measurements include
+76,385,594 bytes and, on macOS ARM64, 76,945,723 bytes. This remains an
+estimate, not a universal page-count or dictionary bound; actual profiles
+still govern the merge.
 
 Owned converters release completed nested groups.
 They transfer root ownership when records return.
@@ -1992,7 +2291,7 @@ chunks, retained heap at a full GC):
 | 8,000,000 | 160 | 147 MB | 82 MB | 1,206 MB |
 
 The chunk phase is FLAT in group size. The merge held ~6.6 MB per
-spilled run (above the writer) against the current ~18.3 MiB estimate.
+spilled run (above the writer) against the current ~18.7 MiB estimate.
 The output writer also stays flat.
 It buffers one output row group until close.
 The historical buffered cost is about 140 MiB for a 128 MiB target.
@@ -2519,6 +2818,295 @@ Coverage is 100% of live layouts, not just the easy ones:
   first, so a drain that won the race just aborts the group — cleanup
   can reclaim aborted outputs and can never reclaim committed ones.
 
+### Identifier case
+
+Namespace, table, view and column names are **case-preserving and
+case-insensitive**. The design, the prior art and the reasons are in
+[docs/identifier-case.md](../docs/identifier-case.md); this is what an
+operator needs.
+
+**The rule.** A name is stored as written (`Events` stays `Events`) and
+compared after folding ASCII `A`-`Z` to `a`-`z`, and nothing else: not
+`lowercase()`, which maps the Kelvin sign to `k`. The fold is
+`Identifiers.fold` in Kotlin, `lower(name COLLATE "C")` in PostgreSQL,
+`COLLATE NOCASE` in Hoglite, and `pyhoglake.identifiers.fold` in Python;
+`pyhoglake/tests/vectors/identifier_case_vectors.json` holds all of them
+to the same answers. Catalog names (lowercase by their pattern), property
+keys, consumer names, object paths, partition values, and keys inside
+VARIANT, JSON and MAP values are not names and stay exact.
+
+**Lookups.** Every lookup by name, at head or at a snapshot, reads the
+visible siblings whose fold equals the requested name's:
+
+| Siblings found | Answer |
+|---|---|
+| None | 404 `not_found`, as before |
+| One | That object, whatever the request spelled |
+| Two, one spelled exactly as requested | The exact one |
+| Two, neither spelled as requested | 422 `ambiguous_name`, whose `detail` names both |
+
+So `GET .../tables/events` reads a table created as `Events`, and
+`DELETE .../tables/events` drops it; `expected_table_uuid` stays the
+guard against acting on the wrong incarnation. Two fold-equal siblings
+exist only where they were created before the rule (or while the flag
+below is off); the exact spelling of either always reaches it, and
+listings show both. A scoped caller on a namespace-gated route is
+answered 404 for an ambiguous namespace, with the status and body a
+missing one gets. That is the guarantee: by comparing answers across
+spellings (`Team_5` answers 404 once another team's `TEAM_5` exists)
+a scoped caller can still infer a fold-equal twin and its spelling. The
+same 404 holds in a write that names its namespaces in the body, on an
+upload claim, and for a served-namespace or stream reader; the refusal
+is counted once as `not_entitled` in the auth refusal series. A caller
+that is not scoped, the read-only operator included, gets the 422.
+
+For a scoped caller every operation acts on the namespace its
+authorization resolved: hoglake hands the store that namespace's stored
+name, and a read at a snapshot or timestamp answers as a missing
+namespace unless the name resolves at that pin to the same namespace,
+by id; a partition-lookup continuation without `snapshot` is checked
+at its cursor's own pin, since the unsigned cursor lets the caller choose
+it. A served namespace reads its source namespace the same way, and
+is read-only: every write answers 403 `read_only_catalog`. This costs
+one more namespace lookup per pinned scoped read and per served import
+read. Two residuals. The commit request is not rewritten (its body is
+the receipt's fingerprint), so a scoped commit spelling its namespace
+otherwise than stored resolves that spelling again at commit: while the
+flag is off, a twin namespace spelled exactly as the request, with a
+table of the same name, created between the authorization and the
+commit, would take its files. Containment still holds them: on both
+stores the commit reads the containment of every path's first segment
+as well as of its target namespaces, and refuses a path under a
+contained namespace other than the commit's own ("belongs to contained
+namespace"), so only a file outside every contained prefix could be
+registered in the twin. And a future `at_timestamp` is resolved twice,
+by the check and by the read, so the two can differ by one snapshot.
+
+A refusal for a name that resolved to nothing echoes the request, since
+there is no stored spelling to quote: `table '<namespace as asked>.<table
+as asked>' in catalog '<catalog>' at snapshot N`, and a commit's
+`unknown table` names the table as asked; for a scoped caller, a
+missing table's 404 names its namespace by the stored spelling. An
+idempotent commit replayed
+in another spelling is a different payload: 422 `idempotency_key reused
+with a different request`.
+
+**Responses carry the stored spelling**, in `name` and `namespace`,
+whatever the request spelled, with three exceptions that carry the
+name of the path instead: a served namespace answers with the served
+`team_<id>` (in `name`, and in its tables' `namespace`), a stream table
+with the served namespace and its published name, and a remote schema
+with the mount's local alias in `namespace`. Clients build object paths
+(`<data_path>/data/<namespace>/<table>/`) from the response: paths are
+bytes on S3, and on an object-prefix table or in a contained namespace
+the commit checks registered paths against the stored names, so a file
+under the request's spelling is refused with the existing
+object-prefix or containment error and nothing is registered. An atomic
+creation's initial files are held to the stored namespace the same way.
+A scoped upload claim under `data/<segment>/` is admitted only when
+`<segment>` is the stored name of the caller's namespace, byte for
+byte; another spelling of it is 403, because S3 keys are case-sensitive
+and the claim is under no namespace's prefix.
+
+A commit that names one table in two spellings commits to one table
+(two `file_ends` for it are refused as `file_ends names <table> more
+than once`). Metric labels and typed refusal fields that carry a table
+name now carry the stored one, on both stores:
+`hoglake_blind_partitioned_appends_total{catalog,namespace,table}` and
+its WARN, `ddl_since_read_snapshot`'s `tables`, `table_recreated`'s
+`table`, and the dropped-table refusal. Hoglite's refusals name the
+namespace and table as stored, in PostgreSQL's words. An
+`ambiguous_name` refusal of a
+commit is counted as `validation` in `hoglake_commits_total` (a
+PostgreSQL-only series, #677) and audited as `ambiguous_name`.
+
+**The capability** `case-insensitive-names-v1` is in every catalog's
+`capabilities`. It gates no write; a client reads it to tell a server
+that resolves names this way from one that compares them exactly.
+Three places match exactly although the catalog advertises it: a
+Hoglite read session's scoped reads (resolved by hoglited), the served
+path, which is the canonical lowercase `team_<id>` only (the lookup in
+the source catalog behind it folds), and a remote schema whose host
+runs an older build.
+
+**Uniqueness, refused by default.** Among live siblings no two names may be
+fold-equal: the namespaces of a catalog, the tables AND views of a
+namespace (one scope, so a table and a view cannot share a name, even
+spelled the same), the columns under one parent at every depth. The
+`_hog` column prefix is reserved in any case. A rename that changes only
+the case of the object itself is allowed, and a dropped name may be
+reused in another case. Exact duplicates are refused as they always
+were. What the fold adds is governed by
+**`HOGLAKE_REFUSE_COLLIDING_NAMES`** (default **true** since 2026-12-02;
+it was staged off, as every new refusal on a deployed writer's path is,
+and the release that introduced the fold made the refusal its default).
+`false` is an escape hatch while the flag exists, and the flag is to be
+removed. The reason not to leave it off: with `Events` live, a create of
+`events` is accepted, and from then on a client that sends lowercased
+names (Trino) resolves `events` to the new table, because the exact
+spelling wins, with no error (read from the resolver, not run through
+Trino).
+
+- on (the default): the refusal, in the words an exact duplicate has
+  always had, naming the stored spelling that holds the name (against a
+  legacy pair, the exact spelling first, then the first by bytes):
+  `namespace '<s>' already exists` and `table '<s>' already exists in
+  namespace '<ns>'` / `view '<s>' already exists in namespace '<ns>'`
+  are 409 `already_exists`; `column '<s>'[ of struct '<parent>'] already
+  exists` is 422 `validation`. A deployed writer that got 201 for such a
+  request before gets this instead;
+- `false`: the request is accepted, counted, and logged at WARN once per
+  catalog, kind and parent per pod, the parent named by its kind and
+  id (`catalog` for a namespace, `namespace` for a table or view, and
+  for a column `table`, or `namespace` while the table is being
+  created), since table and namespace ids overlap; at most 512 such
+  keys, then one WARN saying so, and the counter keeps counting),
+  quoting the refusal it will get: `colliding <kind> name accepted in
+  catalog '<catalog>': <refusal>. This request is refused once HOGLAKE_REFUSE_COLLIDING_NAMES
+  is on`.
+
+An exact duplicate of the same kind is refused whatever the flag says
+and is not counted. A table and a view with the SAME spelling are a new
+collision, not an exact duplicate, so they are staged like the rest
+(kind `table_view`).
+
+**Atomic table creation** (`/table-creations`) treats its target two
+ways. A plain creation is taking the name, so only the exact spelling is
+an existing target (`rejected`/`target_exists`); a fold-equal table or
+view is its own collision, handled as above (with the flag on, the
+receipt is `rejected`/`target_exists` and names no relation), and it
+never answers `ambiguous_name`. A replacement names what the caller
+read, so its target resolves by fold at prepare and again at publish,
+and it stores the spelling it was asked for: replacing `Events` as
+`events` retires `Events` and creates `events`. A table or view other
+than its target that holds a fold-equal name is a staged collision for
+a replacement too: counted always, and with the flag on the
+receipt is `rejected`/`target_exists` and the target is left as it was.
+A namespace or target
+that turned ambiguous after prepare is a durable `rejected` with
+`namespace_changed` or `target_changed`. Column collisions in the
+definition are counted at prepare and again at publish.
+
+**Containment marks fold.** Marking a namespace contained is refused
+when another namespace holds, or a dropped one once held, a fold-equal
+name ("namespace name '<n>' is held by another live namespace or has
+belonged to another, dropped namespace in this catalog; ..."). A known
+gap between the stores: Hoglite refuses for any other namespace with a
+fold-equal name, PostgreSQL only for one that has held a table or view.
+
+Either way it is counted in
+**`hoglake_colliding_names_total{catalog,kind}`**, where `kind` is what
+collided and so who has to act: `namespace`, `table`, `view`,
+`table_view` (a table and a view of one namespace), `column`, or
+`reserved_column` (`_hog` in another case). No name is a label. Lookups
+resolve by fold whatever the flag says.
+
+The lookups are served by three partial indexes on the folded name of
+live namespaces, table versions and views (V38), not unique, because a
+database may already hold fold-equal pairs. V38 builds them with
+`CREATE INDEX IF NOT EXISTS` inside the migration's 5 s `lock_timeout`
+window, after a `DO` block drops an index of the same name that is
+INVALID (a failed concurrent hand build) or built over another
+expression, which `IF NOT EXISTS` alone would keep; the plan tests are
+`V38FoldedNameIndexMigrationIntegrationTest`
+and `CommitNameResolutionPlanIntegrationTest`.
+
+**Hoglite tenants created before this release have no `NOCASE`
+indexes.** A new tenant gets four at bootstrap
+(`HogliteSchema.NAME_NOCASE_INDEXES`: live namespaces, tables and views,
+and `table_versions_name_nocase`, which is not partial because time
+travel reads ended versions). There is no tenant upgrade, so an existing
+tenant scans its namespace's live tables on a lookup at head and its
+namespace's version history on a lookup at a snapshot. The upgrade is
+the four `CREATE INDEX IF NOT EXISTS` statements. Measured on hoglited
+build-588542c8 with one namespace of 40,001 tables, one version each,
+mean per call including a ~1.0-1.6 ms round trip: a table lookup at a
+snapshot 1.8 ms with the indexes and 9.1 ms without, at head 1.7 ms and
+8.6 ms, planScan at head 7.5 ms and 14.1 ms. A tenant with deep version
+history was not measured. The design's
+[Hoglite section](../docs/identifier-case.md#hoglite) has the tables.
+A Hoglite read session's scoped reads are resolved by hoglited, which
+matches names exactly until its own scoped queries fold.
+
+**Hoglite resolves a commit's names when it plans.** The write
+transaction guards the resolved table by id, not by name, so where
+`HOGLAKE_REFUSE_COLLIDING_NAMES` is set off a commit to `events` that planned
+while only `Events` was live registers its files to `Events` even if
+`events` is created before the commit is written. PostgreSQL resolves
+under the commit lock and would register them to `events`. With the
+flag on the second table cannot be created.
+
+**Mount hosts during a rolling deploy.** A remote schema's alias rewrite
+accepts any fold-equal answer from the host. An OLD replica that reads
+from an upgraded host gets 502 `mount_host_invalid_response` when the
+mount's name for the schema differs from the host's stored spelling
+only by case (before the host upgraded, that request was a 404). It
+clears when the replica upgrades.
+
+**Table creations during a rolling deploy.** A `/table-creations`
+operation prepared on an upgraded replica, whose request spelled its
+namespace or replacement target in another case, is rejected durably
+(`namespace_changed` or `target_changed`) if an old replica publishes
+it, because the old replica looks names up exactly. Nothing is written,
+the target stays live, and the client prepares again. One prepared on an
+old replica names its target exactly (the old replica refuses any other
+spelling at prepare), so an upgraded replica publishes it unchanged.
+
+**Rollout**, per environment:
+
+1. **Audit.** Run the read-only queries in the design's
+   [appendix](../docs/identifier-case.md#appendix-audit-queries) on a
+   replica, or with a statement timeout (the column query reads every
+   live `hog_column` row). Four numbers matter: case-only pairs (per
+   kind), tables and views that share a name, live version rows on
+   dropped tables, and live names that are not already lowercase (what
+   Trino cannot address before this release). Hoglite has its own
+   versions of the first two, run per tenant.
+2. **Upgrade writers first.** truffle must build write paths, and the
+   names in its commits, from the table response before the server
+   resolves case (PostHog/truffle#245), or its first `INSERT` into a
+   table it could not address before lands under the lowercased prefix
+   (refused where a prefix is enforced, misplaced where none is). The
+   DuckDB extension must build the write path of a namespace its
+   listing does not show from the server's answer (#762) in every build
+   that writes. The id-less binding by fold-equal name (#763) needs no
+   flag and can ship first.
+3. **Deploy; the refusal is on.** A request that would create a
+   colliding name is refused (above) and counted. There is no manual
+   flip: the refusal is the default of the release that ships the fold.
+   A writer that got 201 for such a request now gets 409 or 422; find
+   it from its own logs, since the WARN is only logged where the request
+   is accepted. During the rolling deploy a replica of the previous
+   build still accepts: a build from before the fold has no check and
+   does not read the flag (on the compose stack it answered 201 to a
+   table that a refusing replica had just refused with 409, which made a
+   new pair), and a `main` build from #765 up to the default's change
+   reads the flag with its old default, off. The same holds for a
+   rollback to either. Pairs from before stay addressable by their exact
+   spelling; their owners rename one of each (an `ambiguous_name` in
+   client logs is the reminder).
+   pyhoglake takes stored names from responses from this release on.
+   The counter counts ATTEMPTS, not names: a request that rolls back and
+   is retried counts again, an atomic creation counts its column
+   collisions at prepare and at publish, one request can count under two
+   kinds (a table fold-equal to both a table and a view is a `table` and
+   a `table_view`), and a guarded replacement of one member of a legacy
+   pair counts on every replacement, so a pair still being replaced
+   keeps the counter above zero until one of it is renamed or dropped.
+4. **Escape hatch.** `HOGLAKE_REFUSE_COLLIDING_NAMES=false` on one
+   environment accepts such requests again, counted and logged at WARN
+   as above, while its writers are fixed. It allows the Trino case
+   above, so set it back once the counter is quiet. The flag is to be
+   removed in a later release.
+5. **Database enforcement** is a later migration that makes the folded
+   indexes unique. It needs the flag on and three audits empty in every
+   environment: case-only pairs, tables and views sharing a name, and
+   live version rows on dropped tables. It is not in this release.
+
+One thing a client can notice besides the counter: a lookup that
+answered 404 for `events` now finds `Events`, so a client that creates
+on 404 stops creating case twins.
+
 ### Views
 
 Versioned name + SQL text + dialect (`hog_view`), stored verbatim —
@@ -2579,12 +3167,74 @@ The catalog reports on itself instead of waiting for ops SQL:
   hydrator's structural failures (above): flips `failed` → `pending`,
   catalog-wide or scoped to one namespace+table.
   Hoglite uses the token's placement and excludes ended files and dropped tables.
-  The manual action changes metadata only; it does not start a hydration sweep.
   One transaction updates all matching files, subject to the engine's write limits.
-  Full hydration still needs the existing server-side `ObjectStore` path and per-run AWS identity.
-  Hoglite retirement is available through the backend seam for trusted placement.
-  It has no HTTP trigger or background driver.
-  Each retirement batch queues current vector and data paths before it deletes their rows.
+  Hoglite has no hydrator loop, so the requeue then runs one bounded hydration sweep over the
+  same scope (#675): up to 1,000 live `pending` files of live tables, started within 10 s, read
+  through the server's `ObjectStore` with the PostgreSQL hydrator's footer read, aggregate, size
+  floor and object-prefix proof. The sweep starts after the highest file id the requeue found
+  `failed` and wraps to the lowest ids, so files that fail on every call rotate through the sweep
+  and cannot hold back newer ones. Each outcome lands in its own transaction, fenced on the file
+  still live and `pending` and its table's `schema_version`, so a concurrent ALTER, drop or end
+  leaves it pending; one bad file is marked `failed` and the sweep goes on. Stats or split offsets
+  over the scan's 64 KiB per-file limit are not stored. The tenant registers and can rewrite each
+  file's sizes (#668), so unlike the PostgreSQL hydrator the sweep's reads are held to them: the
+  tail is a closed range ending at `file_size_bytes`, a `footer_size` over
+  `HOGLAKE_HOGLITE_MAX_FOOTER_BYTES` (default 64 MiB) is not usable and the file takes the
+  whole-object read under `HOGLAKE_HYDRATOR_MAX_WHOLE_OBJECT_BYTES`, and that read stops one byte
+  past `file_size_bytes`, so an object longer than its registration is marked `failed` instead of
+  landing on the heap. The sweep records its own `hydrator` run,
+  with what it resolved before any failure; its failure is logged and does not fail the requeue,
+  except a token that lapses in the sweep or at its ledger row, which answers 503
+  `commit_outcome_unknown` (#680): the requeue has committed.
+  Call it again to drain a larger backlog (`pending_files` in `GET /maintenance/status`, which
+  reports the Hoglite hydrator with no loop: manual only).
+  The tenant can rewrite both `files.path` and `meta.data_path` (#668), so the sweep reads only
+  under the catalog's trusted `data_path` (the tenant manifest's, `X-Hoglite-Data-Path`), and only
+  where a prefix the tenant cannot write also bounds it: `HOGLAKE_HOGLITE_DATA_PATH_TEMPLATE`
+  (`s3://warehouse/{catalog}`, the catalog's name substituted) when set, which the trusted path
+  must equal, else the catalog's own session under the `broker` provider, which the broker binds
+  to the catalog (the broker must refuse a `prefix` outside the catalog's placement, docs/auth.md).
+  A file outside it is marked `failed` without being read.
+  With the template set, a Hoglite catalog create whose `data_path` is not the template with its
+  name answers 422, so no catalog sits inside another's bound; a catalog whose trusted path is not
+  its placement (created before the template) is not swept, nor is a legacy catalog with no
+  trusted path. A rewritten `meta.data_path` moves nothing. The broker session is resolved
+  before any file is claimed, so a refusal (`prefix_outside_catalog`) fails the run once. For that
+  up-front refusal, a catalog off its placement, and `ambient` or `static` with no template, the
+  requeue runs alone: the rehydrate records a failed `hydrator` run saying why, so
+  `GET /maintenance/status`'s `last_run` shows it, and the server warns at boot when Hoglite
+  backends are configured with neither. A session that cannot be had mid-sweep is different: the
+  sweep has run, and stops with that file still `pending` and not counted as claimed; the failed
+  run records what the sweep resolved before it as a partial result.
+  Hoglite retirement has no route or loop of its own: each successful manual expiry runs it
+  (`POST /maintenance/expire`), recorded as its own `retirement` run, after the floor that sweep advanced.
+  The response waits for it, so it starts no batch later than twice the expiry purge budget after the request
+  arrived, capped at 20 s whatever the budget, except one batch it owes each run, even under a zero purge
+  budget, provided its reads leave it time before the run's work calls end, 2 s past the window or its start.
+  A batch that commits no rows (a stuck table) does not pay it: the run tries the next table, starting
+  none after the first owed batch more than 1 s past the window or its own start, and the next run on the pod
+  resumes at the table this one stopped at, wrapping around. The sweep's purge starts no page after 10 s
+  whatever `HOGLAKE_EXPIRY_PURGE_BUDGET_MS` says, so a standing purge backlog leaves retirement its window. Its backend calls, backlog count and ledger write end
+  within 3 s of the window, or of its own start if the sweep ran longer. A sweep that ends more than 22 s after
+  arrival skips retirement (a warning and a `retirement` audit event with outcome `skipped_late`, no ledger
+  row), so retirement never ends past 25 s after arrival, inside pyhoglake's 30 s read timeout; the expiry
+  phase itself has no such bound. The next expiry continues a backlog. It takes
+  `HOGLAKE_RETIREMENT_QUEUE_CEILING` and `HOGLAKE_RETIREMENT_BATCH`,
+  the batch capped at 1,000 rows (one Hoglite transaction). The ceiling is measured against the queue as the
+  expiry found it: the rows its purge just queued do not count, or at a low ceiling a standing purge backlog
+  would fill the queue ahead of every retirement run.
+  With a Hoglite backend configured, boot refuses either one below 1: no interval turns this hand-off off.
+  A retirement failure is logged and recorded as a failed `retirement` run, and does not fail the expiry response,
+  except a token that lapses during it, its backlog count and ledger write included: that answers 503
+  `commit_outcome_unknown`, as in the sweep
+  ([docs/auth.md](../docs/auth.md#backends-that-verify-the-token-themselves)).
+  Each retirement batch queues current vector and data paths before it deletes their rows, each path once
+  and only when no other file, vector or active upload still references it: a path queued while another
+  dropped table's row held it would stay undrained, and at the queue ceiling block that row's own retirement.
+  So Hoglite's `paths_queued` counts distinct paths and may be below `rows_retired + dvs_retired`; on
+  PostgreSQL it is that sum, since every deleted row queues its path. PostgreSQL does not check references
+  yet: a shared path is queued while another row still holds it, cleanup leaves it undrained as
+  `still_referenced`, and it counts toward the queue ceiling until that row is retired too.
   Candidate and victim reads use bounded keyset pages.
 - **`GET /stats/partitions`** (`service/PartitionStatsService.kt`) —
   leaf partitions ranked by compaction debt: `debt_score` is the
@@ -2861,12 +3511,30 @@ transaction (`observability/`):
   that most callers time out first the surviving waits are the SHORT
   ones and the p99 can FALL while the instance gets worse. Read it with
   `hoglake_request_queue_abandoned_total`, which counts exactly those.
+  `hoglake_hoglite_bulkhead_refusals_total` is the Hoglite side of the
+  same dispatcher: calls refused because a backend already held its
+  `max_concurrent_calls` request threads (§Concurrency). Rising while
+  `hoglake_request_pool_active` stays below `_max` is the bulkhead
+  working — PostgreSQL is still being served — and points at the
+  Hoglite side (tenant stalls, owner churn), not at the dispatcher.
   Finally `hoglake_health_probe_attempts_hung` is the probe's own
   outstanding attempts: normally 0, and **2 (the cap) against a
   database that is demonstrably answering means the pod is stuck and
   must be restarted** — both probe threads are parked on connection
   attempts nothing can interrupt, so `/healthz` will report 503 for the
   rest of that pod's life. The refusal is logged at ERROR.
+  `hoglake_hoglite_backend_reachable{backend}` is one series per
+  configured hoglite backend — 1 when its standard pool answered the
+  `hoglite_health` loop's last probe
+  (`HOGLAKE_HOGLITE_HEALTH_INTERVAL_MS`, 10 s), 0 when it did not,
+  answered past its deadline, or is still in flight past it (from that
+  moment, not the next tick), NaN before the first — and is where
+  a hoglite outage is read, because it is not in `/healthz`'s status
+  (#678; see Health below). Its companion
+  `hoglake_hoglite_health_probe_attempts_hung{backend}` counts
+  attempts started and not finished: 1 during any in-flight probe, 2
+  at the cap, where the backend's series is pinned at 0 until a parked
+  attempt returns. Alert on `== 2` held (restart the pod), not `> 0`.
 - **Audit log**: every consequential action (DDL, commits with
   outcome, options changes, expiry/cleanup runs, offset commits) emits
   one structured JSON line on the `hoglake.audit` logger — actor,
@@ -2911,7 +3579,32 @@ transaction (`observability/`):
   full pool reads 200 and only a database that does not answer reads
   503 (#218). Before that it borrowed a request connection, and a
   commit convoy that filled the pool read as "database dead" and got
-  both API pods liveness-killed.
+  both API pods liveness-killed. "The catalog" is this process's
+  PostgreSQL store, once it has one; the hoglite backends are NOT a
+  readiness condition (#678). Every pod shares them, so one unhealthy
+  backend would make the whole fleet unready at once and take the
+  PostgreSQL catalogs with it — as hoglited's ordinary lease
+  handovers, which answer 503, would. `HogliteClient`'s attempt timeout
+  bounds the connect and the response headers but not the body: JDK
+  25's `HttpClient` stops the request timer once headers arrive, so a
+  backend that sends headers and then stalls blocks that call; neither
+  the retry budget nor the breaker bounds it (#767). The health probe
+  (`HogliteClient.reachable()`) is the exception: it bounds the body
+  too, at twice `connect_timeout_ms`, and cancels the exchange past it.
+  The `hoglite_health` background loop samples the backends instead,
+  every `HOGLAKE_HOGLITE_HEALTH_INTERVAL_MS` (10 s; 0 disables) on any
+  process with a hoglite backend, PostgreSQL or not
+  (`hoglite/HogliteBackendHealth.kt`: single flight per backend, an age
+  bound of twice the backend's `connect_timeout_ms` past which the
+  attempt reads 0 and is cancelled, so its thread unwinds and frees its
+  slot, a late answer reads 0 and one from an abandoned attempt is
+  dropped, and two attempts parked at most, the fallback for a probe
+  that does not unwind when cancelled, the cap logged once per stall)
+  into
+  `hoglake_hoglite_backend_reachable{backend}`. A loop and not a
+  `/healthz` side effect, so the series is live on a pod with no
+  readiness probe. `/healthz` neither awaits nor starts a hoglite
+  probe; a hoglite-only process is ready whenever it is up.
 
 ### Background assembly
 
@@ -3007,7 +3700,7 @@ Served at the root (not under `/v1`), documented in
 | Endpoint | What | Kubernetes probe |
 |---|---|---|
 | `GET /livez` | Process liveness only — never touches the database | **liveness** (a database outage must not restart pods) |
-| `GET /healthz` | Readiness: the catalog must answer (`SELECT 1` on the probe's own connection, bounded by `HOGLAKE_HEALTH_PROBE_TIMEOUT_MS`; the zombie-server incident is why it touches the database at all, #218 is why it no longer touches the request pool) | **readiness** (an unready pod leaves the Service) |
+| `GET /healthz` | Readiness: the PostgreSQL catalog must answer, once this process has one (`SELECT 1` on the probe's own connection, bounded by `HOGLAKE_HEALTH_PROBE_TIMEOUT_MS`; the zombie-server incident is why it touches the database at all, #218 is why it no longer touches the request pool). Hoglite backends are neither awaited nor a condition (#678): the `hoglite_health` loop samples them into `hoglake_hoglite_backend_reachable` | **readiness** (an unready pod leaves the Service) |
 | `GET /metrics` | Prometheus text exposition; operator-only on the API port, unauthenticated on the infra listener (`HOGLAKE_METRICS_PORT`, when > 0), which serves only this route | scrape target (via the infra listener), never a probe |
 
 One more read-only operational endpoint is served under `/v1`, not the

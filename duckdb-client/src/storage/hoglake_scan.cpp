@@ -13,10 +13,10 @@
 
 namespace duckdb {
 
-static BindInfo HoglakeBindInfo(const optional_ptr<FunctionData> bind_data) {
+static optional_ptr<TableCatalogEntry> HoglakeGetTableEntry(optional_ptr<const FunctionData> bind_data) {
 	auto &multi_file_data = bind_data->Cast<MultiFileBindData>();
 	auto &file_list = multi_file_data.file_list->Cast<HoglakeMultiFileList>();
-	return BindInfo(file_list.GetTable());
+	return &file_list.GetTable();
 }
 
 static virtual_column_map_t HoglakeVirtualColumns(ClientContext &context, optional_ptr<FunctionData> bind_data_p) {
@@ -45,10 +45,10 @@ TableFunction HoglakeFunctions::GetHoglakeScanFunction(DatabaseInstance &instanc
 		throw MissingExtensionException("hoglake requires the parquet extension to be loaded");
 	}
 	auto &parquet_scan = parquet_entry->Cast<TableFunctionCatalogEntry>();
-	function = parquet_scan.functions.GetFunctionByOffset(0);
+	function = *parquet_scan.functions.GetFunctionByOffset(0);
 	function.get_multi_file_reader = HoglakeMultiFileReader::CreateInstance;
 
-	function.get_bind_info = HoglakeBindInfo;
+	function.get_table_entry = HoglakeGetTableEntry;
 	function.get_virtual_columns = HoglakeVirtualColumns;
 	function.get_row_id_columns = HoglakeGetRowIdColumn;
 	// plan serialization (needed for dependent contexts) is a follow-up;
@@ -61,17 +61,19 @@ TableFunction HoglakeFunctions::GetHoglakeScanFunction(DatabaseInstance &instanc
 	return function;
 }
 
-unique_ptr<FunctionData> HoglakeFunctions::BindHoglakeScan(ClientContext &context, TableFunction &function) {
+unique_ptr<FunctionData> HoglakeFunctions::BindHoglakeScan(ClientContext &context, const TableFunction &function) {
+	// the bind sees the function as a bound call would (DuckDB 2.0)
+	BoundTableFunction bound_function(function);
 	vector<Value> inputs {Value("")};
-	named_parameter_map_t param_map;
+	named_argument_map_t param_map;
 	vector<LogicalType> return_types;
 	vector<Identifier> input_table_names;
 	TableFunctionRef empty_ref;
 
-	TableFunctionBindInput bind_input(inputs, param_map, return_types, input_table_names, nullptr, nullptr, function,
-	                                  empty_ref);
+	TableFunctionBindInput bind_input(inputs, param_map, return_types, input_table_names, nullptr, nullptr,
+	                                  bound_function, empty_ref);
 	vector<Identifier> bind_names;
-	return function.bind(context, bind_input, return_types, bind_names);
+	return bound_function.bind(context, bind_input, return_types, bind_names);
 }
 
 HoglakeFunctionInfo::HoglakeFunctionInfo(HoglakeTableEntry &table_p, HoglakeTransaction &transaction_p)

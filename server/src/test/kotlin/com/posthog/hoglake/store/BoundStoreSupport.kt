@@ -7,6 +7,7 @@ import com.posthog.hoglake.model.CommitRequest
 import com.posthog.hoglake.model.HoglakeException
 import com.posthog.hoglake.model.NamespaceContainment
 import com.posthog.hoglake.model.NamespaceInfo
+import com.posthog.hoglake.model.ScanPage
 import com.posthog.hoglake.model.TableAppend
 import com.posthog.hoglake.observability.Audit
 import com.posthog.hoglake.service.AlterBackend
@@ -14,6 +15,7 @@ import com.posthog.hoglake.service.CleanupBackend
 import com.posthog.hoglake.service.CompactionBackend
 import com.posthog.hoglake.service.ExpiryBackend
 import com.posthog.hoglake.service.HydratorMaintenanceBackend
+import com.posthog.hoglake.service.Identifiers
 import com.posthog.hoglake.service.MaintenanceStatusBackend
 import com.posthog.hoglake.service.OptionsBackend
 import com.posthog.hoglake.service.PartitionListingBackend
@@ -21,6 +23,7 @@ import com.posthog.hoglake.service.PartitionLookupBackend
 import com.posthog.hoglake.service.PartitionStatsBackend
 import com.posthog.hoglake.service.PatchField
 import com.posthog.hoglake.service.RetirementBackend
+import com.posthog.hoglake.service.ScanPaging
 import com.posthog.hoglake.service.TableCreation
 import com.posthog.hoglake.service.TableCreationBackend
 import com.posthog.hoglake.service.TableCreationDefinition
@@ -135,6 +138,8 @@ internal object BoundStoreCalls {
                     "dropNamespace" to Rule.CLOSED,
                     "setNamespaceContainment" to Rule.CLOSED,
                     "liveContainment" to Rule.LOOKUP,
+                    "liveContainedNamespace" to Rule.LOOKUP,
+                    "namespaceIdAt" to Rule.READ,
                     "liveContainedFor" to Rule.LOOKUP,
                     "createTable" to Rule.WRITE,
                     "getTable" to Rule.READ,
@@ -150,6 +155,7 @@ internal object BoundStoreCalls {
                     "commit" to Rule.BODY,
                     "receipt" to Rule.CLOSED,
                     "planScan" to Rule.READ,
+                    "planScanPage" to Rule.READ,
                     "listConsumers" to Rule.CLOSED,
                     "listOffsets" to Rule.CLOSED,
                     "getOffset" to Rule.CLOSED,
@@ -256,6 +262,7 @@ internal object BoundStoreCalls {
             type == Set::class -> setOf(catalog)
             type == Instant::class -> Instant.ofEpochSecond(i.toLong())
             type == PatchField::class -> PatchField.Absent
+            type == ScanPaging::class -> ScanPaging(null, null)
             type.java.isEnum -> type.java.enumConstants.first()
             p.type.isMarkedNullable -> null
             else -> error("no test value for $op.${p.name}: $type")
@@ -333,6 +340,8 @@ internal object BoundStoreCalls {
 internal class RecordingStores(
     private val contained: Map<String, NamespaceContainment>,
     private val namespaces: List<String> = contained.keys.toList() + "plain",
+    /** A namespace of [contained] stored in another spelling than its key, which a lookup still resolves by fold. */
+    private val stored: Map<String, String> = emptyMap(),
 ) {
     data class Call(
         val name: String,
@@ -344,6 +353,11 @@ internal class RecordingStores(
     fun count(name: String): Int = calls.count { it.name == name }
 
     val store: CatalogStore = backend(CatalogStore::class) as CatalogStore
+
+    private fun idOf(name: Any?): Long = name.hashCode().toLong()
+
+    /** The [contained] key [name] resolves to by fold, as a store resolves it. */
+    private fun key(name: Any?): String? = contained.keys.firstOrNull { Identifiers.foldEquals(it, name as String) }
 
     private fun creation(
         id: UUID,
@@ -362,6 +376,10 @@ internal class RecordingStores(
             calls += Call("${type.simpleName}.${method.name}", given)
             when {
                 method.name == "liveContainment" -> contained[given[1]]
+                method.name == "liveContainedNamespace" ->
+                    key(given[1])?.let { NamespaceInfo(idOf(it), stored[it] ?: it, contained.getValue(it)) }
+                // The namespace a pin resolves to is the live one: no history here.
+                method.name == "namespaceIdAt" -> key(given[1])?.let { idOf(it) }
                 method.name == "liveContainedFor" ->
                     contained.entries.firstOrNull { it.value.field == given[1] && it.value.value == given[2] }
                         ?.let { it.key to it.value }
@@ -370,6 +388,7 @@ internal class RecordingStores(
                     namespaces.mapIndexed { i, name -> NamespaceInfo(i.toLong(), name, contained[name]) }
                 method.name == "prepare" -> creation(given[1] as UUID, given[2] as TableCreationDefinition)
                 method.returnType == TableCreation::class.java -> creation(given[1] as UUID)
+                method.returnType == ScanPage::class.java -> ScanPage(0, UUID(0, 0), emptyList(), null)
                 method.returnType == List::class.java -> emptyList<Any>()
                 method.returnType == Pair::class.java -> emptyList<Any>() to false
                 method.returnType == Int::class.javaPrimitiveType -> 0

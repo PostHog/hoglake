@@ -43,10 +43,14 @@ import java.util.Base64
 object ContractVectors {
     const val ISSUER = "https://hoglake.contract.test"
     const val AUDIENCE = "hoglake"
+    const val READ_ONLY_OPERATOR_AUDIENCE = TestTokens.CONSOLE_AUDIENCE
+    const val READ_WRITE_OPERATOR_AUDIENCE = TestTokens.CONSOLE_RW_AUDIENCE
     const val ISSUED_AT = 1_767_225_600L
     const val VERIFY_AT = ISSUED_AT + 60
     const val PREDICATE_FIELD = "team_id"
     const val BACKEND_ID = "7c9e2a14-3f51-4b8d-9e60-2d5a1f8c44aa"
+    const val TABLE_UUID = "0190c1d2-e3f4-7a5b-8c9d-0e1f2a3b4c5d"
+    private const val TABLE_UUID_2 = "0190c1d2-e3f4-7a5b-8c9d-0e1f2a3b4c5e"
 
     /** Where the generator writes, relative to the server project (Gradle's test working directory). */
     const val PATH = "src/test/resources/oauth/contract-vectors.json"
@@ -98,6 +102,11 @@ object ContractVectors {
             "expect is the verdict at verify_at for HOGLAKE_AUTH_ISSUER=issuer, HOGLAKE_AUTH_AUDIENCE=hoglake, " +
                 "HOGLAKE_AUTH_PREDICATE_FIELDS=team_id, the default scoped lifetime cap (900s), the rtg " +
                 "backends configured as hoglite, and HOGLAKE_AUTH_SESSION_PROFILE=off (the default).",
+            "backend_expect, on a vector routed to hoglite, is the verdict of a hoglite whose issuer is issuer and " +
+                "whose backend id is rtg.be, on a tenant route, when hoglake forwards the token: accept, or refuse " +
+                "with hoglite's status and the error hoglake answers the caller (docs/auth.md, \"Backends that " +
+                "verify the token themselves\"). hoglite's rules are stricter than hoglake's, so a token can be " +
+                "hoglake's accept and hoglite's refuse.",
             "The session profile's own vectors, verified with HOGLAKE_AUTH_SESSION_PROFILE=on, are in " +
                 "session-profile-vectors.json beside this file.",
             "ES256 signatures are randomised: re-minting gives the same header and claims segments, " +
@@ -149,7 +158,8 @@ object ContractVectors {
     /** [document] with every token's signature segment removed: the part regeneration must reproduce. */
     fun withoutSignatures(document: JsonNode): JsonNode {
         val copy = document.deepCopy<JsonNode>()
-        (copy["vectors"] as ArrayNode).forEach { vector ->
+        // "relay" is the second signed list of the read session document.
+        listOfNotNull(copy["vectors"], copy["relay"]).flatMap { it as ArrayNode }.forEach { vector ->
             val token = vector["token"].asText()
             (vector as ObjectNode).put("token", token.substringBeforeLast('.'))
         }
@@ -207,6 +217,20 @@ object ContractVectors {
             put("reason", reason)
         }
 
+    /** hoglite accepts the forwarded token. */
+    private fun backendAccept(): ObjectNode = mapper.createObjectNode().put("verdict", "accept")
+
+    /**
+     * hoglite refuses the forwarded token with [status]; hoglake answers the
+     * caller 403 with the code the mapping gives that status (#681).
+     */
+    private fun backendRefuse(status: Int): ObjectNode =
+        mapper.createObjectNode().apply {
+            put("verdict", "refuse")
+            put("status", status)
+            put("error", if (status == 401) "backend_refused_authority" else "forbidden")
+        }
+
     /** The JWKS entry every vector file publishes for the shared test key. */
     internal fun jwk(): ObjectNode =
         mapper.createObjectNode().apply {
@@ -236,7 +260,14 @@ object ContractVectors {
          * that no conforming issuer makes. Rendered as `mutation`.
          */
         val mutation: String? = null,
-        /** Claims between `jti` and `exp`, in the order the token carries them. */
+        /** On a vector routed to hoglite: hoglite's verdict on it. Rendered as `backend_expect`. */
+        val backendExpect: ObjectNode? = null,
+        /** Audiences after the two a hoglite-placed token carries; only a verifier-only vector has any. */
+        val extraAudiences: List<String> = emptyList(),
+        /**
+         * Claims between `jti` and `exp`, in the order the token carries them.
+         * A `jti`, `iat` or `nbf` here replaces the generated one.
+         */
         val body: List<Pair<String, JsonNode>>,
     ) {
         fun render(): ObjectNode {
@@ -247,10 +278,13 @@ object ContractVectors {
                 if (audience == AUDIENCE &&
                     (
                         input["placement"]?.get("backend_type")?.asText() == "hoglite" ||
-                            (inputKey == "operator" && input["placement"] == null)
+                            (
+                                inputKey == "operator" && input["placement"] == null &&
+                                    input["read_only"] == null && input["read_write"] == null
+                            )
                     )
                 ) {
-                    mapper.valueToTree(listOf(AUDIENCE, "hoglite"))
+                    mapper.valueToTree(listOf(AUDIENCE, "hoglite") + extraAudiences)
                 } else {
                     mapper.valueToTree(audience)
                 }
@@ -258,8 +292,8 @@ object ContractVectors {
             claims["jti"] = mapper.valueToTree(jtiText)
             body.filter { it.first != "sub" }.forEach { (k, v) -> claims[k] = v }
             claims["exp"] = mapper.valueToTree(ISSUED_AT + ttl)
-            claims["iat"] = mapper.valueToTree(ISSUED_AT)
-            claims["nbf"] = mapper.valueToTree(ISSUED_AT)
+            if ("iat" !in claims) claims["iat"] = mapper.valueToTree(ISSUED_AT)
+            if ("nbf" !in claims) claims["nbf"] = mapper.valueToTree(ISSUED_AT)
             val header = mapper.createObjectNode().put("alg", "ES256").put("kid", KID).put("typ", "JWT")
 
             return mapper.createObjectNode().apply {
@@ -270,6 +304,7 @@ object ContractVectors {
                 put("jti", jtiText)
                 mutation?.let { put("mutation", it) }
                 set<JsonNode>("expect", expect)
+                backendExpect?.let { set<JsonNode>("backend_expect", it) }
                 put("token", sign(header, mapper.createObjectNode().setAll<ObjectNode>(claims)))
                 set<JsonNode>("header", header)
                 // Sorted, for reading; the token carries the minted order.
@@ -295,7 +330,98 @@ object ContractVectors {
                 put("client", "provisioner")
             }
         }
+        val readOnlyInput = {
+            mapper.createObjectNode().put("subject", "user:123").put("client", "console").put("read_only", true)
+        }
+        val readOnlyClaims =
+            listOf(
+                "sub" to text("user:123"),
+                "ten" to text("operator_read_only"),
+                "cli" to text("console"),
+            )
+        val readWriteInput = {
+            mapper.createObjectNode().put("subject", "user:123").put("client", "console").put("read_write", true)
+        }
+        val readWriteClaims =
+            listOf(
+                "sub" to text("user:123"),
+                "ten" to text("operator_read_write"),
+                "cli" to text("console"),
+            )
         return listOf(
+            Spec(
+                "operator_read_only",
+                "A read-only operator token for the catalog API.",
+                "operator",
+                readOnlyInput(),
+                19,
+                accept("operator_read_only"),
+                audience = READ_ONLY_OPERATOR_AUDIENCE,
+                ttl = 60,
+                body = readOnlyClaims,
+            ),
+            Spec(
+                "operator_read_only_with_scope",
+                "A read-only operator token cannot carry scope.",
+                "operator",
+                readOnlyInput(),
+                20,
+                refuse(JwtViolation.MALFORMED),
+                audience = READ_ONLY_OPERATOR_AUDIENCE,
+                ttl = 60,
+                mutation = "add scope",
+                body = readOnlyClaims + ("scope" to text("hoglake:example:admin")),
+            ),
+            Spec(
+                "operator_read_only_with_cat",
+                "A read-only operator token cannot carry a catalog grant.",
+                "operator",
+                readOnlyInput(),
+                21,
+                refuse(JwtViolation.MALFORMED),
+                audience = READ_ONLY_OPERATOR_AUDIENCE,
+                ttl = 60,
+                mutation = "add cat",
+                body = readOnlyClaims + ("cat" to mapper.createObjectNode().apply { putArray("example").add("admin") }),
+            ),
+            Spec(
+                "operator_read_write",
+                "A read-write console operator token for local catalog API access.",
+                "operator",
+                readWriteInput(),
+                30,
+                accept("operator_read_write"),
+                audience = READ_WRITE_OPERATOR_AUDIENCE,
+                ttl = 60,
+                body = readWriteClaims,
+            ),
+            Spec(
+                "operator_read_write_with_scope",
+                "A read-write operator token cannot carry scope.",
+                "operator",
+                readWriteInput(),
+                31,
+                refuse(JwtViolation.MALFORMED),
+                audience = READ_WRITE_OPERATOR_AUDIENCE,
+                ttl = 60,
+                mutation = "add scope",
+                body = readWriteClaims + ("scope" to text("hoglake:example:admin")),
+            ),
+            Spec(
+                "operator_read_write_with_cat",
+                "A read-write operator token cannot carry a catalog grant.",
+                "operator",
+                readWriteInput(),
+                32,
+                refuse(JwtViolation.MALFORMED),
+                audience = READ_WRITE_OPERATOR_AUDIENCE,
+                ttl = 60,
+                mutation = "add cat",
+                body =
+                    readWriteClaims + (
+                        "cat" to mapper.createObjectNode().apply { putArray("example").add("admin") }
+                    ),
+            ),
             Spec(
                 "tenant_read",
                 "A customer's read credential, default audience.",
@@ -389,6 +515,7 @@ object ContractVectors {
                 },
                 6,
                 accept("tenant"),
+                backendExpect = backendAccept(),
                 body =
                     listOf(
                         "sub" to text(reader),
@@ -406,6 +533,8 @@ object ContractVectors {
                 scopedInput().apply { set<JsonNode>("placement", placement()) },
                 7,
                 accept("scoped"),
+                // hoglite's tenant routes serve tenant and operator tokens only.
+                backendExpect = backendRefuse(403),
                 body =
                     listOf(
                         "sub" to text(team),
@@ -431,6 +560,7 @@ object ContractVectors {
                 8,
                 accept("operator"),
                 ttl = OPERATOR_TTL,
+                backendExpect = backendAccept(),
                 body =
                     listOf(
                         "sub" to text("issuer:provisioner"),
@@ -533,8 +663,470 @@ object ContractVectors {
                         ),
                     ),
             ),
+            Spec(
+                "operator_routed_without_admin",
+                "A routed operator whose cat grants read, not admin: a bound operator holds every scope on its " +
+                    "catalog whatever the words say, so a binding narrower than admin is refused as malformed, " +
+                    "never read as a reader and never as an operator. hoglite refuses the same token.",
+                "operator",
+                operatorInput().apply {
+                    put("org", ORG)
+                    put("catalog", ORG)
+                    set<JsonNode>("placement", placement())
+                },
+                14,
+                refuse(JwtViolation.MALFORMED),
+                ttl = OPERATOR_TTL,
+                mutation = "cat grants read instead of admin",
+                body =
+                    listOf(
+                        "sub" to text("issuer:provisioner"),
+                        "ten" to text("operator"),
+                        "org" to text(ORG),
+                        "cat" to cat("read"),
+                        "cli" to text("provisioner"),
+                        "rtg" to rtg(),
+                    ),
+            ),
+            Spec(
+                "operator_org_without_binding",
+                "An operator token carrying org but no cat: refused as malformed, never read as a " +
+                    "fleet-wide operator with its org dropped. hoglite accepts an unbound operator only when cat " +
+                    "and org are both absent.",
+                "operator",
+                operatorInput().apply { put("org", ORG) },
+                15,
+                refuse(JwtViolation.MALFORMED),
+                ttl = OPERATOR_TTL,
+                mutation = "org is set with no cat",
+                body =
+                    listOf(
+                        "sub" to text("issuer:provisioner"),
+                        "ten" to text("operator"),
+                        "org" to text(ORG),
+                        "cli" to text("provisioner"),
+                    ),
+            ),
+            Spec(
+                "operator_scope",
+                "An operator token whose binding is spelled in scope rather than cat: refused as malformed, never " +
+                    "read as bound or as fleet-wide. An operator token carries no scope; hoglite refuses any token " +
+                    "carrying one.",
+                "operator",
+                operatorInput(),
+                16,
+                refuse(JwtViolation.MALFORMED),
+                ttl = OPERATOR_TTL,
+                mutation = "scope carries hoglake:<org>:admin with no cat",
+                body =
+                    listOf(
+                        "sub" to text("issuer:provisioner"),
+                        "ten" to text("operator"),
+                        "scope" to text("hoglake:$ORG:admin"),
+                        "cli" to text("provisioner"),
+                    ),
+            ),
+            Spec(
+                "operator_blank_scope",
+                "An operator token whose scope is empty and which carries no cat: refused as malformed, never " +
+                    "read as a fleet-wide operator. An operator token carries no scope, whatever its value; hoglite " +
+                    "refuses any token carrying one.",
+                "operator",
+                operatorInput(),
+                17,
+                refuse(JwtViolation.MALFORMED),
+                ttl = OPERATOR_TTL,
+                mutation = "scope is set to the empty string with no cat",
+                body =
+                    listOf(
+                        "sub" to text("issuer:provisioner"),
+                        "ten" to text("operator"),
+                        "scope" to text(""),
+                        "cli" to text("provisioner"),
+                    ),
+            ),
+            // hoglake accepts each of the following and hoglite refuses it
+            // (docs/auth.md, "Backends that verify the token themselves").
+            Spec(
+                "tenant_routed_third_audience",
+                "A routed token with a third audience: hoglake needs its own in aud, hoglite exactly two.",
+                "client",
+                routedReader(),
+                18,
+                accept("tenant"),
+                mutation = "aud gains a third value, other-service",
+                backendExpect = backendRefuse(401),
+                extraAudiences = listOf("other-service"),
+                body = routedReaderBody(),
+            ),
+            Spec(
+                "tenant_routed_string_iat",
+                "A routed token whose iat is a string: hoglake reads only an integer iat, hoglite refuses any other.",
+                "client",
+                routedReader(),
+                19,
+                accept("tenant"),
+                mutation = "iat is the string form of issued_at",
+                backendExpect = backendRefuse(401),
+                body = routedReaderBody() + ("iat" to text(ISSUED_AT.toString())),
+            ),
+            Spec(
+                "operator_routed_without_org",
+                "A routed operator token with no org: hoglake reads org only to log it, hoglite requires it.",
+                "operator",
+                operatorInput().apply {
+                    put("catalog", ORG)
+                    set<JsonNode>("placement", placement())
+                },
+                20,
+                accept("operator"),
+                ttl = OPERATOR_TTL,
+                mutation = "the org claim is omitted",
+                backendExpect = backendRefuse(401),
+                body =
+                    listOf(
+                        "sub" to text("issuer:provisioner"),
+                        "ten" to text("operator"),
+                        "cat" to cat("admin"),
+                        "cli" to text("provisioner"),
+                        "rtg" to rtg(),
+                    ),
+            ),
+            Spec(
+                "operator_routed_empty_sub",
+                "A routed operator token whose sub is the empty string: " +
+                    "hoglake needs a string, hoglite a non-empty one.",
+                "operator",
+                operatorInput().apply {
+                    put("org", ORG)
+                    put("catalog", ORG)
+                    set<JsonNode>("placement", placement())
+                },
+                21,
+                accept("operator"),
+                ttl = OPERATOR_TTL,
+                mutation = "sub is the empty string",
+                backendExpect = backendRefuse(401),
+                body =
+                    listOf(
+                        "sub" to text(""),
+                        "ten" to text("operator"),
+                        "org" to text(ORG),
+                        "cat" to cat("admin"),
+                        "cli" to text("provisioner"),
+                        "rtg" to rtg(),
+                    ),
+            ),
+            Spec(
+                "tenant_routed_without_ten",
+                "A routed token that omits ten: hoglake reads it as tenant, hoglite requires ten to say so.",
+                "client",
+                routedReader(),
+                22,
+                accept("tenant"),
+                mutation = "the ten claim is omitted",
+                backendExpect = backendRefuse(403),
+                body = routedReaderBody().filter { it.first != "ten" },
+            ),
+            Spec(
+                "tenant_routed_extra_rtg_key",
+                "A routed token whose rtg carries a key besides b, be and t: refused here, as hoglite refuses it.",
+                "client",
+                routedReader(),
+                23,
+                refuse(JwtViolation.MALFORMED),
+                mutation = "rtg gains a key, x",
+                body =
+                    routedReaderBody().map { (k, v) ->
+                        k to if (k == "rtg") rtg().put("x", "1") else v
+                    },
+            ),
+            Spec(
+                "tenant_routed_empty_org",
+                "A routed token whose org is the empty string: hoglake needs a string, hoglite a non-empty one.",
+                "client",
+                routedReader(),
+                24,
+                accept("tenant"),
+                mutation = "org is the empty string",
+                backendExpect = backendRefuse(401),
+                body = routedReaderBody().map { (k, v) -> k to if (k == "org") text("") else v },
+            ),
+            Spec(
+                "tenant_routed_empty_jti",
+                "A routed token whose jti is the empty string: hoglake needs a string, hoglite a non-empty one.",
+                "client",
+                routedReader(),
+                25,
+                accept("tenant"),
+                mutation = "jti is the empty string",
+                backendExpect = backendRefuse(401),
+                body = routedReaderBody() + ("jti" to text("")),
+            ),
+            Spec(
+                "tenant_routed_string_nbf",
+                "A routed token whose nbf is a string: hoglake reads only an integer nbf, hoglite refuses any other.",
+                "client",
+                routedReader(),
+                26,
+                accept("tenant"),
+                mutation = "nbf is the string form of issued_at",
+                backendExpect = backendRefuse(401),
+                body = routedReaderBody() + ("nbf" to text(ISSUED_AT.toString())),
+            ),
+            Spec(
+                "tenant_routed_with_scope",
+                "A routed token that also carries scope, with no hoglake value in it: " +
+                    "hoglake ignores it, hoglite refuses any scope claim.",
+                "client",
+                routedReader(),
+                27,
+                accept("tenant"),
+                mutation = "scope openid is added",
+                backendExpect = backendRefuse(403),
+                body = routedReaderBody() + ("scope" to text("openid")),
+            ),
+            Spec(
+                "tenant_routed_with_usr",
+                "A routed tenant token that carries usr: hoglake ignores it, hoglite refuses any usr claim.",
+                "client",
+                routedReader(),
+                28,
+                accept("tenant"),
+                mutation = "usr is added",
+                backendExpect = backendRefuse(403),
+                body = routedReaderBody() + ("usr" to text(owner)),
+            ),
+            Spec(
+                "tenant_routed_with_prd",
+                "A routed token whose ten is tenant and that carries prd: hoglake ignores it, " +
+                    "hoglite refuses any prd claim.",
+                "client",
+                routedReader(),
+                29,
+                accept("tenant"),
+                mutation = "prd is added",
+                backendExpect = backendRefuse(403),
+                body = routedReaderBody() + ("prd" to prd()),
+            ),
+            Spec(
+                "tenant_append_table",
+                "An append-only table token paired with tab: grants append on one catalog and names its table UUID.",
+                "client",
+                appendWriter(),
+                33,
+                accept("tenant"),
+                body = appendWriterBody(),
+            ),
+            Spec(
+                "tenant_tab_beside_write",
+                "A tenant token with tab and both append and write in cat is refused as invalid_token.",
+                "client",
+                appendWriter(),
+                34,
+                refuse("invalid_token"),
+                mutation = "write is added beside append in cat",
+                body =
+                    appendWriterBody().filterNot { it.first == "cat" } +
+                        (
+                            "cat" to
+                                mapper.createObjectNode().apply {
+                                    putArray(ORG).add("append").add("write")
+                                }
+                        ),
+            ),
+            Spec(
+                "tenant_tab_without_append",
+                "A tenant token carrying tab with read scope instead of append is refused as invalid_token.",
+                "client",
+                appendWriter(),
+                35,
+                refuse("invalid_token"),
+                mutation = "cat scope is changed from append to read",
+                body = appendWriterBody().filterNot { it.first == "cat" } + ("cat" to cat("read")),
+            ),
+            Spec(
+                "tenant_append_without_tab",
+                "A tenant token granting append without a tab claim is refused as invalid_token.",
+                "client",
+                appendWriter(),
+                36,
+                refuse("invalid_token"),
+                mutation = "tab is removed",
+                body = appendWriterBody().filterNot { it.first == "tab" },
+            ),
+            Spec(
+                "tenant_tab_empty",
+                "A tenant token with append and an empty tab object is refused as invalid_token.",
+                "client",
+                appendWriter(),
+                37,
+                refuse("invalid_token"),
+                mutation = "tab is replaced with an empty object",
+                body = appendWriterBody().filterNot { it.first == "tab" } + ("tab" to mapper.createObjectNode()),
+            ),
+            Spec(
+                "tenant_tab_key_without_append",
+                "A tenant token whose tab names a catalog not granted append in cat is refused as invalid_token.",
+                "client",
+                appendWriter(),
+                38,
+                refuse("invalid_token"),
+                mutation = "extra catalog added to tab",
+                body =
+                    appendWriterBody().filterNot { it.first == "tab" } +
+                        (
+                            "tab" to
+                                mapper.createObjectNode().apply {
+                                    putArray(ORG).add(TABLE_UUID)
+                                    putArray("other").add(TABLE_UUID_2)
+                                }
+                        ),
+            ),
+            Spec(
+                "tenant_append_beside_read",
+                "A tenant token mixing append in one catalog with read in another is refused as invalid_token.",
+                "client",
+                appendWriter(),
+                39,
+                refuse("invalid_token"),
+                mutation = "second catalog with read added to cat",
+                body =
+                    appendWriterBody().filterNot { it.first == "cat" } +
+                        (
+                            "cat" to
+                                mapper.createObjectNode().apply {
+                                    putArray(ORG).add("append")
+                                    putArray("other").add("read")
+                                }
+                        ),
+            ),
+            Spec(
+                "scoped_with_tab",
+                "A scoped token carrying tab is refused as invalid_token.",
+                "client",
+                tenantInput("hlc_scoped", "scoped-client", "write", false).apply {
+                    set<JsonNode>("teams", teams())
+                },
+                40,
+                refuse("invalid_token"),
+                mutation = "tab is added to a scoped token",
+                body =
+                    listOf(
+                        "sub" to text("hlc_scoped"),
+                        "ten" to text("scoped"),
+                        "org" to text(ORG),
+                        "cat" to cat("write"),
+                        "tab" to tab(TABLE_UUID),
+                        "cli" to text("scoped-client"),
+                        "prd" to prd(),
+                    ),
+            ),
+            Spec(
+                "tenant_tab_with_rtg",
+                "An append-only table token carrying rtg is refused as invalid_token.",
+                "client",
+                appendWriter(),
+                41,
+                refuse("invalid_token"),
+                mutation = "rtg is added",
+                body = appendWriterBody() + ("rtg" to rtg()),
+            ),
+            Spec(
+                "tenant_tab_with_scope",
+                "An append-only table token carrying scope is refused as invalid_token.",
+                "client",
+                appendWriter(),
+                42,
+                refuse("invalid_token"),
+                mutation = "scope openid is added",
+                body = appendWriterBody() + ("scope" to text("openid")),
+            ),
+            Spec(
+                "tenant_tab_malformed_uuid",
+                "An append-only table token with a non-UUID entry in tab is refused as invalid_token.",
+                "client",
+                appendWriter(),
+                43,
+                refuse("invalid_token"),
+                mutation = "tab entry replaced with non-UUID string",
+                body = appendWriterBody().filterNot { it.first == "tab" } + ("tab" to tab("not-a-uuid")),
+            ),
+            Spec(
+                "tenant_tab_too_many_entries",
+                "An append-only table token with 201 entries in tab is refused as invalid_token.",
+                "client",
+                appendWriter(),
+                44,
+                refuse("invalid_token"),
+                mutation = "tab populated with 201 distinct UUIDs",
+                body =
+                    appendWriterBody().filterNot { it.first == "tab" } +
+                        (
+                            "tab" to
+                                mapper.createObjectNode().apply {
+                                    val arr = putArray(ORG)
+                                    for (idx in 1..201) {
+                                        arr.add("0190c1d2-e3f4-7a5b-8c9d-%012x".format(idx))
+                                    }
+                                }
+                        ),
+            ),
+            Spec(
+                "tenant_scope_append",
+                "An OAuth scope claim granting hoglake:lake:append is refused as invalid_token.",
+                "client",
+                appendWriter(),
+                45,
+                refuse("invalid_token"),
+                mutation = "cat and tab replaced with OAuth scope hoglake:lake:append",
+                body =
+                    listOf(
+                        "sub" to text("hlc_append0123456789abcdef"),
+                        "ten" to text("tenant"),
+                        "org" to text(ORG),
+                        "scope" to text("hoglake:lake:append"),
+                        "cli" to text("stream-writer"),
+                    ),
+            ),
         )
     }
+
+    private fun tab(vararg uuids: String): ObjectNode =
+        mapper.createObjectNode().apply {
+            val arr = putArray(ORG)
+            uuids.forEach { arr.add(it) }
+        }
+
+    private fun appendWriter(): ObjectNode =
+        tenantInput("hlc_append0123456789abcdef", "stream-writer", "append", false).apply {
+            set<JsonNode>("tables", tab(TABLE_UUID))
+        }
+
+    private fun appendWriterBody(): List<Pair<String, JsonNode>> =
+        listOf(
+            "sub" to mapper.valueToTree("hlc_append0123456789abcdef"),
+            "ten" to mapper.valueToTree("tenant"),
+            "org" to mapper.valueToTree(ORG),
+            "cat" to cat("append"),
+            "tab" to tab(TABLE_UUID),
+            "cli" to mapper.valueToTree("stream-writer"),
+        )
+
+    private fun routedReader(): ObjectNode =
+        tenantInput("hlc_0123456789abcdef01234567", "pyhoglake-reader", "read", false).apply {
+            set<JsonNode>("placement", placement())
+        }
+
+    private fun routedReaderBody(): List<Pair<String, JsonNode>> =
+        listOf(
+            "sub" to mapper.valueToTree("hlc_0123456789abcdef01234567"),
+            "ten" to mapper.valueToTree("tenant"),
+            "org" to mapper.valueToTree(ORG),
+            "cat" to cat("read"),
+            "cli" to mapper.valueToTree("pyhoglake-reader"),
+            "rtg" to rtg(),
+        )
 
     internal fun sign(
         header: JsonNode,

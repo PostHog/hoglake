@@ -25,6 +25,7 @@ import com.posthog.hoglake.api.parseExpectedTableUuid
 import com.posthog.hoglake.api.parseLongQuery
 import com.posthog.hoglake.api.parsePartitionFilter
 import com.posthog.hoglake.api.parsePartitionLookupValues
+import com.posthog.hoglake.api.parseScanPaging
 import com.posthog.hoglake.api.parseScanRequest
 import com.posthog.hoglake.api.parseScanStatsRequest
 import com.posthog.hoglake.commit.commitFingerprint
@@ -35,6 +36,8 @@ import com.posthog.hoglake.model.SplitOffsets
 import com.posthog.hoglake.model.validateSplitOffsets
 import com.posthog.hoglake.service.ColumnTrees
 import com.posthog.hoglake.service.PartitionLookupCursor
+import com.posthog.hoglake.service.ScanPageLimits
+import com.posthog.hoglake.service.ScanPageToken
 import com.posthog.hoglake.service.TableCreationDefinition
 import com.posthog.hoglake.service.TableCreationDefinitionCodec
 import com.posthog.hoglake.wireObjectMapper
@@ -126,6 +129,69 @@ class WireDtoParseFuzzTest {
             check(cursor.encode() == data.toString(Charsets.UTF_8))
         } catch (e: Exception) {
             check(e is PartitionLookupInvalidRequest) { "partition lookup cursor escaped: $e" }
+        }
+
+        // GET .../scan/pages' `page_token`. Generated half: fields from
+        // different input bytes, checked against the documented ASCII
+        // layout, not only against parse(encode()).
+        fun longAt(from: Int) =
+            data.drop(from).take(8).fold(0L) { acc, byte -> (acc shl 8) xor (byte.toLong() and 255) }
+        val generatedToken =
+            ScanPageToken(
+                snapshot = generatedLong,
+                afterRow = (longAt(8) and Long.MAX_VALUE) - 1,
+                afterId = (longAt(16) and Long.MAX_VALUE) - 1,
+                pageSize = ((longAt(24) and Long.MAX_VALUE) % ScanPageLimits.MAX_PAGE_SIZE_CEILING).toInt() + 1,
+                scope =
+                    "%064x".format(
+                        java.math.BigInteger(1, java.security.MessageDigest.getInstance("SHA-256").digest(data)),
+                    ),
+            )
+        val generatedTokenText = generatedToken.encode()
+        check(
+            java.util.Base64.getUrlDecoder().decode(generatedTokenText).toString(Charsets.US_ASCII) ==
+                with(generatedToken) { "1|r|$snapshot|$afterRow|$afterId|$pageSize|$scope" },
+        )
+        check(ScanPageToken.parse(generatedTokenText) == generatedToken)
+        // Arbitrary half, against a reference grammar on the independently
+        // decoded payload: parse accepts exactly what the reference accepts,
+        // with the same fields, and refuses everything else as `malformed`.
+        // The input is tried as a token and, base64url-encoded, as a payload,
+        // so byte mutations reach the payload grammar too.
+        val urlEncoder = java.util.Base64.getUrlEncoder().withoutPadding()
+        for (raw in listOf(data.toString(Charsets.UTF_8), urlEncoder.encodeToString(data))) {
+            val expected = referenceScanToken(raw)
+            val actual =
+                try {
+                    ScanPageToken.parse(raw)
+                } catch (e: Exception) {
+                    check(e is HoglakeException.ScanPageTokenInvalid && e.reason == "malformed") {
+                        "scan page_token escaped: $e"
+                    }
+                    null
+                }
+            check(actual == expected) { "scan page_token parse disagrees with the grammar: $actual != $expected" }
+        }
+
+        // `page_size` and `page_token` as the route reads them: a size is
+        // exactly the ASCII decimals of 1..50000 (no sign, no space), and a
+        // refusal is a 400, never another exception.
+        val rawParam = data.toString(Charsets.UTF_8)
+        val expectedSize =
+            rawParam.takeIf { Regex("^[0-9]{1,5}$").matches(it) }
+                ?.toInt()?.takeIf { it in 1..ScanPageLimits.MAX_PAGE_SIZE_CEILING }
+        try {
+            val paging = parseScanPaging(listOf(rawParam), null)
+            check(paging.pageSize == expectedSize && paging.token == null) { "page_size $rawParam read as $paging" }
+        } catch (e: Exception) {
+            check(e is io.ktor.server.plugins.BadRequestException && expectedSize == null) {
+                "page_size $rawParam escaped or was refused: $e"
+            }
+        }
+        try {
+            check(parseScanPaging(null, listOf(rawParam)).token == ScanPageToken.parse(rawParam))
+        } catch (e: Exception) {
+            check(e is HoglakeException.ScanPageTokenInvalid) { "page_token escaped: $e" }
         }
 
         try {
@@ -413,6 +479,34 @@ class WireDtoParseFuzzTest {
             wireParseFailsOnlyWithMappedExceptions(data)
         }
     }
+
+    /**
+     * The `page_token` grammar, written independently of [ScanPageToken]:
+     * unpadded base64url whose standard re-encoding is the input itself,
+     * of `1|r|<snapshot>|<afterRow>|<afterId>|<pageSize>|<scope>` with
+     * canonical decimals, snapshot >= 0, after keys >= -1, page size in
+     * 1..50000 and a scope of 64 lowercase hex digits. Null when refused.
+     */
+    private fun referenceScanToken(raw: String): ScanPageToken? {
+        if (raw.isEmpty() || raw.length > 1024 || raw.any { it !in scanTokenAlphabet }) return null
+        val payload =
+            try {
+                java.util.Base64.getUrlDecoder().decode(raw)
+            } catch (_: IllegalArgumentException) {
+                return null
+            }
+        if (java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(payload) != raw) return null
+        if (payload.any { it < 0 }) return null
+        val match = scanTokenPayload.matchEntire(payload.toString(Charsets.US_ASCII)) ?: return null
+        val (snapshot, afterRow, afterId, pageSize, scope) = match.destructured
+        val numbers = listOf(snapshot, afterRow, afterId).map { it.toLongOrNull() ?: return null }
+        val size = pageSize.toIntOrNull()?.takeIf { it in 1..50_000 } ?: return null
+        return ScanPageToken(numbers[0], numbers[1], numbers[2], size, scope)
+    }
+
+    private val scanTokenAlphabet = ('A'..'Z') + ('a'..'z') + ('0'..'9') + '-' + '_'
+    private val scanTokenPayload =
+        Regex("""1\|r\|(0|[1-9][0-9]*)\|(-1|0|[1-9][0-9]*)\|(-1|0|[1-9][0-9]*)\|([1-9][0-9]*)\|([0-9a-f]{64})""")
 
     /** ContentNegotiation turns every parse failure into a 400; not a finding. */
     private fun <T> parseOrNull(parse: () -> T): T? =

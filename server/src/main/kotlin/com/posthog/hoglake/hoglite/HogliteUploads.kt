@@ -1,6 +1,7 @@
 package com.posthog.hoglake.hoglite
 
 import com.posthog.hoglake.model.HoglakeException
+import com.posthog.hoglake.model.pathStaysUnder
 import com.posthog.hoglake.service.UploadBackend
 import com.posthog.hoglake.service.UploadClaim
 import java.time.Instant
@@ -47,9 +48,7 @@ internal class HogliteUploads(
             val dataPath = store.trustedDataPath(catalog, store.meta(catalog))
             val path = "$normalized/trino-upload/${UUID.randomUUID()}.${if (kind == "data") "parquet" else "puffin"}"
             val root = dataPath.trimEnd('/') + "/"
-            if (!path.startsWith(root) || path.any { it.isWhitespace() || it.isISOControl() } ||
-                path.removePrefix(root).split('/').any { it.isEmpty() || it == "." || it == ".." }
-            ) {
+            if (!pathStaysUnder(path, root)) {
                 throw HoglakeException.Validation("upload prefix must stay under the catalog data_path")
             }
             val now = Instant.now()
@@ -57,7 +56,9 @@ internal class HogliteUploads(
             // The path is a fresh random UUID, so this races nothing;
             // INSERT OR IGNORE makes a retry of the SAME upload_id
             // idempotent, and the identity check below rejects a reuse
-            // that changed the definition.
+            // that changed the definition. Claim, renew and abandon are
+            // replay-safe (runTx's default): each sets a state its replay
+            // re-sets, so an unknown outcome keeps its Retry-After.
             store.runTx(
                 catalog,
                 HogliteCatalogStore.freshTxid("upload-claim"),
@@ -98,6 +99,9 @@ internal class HogliteUploads(
                     expires,
                     owner.toString(),
                 )
+            // Replay-safe as a FRESH renewal (#682), not a repeat: a retry
+            // after a lost answer extends the claims active then, from
+            // then, those made since included, as the next renewal would.
             return store.runTx(catalog, HogliteCatalogStore.freshTxid("upload-renew"), null, tx)[idx]
                 .affected.toInt()
         }

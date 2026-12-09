@@ -1,9 +1,11 @@
 package com.posthog.hoglake.store
 
+import com.posthog.hoglake.auth.scopedLookup
 import com.posthog.hoglake.model.DataFile
 import com.posthog.hoglake.model.DeleteFile
 import com.posthog.hoglake.model.HoglakeException
 import com.posthog.hoglake.model.ScanFile
+import com.posthog.hoglake.model.ScanPage
 import com.posthog.hoglake.model.StatsState
 import com.posthog.hoglake.model.TableInfo
 import com.posthog.hoglake.model.TableSummaryInfo
@@ -82,10 +84,10 @@ class MountReadService(
     )
 
     /** One scan under the shared cap, counted and timed against [label]: a mount's name or a stream's family label. */
-    private fun underCap(
+    private fun <R> underCap(
         label: String,
-        plan: () -> List<ScanFile>,
-    ): List<ScanFile> =
+        plan: () -> R,
+    ): R =
         withPermit(label) {
             val inFlight = Metrics.mountScanInFlight(label)?.also { it.incrementAndGet() }
             val started = System.nanoTime()
@@ -199,12 +201,31 @@ class MountReadService(
         atTimestamp: Instant?,
         columnStats: ScanService.ColumnStatsRequest?,
         splitOffsets: Boolean,
-    ): List<ScanFile> =
+    ): List<ScanFile> = streamScanPage(half, name, snapshot, atTimestamp, columnStats, splitOffsets).files
+
+    /**
+     * [streamScan] as the paged route answers it: the whole scoped plan as
+     * one page whose `next_page_token` is null. A stream scan is not paged
+     * yet, so it keeps its file budget.
+     */
+    fun streamScanPage(
+        half: StreamHalf,
+        name: String,
+        snapshot: Long?,
+        atTimestamp: Instant?,
+        columnStats: ScanService.ColumnStatsRequest?,
+        splitOffsets: Boolean,
+    ): ScanPage =
         underCap(half.label) {
             inScanTransaction(half.label) { h ->
                 val (at, table, fieldId) = requireStreamTable(h, half, name, snapshot, atTimestamp)
                 val scope = streamScope(h, half, table, fieldId, at)
-                scopedScan(h, half.label, table, scope, at, columnStats, splitOffsets)
+                ScanPage(
+                    at,
+                    table.tableUuid,
+                    scopedScan(h, half.label, table, scope, at, columnStats, splitOffsets),
+                    null,
+                )
             }
         }
 
@@ -226,43 +247,33 @@ class MountReadService(
     }
 
     /**
-     * The live table [name] of the stream namespace at the read snapshot, or
+     * The table [name] of the stream namespace at the read snapshot, or
      * null. Found by (stream catalog id, stream namespace id, name) and no
-     * other way, so a table of another namespace is never returned.
+     * other way, so a table of another namespace is never returned. The name
+     * resolves by fold as every lookup does ([TableRepo.findAt]), so a
+     * published `events` serves the stream table stored as `Events`, under
+     * its stored name. A stream reader is a scoped caller, so a name that
+     * resolves to a legacy pair is missing ([scopedLookup]): the refusal
+     * would name the stream namespace and its tables, which no stream
+     * answer names.
      */
     private fun streamTableAt(
         h: Handle,
         half: StreamHalf,
         at: StreamAt,
         name: String,
-    ): Pinned? =
-        h.createQuery(
-            """
-            SELECT t.table_id, t.table_uuid, tv.comment AS table_comment
-              FROM hog_table_version tv
-              JOIN hog_table t ON t.catalog_id = tv.catalog_id AND t.table_id = tv.table_id
-             WHERE tv.catalog_id = :catalogId AND tv.namespace_id = :namespaceId AND tv.name = :name
-               AND tv.begin_snapshot <= :at AND (tv.end_snapshot IS NULL OR :at < tv.end_snapshot)
-               AND (t.dropped_snapshot IS NULL OR :at < t.dropped_snapshot)
-            """,
+    ): Pinned? {
+        val row = scopedLookup { TableRepo.findAt(h, at.catalogId, at.namespaceId, name, at.at) } ?: return null
+        return Pinned(
+            catalogId = at.catalogId,
+            tableId = row.tableId,
+            tableUuid = row.tableUuid,
+            namespaceId = at.namespaceId,
+            namespace = half.stream.namespace,
+            table = row.name,
+            comment = row.comment,
         )
-            .bind("catalogId", at.catalogId)
-            .bind("namespaceId", at.namespaceId)
-            .bind("name", name)
-            .bind("at", at.at)
-            .map { rs, _ ->
-                Pinned(
-                    catalogId = at.catalogId,
-                    tableId = rs.getLong("table_id"),
-                    tableUuid = rs.getObject("table_uuid", UUID::class.java),
-                    namespaceId = at.namespaceId,
-                    namespace = half.stream.namespace,
-                    table = name,
-                    comment = rs.getString("table_comment"),
-                )
-            }
-            .findOne()
-            .orElse(null)
+    }
 
     /**
      * The published table [name] at its read snapshot, with its team field
@@ -471,6 +482,7 @@ class MountReadService(
             files.count { it.dataFile.statsState == StatsState.PROVIDED }.toLong(),
             leafFieldIds,
             request,
+            pageable = false,
         )
         val provided = files.filter { it.dataFile.statsState == StatsState.PROVIDED }.map { it.dataFile.dataFileId }
         val rowsByFile =

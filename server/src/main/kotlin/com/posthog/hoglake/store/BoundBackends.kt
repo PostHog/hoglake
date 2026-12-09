@@ -14,6 +14,7 @@ import com.posthog.hoglake.model.MaintenanceTask
 import com.posthog.hoglake.model.MaintenanceTrigger
 import com.posthog.hoglake.model.PartitionListing
 import com.posthog.hoglake.model.PartitionLookup
+import com.posthog.hoglake.model.PartitionLookupInvalidRequest
 import com.posthog.hoglake.model.PartitionStatsReport
 import com.posthog.hoglake.model.RehydrateResult
 import com.posthog.hoglake.model.RetirementResult
@@ -29,6 +30,7 @@ import com.posthog.hoglake.service.OptionsBackend
 import com.posthog.hoglake.service.PartitionListingBackend
 import com.posthog.hoglake.service.PartitionListingService
 import com.posthog.hoglake.service.PartitionLookupBackend
+import com.posthog.hoglake.service.PartitionLookupCursor
 import com.posthog.hoglake.service.PartitionStatsBackend
 import com.posthog.hoglake.service.PatchField
 import com.posthog.hoglake.service.RetirementBackend
@@ -66,7 +68,7 @@ internal class BoundUploads(
         catalog: String,
         owner: UUID,
     ): Int {
-        grant.open(catalog)
+        grant.mutation(catalog, scopedAllowed = true)
         return inner.renew(catalog, owner)
     }
 
@@ -76,7 +78,7 @@ internal class BoundUploads(
         owner: UUID,
         paths: List<String>,
     ): Int {
-        grant.open(catalog)
+        grant.mutation(catalog, scopedAllowed = true)
         return inner.abandon(catalog, owner, paths)
     }
 
@@ -84,7 +86,7 @@ internal class BoundUploads(
         catalog: String,
         limit: Int,
     ): Int {
-        grant.closed(catalog)
+        grant.mutation(catalog)
         return inner.scheduleExpired(catalog, limit)
     }
 }
@@ -98,8 +100,9 @@ internal class BoundTableCreations(
         operationId: UUID,
         definition: TableCreationDefinition,
     ): TableCreation {
-        grant.write(catalog, definition.namespace)
-        return inner.prepare(catalog, operationId, definition)
+        // The definition is stored and resolved again at publish, so it names the namespace that was authorized.
+        val stored = grant.write(catalog, definition.namespace)
+        return inner.prepare(catalog, operationId, definition.copy(namespace = stored))
     }
 
     /** The namespace is the creation's own, known only once it is read: read, then checked, then answered. */
@@ -107,7 +110,8 @@ internal class BoundTableCreations(
         catalog: String,
         operationId: UUID,
     ): TableCreation {
-        grant.open(catalog)
+        // The PostgreSQL status operation can expire a table creation.
+        grant.mutation(catalog, scopedAllowed = true)
         val creation = inner.status(catalog, operationId)
         grant.read(catalog, operationId, creation.definition.namespace)
         return creation
@@ -145,8 +149,8 @@ internal class BoundAlters(
         author: String?,
         message: String?,
     ): TableInfo {
-        grant.write(catalog, namespace)
-        return inner.alterTable(catalog, namespace, table, ops, expectedTableUuid, readSnapshot, author, message)
+        val stored = grant.write(catalog, namespace)
+        return inner.alterTable(catalog, stored, table, ops, expectedTableUuid, readSnapshot, author, message)
     }
 }
 
@@ -163,8 +167,8 @@ internal class BoundViews(
         author: String?,
         message: String?,
     ): ViewInfo {
-        grant.write(catalog, namespace)
-        return inner.create(catalog, namespace, name, sql, dialect, author, message)
+        val stored = grant.write(catalog, namespace)
+        return inner.create(catalog, stored, name, sql, dialect, author, message)
     }
 
     override fun get(
@@ -172,16 +176,16 @@ internal class BoundViews(
         namespace: String,
         name: String,
     ): ViewInfo {
-        grant.read(catalog, namespace)
-        return inner.get(catalog, namespace, name)
+        val stored = grant.read(catalog, namespace)
+        return inner.get(catalog, stored, name)
     }
 
     override fun list(
         catalog: String,
         namespace: String,
     ): List<ViewInfo> {
-        grant.read(catalog, namespace)
-        return inner.list(catalog, namespace)
+        val stored = grant.read(catalog, namespace)
+        return inner.list(catalog, stored)
     }
 
     override fun drop(
@@ -191,8 +195,8 @@ internal class BoundViews(
         author: String?,
         message: String?,
     ): CommitResult {
-        grant.write(catalog, namespace)
-        return inner.drop(catalog, namespace, name, author, message)
+        val stored = grant.write(catalog, namespace)
+        return inner.drop(catalog, stored, name, author, message)
     }
 }
 
@@ -207,8 +211,8 @@ internal class BoundPartitionStats(
         table: String?,
         limit: Int,
     ): PartitionStatsReport {
-        if (namespace == null) grant.closed(catalog) else grant.read(catalog, namespace)
-        return inner.partitionStats(catalog, namespace, table, limit)
+        val stored = if (namespace == null) null.also { grant.closed(catalog) } else grant.read(catalog, namespace)
+        return inner.partitionStats(catalog, stored, table, limit)
     }
 }
 
@@ -225,9 +229,10 @@ internal class BoundPartitionListing(
         limit: Int,
         offset: Int,
         filters: List<PartitionListingService.Filter>,
+        allowedTableUuids: Set<String>?,
     ): PartitionListing {
-        grant.read(catalog, namespace)
-        return inner.listPartitions(catalog, namespace, table, sort, desc, limit, offset, filters)
+        val stored = grant.read(catalog, namespace)
+        return inner.listPartitions(catalog, stored, table, sort, desc, limit, offset, filters, allowedTableUuids)
     }
 }
 
@@ -244,9 +249,22 @@ internal class BoundPartitionLookup(
         snapshot: Long?,
         limit: Int?,
         cursor: String?,
+        allowedTableUuids: Set<String>?,
     ): PartitionLookup {
-        grant.read(catalog, namespace)
-        return inner.lookup(catalog, namespace, table, specId, values, snapshot, limit, cursor)
+        // A continuation without `snapshot` is still pinned: the backend resolves the stored name at the
+        // cursor's snapshot, so that is the pin the grant checks. The cursor is unsigned, so its pin is the
+        // caller's choice. One that does not parse is left to the backend's own refusal.
+        // MUTATION: check `snapshot` alone and a cursor pins a scoped read where the grant never looks.
+        val pin =
+            snapshot ?: cursor?.let {
+                try {
+                    PartitionLookupCursor.parse(it).snapshot
+                } catch (_: PartitionLookupInvalidRequest) {
+                    null
+                }
+            }
+        val stored = grant.readAt(catalog, namespace, pin, null)
+        return inner.lookup(catalog, stored, table, specId, values, snapshot, limit, cursor, allowedTableUuids)
     }
 }
 
@@ -268,7 +286,7 @@ internal class BoundOptions(
         author: String?,
         message: String?,
     ): CatalogOptions {
-        grant.closed(catalog)
+        grant.mutation(catalog)
         return inner.patch(catalog, snapshotRetentionSeconds, consumerFloor, author, message)
     }
 }
@@ -282,7 +300,7 @@ internal class BoundExpiry(
         batchSize: Int,
         trigger: MaintenanceTrigger,
     ): ExpiryResult {
-        grant.closed(catalog)
+        grant.mutation(catalog)
         return inner.runOnce(catalog, batchSize, trigger)
     }
 }
@@ -296,7 +314,7 @@ internal class BoundCleanup(
         batchSize: Int,
         trigger: MaintenanceTrigger,
     ): CleanupResult {
-        grant.closed(catalog)
+        grant.mutation(catalog)
         return inner.runOnce(catalog, batchSize, trigger)
     }
 }
@@ -310,7 +328,7 @@ internal class BoundCompaction(
         batchOverride: Int?,
         trigger: MaintenanceTrigger,
     ): CompactionResult {
-        grant.closed(catalog)
+        grant.mutation(catalog)
         return inner.runOnce(catalog, batchOverride, trigger)
     }
 }
@@ -323,7 +341,7 @@ internal class BoundRetirement(
         catalog: String,
         trigger: MaintenanceTrigger,
     ): RetirementResult {
-        grant.closed(catalog)
+        grant.mutation(catalog)
         return inner.runOnce(catalog, trigger)
     }
 }
@@ -337,7 +355,7 @@ internal class BoundHydratorMaintenance(
         namespace: String?,
         table: String?,
     ): RehydrateResult {
-        grant.closed(catalog)
+        grant.mutation(catalog)
         return inner.rehydrateFailed(catalog, namespace, table)
     }
 }

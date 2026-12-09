@@ -7,6 +7,7 @@ import com.posthog.hoglake.model.ColType
 import com.posthog.hoglake.model.Column
 import com.posthog.hoglake.model.ColumnDef
 import com.posthog.hoglake.model.HoglakeException
+import com.posthog.hoglake.model.NamespaceInfo
 import com.posthog.hoglake.model.ObjectPrefix
 import com.posthog.hoglake.model.PartitionFieldDef
 import com.posthog.hoglake.model.PartitionSpec
@@ -55,7 +56,15 @@ import java.util.UUID
  * row is deleted instead of ended — it was never visible at any
  * snapshot, and end == begin would violate the schema CHECK.
  */
-class AlterService(private val jdbi: Jdbi) : AlterBackend {
+class AlterService(
+    private val jdbi: Jdbi,
+    /**
+     * HOGLAKE_REFUSE_COLLIDING_NAMES: where this service stages the
+     * refusal of a name that collides with a live sibling after ASCII
+     * case folding. See [CollidingNames].
+     */
+    internal val collidingNames: CollidingNames = CollidingNames(),
+) : AlterBackend {
     override fun alterTable(
         catalog: String,
         namespace: String,
@@ -91,9 +100,9 @@ class AlterService(private val jdbi: Jdbi) : AlterBackend {
 
                 if (expectedTableUuid != null && t.tableUuid != expectedTableUuid) {
                     throw HoglakeException.TableRecreated(
-                        "table '$namespace.$table' no longer has the expected UUID: it was " +
+                        "table '${ns.name}.${t.name}' no longer has the expected UUID: it was " +
                             "recreated; re-read it before retrying",
-                        table = "$namespace.$table",
+                        table = "${ns.name}.${t.name}",
                         expectedTableUuid = expectedTableUuid,
                         currentTableUuid = t.tableUuid,
                     )
@@ -123,9 +132,9 @@ class AlterService(private val jdbi: Jdbi) : AlterBackend {
                         // that only knows the old class is unaffected.)
                         throw HoglakeException.DdlSinceReadSnapshot(
                             "concurrent DDL since snapshot $readSnapshot on table(s): " +
-                                "$namespace.$table; re-read the table and re-issue the alter, " +
+                                "${ns.name}.${t.name}; re-read the table and re-issue the alter, " +
                                 "replaying this request cannot succeed",
-                            tables = listOf("$namespace.$table"),
+                            tables = listOf("${ns.name}.${t.name}"),
                             readSnapshot = readSnapshot,
                         )
                     }
@@ -136,6 +145,8 @@ class AlterService(private val jdbi: Jdbi) : AlterBackend {
                 val head = CatalogRepo.findByName(h, catalog)!!.headSnapshotId
                 val state =
                     TableState(
+                        catalogName = cat.name,
+                        ns = ns,
                         cols = TableRepo.columnsAt(h, cat.catalogId, t.tableId, head),
                         name = t.name,
                         comment = t.comment,
@@ -168,7 +179,7 @@ class AlterService(private val jdbi: Jdbi) : AlterBackend {
                     t.tableId,
                 )
                 for (op in ops) {
-                    applyOp(h, cat.catalogId, t.tableId, ns.namespaceId, namespace, alloc.snapshotId, state, op)
+                    applyOp(h, cat.catalogId, t.tableId, ns.namespaceId, alloc.snapshotId, state, op)
                 }
                 receipt(h, cat.catalogId, t, ns.name, state, alloc.snapshotId, exact = true)
             }
@@ -250,6 +261,10 @@ class AlterService(private val jdbi: Jdbi) : AlterBackend {
      * every op produces a new forest.
      */
     private class TableState(
+        /** The catalog's name: where this request's fold collisions are counted ([CollidingNames]). */
+        val catalogName: String,
+        /** The table's namespace, resolved: its STORED name is what messages and refusals quote. */
+        val ns: NamespaceInfo,
         var cols: List<Column>,
         var name: String,
         var comment: String?,
@@ -272,7 +287,6 @@ class AlterService(private val jdbi: Jdbi) : AlterBackend {
         catalogId: Long,
         tableId: Long,
         namespaceId: Long,
-        namespaceName: String,
         snapshot: Long,
         state: TableState,
         op: AlterOp,
@@ -282,7 +296,7 @@ class AlterService(private val jdbi: Jdbi) : AlterBackend {
         is AlterOp.RenameColumn -> renameColumn(h, catalogId, tableId, snapshot, state, op)
         is AlterOp.PromoteColumn -> promoteColumn(h, catalogId, tableId, snapshot, state, op)
         is AlterOp.RenameTable ->
-            renameTable(h, catalogId, tableId, namespaceId, namespaceName, snapshot, state, op)
+            renameTable(h, catalogId, tableId, namespaceId, snapshot, state, op)
         is AlterOp.SetPartitionSpec -> setPartitionSpec(h, catalogId, tableId, snapshot, state, op)
         is AlterOp.SetSortOrder -> setSortOrder(h, catalogId, tableId, snapshot, state, op)
         is AlterOp.SetObjectPrefixField -> setObjectPrefixField(h, catalogId, tableId, snapshot, state, op)
@@ -341,10 +355,11 @@ class AlterService(private val jdbi: Jdbi) : AlterBackend {
         // The NEW name is capped — it reaches here before
         // ColumnTrees.validate, so the identifier pattern has not
         // applied to it. The PARENT is not: `where` is non-empty only
-        // when requireStructParent above resolved every segment against
-        // stored names, so it is already bounded, and clipping it is the
-        // over-application this sweep exists to remove.
-        val where = if (parent == null) "" else " of struct '${op.parent}'"
+        // when requireStructParent above resolved every segment, and it
+        // quotes the STORED spelling of each, so it is already bounded,
+        // and clipping it is the over-application this sweep exists to
+        // remove.
+        val where = if (op.parent == null) "" else " of struct '${storedPath(state, op.parent)}'"
         if (siblings.any { it.def.name == op.def.name }) {
             throw HoglakeException.Validation(
                 "column '${Identifiers.cap(op.def.name)}'$where already exists",
@@ -352,12 +367,20 @@ class AlterService(private val jdbi: Jdbi) : AlterBackend {
         }
         // existingNodes makes the node cap a cap on the POST-GRAFT
         // total. Capping the addition alone would be no cap at all: the
-        // caller simply adds again.
+        // caller simply adds again. The site stages the new subtree's own
+        // fold collisions and a `_hog` prefix in another case.
+        val colliding = collidingNames.at(state.catalogName, tableId, CollidingNames.Parent.TABLE)
         ColumnTrees.validate(
             listOf(op.def),
             depthOffset = parent?.let { depthOf(state, it) } ?: 0,
             existingNodes = state.cols.allNodes().size,
+            colliding = colliding,
         )
+        // A live sibling fold-equal to the new name, after the shape check
+        // so the name has met the identifier policy.
+        siblings.firstOrNull { Identifiers.foldEquals(it.def.name, op.def.name) }?.let { other ->
+            colliding.found(CollidingNames.Kind.COLUMN) { CollidingNames.columnExists(other.def.name, where) }
+        }
         // After the shape check (so the walk below sees a legal tree and
         // every name it quotes has met the identifier policy) and before
         // any file-state query or id allocation: an added column must be
@@ -537,7 +560,8 @@ class AlterService(private val jdbi: Jdbi) : AlterBackend {
         state: TableState,
         op: AlterOp.RenameColumn,
     ) {
-        Identifiers.validateColumn(op.to)
+        val colliding = collidingNames.at(state.catalogName, tableId, CollidingNames.Parent.TABLE)
+        Identifiers.validateColumn(op.to, colliding = colliding)
         val located = requireColumn(state, op.from)
         val col = located.column
         // The field's NAME is in every file's path (`<name>=<value>/`), and
@@ -550,9 +574,14 @@ class AlterService(private val jdbi: Jdbi) : AlterBackend {
             )
         }
         val siblings = located.parent?.children ?: state.cols
+        val where = located.parent?.let { " of struct '${it.def.name}'" } ?: ""
         if (siblings.any { it.def.name == op.to }) {
-            val where = located.parent?.let { " of struct '${it.def.name}'" } ?: ""
             throw HoglakeException.Validation("column '${op.to}'$where already exists")
+        }
+        // Fold-equal to a sibling OTHER than this column, by field id: a
+        // rename that changes only this column's case passes.
+        siblings.firstOrNull { it.fieldId != col.fieldId && Identifiers.foldEquals(it.def.name, op.to) }?.let { other ->
+            colliding.found(CollidingNames.Kind.COLUMN) { CollidingNames.columnExists(other.def.name, where) }
         }
         // The field-id contract guard: files whose parquet schema carries
         // no field ids bind columns by NAME. Renaming while any such file
@@ -728,9 +757,16 @@ class AlterService(private val jdbi: Jdbi) : AlterBackend {
      * guessed" contract's read-side dual).
      *
      * Bounded work: only this column's rows with 4-byte bounds, under the
-     * catalog lock — promote is rare DDL. Rows hydrated concurrently under
-     * the old type can still slip in AFTER this (hydrator race);
-     * compaction's bound-merge skips undecodable widths as the backstop.
+     * catalog lock — promote is rare DDL. A hydrator sweep that read the
+     * old type and has not committed its bounds is invisible to the scan
+     * below; the promote stats fence ([Locks.acquirePromoteStatsFence],
+     * #729) makes that sweep check them against the promoted type
+     * before its COMMIT, or leave them pending if it cannot take the
+     * fence (`Hydrator.writeNarrow`), and makes this scan wait out a
+     * sweep's writes already under way. A compaction group
+     * aggregated under the old type commits under the catalog lock too,
+     * after this transaction, and widens its own bounds to the live type
+     * there (`CompactionService.widenToLiveTypes`).
      *
      * Which promotions need this falls out of the facade mapping rather
      * than a list: bounds are stored in the MAPPED Iceberg type's
@@ -754,12 +790,9 @@ class AlterService(private val jdbi: Jdbi) : AlterBackend {
         from: ColType,
         to: ColType,
     ) {
-        val widen: (ByteArray) -> ByteArray =
-            when (boundReencodeFor(from, to)) {
-                BoundReencode.NONE -> return
-                BoundReencode.INT_TO_LONG -> ::widenIntToLong
-                BoundReencode.FLOAT_TO_DOUBLE -> ::widenFloatToDouble
-            }
+        val reencode = boundReencodeFor(from, to)
+        if (reencode == BoundReencode.NONE) return
+        Locks.acquirePromoteStatsFence(h, catalogId)
 
         data class Stale(val dataFileId: Long, val lower: ByteArray?, val upper: ByteArray?)
 
@@ -796,8 +829,8 @@ class AlterService(private val jdbi: Jdbi) : AlterBackend {
             )
         for (row in stale) {
             batch
-                .bind("lower", row.lower?.let { if (it.size == 4) widen(it) else it })
-                .bind("upper", row.upper?.let { if (it.size == 4) widen(it) else it })
+                .bind("lower", row.lower?.let { IcebergSingleValue.widen(reencode, it) })
+                .bind("upper", row.upper?.let { IcebergSingleValue.widen(reencode, it) })
                 .bind("catalogId", catalogId)
                 .bind("dataFileId", row.dataFileId)
                 .bind("fieldId", fieldId)
@@ -805,14 +838,6 @@ class AlterService(private val jdbi: Jdbi) : AlterBackend {
         }
         batch.execute()
     }
-
-    /** Lossless width promotion of one 4-byte int bound to the long encoding. */
-    private fun widenIntToLong(b: ByteArray): ByteArray =
-        IcebergSingleValue.encode(ColType.LONG, (IcebergSingleValue.decode(ColType.INT, b) as Int).toLong())
-
-    /** Lossless width promotion of one 4-byte float bound to the double encoding. */
-    private fun widenFloatToDouble(b: ByteArray): ByteArray =
-        IcebergSingleValue.encode(ColType.DOUBLE, (IcebergSingleValue.decode(ColType.FLOAT, b) as Float).toDouble())
 
     private fun rewriteMetadata(
         h: Handle,
@@ -840,7 +865,6 @@ class AlterService(private val jdbi: Jdbi) : AlterBackend {
         catalogId: Long,
         tableId: Long,
         namespaceId: Long,
-        namespaceName: String,
         snapshot: Long,
         state: TableState,
         op: AlterOp.RenameTable,
@@ -855,12 +879,18 @@ class AlterService(private val jdbi: Jdbi) : AlterBackend {
                     "every file's path",
             )
         }
-        val existing = TableRepo.findLive(h, catalogId, namespaceId, op.newName)
-        if (existing != null && existing.tableId != tableId) {
-            throw HoglakeException.AlreadyExists(
-                "table '${op.newName}' already exists in namespace '$namespaceName'",
-            )
-        }
+        // Against the namespace's other tables and its views, excluding this
+        // table by id: renaming `Events` to `EVENTS` passes.
+        RelationNames.requireFree(
+            h,
+            catalogId,
+            state.catalogName,
+            state.ns,
+            op.newName,
+            CollidingNames.Kind.TABLE,
+            collidingNames,
+            selfTableId = tableId,
+        )
         endOrDeleteVersionRow(h, catalogId, tableId, snapshot)
         TableRepo.insertVersion(
             h,
@@ -1168,16 +1198,25 @@ class AlterService(private val jdbi: Jdbi) : AlterBackend {
             // row, a restored dump) would otherwise have alter ops act on
             // whichever came first, silently, forever. Belt and
             // suspenders, and loud.
-            val candidates = siblings.filter { it.def.name == segment }
-            if (candidates.size > 1) {
+            val exact = siblings.filter { it.def.name == segment }
+            if (exact.size > 1) {
                 throw HoglakeException.Validation(
-                    "column path '$shown' is ambiguous: ${candidates.size} live columns are named " +
-                        "'$segment' here (field ids ${candidates.map { it.fieldId }.sorted()}); " +
+                    "column path '$shown' is ambiguous: ${exact.size} live columns are named " +
+                        "'$segment' here (field ids ${exact.map { it.fieldId }.sorted()}); " +
                         "the catalog is inconsistent and this ALTER will not guess",
                 )
             }
+            // By fold, as every lookup by name is (NameResolution): the
+            // exact sibling if there is one, otherwise the one fold-equal
+            // sibling, otherwise ambiguous. `payload.UserId` finds
+            // `Payload.userid`.
             current =
-                candidates.singleOrNull()
+                NameResolution.among(
+                    "column",
+                    segment,
+                    siblings,
+                    NameResolution.inTable(state.ns.name, state.name),
+                ) { it.def.name }
                     ?: throw HoglakeException.Validation(
                         if (i == 0) {
                             "column '$shown' does not exist"
@@ -1273,6 +1312,21 @@ class AlterService(private val jdbi: Jdbi) : AlterBackend {
     ): Boolean {
         val (located, _) = resolveVariantShredding(state, op)
         return VariantShredding.same(located.column.def.typeParams, op.shredding)
+    }
+
+    /**
+     * [path] with each segment in its STORED spelling: `payload.kind`
+     * resolves by fold to `Payload.Kind`, and a message quotes the latter.
+     * Re-resolves each prefix; a path is at most the depth cap long.
+     */
+    private fun storedPath(
+        state: TableState,
+        path: String,
+    ): String {
+        val segments = path.split('.')
+        return segments.indices.joinToString(".") { i ->
+            requireColumn(state, segments.take(i + 1).joinToString(".")).column.def.name
+        }
     }
 
     /** Resolve a dotted path that must name an existing struct (add_column's `parent`). */

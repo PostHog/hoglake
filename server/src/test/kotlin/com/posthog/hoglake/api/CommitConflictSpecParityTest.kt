@@ -2,6 +2,7 @@ package com.posthog.hoglake.api
 
 import com.posthog.hoglake.model.CatalogNotEmptyReason
 import com.posthog.hoglake.model.HoglakeException
+import com.posthog.hoglake.model.WriteReplay
 import com.posthog.hoglake.wireObjectMapper
 import org.assertj.core.api.Assertions.assertThat
 import org.junit.jupiter.api.Test
@@ -232,8 +233,25 @@ class CommitConflictSpecParityTest {
         // walk saw all of them.
         val types = exceptionTypes()
         assertThat(types).describedAs("the reflective walk must find the exception types").isNotEmpty
+        // Two deliberate sharers. BackendTokenNotYetValid answers its
+        // parent's `backend_unavailable` (with its own Retry-After) so a
+        // client that retries that code, DuckDB's commit loop included,
+        // waits and retries the same token. A code of its own would read as
+        // an unknown 503 there. Metrics and audit name it separately.
+        // ScanPageTokenInvalid answers `bad_request`, the code the spec gives
+        // every malformed request and the one partition lookup's invalid
+        // cursor answers (PartitionLookupInvalidRequest). Each sharer must
+        // exist and answer exactly the code named here.
+        val deliberateSharers =
+            mapOf("BackendTokenNotYetValid" to "backend_unavailable", "ScanPageTokenInvalid" to "bad_request")
+        assertThat(types.mapNotNull { it.simpleName }).containsAll(deliberateSharers.keys)
+        for (type in types.filter { it.simpleName in deliberateSharers }) {
+            assertThat(errorBody(instantiate(type)).second.error)
+                .describedAs(type.simpleName)
+                .isEqualTo(deliberateSharers.getValue(type.simpleName!!))
+        }
         val codeByType =
-            types.associate { type ->
+            types.filterNot { it.simpleName in deliberateSharers }.associate { type ->
                 val cause = instantiate(type)
                 type.simpleName to (errorBody(cause).second.error)
             }
@@ -301,6 +319,12 @@ class CommitConflictSpecParityTest {
         val ctor = type.primaryConstructor!!
         val args =
             ctor.parameters.map { parameter ->
+                fun unknownParameter(): Nothing =
+                    error(
+                        "add a placeholder for ${parameter.type} in instantiate(), and while " +
+                            "you are there decide whether ${type.simpleName} needs its own " +
+                            "wire code in errorBody",
+                    )
                 when (parameter.type.classifier) {
                     // MountHostRefused relays a host's own code: no arm of its
                     // own to fall out of, so it gets a code no arm answers.
@@ -310,15 +334,25 @@ class CommitConflictSpecParityTest {
                     Int::class -> 503
                     java.util.UUID::class -> java.util.UUID.randomUUID()
                     List::class -> listOf("ns.t")
+                    // CommitOutcomeUnknown's replay class: one wire code for
+                    // every class, which decides the Retry-After header only.
+                    WriteReplay::class -> WriteReplay.CONVERGES
                     // CatalogNotEmpty's reason. One wire code for every
                     // reason, by design (see the exception's KDoc).
                     CatalogNotEmptyReason::class -> CatalogNotEmptyReason.entries.first()
-                    else ->
-                        error(
-                            "add a placeholder for ${parameter.type} in instantiate(), and while " +
-                                "you are there decide whether ${type.simpleName} needs its own " +
-                                "wire code in errorBody",
-                        )
+                    // CommitOutcomeUnknown's applied: it changes the message, not the
+                    // code. Both cases are a 503 a caller must not read as "nothing ran".
+                    // Its tokenLapsed changes neither: still 503 commit_outcome_unknown.
+                    // Only those two: any other Boolean still asks for a decision.
+                    Boolean::class ->
+                        if (type == HoglakeException.CommitOutcomeUnknown::class &&
+                            parameter.name in setOf("applied", "tokenLapsed")
+                        ) {
+                            true
+                        } else {
+                            unknownParameter()
+                        }
+                    else -> unknownParameter()
                 }
             }
         return ctor.call(*args.toTypedArray()) as HoglakeException

@@ -116,6 +116,7 @@ class PartitionListingService(
         limit: Int,
         offset: Int,
         filters: List<Filter>,
+        allowedTableUuids: Set<String>?,
     ): PartitionListing {
         if (limit <= 0) throw HoglakeException.Validation("limit must be positive (got $limit)")
         if (offset < 0) throw HoglakeException.Validation("offset must be >= 0 (got $offset)")
@@ -127,7 +128,7 @@ class PartitionListingService(
         // pool connection held across them is a connection no commit
         // can have — at the cap below that is tens of milliseconds of
         // pinned pool per request for work the database is not doing.
-        val read = jdbi.inTransactionUnchecked { h -> read(h, catalog, namespace, table, filters) }
+        val read = jdbi.inTransactionUnchecked { h -> read(h, catalog, namespace, table, filters, allowedTableUuids) }
 
         val groups = read.rows.map { it.decode(read.tableId, read.labels, read.measured) }
         val matching = groups.filter { it.matches(filters) }
@@ -140,6 +141,7 @@ class PartitionListingService(
             total = matching.size,
             staleSpecGroups = matching.count { it.specId != read.spec?.specId },
             partitions = ordered.drop(offset).take(cappedLimit).map { it.group },
+            tableUuid = read.tableUuid,
         )
     }
 
@@ -152,6 +154,7 @@ class PartitionListingService(
      */
     private class Read(
         val tableId: Long,
+        val tableUuid: java.util.UUID,
         val spec: PartitionSpecSummary?,
         val labels: Map<Pair<Long, Long>, List<PartitionFieldLabels.Field>>,
         val sampledAt: java.time.Instant?,
@@ -172,6 +175,7 @@ class PartitionListingService(
         namespace: String,
         table: String,
         filters: List<Filter>,
+        allowedTableUuids: Set<String>?,
     ): Read {
         // First statement of the transaction: one consistent read-only
         // MVCC snapshot for every query below.
@@ -183,6 +187,11 @@ class PartitionListingService(
         val t =
             TableRepo.findLive(h, cat.catalogId, ns.namespaceId, table)
                 ?: throw HoglakeException.NotFound("table '$namespace.$table' in catalog '$catalog'")
+        // Authorize append-only table callers before filter validation,
+        // sample reads, group limits, or in-memory sorting.
+        if (allowedTableUuids != null && t.tableUuid.toString() !in allowedTableUuids) {
+            throw HoglakeException.NotFound("table '$namespace.$table' in catalog '$catalog'", auditAt = "append_table")
+        }
 
         val headSpec = SpecRepo.specAt(h, cat.catalogId, t.tableId, cat.headSnapshotId)
         val arity = headSpec?.fields?.size ?: 0
@@ -193,7 +202,7 @@ class PartitionListingService(
         filters.firstOrNull { it.keyIndex < 0 || it.keyIndex >= arity }?.let {
             throw HoglakeException.Validation(
                 "partition key_index ${it.keyIndex} is out of range for table " +
-                    "'$namespace.$table' ($arity partition keys)",
+                    "'${ns.name}.${t.name}' ($arity partition keys)",
             )
         }
 
@@ -211,6 +220,7 @@ class PartitionListingService(
         if (published == null) {
             return Read(
                 tableId = t.tableId,
+                tableUuid = t.tableUuid,
                 spec = spec,
                 labels = labels,
                 sampledAt = null,
@@ -233,7 +243,7 @@ class PartitionListingService(
             // who followed that advice would get the identical refusal
             // forever. Point at the endpoint that CAN answer instead.
             throw HoglakeException.Validation(
-                "table '$namespace.$table' has more than $MAX_GROUPS sampled partition groups; " +
+                "table '${ns.name}.${t.name}' has more than $MAX_GROUPS sampled partition groups; " +
                     "this listing decodes, sorts and pages them in memory and refuses above that. " +
                     "A 'filter' does not help (it is applied after the read). Use " +
                     "GET /v1/catalogs/{catalog}/stats/partitions for the catalog-wide ranking.",
@@ -241,6 +251,7 @@ class PartitionListingService(
         }
         return Read(
             tableId = t.tableId,
+            tableUuid = t.tableUuid,
             spec = spec,
             labels = labels,
             sampledAt = published.sampledAt,

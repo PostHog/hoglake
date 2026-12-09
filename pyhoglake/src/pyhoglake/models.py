@@ -585,6 +585,43 @@ class ScanFile:
 
 
 @dataclass(frozen=True)
+class ScanPage:
+    """One page of a paged scan plan (``GET .../scan/pages``).
+
+    ``snapshot_id`` is the snapshot every page of the scan is read at,
+    pinned by the first page. ``next_page_token`` is None on the last page
+    only: a page may hold fewer files than asked, or none, and still have
+    a next one. ``table_uuid`` is the incarnation the pages belong to.
+    """
+
+    snapshot_id: int
+    table_uuid: str
+    files: tuple[ScanFile, ...]
+    next_page_token: str | None
+
+    @classmethod
+    def from_wire(cls, d: dict[str, Any]) -> ScanPage:
+        def build(d: Mapping[str, Any]) -> ScanPage:
+            # Required, null included: a missing token must not read as the end of the plan.
+            token = d["next_page_token"]
+            if token is not None and not isinstance(token, str):
+                raise TypeError(
+                    f"next_page_token: expected a string or null, got {type(token).__name__}"
+                )
+            files = d["files"]
+            if not isinstance(files, list):
+                raise TypeError(f"files: expected an array, got {type(files).__name__}")
+            return cls(
+                snapshot_id=d["snapshot_id"],
+                table_uuid=d["table_uuid"],
+                files=tuple(ScanFile.from_wire(f) for f in files),
+                next_page_token=token,
+            )
+
+        return _wire("ScanPage", d, build)
+
+
+@dataclass(frozen=True)
 class ChangesPlan:
     table_uuid: str
     from_snapshot: int

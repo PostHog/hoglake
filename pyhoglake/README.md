@@ -108,6 +108,26 @@ writes from another process, pass `catalog.refresh().head_snapshot_id`.
 Calling `info()` or passing `snapshot=None` does not clear the DDL snapshot.
 A new handle from `ns.table(name)` has no DDL snapshot and reads the current head.
 
+A Hoglite catalog refuses `scan_plan()` with 422 past 1M files or 512 MiB;
+PostgreSQL answers it, as one very large response, unless the operator
+capped unpaged plans (`HOGLAKE_SCAN_UNPAGED_MAX_FILES`). A table too large for
+`scan_plan()` is planned page by page:
+
+```python
+for page in table.scan_pages(page_size=10_000):  # 1..50,000 files a page
+    for sf in page.files:  # the same ScanFiles as scan_plan(), in row-id order
+        ...
+# or, flattened:
+for sf in table.scan_files():
+    ...
+```
+
+Every page is read at the snapshot the first page pinned (`page.snapshot_id`),
+with the same travel and pin rules as `scan_plan()`. A page may hold fewer
+files than asked, or none, and still have a next one; iteration ends when
+`next_page_token` is None. If that snapshot expires before the last page,
+the next page raises `ExpiredError`: discard the pages read and start again.
+
 A remote schema (`ns.remote`, from the server's `remote: true`) is served by
 another Hoglake and is read-only: every write raises before any upload or
 request. Each of its tables is pinned to the `read_snapshot_id` it loaded

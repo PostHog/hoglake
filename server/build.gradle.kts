@@ -11,7 +11,7 @@ repositories {
     mavenCentral()
 }
 
-val ktorVersion = "3.6.1"
+val ktorVersion = "3.6.2"
 val jdbiVersion = "3.55.0"
 // Current stable, looked up on Maven Central rather than recalled (the
 // 11.8.2 this replaced was 16 months old). Anything before ~11.10 warns
@@ -25,10 +25,10 @@ val jdbiVersion = "3.55.0"
 // the transactional lock through the typed configuration extension. See
 // the comment there — losing that setting HANGS every migration rather
 // than failing it.
-val flywayVersion = "13.12.1"
+val flywayVersion = "13.13.0"
 // >= 1.21.1: older versions pin Docker API 1.32, which OrbStack's Docker 29 rejects.
 val testcontainersVersion = "1.21.4"
-val awsSdkVersion = "2.57.12"
+val awsSdkVersion = "2.59.11"
 
 dependencies {
     // Background loops (BackgroundLoops.kt): explicit pin of the
@@ -46,7 +46,7 @@ dependencies {
     implementation("com.fasterxml.jackson.datatype:jackson-datatype-jsr310:2.23.0")
 
     // Persistence
-    implementation("org.postgresql:postgresql:42.7.14")
+    implementation("org.postgresql:postgresql:42.7.15")
     implementation("com.zaxxer:HikariCP:7.1.0")
     implementation("org.jdbi:jdbi3-core:$jdbiVersion")
     implementation("org.jdbi:jdbi3-kotlin:$jdbiVersion")
@@ -90,7 +90,7 @@ dependencies {
     // writer both live on it. hadoop-client-api is the shaded,
     // dependency-free jar; the wider Hadoop dependency tree must not leak
     // into the codebase.
-    implementation("org.apache.parquet:parquet-hadoop:1.18.1")
+    implementation("org.apache.parquet:parquet-hadoop:1.18.2")
     implementation("org.apache.hadoop:hadoop-client-api:3.5.0")
     runtimeOnly("org.apache.hadoop:hadoop-client-runtime:3.5.0")
 
@@ -99,14 +99,14 @@ dependencies {
     // Compaction applies DVs at rewrite time (PuffinDeletionVector.kt), and
     // the Java RoaringBitmap serialize/deserialize format IS the portable
     // interoperable format the spec requires.
-    implementation("org.roaringbitmap:RoaringBitmap:1.6.29")
+    implementation("org.roaringbitmap:RoaringBitmap:1.6.30")
 
     // Logging + observability
-    implementation("ch.qos.logback:logback-classic:1.6.6")
-    implementation("io.github.oshai:kotlin-logging-jvm:8.0.6")
+    implementation("ch.qos.logback:logback-classic:1.6.8")
+    implementation("io.github.oshai:kotlin-logging-jvm:8.0.7")
     implementation("net.logstash.logback:logstash-logback-encoder:8.1")
     implementation("io.ktor:ktor-server-metrics-micrometer:$ktorVersion")
-    implementation("io.micrometer:micrometer-registry-prometheus:1.17.2")
+    implementation("io.micrometer:micrometer-registry-prometheus:1.18.0")
 
     // Tests
     testImplementation(kotlin("test"))
@@ -119,8 +119,8 @@ dependencies {
     testImplementation("org.testcontainers:junit-jupiter:$testcontainersVersion")
     testImplementation("io.ktor:ktor-server-test-host:$ktorVersion")
     testImplementation("io.ktor:ktor-client-content-negotiation:$ktorVersion")
-    testImplementation("org.awaitility:awaitility:4.3.0")
-    testImplementation("io.kotest:kotest-property:6.2.6")
+    testImplementation("org.awaitility:awaitility:4.4.0")
+    testImplementation("io.kotest:kotest-property:6.2.7")
 
     // Coverage-guided fuzzing (docs/fuzzing.md layer 4): jazzer-junit @FuzzTest
     // targets in src/test/kotlin/com/posthog/hoglake/fuzz. Inside the normal
@@ -249,6 +249,12 @@ tasks.test {
     // NPE otherwise arrives with no stack and no message, which makes a
     // failure report useless and any frame-based assertion unreliable.
     jvmArgs("-XX:+EnableDynamicAgentLoading", "-XX:-OmitStackTraceInFastThrow")
+    // One worker JVM runs the whole suite, and jazzer-junit's agent
+    // scans the entire test classpath with ClassGraph when a @FuzzTest
+    // class initializes. On Gradle's default worker heap that scan, late
+    // in a full run, ran the JVM out of memory and killed the executor
+    // partway through (#738). 3g completes the full suite with headroom.
+    maxHeapSize = "3g"
     testLogging {
         events("failed", "skipped")
         showStackTraces = true

@@ -19,6 +19,7 @@ from .client import (
 )
 from .errors import (
     AlreadyExistsError,
+    AmbiguousNameError,
     CatalogFilesPendingExpiryError,
     CatalogHasAbandonedUploadsError,
     CatalogHasActiveCompactionClaimsError,
@@ -63,6 +64,7 @@ from .models import (
     PartitionField,
     PartitionSpec,
     ScanFile,
+    ScanPage,
     Snapshot,
     SnapshotChange,
     SnapshotResolution,
@@ -95,6 +97,7 @@ __all__ = [
     "VARIANT_NULL",
     "AlreadyExistsError",
     "AlterOp",
+    "AmbiguousNameError",
     "AppendResult",
     "AppendedFile",
     "BearerToken",
@@ -140,6 +143,7 @@ __all__ = [
     "ReconciliationRequiredError",
     "S3Config",
     "ScanFile",
+    "ScanPage",
     "Snapshot",
     "SnapshotChange",
     "SnapshotResolution",

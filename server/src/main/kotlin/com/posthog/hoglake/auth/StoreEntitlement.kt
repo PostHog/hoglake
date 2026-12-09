@@ -1,7 +1,7 @@
 package com.posthog.hoglake.auth
 
 import com.posthog.hoglake.model.HoglakeException
-import com.posthog.hoglake.model.NamespaceContainment
+import com.posthog.hoglake.model.NamespaceInfo
 import com.posthog.hoglake.observability.Metrics
 import com.posthog.hoglake.service.TeamNamespaces
 import com.posthog.hoglake.store.CatalogStore
@@ -20,8 +20,7 @@ import io.ktor.server.application.ApplicationCall
  * Deny by default: only a request [storeRefusal] finds nothing against gets
  * a store. The modes follow the plugin. Under `off` (or with no plugin) no
  * caller is resolved and nothing is checked. Under `warn` a refusal is
- * counted, audited and let through, except for a scoped caller, which is
- * refused as in `enforce`.
+ * counted, audited and let through, except for a scoped or read-only operator caller.
  *
  * A request adds at most one refusal to the counts and the audit, however
  * many names its handler asks for, and none when the plugin already counted
@@ -36,11 +35,36 @@ internal fun ApplicationCall.requireCatalogEntitlement(catalog: String) {
     val refusal = storeRefusal(caller, catalog, match) ?: return
 
     val service = application.attributes[AuthServiceKey]
-    val enforced = service.mode.isEnforcing || caller?.kind == Caller.Kind.SCOPED
+    val enforced = service.mode.isEnforcing || caller?.requiresEnforcement() == true
     if (!attributes.contains(RefusalCountedKey)) {
         attributes.put(RefusalCountedKey, Unit)
         val client = service.clientClass(this)
         countRefusal(service, client, caller, match, refusal, enforced, catalog = catalog, at = "store")
+    }
+    if (enforced) throw refusal
+}
+
+/**
+ * Refuse [refusal], which the store decided against the token itself rather
+ * than a catalog name: CatalogStoreSelector's lifetime floor for a
+ * long-running hoglite route. Counted and audited as
+ * [requireCatalogEntitlement] does, once per request and with [at] naming
+ * where; `warn` lets it through, except for a scoped caller.
+ */
+internal fun ApplicationCall.refuseTokenAtStore(
+    refusal: HoglakeException,
+    catalog: String,
+    at: String,
+) {
+    val auth = hoglakeAuth
+    if (auth is AuthState.Off) return
+    val caller = auth.callerOrNull
+    val service = application.attributes[AuthServiceKey]
+    val enforced = service.mode.isEnforcing || caller?.requiresEnforcement() == true
+    if (!attributes.contains(RefusalCountedKey)) {
+        attributes.put(RefusalCountedKey, Unit)
+        val match = attributes.getOrNull(RouteMatchKey)
+        countRefusal(service, service.clientClass(this), caller, match, refusal, enforced, catalog = catalog, at = at)
     }
     if (enforced) throw refusal
 }
@@ -77,12 +101,15 @@ internal fun ApplicationCall.refuseIgnoredRouting(catalog: String) {
  *
  * - No caller: 401.
  * - A catalog the token does not name ([Caller.knowsCatalog]: `cat` for a
- *   tenant and a scoped caller, any catalog for an operator): 404 worded as
- *   a missing catalog.
+ *   tenant, a scoped caller and a catalog-bound operator, any catalog for a
+ *   fleet-wide operator): 404 worded as a missing catalog. This is also what
+ *   holds `POST /v1/catalogs` to a bound operator's own catalog: the handler
+ *   asks for the body's name.
  * - A catalog the token names without the scope the route asks for (`read`,
  *   `write`, `maintenance` or `admin` in the route table): 403. An operator
- *   holds every scope. A route that asks for no catalog scope, and a path
- *   the table does not list, are held to the name alone.
+ *   holds every scope on a catalog it knows. A route that asks for no
+ *   catalog scope, and a path the table does not list, are held to the name
+ *   alone.
  */
 private fun storeRefusal(
     caller: Caller?,
@@ -91,8 +118,12 @@ private fun storeRefusal(
 ): HoglakeException? {
     if (caller == null) return HoglakeException.Unauthenticated(JwtViolation.NO_TOKEN, "a bearer token is required")
     if (!caller.knowsCatalog(catalog)) return unknownCatalog(catalog)
+    if (caller.kind == Caller.Kind.OPERATOR_READ_ONLY) {
+        if (AuthPolicy.allowsReadOnlyOperator(match) && match?.catalog == catalog) return null
+        return ReadOnlyOperator.refusal("a read-only operator token cannot use this catalog operation")
+    }
     val required = match?.requirement?.scopeOrNull() ?: return null
-    if (caller.kind.isOperator() || caller.catalogClaimAllows(catalog, required)) return null
+    if (caller.kind.hasOperatorWriteAccess() || caller.catalogClaimAllows(catalog, required)) return null
     return insufficientScope(catalog, required, match)
 }
 
@@ -186,6 +217,13 @@ internal fun ApplicationCall.requireRemoteSchemaEntitlement(
 class ProvenTeam private constructor(
     val org: String,
     val id: Long,
+    /**
+     * The source namespace whose mark proved the team, as the head lookup
+     * resolved it: its stored name and id. Every served import read acts on
+     * this namespace and no other, at head and at a pin
+     * (`ServedNamespaceReader`).
+     */
+    val source: NamespaceInfo,
 ) {
     internal companion object {
         /** The org bound in use: the one place that compares the org. */
@@ -212,8 +250,10 @@ class ProvenTeam private constructor(
             call.requireCatalogEntitlement(catalog)
             val caller = call.hoglakeAuth.callerOrNull
             if (caller != null && caller.readsRemoteSchema(catalog, namespace)) {
-                val mark = store.liveContainment(family.sourceCatalog, namespace)
-                val team = orgBound.prove(caller, family.predicateField, id, mark)
+                // By fold, as the reader resolves it. A legacy pair in the source catalog proves
+                // nothing and is the 404 below: the 422 would name the source catalog's namespaces.
+                val source = scopedLookup { store.liveContainedNamespace(family.sourceCatalog, namespace) }
+                val team = orgBound.prove(caller, family.predicateField, id, source)
                 // `*` is a grant over every value, and is safe here only because the org
                 // bound has already proved this team is the caller's own org's.
                 if (team != null && caller.holdsPredicate(family.predicateField, id, Scope.READ)) return team
@@ -232,12 +272,13 @@ class ProvenTeam private constructor(
             caller: Caller,
             predicateField: String,
             id: Long,
-            mark: NamespaceContainment?,
+            source: NamespaceInfo?,
         ): ProvenTeam? {
+            val mark = source?.containment
             val org = mark?.org ?: return null
             if (org != caller.orgId) return null
             if (mark.field != predicateField || mark.value != id) return null
-            return ProvenTeam(org, id)
+            return ProvenTeam(org, id, source)
         }
     }
 }
@@ -256,7 +297,8 @@ internal fun interface TeamOrgBound {
         caller: Caller,
         predicateField: String,
         id: Long,
-        mark: NamespaceContainment?,
+        /** The source namespace the served name resolved to at head, whose mark is the proof. */
+        source: NamespaceInfo?,
     ): ProvenTeam?
 }
 

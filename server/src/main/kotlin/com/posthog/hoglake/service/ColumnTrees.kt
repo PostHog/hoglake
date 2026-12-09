@@ -43,11 +43,20 @@ object ColumnTrees {
      * request, `n` when adding into a struct that is itself `n` levels
      * deep — so the cap means the same thing wherever a subtree is
      * grafted on.
+     *
+     * [colliding] is where this request's fold collisions are staged
+     * ([CollidingNames]): sibling names that differ only by ASCII case,
+     * and a name with the reserved `_hog` prefix in another case. Both
+     * backends validate through here, so they stage the two refusals
+     * identically by passing their site. Null checks exact names only, as
+     * before the fold; it is for the callers that have not been moved to
+     * the rule yet and for tests of the other checks.
      */
     fun validate(
         defs: List<ColumnDef>,
         depthOffset: Int = 0,
         existingNodes: Int = 0,
+        colliding: CollidingNames.Site? = null,
     ) {
         // Size FIRST, and by NODES: a forest counted by its roots hides
         // its real cost by its fan-out, and the walks below should never
@@ -73,7 +82,13 @@ object ColumnTrees {
         }
         // A subtree grafted into a struct (depthOffset > 0) is nested
         // even at its root.
-        validateSiblings(defs, path = emptyList(), syntheticallyNamed = false, topLevel = depthOffset == 0)
+        validateSiblings(
+            defs,
+            path = emptyList(),
+            syntheticallyNamed = false,
+            topLevel = depthOffset == 0,
+            colliding = colliding,
+        )
     }
 
     private fun validateSiblings(
@@ -81,6 +96,7 @@ object ColumnTrees {
         path: List<String>,
         syntheticallyNamed: Boolean,
         topLevel: Boolean,
+        colliding: CollidingNames.Site?,
     ) {
         val dupes = defs.groupingBy { it.name }.eachCount().filterValues { it > 1 }.keys
         if (dupes.isNotEmpty()) {
@@ -94,7 +110,25 @@ object ColumnTrees {
                 "duplicate column names$where: ${dupes.sorted().map { Identifiers.cap(it) }}",
             )
         }
-        for (def in defs) validateNode(def, path, syntheticallyNamed, topLevel)
+        // Exact duplicates are gone, so a fold group of two or more is
+        // names that differ only by case: `Id` beside `id`. Staged, not
+        // thrown: the exact-duplicate refusal above predates the fold and
+        // this one is new on a path deployed writers use.
+        if (colliding != null) {
+            val folded =
+                defs.groupBy({ Identifiers.fold(it.name) }, { it.name }).values.filter { it.size > 1 }
+            if (folded.isNotEmpty()) {
+                val where = if (path.isEmpty()) "" else " in '${path.joinToString(".")}'"
+                val groups = folded.map { group -> group.sorted().map { Identifiers.cap(it) } }.sortedBy { it.first() }
+                colliding.found(CollidingNames.Kind.COLUMN) {
+                    HoglakeException.Validation(
+                        "duplicate column names$where: $groups differ only by case, " +
+                            "and column names are compared ignoring ASCII case",
+                    )
+                }
+            }
+        }
+        for (def in defs) validateNode(def, path, syntheticallyNamed, topLevel, colliding)
     }
 
     private fun validateNode(
@@ -102,6 +136,7 @@ object ColumnTrees {
         path: List<String>,
         syntheticallyNamed: Boolean,
         topLevel: Boolean,
+        colliding: CollidingNames.Site?,
     ) {
         TableMetadata.validateComment(def.comment)
         val here = path + def.name
@@ -114,7 +149,7 @@ object ColumnTrees {
         // the same defect one level down. Synthetic names — the
         // element/key/value this code mandates — are checked against
         // the literal expected name below instead.
-        if (!syntheticallyNamed) Identifiers.validateColumn(def.name, qualified)
+        if (!syntheticallyNamed) Identifiers.validateColumn(def.name, qualified, colliding)
 
         // Decimal's parameters, which nothing validated. Found by the
         // sweep the `version` narrowing prompted, one layer out from the
@@ -218,7 +253,7 @@ object ColumnTrees {
                 )
             }
         }
-        validateSiblings(children, here, syntheticallyNamed = synthetic != null, topLevel = false)
+        validateSiblings(children, here, syntheticallyNamed = synthetic != null, topLevel = false, colliding)
     }
 
     /**

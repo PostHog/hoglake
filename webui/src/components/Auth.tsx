@@ -1,12 +1,13 @@
 import { useEffect, useRef, useState, useSyncExternalStore, type FormEvent } from "react";
-import { useQueryClient } from "@tanstack/react-query";
-import { ApiError } from "../api/client";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { ApiError, getUiSession, type UiSession } from "../api/client";
 import {
   EXPIRY_WARNING_SECONDS,
   currentToken,
   dismissSignIn,
   getAuthState,
   openSignIn,
+  proxyAuthEnabled,
   secondsLeft,
   signIn,
   signOut,
@@ -17,6 +18,54 @@ import { formatTime } from "../lib/format";
 
 export function useAuth(): AuthState {
   return useSyncExternalStore(subscribeAuth, getAuthState);
+}
+
+export function useProxySession(): {
+  session: UiSession | null;
+  canWrite: boolean;
+} {
+  const managed = proxyAuthEnabled();
+  const { data } = useQuery({
+    queryKey: ["ui-session"],
+    queryFn: getUiSession,
+    enabled: managed,
+    staleTime: Infinity,
+    retry: false,
+  });
+  const session = managed ? (data ?? null) : null;
+  return {
+    session,
+    canWrite: !managed || session?.access === "read_write",
+  };
+}
+
+export function ProxyAuthStatus() {
+  const { session } = useProxySession();
+  const user = session?.user ?? null;
+  const logoutUrl =
+    session?.logout_url &&
+    session.logout_url.startsWith("/") &&
+    !session.logout_url.startsWith("//")
+      ? session.logout_url
+      : null;
+  if (!user && !logoutUrl) return null;
+  const accessLabel = session?.access === "read_write" ? "read-write" : "read-only";
+  const title = user ? `Signed in as ${user} (${accessLabel})` : undefined;
+  return (
+    <span className="auth-status">
+      {user && (
+        <span className="auth-who" title={title}>
+          {user}
+          {session?.access === "read_only" ? " · read-only" : ""}
+        </span>
+      )}
+      {logoutUrl && (
+        <a href={logoutUrl} className="theme-toggle auth-button">
+          sign out
+        </a>
+      )}
+    </span>
+  );
 }
 
 /** Re-render on an interval while [active], for countdowns. */
@@ -161,11 +210,9 @@ export function SignInPanel() {
           </p>
         )}
         <p className="subtle sign-in-help">
-          Paste a hoglake access token (a JWT). Create a hoglake credential in
-          PostHog (Data ops → Settings), then exchange its client id and secret
-          at hogtower's <span className="mono">/oauth/token</span> (client
-          credentials). The token stays in this tab's session storage and is
-          sent only to this server, as an Authorization header.
+          Paste a Hoglake access token (a JWT) from your issuer.
+          The token stays in this tab's session storage.
+          The console sends it only to this server in the Authorization header.
         </p>
         <div className="form-row">
           <label>
@@ -208,10 +255,16 @@ export function isOperatorRefusal(error: unknown): boolean {
 /** What an operator-only page shows instead of a broken one. */
 export function OperatorTokenNotice({ routes }: { routes: string }) {
   const auth = useAuth();
+  if (proxyAuthEnabled()) {
+    return (
+      <div className="notice-banner operator-notice" role="status">
+        The server denied access to {routes}.
+      </div>
+    );
+  }
   return (
     <div className="notice-banner operator-notice" role="status">
-      This page needs an operator token: it reads {routes}, which only a
-      PostHog operator token may call.{" "}
+      This page needs an operator token to read {routes}.{" "}
       {auth.token === null ? (
         <>
           <button type="button" className="theme-toggle auth-button" onClick={openSignIn}>

@@ -3,6 +3,7 @@ import { Link } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { createCatalog, listCatalogs } from "../api/client";
 import type { Catalog } from "../api/types";
+import { useProxySession } from "../components/Auth";
 import { ErrorBox } from "../components/ErrorBox";
 import { SkeletonRows } from "../components/Skeleton";
 import { SnapshotId } from "../components/SnapshotId";
@@ -88,6 +89,7 @@ function CreateCatalogForm() {
 }
 
 export function CatalogsPage() {
+  const { canWrite } = useProxySession();
   const { data, isPending, isError, error } = useQuery({
     queryKey: ["catalogs"],
     queryFn: listCatalogs,
@@ -213,7 +215,7 @@ export function CatalogsPage() {
           )}
         </table>
       )}
-      <CreateCatalogForm />
+      {canWrite && <CreateCatalogForm />}
     </section>
   );
 }

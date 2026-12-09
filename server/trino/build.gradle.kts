@@ -12,7 +12,7 @@ repositories {
 }
 
 val testcontainersVersion = "1.21.4"
-val ktorVersion = "3.6.1"
+val ktorVersion = "3.6.2"
 
 dependencies {
     testImplementation("com.fasterxml.jackson.core:jackson-databind:2.23.0")
@@ -39,14 +39,14 @@ dependencies {
     testImplementation("io.trino:trino-jdbc:484")
     // Real parquet files for the end-to-end read test (same writer the
     // root hydrator tests use).
-    testImplementation("dev.hardwood:hardwood-core:1.1.0.Beta3")
+    testImplementation("dev.hardwood:hardwood-core:1.1.0.CR1")
     // Bucket creation + parquet/deletion-vector upload to MinIO.
-    testImplementation("software.amazon.awssdk:s3:2.57.12")
+    testImplementation("software.amazon.awssdk:s3:2.59.11")
     // Real puffin deletion vectors for the DV read tests: the portable
     // 64-bit roaring serialization IS the Java library's format, so the
     // harness writes the same bytes the server and DuckDB client do.
     // Keep in step with the root project's pin.
-    testImplementation("org.roaringbitmap:RoaringBitmap:1.6.29")
+    testImplementation("org.roaringbitmap:RoaringBitmap:1.6.30")
 }
 
 kotlin {

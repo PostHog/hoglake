@@ -110,7 +110,9 @@ static void SnapshotsExecute(ClientContext &context, TableFunctionInput &data, D
 			// wire string: a malformed value must yield NULL for the
 			// row, never break the whole listing
 			Value raw(snap.snapshot_time);
-			raw.DefaultTryCastAs(LogicalType::TIMESTAMP_TZ, snapshot_time, nullptr);
+			if (auto cast = raw.DefaultTryCastAs(LogicalType::TIMESTAMP_TZ)) {
+				snapshot_time = std::move(*cast);
+			}
 		}
 		output.SetValue(1, count, snapshot_time);
 		output.SetValue(2, count, Value::BIGINT(snap.schema_version));
@@ -229,7 +231,9 @@ static void TableInfoExecute(ClientContext &context, TableFunctionInput &data, D
 		// wire string: malformed uuid -> NULL row value, never a listing
 		// failure
 		Value raw_uuid(row.table_uuid);
-		raw_uuid.DefaultTryCastAs(LogicalType::UUID, uuid_value, nullptr);
+		if (auto cast = raw_uuid.DefaultTryCastAs(LogicalType::UUID)) {
+			uuid_value = std::move(*cast);
+		}
 		output.SetValue(2, count, uuid_value);
 		// NULL, not 0, when the server sent no totals: this row goes
 		// straight to a human, and `hoglake_table_info()` reporting 0
@@ -374,9 +378,11 @@ static constexpr const char CLEANUP_VERB[] = "cleanup";
 //===--------------------------------------------------------------------===//
 
 void HoglakeMetadataFunctions::Register(ExtensionLoader &loader) {
-	TableFunction snapshots("hoglake_snapshots", {LogicalType::VARCHAR}, SnapshotsExecute, SnapshotsBind,
-	                        SnapshotsInit);
-	snapshots.named_parameters["page_size"] = LogicalType::BIGINT;
+	TableFunction snapshots("hoglake_snapshots", FunctionSignature().AddPositionalOnly("catalog", LogicalType::VARCHAR),
+	                        SnapshotsExecute, SnapshotsBind, SnapshotsInit);
+	// optional: DuckDB 2.0 makes a keyword parameter without a default
+	// required. NULL means "not set" to the bind.
+	snapshots.GetSignature().AddKeywordOnly("page_size", LogicalType::BIGINT, Value(LogicalType::BIGINT));
 	loader.RegisterFunction(snapshots);
 
 	TableFunction table_info("hoglake_table_info", {LogicalType::VARCHAR}, TableInfoExecute, TableInfoBind,
@@ -387,19 +393,28 @@ void HoglakeMetadataFunctions::Register(ExtensionLoader &loader) {
 	                               CurrentSnapshotBind, CurrentSnapshotInit);
 	loader.RegisterFunction(current_snapshot);
 
-	TableFunction expire("hoglake_expire", {LogicalType::VARCHAR}, MaintenanceExecute,
+	TableFunction expire("hoglake_expire", FunctionSignature().AddPositionalOnly("catalog", LogicalType::VARCHAR),
+	                     MaintenanceExecute,
 	                     MaintenanceBindFor<EXPIRE_VERB, true>, MaintenanceInit);
-	expire.named_parameters["batch"] = LogicalType::BIGINT;
+	// optional: DuckDB 2.0 makes a keyword parameter without a default
+	// required. NULL means "not set" to the bind.
+	expire.GetSignature().AddKeywordOnly("batch", LogicalType::BIGINT, Value(LogicalType::BIGINT));
 	loader.RegisterFunction(expire);
 
-	TableFunction compact("hoglake_compact", {LogicalType::VARCHAR}, MaintenanceExecute,
+	TableFunction compact("hoglake_compact", FunctionSignature().AddPositionalOnly("catalog", LogicalType::VARCHAR),
+	                      MaintenanceExecute,
 	                      MaintenanceBindFor<COMPACT_VERB, true>, MaintenanceInit);
-	compact.named_parameters["batch"] = LogicalType::BIGINT;
+	// optional: DuckDB 2.0 makes a keyword parameter without a default
+	// required. NULL means "not set" to the bind.
+	compact.GetSignature().AddKeywordOnly("batch", LogicalType::BIGINT, Value(LogicalType::BIGINT));
 	loader.RegisterFunction(compact);
 
-	TableFunction cleanup("hoglake_cleanup", {LogicalType::VARCHAR}, MaintenanceExecute,
+	TableFunction cleanup("hoglake_cleanup", FunctionSignature().AddPositionalOnly("catalog", LogicalType::VARCHAR),
+	                      MaintenanceExecute,
 	                      MaintenanceBindFor<CLEANUP_VERB, true>, MaintenanceInit);
-	cleanup.named_parameters["batch"] = LogicalType::BIGINT;
+	// optional: DuckDB 2.0 makes a keyword parameter without a default
+	// required. NULL means "not set" to the bind.
+	cleanup.GetSignature().AddKeywordOnly("batch", LogicalType::BIGINT, Value(LogicalType::BIGINT));
 	loader.RegisterFunction(cleanup);
 }
 

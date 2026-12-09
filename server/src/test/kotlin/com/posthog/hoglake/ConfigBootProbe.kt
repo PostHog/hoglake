@@ -29,8 +29,11 @@ object ConfigBootProbe {
     @JvmStatic
     fun main(args: Array<String>) {
         try {
-            Config()
+            val cfg = Config()
             println("CONSTRUCTED")
+            // A field the environment decides, for a parent that asserts
+            // a default or an override on the shipped path.
+            println("refuseCollidingNames=${cfg.refuseCollidingNames}")
         } catch (e: IllegalArgumentException) {
             println("REFUSED: ${e.message}")
             // Not `exitProcess(2)`: the point is an exit code the parent

@@ -1,0 +1,79 @@
+# Select the template before the Nginx entrypoint runs envsubst.
+hoglake_ui_auth_error() {
+  echo "Invalid console auth configuration: $1" >&2
+  exit 1
+}
+
+if [ -z "${HOGLAKE_UI_AUTH_URL:-}" ]; then
+  if [ -n "${HOGLAKE_UI_AUTH_HEADER:-}" ]; then
+    hoglake_ui_auth_error "HOGLAKE_UI_AUTH_HEADER requires HOGLAKE_UI_AUTH_URL"
+  fi
+  if [ -n "${HOGLAKE_UI_LOGOUT_URL:-}" ]; then
+    hoglake_ui_auth_error "HOGLAKE_UI_LOGOUT_URL requires HOGLAKE_UI_AUTH_URL"
+  fi
+  if [ -n "${HOGLAKE_UI_SESSION_COOKIE:-}" ]; then
+    hoglake_ui_auth_error "HOGLAKE_UI_SESSION_COOKIE requires HOGLAKE_UI_LOGOUT_URL"
+  fi
+else
+  # These values become Nginx syntax. Accept only an HTTP origin plus a fixed path.
+  hoglake_ui_host='([A-Za-z0-9][A-Za-z0-9.-]*|\[[0-9A-Fa-f:]+\])(:[0-9]+)?'
+  if ! printf '%s' "$HOGLAKE_UI_AUTH_URL" | grep -Eq "^http://${hoglake_ui_host}/[A-Za-z0-9._~/-]*$"; then
+    hoglake_ui_auth_error "HOGLAKE_UI_AUTH_URL must be an absolute HTTP URL with a path"
+  fi
+  if ! printf '%s' "${HOGLAKE_API:-}" | grep -Eq "^https?://${hoglake_ui_host}$"; then
+    hoglake_ui_auth_error "HOGLAKE_API must be an HTTP or HTTPS origin"
+  fi
+  if ! printf '%s' "${HOGLAKE_UI_AUTH_HEADER:-}" | grep -Eq '^[A-Za-z][A-Za-z0-9-]*$'; then
+    hoglake_ui_auth_error "HOGLAKE_UI_AUTH_HEADER must name one signed identity header"
+  fi
+  # Reject request credentials and headers that control the HTTP exchange.
+  hoglake_ui_header="$(printf '%s' "$HOGLAKE_UI_AUTH_HEADER" | tr '[:upper:]' '[:lower:]')"
+  case "$hoglake_ui_header" in
+    authorization|proxy-*|cookie|host|content-*|connection|keep-alive|transfer-encoding|te|trailer|upgrade|expect)
+      hoglake_ui_auth_error "HOGLAKE_UI_AUTH_HEADER must name a dedicated identity header"
+      ;;
+  esac
+  # grep can match one line of a multiline value. Do not render those values.
+  hoglake_ui_cr="$(printf '\r')"
+  case "$HOGLAKE_UI_AUTH_URL$HOGLAKE_API$HOGLAKE_UI_AUTH_HEADER${HOGLAKE_UI_LOGOUT_URL:-}${HOGLAKE_UI_SESSION_COOKIE:-}" in
+    *'
+'*|*"$hoglake_ui_cr"*) hoglake_ui_auth_error "the values must be on one line" ;;
+  esac
+
+  if [ -z "${HOGLAKE_UI_LOGOUT_URL:-}" ]; then
+    if [ -n "${HOGLAKE_UI_SESSION_COOKIE:-}" ]; then
+      hoglake_ui_auth_error "HOGLAKE_UI_SESSION_COOKIE requires HOGLAKE_UI_LOGOUT_URL"
+    fi
+    HOGLAKE_UI_LOGOUT_JSON='null'
+    HOGLAKE_UI_LOGOUT_BLOCK='    location = /__hoglake_ui_logout { return 404; }'
+  else
+    if ! printf '%s' "$HOGLAKE_UI_LOGOUT_URL" | grep -Eq "^https://${hoglake_ui_host}(/[A-Za-z0-9._~/?=&:%+-]*)?$"; then
+      hoglake_ui_auth_error "HOGLAKE_UI_LOGOUT_URL must be an absolute HTTPS URL"
+    fi
+    hoglake_ui_cookies=''
+    if [ -n "${HOGLAKE_UI_SESSION_COOKIE:-}" ]; then
+      if ! printf '%s' "$HOGLAKE_UI_SESSION_COOKIE" | grep -Eq '^[A-Za-z0-9_-]{1,64}$'; then
+        hoglake_ui_auth_error "HOGLAKE_UI_SESSION_COOKIE must be 1 to 64 characters of [A-Za-z0-9_-]"
+      fi
+      hoglake_ui_cookies="$(printf '\n        add_header Set-Cookie "%s=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax";' \
+        "$HOGLAKE_UI_SESSION_COOKIE" \
+        "${HOGLAKE_UI_SESSION_COOKIE}-0" \
+        "${HOGLAKE_UI_SESSION_COOKIE}-1" \
+        "${HOGLAKE_UI_SESSION_COOKIE}-2" \
+        "${HOGLAKE_UI_SESSION_COOKIE}-3")"
+    fi
+    HOGLAKE_UI_LOGOUT_JSON='"/__hoglake_ui_logout"'
+    HOGLAKE_UI_LOGOUT_BLOCK="    location = /__hoglake_ui_logout {
+        add_header Cache-Control \"no-store\" always;
+        add_header Vary \"Sec-Fetch-Site\" always;
+        if (\$request_method !~ ^(GET|POST)\$) { return 405; }
+        if (\$http_sec_fetch_site ~* ^cross-site\$) { return 403; }
+        add_header Clear-Site-Data '\"cookies\", \"storage\"';${hoglake_ui_cookies}
+        return 302 \"${HOGLAKE_UI_LOGOUT_URL}\";
+    }"
+  fi
+
+  HOGLAKE_UI_AUTH_VALUE='$http_'"$(printf '%s' "$hoglake_ui_header" | tr '-' '_')"
+  NGINX_ENVSUBST_TEMPLATE_DIR=/etc/nginx/hoglake/auth
+  export HOGLAKE_UI_AUTH_VALUE HOGLAKE_UI_LOGOUT_JSON HOGLAKE_UI_LOGOUT_BLOCK NGINX_ENVSUBST_TEMPLATE_DIR
+fi

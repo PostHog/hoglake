@@ -17,7 +17,7 @@ client work not yet done. Last checked against `openapi/hoglake.yaml`
 | Secrets (`TYPE ducklake`) | TODO | endpoint+token secret type; no secret type is registered (auth is ATTACH options only) |
 | Multi-catalog attach | DONE | independent catalogs per ATTACH |
 | `DETACH` / re-attach | DONE | |
-| Identifier case semantics | DONE | DuckDB CI identifiers over the case-sensitive server: listing-based resolution for tables and columns, case-preserving creates, CI duplicate conflicts on CREATE and on ALTER targets (add/rename column, rename table; self case-change legal), ambiguity errors for case-colliding server-side tables, columns, and namespaces with listings surviving. Fixture-created colliding TABLE and NAMESPACE pairs (`hoglake_case.test`) AND a colliding-COLUMN table (`hoglake_wire_hardening.test`: targeted error, order-independent, listings survive) |
+| Identifier case semantics | DONE | DuckDB CI identifiers resolved by the server's rule (exact spelling, else the one fold-equal name, else ambiguous): one request per typed name against a server that advertises `case-insensitive-names-v1`, the listings against an older one or in a remote schema; the stored spelling on every wire call; case-preserving creates; CI duplicate conflicts on CREATE and on ALTER targets (add/rename column, rename table; self case-change legal); legacy case-only pairs addressable by exact spelling and listed in full, a third spelling ambiguous. Fixture-created colliding TABLE and NAMESPACE pairs (`hoglake_case.test`) AND a colliding-COLUMN table (`hoglake_wire_hardening.test`: targeted error, order-independent, listings survive) |
 | `metadata_*` options, `busy_timeout`, `automatic_migration`, `ducklake_version`, `override_data_path` | N/A | no client-visible metadata backend |
 | `encrypted`, `data_inlining_row_limit` | N/A | encryption/inlining dropped by hoglake's design |
 
@@ -63,7 +63,7 @@ client work not yet done. Last checked against `openapi/hoglake.yaml`
 
 | Capability | Status | Notes |
 |---|---|---|
-| SELECT / parquet scan | DONE | parquet_scan clone + hoglake MultiFileReader; field-id mapping, by-name fallback for id-less files |
+| SELECT / parquet scan | DONE | parquet_scan clone + hoglake MultiFileReader; field-id mapping; id-less fields bind by exact then ASCII-folded name and a value-preserving type, ambiguous or converting files refused (DESIGN.md Read path) |
 | Deletion-vector application | DONE | puffin deletion-vector-v1 reader (roaring) |
 | `rowid` virtual column | DONE | source chosen by the catalog's `explicit_row_ids` flag (both mismatch directions refused typed; `hoglake_wire_hardening.test`); positional path tested (stable across DVs) AND the explicit `_hog_row_id` (2147483646) branch tested DISCRIMINATINGLY: `points_sorted` is compacted under a sort order that permutes row order, so positional-fallback arithmetic yields different rowids than the physical column — `hoglake_compacted_read.test` asserts the explicit values (the plain `points` assertion alone could not catch a fallback regression: its merge is order-preserving and zero-based) |
 | `filename` / `file_row_number` / `snapshot_id` virtual columns | DONE | snapshot_id = file begin_snapshot |

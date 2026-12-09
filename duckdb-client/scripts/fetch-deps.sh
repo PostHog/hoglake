@@ -10,8 +10,12 @@
 # back to GitHub.
 set -euo pipefail
 
-DUCKDB_SHA=ac5c6d11c3b0915fcc0fa43080d31893269d6448
-CI_TOOLS_SHA=795096d04b009c0d087468439ebb526a5460dfac
+# DuckDB release v2.0.1. The Makefile stamps the extension with DUCKDB_TAG:
+# keep the two in step.
+DUCKDB_TAG=v2.0.1
+DUCKDB_SHA=8d78114e90a53823803660bf821f6073ac87da8c
+# extension-ci-tools branch v2.0-cyanoptera
+CI_TOOLS_SHA=43dae9ec2b843bf9c6200ea4bbe5ad703cd01f77
 
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
 LOCAL_FORK="${DUCKLAKE_FORK_DIR:-$HOME/src/ducklake-fork}"

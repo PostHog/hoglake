@@ -5,7 +5,7 @@ import com.posthog.hoglake.api.errorBody
 import com.posthog.hoglake.model.HoglakeException
 import com.posthog.hoglake.observability.Audit
 import com.posthog.hoglake.observability.Metrics
-import com.posthog.hoglake.store.ScopedNamespaceBinding
+import com.posthog.hoglake.store.MountNames
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpMethod
@@ -49,6 +49,8 @@ class AuthService(
      * publishes no key it does not own.
      */
     val localJwks: String? = null,
+    internal val readOnlyOperatorAudience: String? = verifier?.readOnlyOperatorAudience,
+    internal val readWriteOperatorAudience: String? = verifier?.readWriteOperatorAudience,
 ) {
     /** This request's `client` label: [clientClass] with this deployment's extra classes. */
     fun clientClass(call: ApplicationCall): String = clientClass(call, clientClasses)
@@ -87,7 +89,15 @@ class AuthService(
          */
         fun fromConfig(cfg: com.posthog.hoglake.Config): AuthService {
             val mode = AuthMode.parse("HOGLAKE_AUTH_MODE", cfg.authMode)
-            if (mode == AuthMode.OFF) return AuthService(mode, null, clientClasses = cfg.authClientClasses)
+            if (mode == AuthMode.OFF) {
+                return AuthService(
+                    mode,
+                    null,
+                    clientClasses = cfg.authClientClasses,
+                    readOnlyOperatorAudience = cfg.authReadOnlyOperatorAudience.trim().ifEmpty { null },
+                    readWriteOperatorAudience = cfg.authReadWriteOperatorAudience.trim().ifEmpty { null },
+                )
+            }
             if (mode == AuthMode.LOCAL) return local(cfg)
 
             val issuer = cfg.authIssuer.trim()
@@ -117,6 +127,8 @@ class AuthService(
                             cfg.authPredicateFields.split(',').map { it.trim() }.filter { it.isNotEmpty() }.toSet(),
                         sessionProfile = cfg.authSessionProfileEnabled,
                         ignoreUnknownScopedRouting = cfg.servedFamilies.isNotEmpty(),
+                        readOnlyOperatorAudience = cfg.authReadOnlyOperatorAudience.trim().ifEmpty { null },
+                        readWriteOperatorAudience = cfg.authReadWriteOperatorAudience.trim().ifEmpty { null },
                     ),
             )
         }
@@ -156,6 +168,8 @@ class AuthService(
                             cfg.authPredicateFields.split(',').map { it.trim() }.filter { it.isNotEmpty() }.toSet(),
                         sessionProfile = cfg.authSessionProfileEnabled,
                         ignoreUnknownScopedRouting = cfg.servedFamilies.isNotEmpty(),
+                        readOnlyOperatorAudience = cfg.authReadOnlyOperatorAudience.trim().ifEmpty { null },
+                        readWriteOperatorAudience = cfg.authReadWriteOperatorAudience.trim().ifEmpty { null },
                     ),
             )
         }
@@ -185,7 +199,7 @@ class AuthService(
 }
 
 private val AuthStateKey = AttributeKey<AuthState>("HoglakeAuthState")
-private val ReadSessionBindingKey = AttributeKey<ScopedNamespaceBinding>("HoglakeReadSessionBinding")
+private val ReadSessionConfigKey = AttributeKey<ReadSessionConfig>("HoglakeReadSessionConfig")
 
 /**
  * What the auth plugin concluded about this request.
@@ -241,8 +255,13 @@ val ApplicationCall.hoglakeAuth: AuthState
 /** Only the auth plugin constructs this request-local, redacted credential holder. */
 class VerifiedBackendAuthority internal constructor(
     internal val token: String,
-    internal val readSessionBinding: ScopedNamespaceBinding? = null,
+    internal val storageGrants: ReadSessionStorageGrants? = null,
+    /** When the token verified, in epoch seconds on the verifier's clock ([JwtVerifier.now]). */
+    internal val verifiedAt: Long,
 ) {
+    internal val isReadSession: Boolean
+        get() = storageGrants != null
+
     override fun toString(): String = "VerifiedBackendAuthority(redacted)"
 }
 
@@ -250,7 +269,7 @@ internal val ApplicationCall.verifiedBackendAuthority: VerifiedBackendAuthority?
     get() = (hoglakeAuth as? AuthState.Authenticated)?.backendAuthority
 
 internal val ApplicationCall.verifiedBackendToken: String?
-    get() = verifiedBackendAuthority?.takeIf { it.readSessionBinding == null }?.token
+    get() = verifiedBackendAuthority?.takeIf { !it.isReadSession }?.token
 
 /**
  * The audit `actor` for a request, or a refusal.
@@ -281,7 +300,7 @@ internal fun resolveActor(
     // and backfill work by an operator IS. Their own identity is the default so
     // an unattributed operator action still lands as `operator:…` rather than
     // `anonymous`.
-    if (caller.kind.isOperator()) return claimed ?: caller.actor
+    if (caller.kind.hasOperatorWriteAccess()) return claimed ?: caller.actor
     if (claimed != null && claimed != caller.actor) {
         // A delegating client (a query engine) names the end user it runs for.
         // The token's own actor is kept beside the claim, so the record says
@@ -336,6 +355,30 @@ val HoglakeAuth =
                 call.application.attributes.getOrNull(AuthServiceKey)
                     ?: throw IllegalStateException("HoglakeAuth installed without an AuthService: this is a wiring bug")
 
+            val profiles = call.request.headers.getAll(ReadOnlyOperator.REQUEST_HEADER)
+            val authorization = call.request.headers.getAll(HttpHeaders.Authorization)
+            if (profiles != null ||
+                authorization.orEmpty().any { header ->
+                    bearerToken(header)?.let {
+                        Jwt.declaresConsoleOperator(
+                            it,
+                            service.readOnlyOperatorAudience,
+                            service.readWriteOperatorAudience,
+                        )
+                    } == true
+                }
+            ) {
+                enforceConsoleOperator(call, service, profiles, authorization)
+                return@onCall
+            }
+
+            val configured = call.application.attributes.getOrNull(ReadSessionConfigKey)
+            // Before the mode check: a local-only path never reaches a handler without the read-session verifier.
+            if (ReadSessionProfile.isLocalOnlyPath(call.request.path())) {
+                selectLocalOnly(call, service, configured?.takeUnless { it.servedOnly })
+                return@onCall
+            }
+
             if (!service.mode.resolvesCallers) return@onCall
 
             val method = call.request.httpMethod
@@ -343,27 +386,39 @@ val HoglakeAuth =
             val match = AuthPolicy.match(method, path)
             // Kept for the store's check (StoreEntitlement.kt), which asks for what this route demands.
             match?.let { call.attributes.put(RouteMatchKey, it) }
-            val readBinding =
-                call.application.attributes.getOrNull(ReadSessionBindingKey)?.takeIf {
-                    it.matches(method, match)
+            val readConfig =
+                configured?.takeIf {
+                    ReadSessionProfile.isServedRoute(method, match, it.serves) ||
+                        (
+                            !it.servedOnly &&
+                                (
+                                    ReadSessionProfile.isEligibleRoute(method, match, it.reservedNamespaces) ||
+                                        ReadSessionProfile.isRelayRoute(method, match, it.relays)
+                                )
+                        )
                 }
-            val readProfile = readBinding?.readSession
+            val rawToken = bearerToken(call)
+            val useReadSession =
+                readConfig != null && rawToken != null && ReadSessionProfile.hasDedicatedAudience(rawToken)
             val token =
-                bearerToken(call)?.takeIf {
-                    readProfile == null || call.request.headers.getAll(HttpHeaders.Authorization)?.size == 1
+                rawToken?.takeIf {
+                    !useReadSession || call.request.headers.getAll(HttpHeaders.Authorization)?.size == 1
                 }
 
             var caller: Caller? = null
+            var storageGrants: ReadSessionStorageGrants? = null
             var failure: HoglakeException? = null
 
             if (token != null) {
                 try {
-                    caller =
-                        if (readProfile == null) {
-                            service.verifier!!.verify(token)
-                        } else {
-                            service.verifier!!.verifyReadSession(token, readProfile)
-                        }
+                    if (!useReadSession) {
+                        caller = service.verifier!!.verify(token)
+                    } else {
+                        val (verifiedCaller, grants) =
+                            service.verifier!!.verifyReadSessionWithGrants(token, readConfig.profile)
+                        caller = verifiedCaller
+                        storageGrants = grants
+                    }
                 } catch (v: JwtViolation) {
                     // Detail to the log, reason to the client; see JwtViolation.
                     AuthLog.debug(v) { "token refused for ${call.request.path()}" }
@@ -373,7 +428,8 @@ val HoglakeAuth =
             // The public listener: an operator token is dropped, so the request
             // is anonymous from here on. A PUBLIC route still answers; every
             // other one refuses it as it would any bad token.
-            if (service.tenantOnly && caller?.kind?.isOperator() == true) {
+            val kind = caller?.kind
+            if (service.tenantOnly && (kind?.isOperator() == true || kind?.isConsoleOperator() == true)) {
                 AuthLog.warn { "operator token presented on the public listener for ${call.request.path()}; refused" }
                 caller = null
                 failure = HoglakeException.Unauthenticated(JwtViolation.MALFORMED, "token refused")
@@ -384,7 +440,12 @@ val HoglakeAuth =
             call.attributes.put(
                 AuthStateKey,
                 caller?.let {
-                    AuthState.Authenticated(it, token?.let { jwt -> VerifiedBackendAuthority(jwt, readBinding) })
+                    AuthState.Authenticated(
+                        it,
+                        token?.let { jwt ->
+                            VerifiedBackendAuthority(jwt, storageGrants, service.verifier!!.now())
+                        },
+                    )
                 } ?: AuthState.Anonymous,
             )
 
@@ -395,7 +456,7 @@ val HoglakeAuth =
             // liveness probe behind a session cookie or an expired console token
             // fetching /v1/info must not start 401-ing.
             val decision = AuthPolicy.authorize(caller, match)
-            if (readProfile != null &&
+            if (useReadSession &&
                 (decision is AuthDecision.Allow || decision is AuthDecision.ByBody)
             ) {
                 val refusal = HoglakeException.NotFound("namespace")
@@ -453,7 +514,7 @@ val HoglakeAuth =
             // forecast refusals of callers that predate auth; a scoped token is
             // new, and letting it through would hand a team-scoped credential
             // the whole catalog.
-            val enforced = service.mode.isEnforcing || caller?.kind == Caller.Kind.SCOPED
+            val enforced = service.mode.isEnforcing || caller?.requiresEnforcement() == true
             countRefusal(service, service.clientClass(call), caller, match, refusal, enforced)
             if (enforced) {
                 call.respondRefusal(refusal)
@@ -465,6 +526,224 @@ val HoglakeAuth =
             call.attributes.put(RefusalCountedKey, Unit)
         }
     }
+
+/**
+ * The request header identifies the profile even if the token is missing or malformed.
+ * Neither the header nor the unverified payload confers authority.
+ */
+private suspend fun enforceConsoleOperator(
+    call: ApplicationCall,
+    service: AuthService,
+    profiles: List<String>?,
+    authorization: List<String>?,
+) {
+    val path = call.request.path()
+    val match = AuthPolicy.match(call.request.httpMethod, path)
+    val token = readOnlyOperatorBearer(authorization)
+    val verifier = service.verifier
+    val caller =
+        try {
+            val requestedProfile =
+                if (profiles != null) {
+                    profiles.singleOrNull()?.takeIf {
+                        it == ReadOnlyOperator.KIND || it == ReadWriteOperator.KIND
+                    } ?: throw JwtViolation(JwtViolation.MALFORMED, "invalid authentication profile header")
+                } else {
+                    null
+                }
+            if (authorization == null) throw JwtViolation(JwtViolation.NO_TOKEN, "a bearer token is required")
+            if (token == null || token.length > ReadOnlyOperator.MAX_TOKEN_LENGTH ||
+                verifier == null || !service.mode.resolvesCallers || service.tenantOnly
+            ) {
+                throw JwtViolation(JwtViolation.MALFORMED, "console operator token refused")
+            }
+            val verified = verifier.verify(token)
+            val expectedKind =
+                when (requestedProfile) {
+                    ReadOnlyOperator.KIND -> Caller.Kind.OPERATOR_READ_ONLY
+                    ReadWriteOperator.KIND -> Caller.Kind.OPERATOR_READ_WRITE
+                    else -> null
+                }
+            if (expectedKind != null) {
+                if (verified.kind != expectedKind) {
+                    throw JwtViolation(JwtViolation.MALFORMED, "token kind does not match authentication profile")
+                }
+            } else if (!verified.kind.isConsoleOperator()) {
+                throw JwtViolation(JwtViolation.MALFORMED, "a console operator token is required")
+            }
+            verified
+        } catch (v: JwtViolation) {
+            val refusal = HoglakeException.Unauthenticated(v.reason, "token refused")
+            countRefusal(service, service.clientClass(call), null, match, refusal, enforced = true)
+            call.respondRefusal(refusal)
+            return
+        }
+    if (caller.kind == Caller.Kind.OPERATOR_READ_WRITE && match == null) {
+        val allowed = AuthPolicy.allowedMethods(path)
+        if (allowed.isNotEmpty()) {
+            call.respondMethodNotAllowed(allowed)
+            return
+        }
+    }
+    if (AuthPolicy.authorize(caller, match) !is AuthDecision.Allow) {
+        val refusal =
+            if (caller.kind == Caller.Kind.OPERATOR_READ_ONLY) {
+                ReadOnlyOperator.refusal("a read-only operator token cannot use this route")
+            } else {
+                ReadWriteOperator.refusal("a read-write operator token cannot use this route")
+            }
+        countRefusal(service, service.clientClass(call), caller, match, refusal, enforced = true)
+        call.respondRefusal(refusal)
+        return
+    }
+    match?.let { call.attributes.put(RouteMatchKey, it) }
+    // Console operator profiles never supply downstream authority.
+    call.attributes.put(AuthStateKey, AuthState.Authenticated(caller))
+    Metrics.authRequest(service.mode.wire, service.listener, "ok", service.clientClass(call))
+}
+
+/**
+ * Proof that the auth plugin selected this local-only request for [target]
+ * with the read-session verifier. Only [selectLocalOnly] constructs it. A
+ * local-only route serves nothing without it.
+ */
+internal class LocalOnlySelection private constructor(
+    val target: ReadSessionTarget,
+    val decision: AuthDecision.ByNamespace,
+) {
+    internal companion object {
+        fun of(
+            target: ReadSessionTarget,
+            decision: AuthDecision.ByNamespace,
+        ) = LocalOnlySelection(target, decision)
+    }
+}
+
+private val LocalOnlySelectionKey = AttributeKey<LocalOnlySelection>("HoglakeLocalOnlySelection")
+
+/** The plugin's selection of this local-only request, or null when it selected none. */
+internal val ApplicationCall.localOnlySelection: LocalOnlySelection?
+    get() = attributes.getOrNull(LocalOnlySelectionKey)
+
+/**
+ * Decide a request on a local-only path ([ReadSessionProfile.LOCAL_ONLY_PREFIX]).
+ * It either answers the request or records a [LocalOnlySelection] for the
+ * route. Every listener without a read-session profile answers 501, in every
+ * auth mode. A path that is not one of the three read routes answers 422, and
+ * another method answers 405. These answers do not carry the marker. Every
+ * later answer carries [ReadSessionProfile.LOCAL_ONLY_MARKER]. A token
+ * failure stays a 401. A verified session that names a reserved mount, an
+ * operator-reserved namespace, or an unentitled catalog gets ordinary absence.
+ */
+private suspend fun selectLocalOnly(
+    call: ApplicationCall,
+    service: AuthService,
+    configured: ReadSessionConfig?,
+) {
+    val profile = configured?.profile
+    val verifier = service.verifier
+    if (profile == null || !service.mode.resolvesCallers || verifier == null) {
+        call.respondRefusal(HoglakeException.NotSupported("local-only reads are not configured on this listener"))
+        return
+    }
+    // Match the raw local-only path to a known local-only route shape and check allowed methods.
+    val canonical = ReadSessionProfile.canonicalLocalOnlyPath(call.request.path())
+    val pathMatch = canonical?.let { ReadSessionProfile.matchLocalOnlyRoute(it) }
+    val allowedMethods = pathMatch?.let { ReadSessionProfile.LOCAL_ONLY_ALLOWED_METHODS[it.pattern] }
+    if (pathMatch == null || allowedMethods == null) {
+        call.respondRefusal(HoglakeException.Validation("invalid local-only request"))
+        return
+    }
+    if (call.request.httpMethod !in allowedMethods) {
+        call.response.header(HttpHeaders.Allow, allowedMethods.joinToString(", ") { it.value })
+        call.respond(
+            HttpStatusCode.MethodNotAllowed,
+            ApiErrorDto(
+                error = "method_not_allowed",
+                detail = "${call.request.httpMethod.value} is not served on this path",
+            ),
+        )
+        return
+    }
+    val isMutation = ReadSessionProfile.isLocalOnlyMutation(call.request.httpMethod)
+    val match =
+        AuthPolicy.match(call.request.httpMethod, canonical)
+            ?: RouteMatch(
+                pattern = pathMatch.pattern,
+                requirement = if (isMutation) Requirement.WRITE else Requirement.READ,
+                catalog = pathMatch.catalog,
+                namespace = pathMatch.namespace,
+                table = pathMatch.table,
+            )
+    call.response.headers.append(
+        ReadSessionProfile.LOCAL_ONLY_MARKER,
+        ReadSessionProfile.LOCAL_ONLY_MARKER_VALUE,
+    )
+    call.attributes.put(RouteMatchKey, match)
+
+    val token = bearerToken(call)?.takeIf { call.request.headers.getAll(HttpHeaders.Authorization)?.size == 1 }
+    var caller: Caller? = null
+    var grants: ReadSessionStorageGrants? = null
+    var failure: HoglakeException? = null
+    if (token != null) {
+        try {
+            val (verifiedCaller, verifiedGrants) = verifier.verifyReadSessionWithGrants(token, profile)
+            caller = verifiedCaller
+            grants = verifiedGrants
+        } catch (v: JwtViolation) {
+            AuthLog.debug(v) { "token refused for ${call.request.path()}" }
+            failure = HoglakeException.Unauthenticated(v.reason, "token refused")
+        }
+    }
+    if (caller == null || token == null || grants == null) {
+        call.attributes.put(AuthStateKey, AuthState.Anonymous)
+        val refusal =
+            if (failure != null) {
+                failure
+            } else {
+                HoglakeException.Unauthenticated(JwtViolation.NO_TOKEN, "a bearer token is required")
+            }
+        countRefusal(service, service.clientClass(call), null, match, refusal, enforced = true)
+        call.respondRefusal(refusal)
+        return
+    }
+    call.attributes.put(
+        AuthStateKey,
+        AuthState.Authenticated(caller, VerifiedBackendAuthority(token, grants, verifier.now())),
+    )
+    val catalog = pathMatch.catalog
+    val namespace = pathMatch.namespace
+    val table = pathMatch.table
+    val target =
+        if (!MountNames.isReserved(catalog) &&
+            (namespace == null || !configured.reservedNamespaces.isReserved(namespace)) &&
+            ReadSessionProfile.isCanonicalRoute(catalog, namespace, table)
+        ) {
+            ReadSessionTarget(catalog, namespace, table)
+        } else {
+            null
+        }
+    val requiredScope = if (isMutation) Scope.WRITE else Scope.READ
+    if (target == null || !caller.catalogClaimAllows(catalog, Scope.READ)) {
+        val refusal = HoglakeException.NotFound("namespace")
+        countRefusal(service, service.clientClass(call), caller, match, refusal, enforced = true)
+        call.respondRefusal(refusal)
+        return
+    }
+    if (isMutation && (!grants.writable || !caller.catalogClaimAllows(catalog, Scope.WRITE))) {
+        val refusal = HoglakeException.Forbidden("access denied")
+        countRefusal(service, service.clientClass(call), caller, match, refusal, enforced = true)
+        call.respondRefusal(refusal)
+        return
+    }
+    val decision =
+        AuthDecision.ByNamespace(
+            catalog = catalog,
+            namespace = namespace ?: "",
+            required = requiredScope,
+        )
+    call.attributes.put(LocalOnlySelectionKey, LocalOnlySelection.of(target, decision))
+}
 
 internal suspend fun ApplicationCall.respondRefusal(failure: HoglakeException) {
     val (status, body) = errorBody(failure)
@@ -556,12 +835,12 @@ internal fun countRefusal(
         when (failure) {
             is HoglakeException.Unauthenticated ->
                 if (failure.reason == JwtViolation.NO_TOKEN) "missing" else "invalid"
-            is HoglakeException.Forbidden -> "forbidden"
+            is HoglakeException.Forbidden, is HoglakeException.InsufficientScope -> "forbidden"
             is HoglakeException.NotFound -> "not_entitled"
             else -> "other"
         }
     Metrics.authRequest(service.mode.wire, service.listener, outcome, client)
-    if (failure is HoglakeException.Forbidden) {
+    if (failure is HoglakeException.Forbidden || failure is HoglakeException.InsufficientScope) {
         Metrics.authDenial(catalog ?: "", match?.requirement?.wire() ?: "", outcome)
     }
     Audit.event(
@@ -638,8 +917,13 @@ private fun Requirement.wire(): String = scopeOrNull()?.wire ?: name.lowercase()
  * itself must contain no whitespace, which for a compact JWS is a free structural
  * check that rejects a header like `Bearer a b` before the parser sees it.
  */
-private fun bearerToken(call: ApplicationCall): String? {
-    val header = call.request.headers[HttpHeaders.Authorization] ?: return null
+private fun bearerToken(call: ApplicationCall): String? =
+    call.request.headers[HttpHeaders.Authorization]?.let(::bearerToken)
+
+internal fun readOnlyOperatorBearer(authorization: List<String>?): String? =
+    authorization?.singleOrNull()?.let(::bearerToken)
+
+private fun bearerToken(header: String): String? {
     val trimmed = header.trim()
     if (trimmed.length < 8) return null
     if (!trimmed.regionMatches(0, "bearer ", 0, 7, ignoreCase = true)) return null
@@ -669,13 +953,13 @@ fun Application.installAuth(service: AuthService) = installAuth(service, null)
 
 internal fun Application.installAuth(
     service: AuthService,
-    namespaceBinding: ScopedNamespaceBinding?,
+    readSessionConfig: ReadSessionConfig?,
 ) {
-    if (namespaceBinding?.readSession != null) {
-        require(service.mode == AuthMode.ENFORCE && !service.tenantOnly) {
-            "read_session requires the enforcing API listener"
+    if (readSessionConfig != null) {
+        require(service.mode == AuthMode.ENFORCE && (!service.tenantOnly || readSessionConfig.servedOnly)) {
+            "read session requires the enforcing API listener, or served routes only on the public listener"
         }
-        attributes.put(ReadSessionBindingKey, namespaceBinding)
+        attributes.put(ReadSessionConfigKey, readSessionConfig)
     }
     attributes.put(AuthServiceKey, service)
     install(HoglakeAuth)

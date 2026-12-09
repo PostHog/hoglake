@@ -1,5 +1,6 @@
 package com.posthog.hoglake.api
 
+import com.fasterxml.jackson.annotation.JsonInclude
 import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.databind.annotation.JsonDeserialize
 import com.fasterxml.jackson.databind.node.LongNode
@@ -26,6 +27,7 @@ import com.posthog.hoglake.model.NamespaceInfo
 import com.posthog.hoglake.model.PartitionFieldValues
 import com.posthog.hoglake.model.PartitionValues
 import com.posthog.hoglake.model.ScanFile
+import com.posthog.hoglake.model.ScanPage
 import com.posthog.hoglake.model.Snapshot
 import com.posthog.hoglake.model.SnapshotResolution
 import com.posthog.hoglake.model.StatsState
@@ -112,6 +114,10 @@ data class CatalogDto(
             "object-prefix-layout-v1",
             "mutable-variant-shredding-v1",
             "atomic-partition-replacement-v1",
+            // Names resolve after folding ASCII case and responses carry
+            // the stored spelling (docs/identifier-case.md). A client
+            // reads it to tell this server from one that matches exactly.
+            "case-insensitive-names-v1",
             ORG_MARKED_CONTAINMENT,
         ),
     /**
@@ -903,6 +909,17 @@ fun ScanFile.toDto() =
         deleteFile = deleteFile?.toDto(),
         teamId = teamId,
     )
+
+data class ScanPageDto(
+    val snapshotId: Long,
+    val tableUuid: UUID,
+    val files: List<ScanFileDto>,
+    /** Explicit `null` on the last page: only a null token ends the plan. */
+    @get:JsonInclude(JsonInclude.Include.ALWAYS)
+    val nextPageToken: String?,
+)
+
+fun ScanPage.toDto() = ScanPageDto(snapshotId, tableUuid, files.map { it.toDto() }, nextPageToken)
 
 data class ChangePlanDto(
     val tableUuid: UUID,

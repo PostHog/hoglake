@@ -23,6 +23,72 @@ URL = os.environ["HOGLAKE_URL"].rstrip("/")
 S3_ENDPOINT = os.environ["DUCKEXT_S3_ENDPOINT"]
 SCHEMA = pa.schema([("a", pa.int64()), ("b", pa.int64())])
 
+# The case-colliding pairs hoglake_case.test reads, in read_fixture.py's
+# catalog. The fixture creates only the first name of each; with
+# poison_metadata the proxy lists the second beside it, serves it from the
+# first, and answers any third spelling of the pair as a server holding
+# both would: 422 ambiguous_name. So the suite needs no fold-equal pair on
+# the server (which refuses one unless HOGLAKE_REFUSE_COLLIDING_NAMES=false),
+# and a pair resolves the same whether the extension asks the server or
+# resolves a listing.
+TWIN_CATALOG = "/v1/catalogs/duckext-read"
+TWIN_NAMESPACES = {"AmbigNs": "ambigns"}
+TWIN_TABLES = {("ns1", "Ambig_T"): "ambig_t"}
+
+
+def ambiguous_spelling(path):
+    """The segment of a request that names a twin pair in neither of its
+    spellings (the server's 422 ambiguous_name), else None."""
+    parts = path.split("/")
+    if not path.startswith(TWIN_CATALOG + "/namespaces/") or len(parts) < 6:
+        return None
+    ns = parts[5]
+    for twin, real in TWIN_NAMESPACES.items():
+        if ns.lower() == real.lower() and ns not in (twin, real):
+            return ns
+    if len(parts) > 7 and parts[6] == "tables":
+        real_ns = TWIN_NAMESPACES.get(ns, ns)
+        for (pair_ns, twin), real in TWIN_TABLES.items():
+            table = parts[7]
+            if real_ns == pair_ns and table.lower() == real.lower() and table not in (twin, real):
+                return table
+    return None
+
+
+def twin_target(path):
+    """The real object's path for a request that names a twin, else None."""
+    parts = path.split("/")
+    if not path.startswith(TWIN_CATALOG + "/namespaces/") or len(parts) < 6:
+        return None
+    # /v1/catalogs/duckext-read/namespaces/{ns}[/tables/{table}[/...]]
+    ns, table = parts[5], parts[7] if len(parts) > 7 and parts[6] == "tables" else None
+    renamed = list(parts)
+    if ns in TWIN_NAMESPACES:
+        renamed[5] = TWIN_NAMESPACES[ns]
+    if table is not None and (ns, table) in TWIN_TABLES:
+        renamed[7] = TWIN_TABLES[(ns, table)]
+    return "/".join(renamed) if renamed != parts else None
+
+
+def add_twins(path, body):
+    """List each twin beside its real half, unless the server already has it."""
+    if path == TWIN_CATALOG + "/namespaces":
+        pairs = {real: twin for twin, real in TWIN_NAMESPACES.items()}
+    else:
+        pairs = {
+            real: twin
+            for (ns, twin), real in TWIN_TABLES.items()
+            if path == f"{TWIN_CATALOG}/namespaces/{ns}/tables"
+        }
+    if not pairs:
+        return body
+    names = {entry["name"] for entry in body}
+    for entry in list(body):
+        twin = pairs.get(entry["name"])
+        if twin is not None and twin not in names:
+            body.append(dict(entry, name=twin))
+    return body
+
 
 class CommitProxy:
     def __init__(self):
@@ -42,6 +108,28 @@ class CommitProxy:
         # Catalog.capabilities the proxy hides from GET /v1/catalogs/{name}
         # (what an older server, or one without the feature, advertises)
         self.withheld_capabilities = set()
+        # namespaces the proxy drops from GET .../namespaces (what a `*`
+        # caller's listing leaves out), so the extension must probe them
+        self.hidden_namespaces = set()
+        # stored name -> the "name" the proxy puts in GET .../namespaces/{ns}
+        self.namespace_name_overrides = {}
+        # typed spelling -> stored namespace: the proxy forwards every
+        # .../namespaces/{typed}[/...] request as .../namespaces/{stored},
+        # so a server that compares names exactly answers as one that
+        # resolves case does (the answer's "name" stays the stored one).
+        # Request bodies are forwarded unchanged. Each rewritten request
+        # is recorded in `aliased` as (method, original path)
+        self.namespace_aliases = {}
+        self.aliased = []
+        # every GET path, in order
+        self.gets = []
+        # (namespace, twin) -> real table of the proxy's catalog: GETs of the
+        # twin are served from the real table under the twin's name, and a
+        # listing of the namespace lists the twin beside it, so the
+        # extension sees a case-only pair the server does not hold
+        self.table_twins = {}
+        # called with (method, path) before a request is forwarded
+        self.before_forward = lambda method, path: None
         # forwarded /commit answers as (status, body); a lost ack records
         # the server's real answer here and tells the client 503
         self.commit_results = []
@@ -66,6 +154,9 @@ class CommitProxy:
                 try:
                     data = self.rfile.read(int(self.headers.get("Content-Length", "0")))
                     path = urlsplit(self.path)
+                    if self.command == "GET":
+                        owner.gets.append(path.path)
+                    owner.before_forward(self.command, path.path)
                     if self.command == "DELETE" or (
                         self.command == "POST"
                         and path.path.endswith(
@@ -129,13 +220,76 @@ class CommitProxy:
                                         "DDL fixture files did not hydrate within 15 seconds"
                                     )
                                 time.sleep(0.05)
+                        ambiguous = (
+                            ambiguous_spelling(path.path)
+                            if owner.poison_metadata and self.command == "GET"
+                            else None
+                        )
+                        if ambiguous is not None:
+                            self.send_response(422)
+                            self.send_header("Content-Type", "application/json")
+                            self.end_headers()
+                            self.wfile.write(
+                                json.dumps(
+                                    {
+                                        "error": "ambiguous_name",
+                                        "detail": f"'{ambiguous}' matches names that differ only by case",
+                                    }
+                                ).encode()
+                            )
+                            return
+                        twin = (
+                            twin_target(path.path)
+                            if owner.poison_metadata and self.command == "GET"
+                            else None
+                        )
+                        segments = path.path.split("/")
+                        if (
+                            owner.table_twins
+                            and self.command == "GET"
+                            and len(segments) > 7
+                            and segments[6] == "tables"
+                            and (segments[5], segments[7]) in owner.table_twins
+                        ):
+                            segments[7] = owner.table_twins[(segments[5], segments[7])]
+                            twin = "/".join(segments)
+                        target = self.path
+                        if twin is not None:
+                            target = twin + (f"?{path.query}" if path.query else "")
+                        segments = path.path.split("/")
+                        if (
+                            len(segments) > 5
+                            and segments[4] == "namespaces"
+                            and segments[5] in owner.namespace_aliases
+                        ):
+                            segments[5] = owner.namespace_aliases[segments[5]]
+                            owner.aliased.append((self.command, path.path))
+                            target = "/".join(segments) + (
+                                f"?{path.query}" if path.query else ""
+                            )
                         response = client.request(
                             self.command,
-                            URL + self.path,
+                            URL + target,
                             content=data,
                             headers={"Content-Type": "application/json"},
                         )
                     body = response.json()
+                    parts = path.path.split("/")
+                    if response.is_success and owner.table_twins and self.command == "GET":
+                        if len(parts) == 7 and parts[6] == "tables":
+                            for (ns, twin_name), real in owner.table_twins.items():
+                                if ns == parts[5] and any(entry["name"] == real for entry in body):
+                                    real_entry = next(entry for entry in body if entry["name"] == real)
+                                    body.append(dict(real_entry, name=twin_name))
+                        elif len(parts) == 8 and (parts[5], parts[7]) in owner.table_twins:
+                            body["name"] = parts[7]
+                    if response.is_success and owner.poison_metadata:
+                        parts = path.path.split("/")
+                        if twin is not None and len(parts) in (6, 8):
+                            # the twin's own answer carries the twin's name
+                            body["name"] = parts[-1]
+                        elif self.command == "GET" and isinstance(body, list):
+                            body = add_twins(path.path, body)
                     if response.is_success:
                         if (
                             owner.withheld_capabilities
@@ -148,6 +302,23 @@ class CommitProxy:
                                 for capability in body.get("capabilities", [])
                                 if capability not in owner.withheld_capabilities
                             ]
+                        if (
+                            self.command == "GET"
+                            and path.path.startswith("/v1/catalogs/")
+                            and path.path.endswith("/namespaces")
+                        ):
+                            body = [
+                                ns
+                                for ns in body
+                                if ns["name"] not in owner.hidden_namespaces
+                            ]
+                        if (
+                            self.command == "GET"
+                            and "/namespaces/" in path.path
+                            and path.path.count("/") == 5
+                            and body.get("name") in owner.namespace_name_overrides
+                        ):
+                            body["name"] = owner.namespace_name_overrides[body["name"]]
                         if self.command == "GET" and path.path.endswith(
                             "/snapshots/resolve"
                         ):
@@ -278,6 +449,9 @@ class AppendGuards(unittest.TestCase):
         result = subprocess.run(
             [
                 str(BUILD / "duckdb"),
+                # DuckDB 2.0's shell reports errors as JSON when AI_AGENT
+                # is set; the assertions read its plain-text errors
+                "-no-agent",
                 "-unsigned",
                 "-batch",
                 "-bail",
@@ -902,6 +1076,211 @@ class AppendGuards(unittest.TestCase):
     def test_unknown_conflict_does_not_retry(self):
         self.proxy.injected = [(409, {"error": "future_guard", "detail": "changed"})]
         self.refused(f"INSERT INTO {self.prefix}x VALUES (11, 22)", "future_guard")
+
+    def test_unlisted_namespace_writes_under_its_stored_spelling(self):
+        # DESIGN.md "Identifier case": a namespace the listing does not
+        # show is probed by the typed name, and a server that resolves
+        # case answers the stored one. Object paths are bytes, so every
+        # write path, commit name and request URL built from the entry
+        # must be the stored spelling. The proxy aliases the typed
+        # spelling to the stored namespace, so this runs as on a folding
+        # server whatever the server compares; a request the extension
+        # sends under the typed spelling is forwarded too, and is what
+        # the assertions on `aliased` and `ddl` catch
+        stored = self._testMethodName
+        typed = stored.upper()
+        self.proxy.hidden_namespaces = {stored}
+        self.proxy.namespace_aliases = {typed: stored}
+        ns = f"lake.{typed}"
+        self.run_sql(
+            # finds the namespace through the probe, and creates no twin
+            f"CREATE SCHEMA IF NOT EXISTS {ns}; "
+            f"INSERT INTO {ns}.x VALUES (11, 22), (33, 44); "
+            f"DELETE FROM {ns}.x WHERE a = 11; "
+            f"UPDATE {ns}.x SET b = 0; "
+            f"CREATE TABLE {ns}.z (a BIGINT, b BIGINT); "
+            f"INSERT INTO {ns}.z VALUES (5, 6); "
+            f"CREATE TABLE {ns}.w AS SELECT 1 AS a; "
+            f"ALTER TABLE {ns}.x ADD COLUMN c BIGINT; "
+            f"ALTER TABLE {ns}.x RENAME COLUMN c TO d; "
+            f"ALTER TABLE {ns}.y RENAME TO y2; "
+            f"SELECT CASE WHEN list(a::VARCHAR || ':' || b::VARCHAR || ':' || coalesce(d::VARCHAR, '-')) "
+            f"= ['33:0:-'] THEN 1 ELSE error('wrong x') END FROM {ns}.x; "
+            f"SELECT CASE WHEN count(*) = 1 THEN 1 ELSE error('wrong z') END FROM {ns}.z; "
+            f"SELECT CASE WHEN count(*) = 1 THEN 1 ELSE error('wrong w') END FROM {ns}.w;"
+        )
+
+        def walk(value, key=None):
+            if isinstance(value, dict):
+                for k, v in value.items():
+                    yield from walk(v, k)
+            elif isinstance(value, list):
+                for v in value:
+                    yield from walk(v, key)
+            else:
+                yield key, value
+
+        prefix = f"/data/{stored}/"
+        names = [v for commit in self.proxy.commits for k, v in walk(commit) if k == "namespace"]
+        paths = [v for commit in self.proxy.commits for k, v in walk(commit) if k == "path"]
+        # INSERT, DELETE, UPDATE, INSERT INTO z and the CTAS each commit
+        self.assertGreaterEqual(len(self.proxy.commits), 5)
+        self.assertEqual(set(names), {stored})
+        self.assertTrue(any(p.endswith(".parquet") for p in paths), paths)
+        self.assertTrue(any(p.endswith(".puffin") for p in paths), paths)
+        self.assertEqual([p for p in paths if prefix not in p], [])
+        for table in ("z", "w"):
+            self.assertTrue(any(f"{prefix}{table}/" in p for p in paths), (table, paths))
+        # only the probe goes out under the typed spelling (once per
+        # transaction, and every statement here is its own)
+        probe = ("GET", f"/v1/catalogs/{self.catalog_name}/namespaces/{typed}")
+        self.assertIn(probe, self.proxy.aliased)
+        self.assertEqual([request for request in self.proxy.aliased if request != probe], [])
+        # no POST .../namespaces: every DDL request names the stored one
+        ddl = [path for _, path, _ in self.proxy.ddl]
+        self.assertTrue(any(path.endswith("/tables") for path in ddl), ddl)
+        self.assertTrue(any(path.endswith("/alter") for path in ddl), ddl)
+        self.assertEqual([path for path in ddl if f"/namespaces/{stored}/" not in path], [])
+        for table in ("x", "z", "w"):
+            files = self.files(table)
+            self.assertNotEqual(files, [], table)
+            self.assertEqual([f.path for f in files if prefix not in f.path], [])
+        self.assertEqual(self.ns.table("y2").name, "y2")
+
+    def test_unlisted_namespace_refuses_an_answer_for_another_name(self):
+        # the probe adopts the answer's spelling only when it folds to the
+        # typed name; any other name is a different namespace to write into
+        stored = self._testMethodName
+        self.proxy.hidden_namespaces = {stored}
+        self.proxy.namespace_name_overrides = {stored: "other_ns"}
+        result = self.run_sql(
+            f"INSERT INTO lake.{stored}.x VALUES (11, 22)", succeeds=False
+        )
+        self.assertIn('answered namespace "other_ns"', result.stderr)
+        self.assertEqual(self.proxy.commits, [])
+        self.assertEqual(self.files("x"), [])
+
+    def test_names_resolve_without_the_table_listing(self):
+        # DESIGN.md "Identifier case": a server that advertises
+        # case-insensitive-names-v1 is asked for each typed name (the
+        # namespace at head, the table at the pin), and the listing of the
+        # namespace's tables is left to listings. Every later request and
+        # every commit uses the stored spelling
+        stored = self._testMethodName
+        ns = f"lake.{stored.upper()}"
+        self.run_sql(
+            f"INSERT INTO {ns}.X VALUES (1, 2); "
+            f"BEGIN; INSERT INTO {ns}.x VALUES (3, 4); INSERT INTO lake.{stored}.X VALUES (5, 6); COMMIT; "
+            f"SELECT CASE WHEN count(*) = 3 THEN 1 ELSE error('wrong x') END FROM {ns}.x;"
+        )
+        base = f"/v1/catalogs/{self.catalog_name}/namespaces"
+        self.assertNotIn(base, self.proxy.gets)
+        self.assertNotIn(f"{base}/{stored}/tables", self.proxy.gets)
+        self.assertIn(f"{base}/{stored.upper()}", self.proxy.gets)
+        self.assertEqual(
+            {(entry["namespace"], entry["table"]) for commit in self.proxy.commits for entry in commit["appends"]},
+            {(stored, "x")},
+        )
+        self.assertEqual(len(self.files("x")), 3)
+        # a listing still lists every table
+        result = self.run_sql(
+            f"SELECT table_name FROM duckdb_tables() WHERE database_name = 'lake' AND schema_name = '{stored}' "
+            "ORDER BY ALL;"
+        )
+        self.assertIn(f"{base}/{stored}/tables", self.proxy.gets)
+        self.assertIn("x", result.stdout)
+        self.assertIn("y", result.stdout)
+
+    def test_names_resolve_through_the_listing_without_the_capability(self):
+        # a server that does not advertise the capability matches names
+        # exactly: the listing resolves them, by the same rule
+        self.proxy.withheld_capabilities = {"case-insensitive-names-v1"}
+        stored = self._testMethodName
+        self.run_sql(f"INSERT INTO lake.{stored}.X VALUES (1, 2);")
+        base = f"/v1/catalogs/{self.catalog_name}/namespaces"
+        self.assertIn(base, self.proxy.gets)
+        self.assertIn(f"{base}/{stored}/tables", self.proxy.gets)
+        self.assertEqual(len(self.files("x")), 1)
+
+    def test_twins_buffer_their_writes_apart(self):
+        # a case-only pair is two tables (DESIGN.md "Identifier case"), so
+        # one transaction writing to both sends two appends, each under its
+        # own name and table uuid; merged, one table would register the
+        # other's files. The proxy makes `X` a twin of `x` (served from it,
+        # so the server, which resolves `X` to `x`, takes both appends)
+        stored = self._testMethodName
+        self.proxy.table_twins = {(stored, "X"): "x"}
+        self.run_sql(
+            f'BEGIN; INSERT INTO lake.{stored}.x VALUES (1, 2); INSERT INTO lake.{stored}."X" VALUES (3, 4); COMMIT;'
+        )
+        appends = [entry for commit in self.proxy.commits for entry in commit["appends"]]
+        self.assertEqual(sorted(entry["table"] for entry in appends), ["X", "x"])
+        self.assertTrue(all(len(entry["files"]) == 1 for entry in appends), appends)
+
+    def ddl_names_the_incarnation_it_bound(self, sql, table, request_suffix):
+        # the transaction binds `table` at its pin; just before the DDL
+        # request, another client recreates it. The server resolves the name
+        # again at head, so only the bound incarnation's uuid keeps the DDL
+        # off the new table: 409 table_recreated
+        bound = self.ns.table(table).table_uuid
+
+        def recreate(method, path):
+            if method != "GET" and path.endswith(request_suffix) and self.proxy.before_forward is recreate:
+                self.proxy.before_forward = lambda method, path: None
+                self.ns.table(table).drop(author="duckdb-client-tests", message="recreate")
+                self.ns.create_table(table, SCHEMA)
+
+        self.proxy.before_forward = recreate
+        prefix = f"lake.{self._testMethodName}."
+        result = self.run_sql(f"BEGIN; SELECT count(*) FROM {prefix}{table}; {sql.format(prefix)}", succeeds=False)
+        self.assertIn("table_recreated", result.stderr)
+        survivor = self.ns.table(table)
+        self.assertNotEqual(survivor.table_uuid, bound)
+        return survivor
+
+    def test_drop_names_the_incarnation_it_bound(self):
+        self.ddl_names_the_incarnation_it_bound("DROP TABLE {}x;", "x", "/tables/x")
+
+    def test_alter_names_the_incarnation_it_bound(self):
+        survivor = self.ddl_names_the_incarnation_it_bound(
+            "ALTER TABLE {}y ADD COLUMN c BIGINT;", "y", "/tables/y/alter"
+        )
+        self.assertEqual([column.name for column in survivor.columns], ["a", "b"])
+
+    def own_ddl_resolves_past_the_pin(self):
+        # the pin predates this transaction's own DDL, so the names it made
+        # or removed resolve here before the server is asked at the pin
+        stored = self._testMethodName
+        ns = f"lake.{stored}"
+        self.run_sql(
+            f"BEGIN; "
+            f"CREATE TABLE {ns}.Fresh (a BIGINT, b BIGINT); "
+            f"ALTER TABLE {ns}.FRESH RENAME TO Renamed; "
+            f"SELECT CASE WHEN count(*) = 0 THEN 1 ELSE error('wrong renamed') END FROM {ns}.renamed; "
+            f"DROP TABLE {ns}.y; "
+            # a case twin of the table just dropped is no twin at head
+            f"CREATE TABLE {ns}.Y (a BIGINT, b BIGINT); "
+            f"INSERT INTO {ns}.y VALUES (7, 8); "
+            f"COMMIT;"
+        )
+        self.assertIn("does not exist", self.run_sql(f"SELECT * FROM {ns}.fresh;", succeeds=False).stderr)
+        # a name this transaction renamed away still exists at its pin, and
+        # must not be read from there
+        result = self.run_sql(
+            f"BEGIN; SELECT count(*) FROM {ns}.x; ALTER TABLE {ns}.x RENAME TO x2; SELECT * FROM {ns}.X;",
+            succeeds=False,
+        )
+        self.assertIn("does not exist", result.stderr)
+        self.assertEqual([entry["table"] for c in self.proxy.commits for entry in c["appends"]], ["Y"])
+        self.assertEqual(len(self.ns.table("Y").files()), 1)
+        self.assertEqual(self.ns.table("Renamed").name, "Renamed")
+
+    def test_own_ddl_resolves_past_the_pin(self):
+        self.own_ddl_resolves_past_the_pin()
+
+    def test_own_ddl_resolves_past_the_pin_through_the_listing(self):
+        self.proxy.withheld_capabilities = {"case-insensitive-names-v1"}
+        self.own_ddl_resolves_past_the_pin()
 
 
 if __name__ == "__main__":

@@ -334,6 +334,8 @@ class JwtVerifier(
      * token kind are refused as before.
      */
     private val ignoreUnknownScopedRouting: Boolean = false,
+    internal val readOnlyOperatorAudience: String? = null,
+    internal val readWriteOperatorAudience: String? = null,
     private val clock: () -> Long = { System.currentTimeMillis() / 1000 },
 ) {
     init {
@@ -342,11 +344,32 @@ class JwtVerifier(
         }
         require(issuer.isNotBlank()) { "auth issuer must be configured when auth is not off" }
         require(audience.isNotBlank()) { "auth audience must be configured when auth is not off" }
+        if (readOnlyOperatorAudience != null) {
+            require(
+                ReadOnlyOperator.configuredAudience(
+                    readOnlyOperatorAudience,
+                    audience,
+                    otherConsoleAudience = readWriteOperatorAudience,
+                ) == readOnlyOperatorAudience,
+            )
+        }
+        if (readWriteOperatorAudience != null) {
+            require(
+                ReadWriteOperator.configuredAudience(
+                    readWriteOperatorAudience,
+                    audience,
+                    readOnlyAudience = readOnlyOperatorAudience,
+                ) == readWriteOperatorAudience,
+            )
+        }
         require(skewSeconds in 0..600) { "auth clock skew must be 0..600s, got $skewSeconds" }
         require(scopedMaxLifetimeSeconds > 0) {
             "auth scoped max lifetime must be positive, got $scopedMaxLifetimeSeconds"
         }
     }
+
+    /** This verifier's clock, in epoch seconds: what a verified token's `exp` is read against. */
+    internal fun now(): Long = clock()
 
     /**
      * Verify [token] and return the caller it asserts.
@@ -388,17 +411,31 @@ class JwtVerifier(
         validateTimes(claims, now)
         validateIssuerAndAudience(claims)
 
-        return toCaller(claims)
+        val caller = toCaller(claims)
+        if (caller.kind.isConsoleOperator() && token.length > ReadOnlyOperator.MAX_TOKEN_LENGTH) {
+            throw JwtViolation(JwtViolation.MALFORMED, "console operator token is too long")
+        }
+        return caller
     }
 
     /**
      * Verify the dedicated read profile without the legacy profile parser.
-     * This method uses mounted keys. It never refreshes keys.
+     * This method uses mounted keys. A key id it has not seen asks for a
+     * re-read of the mounted file and is refused.
      */
     internal fun verifyReadSession(
         token: String,
         profile: ReadSessionProfile,
-    ): Caller =
+    ): Caller = verifyReadSessionWithGrants(token, profile).first
+
+    /**
+     * Verify the dedicated read profile and return its caller and storage grants.
+     * This method uses mounted keys and does not retain AWS credentials.
+     */
+    internal fun verifyReadSessionWithGrants(
+        token: String,
+        profile: ReadSessionProfile,
+    ): Pair<Caller, ReadSessionStorageGrants> =
         try {
             if (keys !is JwksSigningKeys || !keys.mountedFile) {
                 throw JwtViolation(JwtViolation.PROFILE_NOT_ENABLED, "read sessions require mounted keys")
@@ -410,25 +447,35 @@ class JwtVerifier(
             if (jws.algorithm != "ES256") {
                 throw JwtViolation(JwtViolation.UNSUPPORTED_ALG, "invalid read session algorithm")
             }
+            // A miss asks for a rate-limited re-read of the mounted file, so a rotation
+            // does not wait for a token of another profile to miss first. Unlike the
+            // ordinary verifier, there is no second lookup: the request that missed is
+            // refused even if the re-read has already finished.
             val key =
-                jws.keyId?.let(keys::byKeyId)
-                    ?: throw JwtViolation(JwtViolation.UNKNOWN_KEY, "invalid read session key")
+                jws.keyId?.let { keyId ->
+                    keys.byKeyId(keyId) ?: run {
+                        keys.refreshInBackground()
+                        null
+                    }
+                } ?: throw JwtViolation(JwtViolation.UNKNOWN_KEY, "invalid read session key")
             Jwt.verifySignature(jws, key)
             val claims = jws.claims
             if (Jwt.text(claims, "iss") != issuer) {
                 throw JwtViolation(JwtViolation.WRONG_ISSUER, "invalid read session issuer")
             }
-            profile.validate(claims, clock(), skewSeconds)
+            val grants = profile.validate(claims, clock(), skewSeconds)
             val route = routing(claims)
-            scopedCaller(
-                claims,
-                Jwt.text(claims, "sub"),
-                Jwt.text(claims, "jti"),
-                Jwt.textOrNull(claims, "cli"),
-                route,
-                route == null,
-                SessionProfile.Grant(emptySet(), setOf("team")),
-            )
+            val caller =
+                scopedCaller(
+                    claims,
+                    Jwt.text(claims, "sub"),
+                    Jwt.text(claims, "jti"),
+                    Jwt.textOrNull(claims, "cli"),
+                    route,
+                    route == null,
+                    SessionProfile.Grant(emptySet(), setOf("team")),
+                )
+            caller to grants
         } catch (failure: JwtViolation) {
             throw JwtViolation(failure.reason, "read session refused")
         }
@@ -464,6 +511,28 @@ class JwtVerifier(
         // spelling has to be accepted or a standards-conforming issuer we point
         // at would be refused.
         val aud = claims.get("aud") ?: throw JwtViolation(JwtViolation.MISSING_CLAIM, "claim 'aud' is missing")
+        val ten = claims.get("ten")?.textValue()
+        if (ten == ReadOnlyOperator.KIND) {
+            val dedicated =
+                readOnlyOperatorAudience
+                    ?: throw JwtViolation(JwtViolation.PROFILE_NOT_ENABLED, "read-only operator tokens are not enabled")
+            if (!aud.isTextual || aud.textValue() != dedicated) {
+                throw JwtViolation(JwtViolation.WRONG_AUDIENCE, "invalid read-only operator audience")
+            }
+            return
+        }
+        if (ten == ReadWriteOperator.KIND) {
+            val dedicated =
+                readWriteOperatorAudience
+                    ?: throw JwtViolation(
+                        JwtViolation.PROFILE_NOT_ENABLED,
+                        "read-write operator tokens are not enabled",
+                    )
+            if (!aud.isTextual || aud.textValue() != dedicated) {
+                throw JwtViolation(JwtViolation.WRONG_AUDIENCE, "invalid read-write operator audience")
+            }
+            return
+        }
         val audiences =
             when {
                 aud.isTextual -> listOf(aud.asText())
@@ -482,6 +551,12 @@ class JwtVerifier(
         if (audiences.any { it in ReadSessionProfile.AUDIENCES }) {
             throw JwtViolation(JwtViolation.WRONG_AUDIENCE, "dedicated audiences require the read session verifier")
         }
+        if (readOnlyOperatorAudience != null && readOnlyOperatorAudience in audiences) {
+            throw JwtViolation(JwtViolation.WRONG_AUDIENCE, "this audience requires a read-only operator token")
+        }
+        if (readWriteOperatorAudience != null && readWriteOperatorAudience in audiences) {
+            throw JwtViolation(JwtViolation.WRONG_AUDIENCE, "this audience requires a read-write operator token")
+        }
         if (audience !in audiences) {
             throw JwtViolation(JwtViolation.WRONG_AUDIENCE, "aud $audiences does not contain '$audience'")
         }
@@ -499,6 +574,17 @@ class JwtVerifier(
         // string is still refused, and a scoped or operator token must say so.
         val kindText = if (claims.has("ten")) Jwt.text(claims, "ten") else null
         val clientName = Jwt.textOrNull(claims, "cli")
+        if (kindText == ReadOnlyOperator.KIND) {
+            ReadOnlyOperator.validate(claims)
+            return Caller(subject, null, Caller.Kind.OPERATOR_READ_ONLY, emptyMap(), tokenId, clientName)
+        }
+        if (kindText == ReadWriteOperator.KIND) {
+            ReadWriteOperator.validate(claims)
+            return Caller(subject, null, Caller.Kind.OPERATOR_READ_WRITE, emptyMap(), tokenId, clientName)
+        }
+        if (claims.has("tab") && claims.has("rtg")) {
+            throw JwtViolation(JwtViolation.MALFORMED, "a token carrying 'tab' must not carry 'rtg'")
+        }
         val routing = routing(claims)
         // routing() is null with an `rtg` present only when it was ignored as unknown.
         val routingIgnored = routing == null && claims.has("rtg")
@@ -508,16 +594,59 @@ class JwtVerifier(
         if (kindText == "operator") SessionProfile.validate(claims, sessionProfile, kindText)
 
         return when (kindText) {
-            "operator" ->
+            "operator" -> {
+                // A `cat` BINDS an operator to the catalogs it names (docs/auth.md
+                // "bound to one catalog"), as hoglite binds an `rtg` operator to
+                // its tenant; without one the operator is fleet-wide. An
+                // operator token carries no `scope`: no issuer mints one, and
+                // hoglite refuses any token carrying it (legacyAuthority), so
+                // hoglake refuses it too, whatever its value, rather than read
+                // a second spelling of the binding whose empty, blank or
+                // foreign-only forms would each be the fleet. The `cat` words
+                // are a tenant's grammar (unknown ones dropped), and then held
+                // to one rule: every bound catalog must carry `admin`, which is
+                // what hoglite requires of an operator's cat (legacyAuthority);
+                // a bound operator holds every scope on a catalog it knows, so
+                // a narrower word would read as full authority, and is refused
+                // instead. A binding left with no catalog is refused rather
+                // than read as fleet-wide, because an empty binding and no
+                // binding must not be two spellings of the same thing
+                // (Caller.fleetWide reads emptiness). An `rtg` always comes
+                // with a one-entry `cat` (routing()), so a routed operator is
+                // bound to the catalog it places.
+                if (claims.has("scope")) {
+                    throw JwtViolation(JwtViolation.MALFORMED, "an operator token must not carry 'scope'")
+                }
+                if (claims.has("tab")) {
+                    throw JwtViolation(JwtViolation.MALFORMED, "an operator token must not carry 'tab'")
+                }
+                val bound =
+                    claims.get("cat")?.let { cat ->
+                        operatorBinding(grants(tenantCat(cat), null, "catalog-bound operator"))
+                    }
+                // The org is the binding's: a fleet-wide operator acts for none.
+                // An operator token carrying `org` with no `cat` is refused
+                // rather than read as fleet-wide with its org dropped: an
+                // issuer that named the tenant meant to bind the token, and
+                // leaving the grants off must not widen it to the fleet.
+                // hoglite accepts an unbound operator only when cat AND org
+                // are both empty (legacyAuthority), so the two agree.
+                if (bound == null && claims.has("org")) {
+                    throw JwtViolation(
+                        JwtViolation.MALFORMED,
+                        "an operator token carrying 'org' must be bound to a catalog by 'cat'",
+                    )
+                }
                 Caller(
                     subject = subject,
-                    orgId = if (claims.has("rtg")) Jwt.textOrNull(claims, "org") else null,
+                    orgId = Jwt.textOrNull(claims, "org"),
                     kind = Caller.Kind.OPERATOR,
-                    catalogScopes = emptyMap(),
+                    catalogScopes = bound ?: emptyMap(),
                     tokenId = tokenId,
                     clientName = clientName,
                     routing = routing,
                 )
+            }
 
             "scoped" -> scopedCaller(claims, subject, tokenId, clientName, routing, routingIgnored)
 
@@ -537,6 +666,7 @@ class JwtVerifier(
                     )
                 val delegates = delegates(claims)
                 val profile = SessionProfile.validate(claims, sessionProfile, kindText)
+                val tables = appendTables(claims, scopes, profile != null)
                 Caller(
                     subject = subject,
                     orgId = orgId,
@@ -548,12 +678,13 @@ class JwtVerifier(
                     routing = routing,
                     remoteSchemas = profile?.remoteSchemas ?: emptySet(),
                     remoteSchemaFamilies = profile?.remoteSchemaFamilies ?: emptySet(),
+                    tables = tables,
                 )
             }
 
             else -> throw JwtViolation(
                 JwtViolation.MALFORMED,
-                "claim 'ten' must be 'tenant', 'scoped' or 'operator', got '$kindText'",
+                "unsupported token kind '$kindText'",
             )
         }
     }
@@ -578,6 +709,33 @@ class JwtVerifier(
             if (parsed.isNotEmpty()) scopes[catalog] = parsed
         }
         return scopes
+    }
+
+    /**
+     * A catalog-bound operator's grants, already reconciled by [grants]: every
+     * catalog must carry `admin`, or the token is refused as malformed. The
+     * words are otherwise not consulted (`Caller.holds` is true on every bound
+     * catalog), so `{"lake":["read"]}` would otherwise be full operator
+     * authority on `lake` under a reader's spelling. hoglite refuses the same
+     * token (`legacyAuthority`, `operatorAdmin`), so the two agree.
+     */
+    private fun operatorBinding(grants: Map<String, Set<Scope>>): Map<String, Set<Scope>> {
+        grants.forEach { (catalog, scopes) ->
+            if (Scope.APPEND in scopes) {
+                throw JwtViolation(
+                    JwtViolation.MALFORMED,
+                    "an operator token must not grant 'append' on '$catalog'",
+                )
+            }
+            if (Scope.ADMIN !in scopes) {
+                throw JwtViolation(
+                    JwtViolation.MALFORMED,
+                    "a catalog-bound operator token must grant admin on '$catalog', " +
+                        "got ${scopes.map(Scope::wire)}",
+                )
+            }
+        }
+        return grants
     }
 
     /** A scoped token's `cat`, STRICT: only `read` and `write`, never empty. */
@@ -646,6 +804,12 @@ class JwtVerifier(
                         "a scoped token's scope for '$catalog' may be only 'read' or 'write'",
                     )
                 } else {
+                    if (word == Scope.APPEND.wire) {
+                        throw JwtViolation(
+                            JwtViolation.MALFORMED,
+                            "scope value '$value' may not grant 'append'",
+                        )
+                    }
                     Scope.fromWire(word)
                 }
             if (scope != null) grants.getOrPut(catalog) { LinkedHashSet() }.add(scope)
@@ -750,20 +914,15 @@ class JwtVerifier(
         routingIgnored: Boolean,
         readSession: SessionProfile.Grant? = null,
     ): Caller {
+        if (claims.has("tab")) {
+            throw JwtViolation(JwtViolation.MALFORMED, "a scoped token must not carry 'tab'")
+        }
         if (predicateFields.isEmpty()) {
             throw JwtViolation(JwtViolation.INVALID_PREDICATE, "this instance accepts no scoped tokens")
         }
         // A scoped token is short-lived by contract: its predicate is a
         // snapshot of the holder's access, and exp - iat bounds how stale it gets.
-        val iat =
-            claims.get("iat")?.takeIf { it.isIntegralNumber }?.asLong()
-                ?: throw JwtViolation(JwtViolation.MISSING_CLAIM, "a scoped token must carry an integer 'iat'")
-        if (Jwt.seconds(claims, "exp") - iat > scopedMaxLifetimeSeconds) {
-            throw JwtViolation(
-                JwtViolation.MALFORMED,
-                "a scoped token may live at most ${scopedMaxLifetimeSeconds}s",
-            )
-        }
+        checkLifetimeCap(claims, "scoped")
         val orgId = Jwt.text(claims, "org")
         val scopes =
             grants(
@@ -834,9 +993,145 @@ class JwtVerifier(
         }
     }
 
+    /**
+     * Parse and validate `tab` on reconciled tenant grants.
+     *
+     * Every catalog in an append token must grant `append` alone, with a
+     * matching `tab` entry of 1 to [MAX_TABLE_ENTRIES] distinct canonical
+     * lowercase UUIDs.
+     */
+    private fun appendTables(
+        claims: JsonNode,
+        scopes: Map<String, Set<Scope>>,
+        hasSessionProfile: Boolean,
+    ): Map<String, Set<String>> {
+        val hasAppend = scopes.values.any { Scope.APPEND in it }
+        val hasTab = claims.has("tab")
+        if (!hasAppend && !hasTab) return emptyMap()
+        if (claims.has("scope")) {
+            throw JwtViolation(JwtViolation.MALFORMED, "an append token must not carry 'scope'")
+        }
+        if (claims.has("rtg")) {
+            throw JwtViolation(JwtViolation.MALFORMED, "an append token must not carry 'rtg'")
+        }
+        if (claims.has("prd")) {
+            throw JwtViolation(JwtViolation.MALFORMED, "an append token must not carry 'prd'")
+        }
+        if (hasSessionProfile) {
+            throw JwtViolation(JwtViolation.MALFORMED, "an append token must not carry the session profile")
+        }
+        scopes.forEach { (catalog, granted) ->
+            if (granted != setOf(Scope.APPEND)) {
+                throw JwtViolation(
+                    JwtViolation.MALFORMED,
+                    "an append token must grant only 'append' on '$catalog', got ${granted.map(Scope::wire)}",
+                )
+            }
+        }
+        val tab =
+            claims.get("tab")
+                ?: throw JwtViolation(JwtViolation.MALFORMED, "an append token must carry 'tab'")
+        if (!tab.isObject || tab.isEmpty) {
+            throw JwtViolation(JwtViolation.MALFORMED, "claim 'tab' must be a non-empty object")
+        }
+        val parsed = LinkedHashMap<String, Set<String>>()
+        var totalEntries = 0
+        tab.properties().forEach { (catalog, value) ->
+            if (!value.isArray || value.isEmpty) {
+                throw JwtViolation(JwtViolation.MALFORMED, "tab['$catalog'] must be a non-empty array")
+            }
+            if (value.size() > MAX_TABLE_ENTRIES) {
+                throw JwtViolation(
+                    JwtViolation.MALFORMED,
+                    "tab['$catalog'] holds ${value.size()} entries; at most $MAX_TABLE_ENTRIES",
+                )
+            }
+            totalEntries += value.size()
+            if (totalEntries > MAX_TOTAL_TABLE_ENTRIES) {
+                throw JwtViolation(
+                    JwtViolation.MALFORMED,
+                    "claim 'tab' holds more than $MAX_TOTAL_TABLE_ENTRIES total entries across catalogs",
+                )
+            }
+            val uuids = LinkedHashSet<String>()
+            value.forEach { entry ->
+                val text =
+                    entry.takeIf { it.isTextual }?.asText()
+                        ?: throw JwtViolation(
+                            JwtViolation.MALFORMED,
+                            "tab['$catalog'] entries must be canonical lowercase UUID strings",
+                        )
+                val uuid =
+                    try {
+                        UUID.fromString(text)
+                    } catch (_: IllegalArgumentException) {
+                        throw JwtViolation(
+                            JwtViolation.MALFORMED,
+                            "tab['$catalog'] entry '$text' is not a canonical lowercase UUID",
+                        )
+                    }
+                if (uuid.toString() != text) {
+                    throw JwtViolation(
+                        JwtViolation.MALFORMED,
+                        "tab['$catalog'] entry '$text' is not a canonical lowercase UUID",
+                    )
+                }
+                if (!uuids.add(text)) {
+                    throw JwtViolation(
+                        JwtViolation.MALFORMED,
+                        "tab['$catalog'] contains duplicate table uuid '$text'",
+                    )
+                }
+            }
+            parsed[catalog] = uuids
+        }
+        if (parsed.keys != scopes.keys) {
+            throw JwtViolation(JwtViolation.MALFORMED, "claim 'tab' must name the same catalogs as 'cat'")
+        }
+        checkLifetimeCap(claims, "append")
+        return parsed
+    }
+
+    /**
+     * Check that `iat` and `exp` are 64-bit JSON integers and that `exp - iat`
+     * does not exceed [scopedMaxLifetimeSeconds], without signed 64-bit overflow.
+     */
+    private fun checkLifetimeCap(
+        claims: JsonNode,
+        kind: String,
+    ) {
+        val iatNode = claims.get("iat")
+        if (iatNode == null || !iatNode.isIntegralNumber) {
+            throw JwtViolation(JwtViolation.MISSING_CLAIM, "a $kind token must carry an integer 'iat'")
+        }
+        if (!iatNode.canConvertToLong()) {
+            throw JwtViolation(JwtViolation.MALFORMED, "claim 'iat' is out of range")
+        }
+        val expNode = claims.get("exp")
+        if (expNode == null || !expNode.isIntegralNumber) {
+            throw JwtViolation(JwtViolation.MISSING_CLAIM, "claim 'exp' is missing or not an integer")
+        }
+        if (!expNode.canConvertToLong()) {
+            throw JwtViolation(JwtViolation.MALFORMED, "claim 'exp' is out of range")
+        }
+        val lifetime = expNode.bigIntegerValue().subtract(iatNode.bigIntegerValue())
+        if (lifetime > java.math.BigInteger.valueOf(scopedMaxLifetimeSeconds)) {
+            throw JwtViolation(
+                JwtViolation.MALFORMED,
+                "a $kind token may live at most ${scopedMaxLifetimeSeconds}s",
+            )
+        }
+    }
+
     companion object {
         /** The most values one predicate field may enumerate. */
         const val MAX_PREDICATE_VALUES = 200
+
+        /** The most table UUIDs one catalog entry in `tab` may enumerate. */
+        const val MAX_TABLE_ENTRIES = 200
+
+        /** The most table UUIDs a single `tab` claim may enumerate across all catalogs. */
+        const val MAX_TOTAL_TABLE_ENTRIES = 200
 
         /**
          * Default `exp - iat` ceiling for a scoped token, 15 minutes; an issuer

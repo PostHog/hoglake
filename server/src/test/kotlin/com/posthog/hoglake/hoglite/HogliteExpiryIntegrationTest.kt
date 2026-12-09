@@ -11,11 +11,14 @@ import com.posthog.hoglake.model.FileRegistration
 import com.posthog.hoglake.model.HoglakeException
 import com.posthog.hoglake.model.MaintenanceTrigger
 import com.posthog.hoglake.model.PartitionFieldDef
+import com.posthog.hoglake.model.ScanPage
 import com.posthog.hoglake.model.TableAppend
 import com.posthog.hoglake.model.TableDeletes
 import com.posthog.hoglake.model.Transform
 import com.posthog.hoglake.persistence.PartialResult
 import com.posthog.hoglake.service.PatchField
+import com.posthog.hoglake.service.ScanPageToken
+import com.posthog.hoglake.service.ScanPaging
 import com.posthog.hoglake.wireObjectMapper
 import com.sun.net.httpserver.HttpServer
 import org.assertj.core.api.Assertions.assertThat
@@ -349,8 +352,10 @@ class HogliteExpiryIntegrationTest {
         assertThat(n(c, "SELECT COUNT(*) FROM removals")).isEqualTo(1)
     }
 
-    @Test
-    fun `a failed purge page rolls back its queue and the next sweep drains it with retention disabled`() {
+    /** 422 unlabelled: the page's own unknown outcome, still a purge failure and not a token lapse (#680). */
+    @ParameterizedTest
+    @ValueSource(ints = [400, 422])
+    fun `a failed purge page rolls back its queue and the next sweep drains it with retention disabled`(status: Int) {
         val (c, t) = setup()
         val appended = store.commit(c, appendReq(c, "ended.parquet")).snapshotId
         val file = store.listFiles(c, "ns", "t").single()
@@ -363,7 +368,7 @@ class HogliteExpiryIntegrationTest {
         val hook =
             Hook(
                 { m, p, b -> isTx(m, p, b) && "expiry-purge-data" in b },
-                shortCircuit = 400,
+                shortCircuit = status,
             )
         hooks += hook
         val failed = HogliteExpiry(pstore, 1, 10_000).runOnce(c, 100)
@@ -863,7 +868,7 @@ class HogliteExpiryIntegrationTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = ["pinned", "head", "files", "scan", "stats", "listing", "partition-values"])
+    @ValueSource(strings = ["pinned", "head", "files", "scan", "scan-page", "stats", "listing", "partition-values"])
     fun `metadata reads refuse expiry after their initial floor check`(mode: String) {
         val (c, _) = setup()
         val sort =
@@ -929,6 +934,17 @@ class HogliteExpiryIntegrationTest {
                         snapshot = at,
                         columnStats = com.posthog.hoglake.service.ScanService.ColumnStatsRequest(),
                     )
+                "scan-page" ->
+                    pstore.planScanPage(
+                        c,
+                        "ns",
+                        "t",
+                        at,
+                        null,
+                        com.posthog.hoglake.service.ScanService.ColumnStatsRequest(),
+                        false,
+                        ScanPaging(null, null),
+                    )
                 "stats" -> pstore.fileStats(c, "ns", "t", file.dataFileId, snapshot = at)
                 "listing" -> pstore.listTables(c, "ns", snapshot = at)
                 else -> pstore.partitionValues(c, "ns", "t", snapshot = at)
@@ -936,6 +952,159 @@ class HogliteExpiryIntegrationTest {
         }.isExactlyInstanceOf(HoglakeException.Expired::class.java)
         assertThat(hook.remaining).isZero()
         assertThat(store.getCatalog(c).earliestSnapshotId).isGreaterThan(at)
+    }
+
+    /**
+     * Six files at the pin, two to a page; after the first page every file
+     * of the table is ended and two new ones appended, then [sweep] runs
+     * the real expiry before the rest of the pages are asked for.
+     */
+    private fun pagedScanAcrossExpiry(sweep: (c: String, pin: Long) -> Unit): Pair<List<ScanPage>, Throwable?> {
+        val (c, t) = setup()
+        store.commit(
+            c,
+            CommitRequest(
+                idempotencyKey = UUID.randomUUID(),
+                appends =
+                    listOf(
+                        TableAppend(
+                            "ns",
+                            "t",
+                            (1..6).map { FileRegistration("s3://hoglake-it/$c/data/a$it.parquet", 10, 100, 50) },
+                        ),
+                    ),
+            ),
+        )
+        val pin = head(c)
+        val plan = store.planScan(c, "ns", "t", pin)
+        assertThat(plan).hasSize(6)
+
+        fun page(token: ScanPageToken?) = store.planScanPage(c, "ns", "t", pin, null, null, false, ScanPaging(2, token))
+
+        val pages = mutableListOf(page(null))
+        store.truncateTable(c, "ns", "t", t.tableUuid, author = "test", message = "rewrite")
+        store.commit(c, appendReq(c, "b1.parquet"))
+        sweep(c, pin)
+        val failure =
+            runCatching {
+                var token = pages.last().nextPageToken?.let(ScanPageToken::parse)
+                while (token != null) {
+                    pages += page(token)
+                    token = pages.last().nextPageToken?.let(ScanPageToken::parse)
+                }
+            }.exceptionOrNull()
+        if (failure == null) assertThat(pages.flatMap { it.files }).isEqualTo(plan)
+        return pages to failure
+    }
+
+    private fun sweepTo(
+        c: String,
+        below: Long,
+    ) {
+        HogliteOptions(store).patch(
+            c,
+            PatchField.Set(3600L),
+            consumerFloor = false,
+            author = "test",
+            message = "retain",
+        )
+        edit(c, "UPDATE snapshots SET ts = ? WHERE id < ?", "2001-01-01T00:00:00.000Z", below)
+        val result = store.catalogOperation(c) { HogliteExpiry(store, 100, 10_000).runOnce(c, 1_000) }
+        assertThat(result.newEarliestSnapshotId).isEqualTo(below)
+    }
+
+    @Test
+    fun `a paged scan whose pin the sweep keeps finishes with exactly the plan`() {
+        val (pages, failure) =
+            pagedScanAcrossExpiry { c, pin ->
+                sweepTo(c, pin)
+                // the pin's files, ended after it, are kept
+                assertThat(n(c, "SELECT COUNT(*) FROM files WHERE path LIKE '%/a%'")).isEqualTo(6)
+            }
+        assertThat(failure).isNull()
+        assertThat(pages.map { it.files.size }).containsExactly(2, 2, 2)
+    }
+
+    @Test
+    fun `a sweep past the pin that purges its files makes the next page a 410, never a short page`() {
+        val (pages, failure) =
+            pagedScanAcrossExpiry { c, _ ->
+                sweepTo(c, head(c))
+                assertThat(n(c, "SELECT COUNT(*) FROM files WHERE path LIKE '%/a%'")).isZero()
+            }
+        assertThat(pages).hasSize(1)
+        // the floor moved before the page: the resolver refuses; the in-page case is the scan-page arm above
+        assertThat(failure)
+            .isExactlyInstanceOf(HoglakeException.Expired::class.java)
+            .hasMessageContaining("is below the expiry floor")
+    }
+
+    @Test
+    fun `a sweep between the window statements of one page changes none of its files`() {
+        // 300 files ended before the pin, then 4 visible: the first page of 2 is two window
+        // statements (259 ended keys, then the next window's files). A sweep whose floor is the
+        // pin runs before the second statement and purges the ended rows under the walk; each
+        // statement's rows, key count and last key are one snapshot's, so no file is lost or
+        // repeated (#794: a window answered by two reads lost the visible files).
+        val (c, t) = setup()
+        store.commit(
+            c,
+            CommitRequest(
+                idempotencyKey = UUID.randomUUID(),
+                appends =
+                    listOf(
+                        TableAppend(
+                            "ns",
+                            "t",
+                            (1..300).map { FileRegistration("s3://hoglake-it/$c/data/a$it.parquet", 10, 100, 50) },
+                        ),
+                    ),
+            ),
+        )
+        store.truncateTable(c, "ns", "t", t.tableUuid, author = "test", message = "end")
+        store.commit(
+            c,
+            CommitRequest(
+                idempotencyKey = UUID.randomUUID(),
+                appends =
+                    listOf(
+                        TableAppend(
+                            "ns",
+                            "t",
+                            (1..4).map { FileRegistration("s3://hoglake-it/$c/data/b$it.parquet", 10, 100, 50) },
+                        ),
+                    ),
+            ),
+        )
+        val pin = head(c)
+        val plan = store.planScan(c, "ns", "t", pin)
+        assertThat(plan).hasSize(4)
+        val reads = java.util.concurrent.atomic.AtomicInteger()
+        val hook =
+            Hook({ m, p, b ->
+                m == "POST" && p.endsWith("/query") && "FROM files f" in b && reads.incrementAndGet() == 2
+            }, before = { sweepTo(c, pin) })
+        hooks += hook
+        try {
+            fun page(token: ScanPageToken?) =
+                pstore.planScanPage(c, "ns", "t", pin, null, null, false, ScanPaging(2, token))
+
+            val pages = mutableListOf(page(null))
+            // the sweep ran inside the first page, not between pages
+            assertThat(hook.remaining).isZero()
+            var token = pages.last().nextPageToken?.let(ScanPageToken::parse)
+            while (token != null) {
+                pages += page(token)
+                token = pages.last().nextPageToken?.let(ScanPageToken::parse)
+            }
+            // the sweep purged the ended rows and kept the pin readable
+            assertThat(n(c, "SELECT COUNT(*) FROM files")).isEqualTo(4)
+            assertThat(store.getCatalog(c).earliestSnapshotId).isEqualTo(pin)
+            assertThat(pages.flatMap { it.files }).isEqualTo(plan)
+            assertThat(pages.first().files).hasSize(2)
+        } finally {
+            hooks -= hook
+        }
     }
 
     @ParameterizedTest
@@ -1015,5 +1184,41 @@ class HogliteExpiryIntegrationTest {
         val run = q(c, "SELECT result_json FROM maintenance_runs ORDER BY id DESC LIMIT 1").firstRow()!!
         val json = store.json.readTree(run[0].asString())
         assertThat(json["purge_remaining"]?.isNull != false).isTrue()
+    }
+
+    @Test
+    fun `expiry purge skips queueing a path still referenced by a live file in another table`() {
+        val (c, t1) = setup()
+        val t2 = store.createTable(c, "ns", "t2", listOf(ColumnDef("id", ColType.LONG)))
+        val sharedPath = "s3://hoglake-it/$c/data/shared.parquet"
+        val otherPath = "s3://hoglake-it/$c/data/other.parquet"
+        store.commit(c, appendReq(c, "shared.parquet"))
+        store.commit(c, appendReq(c, "other.parquet", table = "t2"))
+        // Simulate a legacy catalog where two tables share the same immutable S3 path.
+        store.catalogOperation(c) {
+            val tx = HogliteTx()
+            tx.add("UPDATE files SET path = ? WHERE path = ?", sharedPath, otherPath)
+            store.runTx(c, HogliteCatalogStore.freshTxid("seed-shared-path"), null, tx)
+        }
+
+        // End t1's row and expire snapshots; t1's ended row is purged without queueing sharedPath.
+        store.truncateTable(c, "ns", "t", t1.tableUuid, "test", "end t1 reference")
+        shortRetention(c)
+        ageSnapshots(c)
+
+        val retirement = HogliteRetirement(store, queueCeiling = 1)
+        val result = HogliteExpiry(store, 100, 10_000, retirement = retirement).runOnce(c, 100)
+        assertThat(result.dataFilesPurged).isEqualTo(1)
+        // MUTATION: remove the NOT EXISTS guard and removals holds 1 undrained row for sharedPath,
+        // stalling retirement at queueCeiling = 1.
+        assertThat(n(c, "SELECT COUNT(*) FROM removals WHERE path = ?", sharedPath)).isZero()
+        assertThat(n(c, "SELECT COUNT(*) FROM files WHERE path = ?", sharedPath)).isEqualTo(1)
+
+        // Now drop t2; retirement at ceiling=1 succeeds cleanly and queues sharedPath once.
+        store.dropTable(c, "ns", "t2", t2.tableUuid, "test", "retire")
+        ageSnapshots(c)
+        HogliteExpiry(store, 100, 10_000, retirement = retirement).runOnce(c, 100)
+        assertThat(n(c, "SELECT COUNT(*) FROM files WHERE path = ?", sharedPath)).isZero()
+        assertThat(n(c, "SELECT COUNT(*) FROM removals WHERE path = ?", sharedPath)).isEqualTo(1)
     }
 }

@@ -11,12 +11,15 @@ import com.posthog.hoglake.model.CommitResult
 import com.posthog.hoglake.model.DeleteFileRegistration
 import com.posthog.hoglake.model.FileRegistration
 import com.posthog.hoglake.model.HoglakeException
+import com.posthog.hoglake.model.NamespaceContainment
 import com.posthog.hoglake.model.PartitionFieldDef
 import com.posthog.hoglake.model.TableAppend
 import com.posthog.hoglake.model.TableDeletes
 import com.posthog.hoglake.model.Transform
 import com.posthog.hoglake.observability.Metrics
+import com.posthog.hoglake.service.CollidingNames
 import com.posthog.hoglake.service.PatchField
+import com.posthog.hoglake.stats.IcebergSingleValue
 import com.posthog.hoglake.wireObjectMapper
 import com.sun.net.httpserver.HttpServer
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry
@@ -71,7 +74,10 @@ class HogliteExtendedGuardRaceIntegrationTest {
         engine = HogliteConformanceEngine()
         hogPort = URI.create(engine.url()).port
         client = engine.client
-        store = engine.store
+        // HOGLAKE_REFUSE_COLLIDING_NAMES off ([CollidingNames.ACCEPT]): the
+        // fixture store seeds fold-equal twins, inside hooks and as legacy pairs.
+        store =
+            HogliteCatalogStore(engine.client, HogliteConformanceEngine.TENANTS, collidingNames = CollidingNames.ACCEPT)
         forward = HttpClient.newHttpClient()
         proxy = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
         proxy.executor = Executors.newCachedThreadPool()
@@ -600,7 +606,7 @@ class HogliteExtendedGuardRaceIntegrationTest {
     }
 
     @Test
-    fun `an ALTER between plan and tx replans once, twice is a typed 409`() {
+    fun `ALTERs between plan and tx replan up to the schema budget, then a typed 409`() {
         val (c, _) = setup()
         var k = 0
 
@@ -623,13 +629,25 @@ class HogliteExtendedGuardRaceIntegrationTest {
         assertThat(once.isSuccess).isTrue()
         assertThat(onceAttempts).isEqualTo(2) // fence tripped, replanned, applied
 
+        // #687: PostgreSQL never refuses here, so a fence that moves again
+        // during the replan replans again rather than spending a shared slot.
+        val budget = HogliteCommit.MAX_SCHEMA_REPLANS
         seen.clear()
-        hooks += Hook({ m, p, b -> isTx(m, p, b) && "twice.parquet" in b }, remaining = 2, before = { alter() })
-        val twice = runCatching { pstore.commit(c, appendReq(c, "twice.parquet", key = UUID.randomUUID())) }
-        assertThat(twice.exceptionOrNull()).isInstanceOf(HoglakeException.CommitConflict::class.java)
+        hooks += Hook({ m, p, b -> isTx(m, p, b) && "busy.parquet" in b }, remaining = budget, before = { alter() })
+        val busy = runCatching { pstore.commit(c, appendReq(c, "busy.parquet", key = UUID.randomUUID())) }
+        assertThat(busy.exceptionOrNull()).isNull()
+        assertThat(seen.count { isWriteTxLine(it, "busy.parquet") }).isEqualTo(budget + 1)
+
+        seen.clear()
+        hooks +=
+            Hook({ m, p, b -> isTx(m, p, b) && "exhausted.parquet" in b }, remaining = budget + 1, before = { alter() })
+        val exhausted = runCatching { pstore.commit(c, appendReq(c, "exhausted.parquet", key = UUID.randomUUID())) }
+        assertThat(exhausted.exceptionOrNull()).isInstanceOf(HoglakeException.CommitConflict::class.java)
+        assertThat(exhausted.exceptionOrNull()!!.message).contains("changed the schema ${budget + 1} times")
+        assertThat(seen.count { isWriteTxLine(it, "exhausted.parquet") }).isEqualTo(budget + 1)
         assertThat(
             store.listFiles(c, "ns", "t").map { it.path.substringAfterLast('/') },
-        ).containsExactly("once.parquet")
+        ).containsExactlyInAnyOrder("once.parquet", "busy.parquet")
     }
 
     @Test
@@ -801,7 +819,8 @@ class HogliteExtendedGuardRaceIntegrationTest {
             val replay = runCatching { pstore.commit(c, req) }
             assertThat(replay.exceptionOrNull()).isNull()
             assertThat(replay.getOrThrow()).isEqualTo(winner)
-            assertThat(guardIndex).isEqualTo(2)
+            // The receipt guard is the commit's first statement, after runTx's fence (1-based on the wire).
+            assertThat(guardIndex).isEqualTo(HogliteCatalogStore.FENCE_STATEMENTS + 1)
             assertThat(
                 seen.count {
                     it.contains("/query ") && "SELECT fingerprint, snapshot_id, schema_version FROM receipts" in it
@@ -848,7 +867,7 @@ class HogliteExtendedGuardRaceIntegrationTest {
     }
 
     @Test
-    fun `replay repair shares the single replan budget with schema changes and receipt cleanup`() {
+    fun `replay repair and schema changes replan on separate budgets`() {
         for (schedule in listOf("purge", "purge-purge", "schema-purge", "purge-schema", "purge-retained")) {
             val (c, _) = setup()
             val key = UUID.randomUUID()
@@ -865,6 +884,8 @@ class HogliteExtendedGuardRaceIntegrationTest {
                             schedule == "schema-purge" && attempts == 1 -> "schema"
                             schedule == "purge-schema" && attempts == 2 -> "schema"
                             schedule == "purge" && attempts == 2 -> "none"
+                            // #687: one budget no longer spends the other's.
+                            schedule in listOf("schema-purge", "purge-schema") && attempts == 3 -> "none"
                             else -> "receipt"
                         }
                     if (cause == "schema") {
@@ -883,8 +904,9 @@ class HogliteExtendedGuardRaceIntegrationTest {
                     }
                 })
             val result = runCatching { pstore.commit(c, req) }
-            assertThat(attempts).isEqualTo(2)
-            if (schedule in listOf("purge", "purge-retained")) {
+            val separate = schedule in listOf("schema-purge", "purge-schema")
+            assertThat(attempts).isEqualTo(if (separate) 3 else 2)
+            if (separate || schedule in listOf("purge", "purge-retained")) {
                 assertThat(result.exceptionOrNull()).isNull()
                 if (schedule == "purge-retained") assertThat(result.getOrThrow()).isEqualTo(winner)
                 assertThat(n(c, "SELECT COUNT(*) FROM files")).isEqualTo(2)
@@ -1448,24 +1470,32 @@ class HogliteExtendedGuardRaceIntegrationTest {
 
     @Test
     fun `alter does not replan other guard indices or arbitrary statuses`() {
-        // Index 0 is the prepended catalog fence; 1 is table identity; 2
-        // is the only private schema guard. Allocator and unknown indices
-        // never share that marker, regardless of misleading error prose.
+        // The wire guard_index is 1-based. Statements 1..FENCE_STATEMENTS
+        // are runTx's fence (name guard, drop fence); the next is table
+        // identity; the one after is the only private schema guard. Fence,
+        // identity, allocator and unknown indices never share that marker,
+        // regardless of misleading error prose.
+        val fence = HogliteCatalogStore.FENCE_STATEMENTS
+        val identity = fence + 1
+        val planning = "table schema changed while planning alter"
+
+        fun expectFailed(
+            index: Int,
+            error: String,
+        ) = """{"code":"expect_failed","guard_index":$index,"error":"$error"}"""
+
         val answers =
             listOf(
-                409 to """{"code":"expect_failed","guard_index":-1,"error":"schema changed"}""",
-                409 to """{"code":"expect_failed","guard_index":0,"error":"schema changed"}""",
-                409 to
-                    """{"code":"expect_failed","guard_index":1,"error":"table schema changed while planning alter"}""",
-                409 to
-                    """{"code":"expect_failed","guard_index":2,"error":"table schema changed while planning alter"}""",
-                409 to
-                    """{"code":"expect_failed","guard_index":9,"error":"table schema changed while planning alter"}""",
-                409 to
-                    """{"code":"expect_failed","guard_index":999,"error":"schema changed"}""",
-                409 to """{"error":"table schema changed while planning alter"}""",
-                422 to """{"error":"table schema changed while planning alter"}""",
-                503 to """{"error":"table schema changed while planning alter"}""",
+                409 to expectFailed(-1, "schema changed"),
+                409 to expectFailed(0, "schema changed"),
+                409 to expectFailed(1, "schema changed"),
+                409 to expectFailed(fence, planning),
+                409 to expectFailed(identity, planning),
+                409 to expectFailed(9, planning),
+                409 to expectFailed(999, "schema changed"),
+                409 to """{"error":"$planning"}""",
+                422 to """{"error":"$planning"}""",
+                503 to """{"error":"$planning"}""",
             )
         for ((status, body) in answers) {
             val (c, _) = setup()
@@ -1496,13 +1526,15 @@ class HogliteExtendedGuardRaceIntegrationTest {
         val before = head(c)
         val lose = Hook(::isAlterTx, dropResponse = { true })
         // First really commits. The next transport attempt sees a schema-
-        // looking refusal; it cannot settle the earlier ambiguous apply.
+        // looking refusal (the schema guard follows the fence and table
+        // identity; 1-based); it cannot settle the earlier ambiguous apply.
+        val schemaGuard = HogliteCatalogStore.FENCE_STATEMENTS + 2
         val refusal =
             Hook(
                 ::isAlterTx,
                 remaining = Int.MAX_VALUE,
                 shortCircuit = 409,
-                shortCircuitBody = """{"code":"expect_failed","guard_index":3,"error":"schema changed"}""",
+                shortCircuitBody = """{"code":"expect_failed","guard_index":$schemaGuard,"error":"schema changed"}""",
             )
         hooks += lose
         hooks += refusal
@@ -1522,69 +1554,56 @@ class HogliteExtendedGuardRaceIntegrationTest {
     }
 
     @Test
-    fun `alter aggregate failure never replans and a later writer cannot change its returned snapshot`() {
-        for (fail in listOf(false, true)) {
-            val (c, _) = setup()
-            val before = head(c)
-            val aggregate =
-                Hook(
-                    { m, p, b -> m == "POST" && p.endsWith("/query") && "SUM(record_count)" in b },
-                    remaining = if (fail) Int.MAX_VALUE else 1,
-                    shortCircuit = if (fail) 503 else null,
-                    before = {
-                        if (!fail) {
-                            store.alters.alterTable(
-                                c,
-                                "ns",
-                                "t",
-                                listOf(AlterOp.AddColumn(ColumnDef("later", ColType.LONG))),
-                            )
-                            store.commit(c, appendReq(c, "later.parquet"))
-                        }
-                    },
-                )
-            val stale =
-                Hook(::isAlterTx, before = {
-                    store.alters.alterTable(c, "ns", "t", listOf(AlterOp.AddColumn(ColumnDef("winner", ColType.LONG))))
-                })
-            hooks += stale
-            hooks += aggregate
-            val start = seen.size
-            try {
-                if (fail) {
-                    assertThatThrownBy {
-                        pstore.alters.alterTable(c, "ns", "t", listOf(AlterOp.AddColumn(ColumnDef("b", ColType.LONG))))
-                    }.isInstanceOf(HoglakeException.BackendUnavailable::class.java)
-                } else {
-                    val result =
-                        pstore.alters.alterTable(
-                            c,
-                            "ns",
-                            "t",
-                            listOf(AlterOp.AddColumn(ColumnDef("b", ColType.LONG))),
-                        )
-                    assertThat(result.readSnapshotId).isEqualTo(before + 2)
-                    assertThat(result.columns.map { it.def.name }).containsExactly("id", "winner", "b")
-                    assertThat(result.recordCount).isZero()
-                    assertThat(result.fileCount).isZero()
-                    assertThat(result.fileSizeBytes).isZero()
-                    assertThat(store.getTable(c, "ns", "t").recordCount).isEqualTo(10)
+    fun `alter answers from its own tx so a later writer or a failing read cannot change its returned snapshot`() {
+        val (c, _) = setup()
+        val before = head(c)
+        // Every read after the applied alter tx fails: an answer read after the
+        // commit would surface as backend_unavailable for an alter that applied (#682).
+        val unreadable =
+            Hook({ m, p, _ -> m == "POST" && p.endsWith("/query") }, remaining = 0, shortCircuit = 503)
+        val applied = java.util.concurrent.atomic.AtomicInteger(-1)
+        val stale =
+            Hook(::isAlterTx, before = {
+                store.alters.alterTable(c, "ns", "t", listOf(AlterOp.AddColumn(ColumnDef("winner", ColType.LONG))))
+            })
+        val later =
+            Hook(::isAlterTx, after = {
+                store.alters.alterTable(c, "ns", "t", listOf(AlterOp.AddColumn(ColumnDef("later", ColType.LONG))))
+                store.commit(c, appendReq(c, "later.parquet"))
+                synchronized(hooks) {
+                    applied.set(seen.size)
+                    unreadable.remaining = Int.MAX_VALUE
                 }
-                assertThat(seen.drop(start).count { "/tx " in it && "table_altered" in it }).isEqualTo(2)
-                assertThat(head(c)).isEqualTo(before + if (fail) 2 else 4)
-            } finally {
-                hooks.remove(stale)
-                hooks.remove(aggregate)
-            }
+            })
+        hooks += stale
+        hooks += later
+        hooks += unreadable
+        val start = seen.size
+        try {
+            val result = pstore.alters.alterTable(c, "ns", "t", listOf(AlterOp.AddColumn(ColumnDef("b", ColType.LONG))))
+            assertThat(result.readSnapshotId).isEqualTo(before + 2)
+            assertThat(result.columns.map { it.def.name }).containsExactly("id", "winner", "b")
+            assertThat(result.recordCount).isZero()
+            assertThat(result.fileCount).isZero()
+            assertThat(result.fileSizeBytes).isZero()
+            assertThat(later.remaining).isZero()
+            val reads = seen.drop(applied.get()).map { it.substringAfter(' ').substringBefore(' ') }
+            assertThat(reads.filter { it.endsWith("/query") }).isEmpty()
+            assertThat(seen.drop(start).count { "/tx " in it && "table_altered" in it }).isEqualTo(2)
+            assertThat(head(c)).isEqualTo(before + 4)
+            assertThat(store.getTable(c, "ns", "t").recordCount).isEqualTo(10)
+        } finally {
+            hooks.remove(stale)
+            hooks.remove(later)
+            hooks.remove(unreadable)
         }
     }
 
-    @Test
-    fun `alter stats conflict never consumes a schema retry`() {
+    /** A table `t` with one INT column `id` and one file whose stats are [stats]; returns the catalog. */
+    private fun statsTable(stats: List<ColumnStats>): String {
         val c = freshCatalog()
         store.createNamespace(c, "ns")
         store.createTable(c, "ns", "t", listOf(ColumnDef("id", ColType.INT)))
-        val bound = com.posthog.hoglake.stats.IcebergSingleValue.encode(ColType.INT, 7)
         store.commit(
             c,
             CommitRequest(
@@ -1593,29 +1612,34 @@ class HogliteExtendedGuardRaceIntegrationTest {
                         TableAppend(
                             "ns",
                             "t",
-                            listOf(
-                                FileRegistration(
-                                    "s3://hoglake-it/$c/data/stats.parquet",
-                                    10,
-                                    100,
-                                    50,
-                                    listOf(ColumnStats(1, 10, 0, null, null, bound, bound)),
-                                ),
-                            ),
+                            listOf(FileRegistration("s3://hoglake-it/$c/data/stats.parquet", 10, 100, 50, stats)),
                         ),
                     ),
             ),
         )
+        return c
+    }
+
+    /** An alter hook that replaces every file's `stats_json` with [stats] before the alter's tx. */
+    private fun statsChange(
+        c: String,
+        stats: List<ColumnStats>,
+    ) = Hook(::isAlterTx, before = {
+        store.catalogOperation(c) {
+            val tx = HogliteTx()
+            tx.add("UPDATE files SET stats_json = ?", store.json.writeValueAsString(stats))
+            store.runTx(c, HogliteCatalogStore.freshTxid("stats"), null, tx)
+        }
+    })
+
+    @Test
+    fun `alter stats conflict never consumes a schema retry`() {
+        val bound = IcebergSingleValue.encode(ColType.INT, 7)
+        val c = statsTable(listOf(ColumnStats(1, 10, 0, null, null, bound, bound)))
         val before = head(c)
-        val changed = listOf(ColumnStats(1, 10, 1, null, null, bound, bound))
-        val hook =
-            Hook(::isAlterTx, before = {
-                store.catalogOperation(c) {
-                    val tx = HogliteTx()
-                    tx.add("UPDATE files SET stats_json = ?", store.json.writeValueAsString(changed))
-                    store.runTx(c, HogliteCatalogStore.freshTxid("stats"), null, tx)
-                }
-            })
+        // A changed bound of the promoted column: the widened patch's guard on the old one fails.
+        val changed = listOf(ColumnStats(1, 10, 0, null, null, IcebergSingleValue.encode(ColType.INT, 6), bound))
+        val hook = statsChange(c, changed)
         hooks += hook
         val start = seen.size
         assertThatThrownBy {
@@ -1628,6 +1652,99 @@ class HogliteExtendedGuardRaceIntegrationTest {
         assertThat(store.getTable(c, "ns", "t").columns.single().def.type).isEqualTo(ColType.INT)
         assertThat(q(c, "SELECT stats_json FROM files").firstRow()!![0].asString())
             .isEqualTo(store.json.writeValueAsString(changed))
+    }
+
+    @Test
+    fun `a stats entry moved under the promote rolls it back`() {
+        val bound = IcebergSingleValue.encode(ColType.INT, 7)
+        val c = statsTable(listOf(ColumnStats(1, 10, 0, null, null, bound, bound)))
+        val before = head(c)
+        // Another field's entry with the same bounds now sits at the patched
+        // index: only the patch's field id guard tells it apart.
+        val moved =
+            listOf(ColumnStats(2, 10, 0, null, null, bound, bound), ColumnStats(1, 10, 0, null, null, bound, bound))
+        val hook = statsChange(c, moved)
+        hooks += hook
+        assertThatThrownBy {
+            pstore.alters.alterTable(c, "ns", "t", listOf(AlterOp.PromoteColumn("id", ColType.LONG)))
+        }.isExactlyInstanceOf(HoglakeException.CommitConflict::class.java)
+            .hasMessage("file stats changed under the alter")
+        assertThat(hook.remaining).isZero()
+        assertThat(head(c)).isEqualTo(before)
+        assertThat(store.getTable(c, "ns", "t").columns.single().def.type).isEqualTo(ColType.INT)
+        assertThat(q(c, "SELECT stats_json FROM files").firstRow()!![0].asString())
+            .isEqualTo(store.json.writeValueAsString(moved))
+    }
+
+    @Test
+    fun `a multi-column promote writes each file's stats once per 25 widened entries`() {
+        val c = freshCatalog()
+        store.createNamespace(c, "ns")
+        val columns = (1..50).map { ColumnDef("c$it", ColType.INT) }
+        val created = store.createTable(c, "ns", "t", columns)
+        val ids = created.columns.map { it.fieldId }
+        store.commit(
+            c,
+            CommitRequest(
+                appends =
+                    listOf(
+                        TableAppend(
+                            "ns",
+                            "t",
+                            (1..3).map { file ->
+                                FileRegistration(
+                                    "s3://hoglake-it/$c/data/wide-$file.parquet",
+                                    10,
+                                    100,
+                                    50,
+                                    ids.map { id ->
+                                        val bound = IcebergSingleValue.encode(ColType.INT, (file * 100 + id).toInt())
+                                        ColumnStats(id, 10, 0, null, null, bound, bound)
+                                    },
+                                )
+                            },
+                        ),
+                    ),
+            ),
+        )
+        val start = seen.size
+        pstore.alters.alterTable(c, "ns", "t", columns.map { AlterOp.PromoteColumn(it.name, ColType.LONG) })
+        // 50 widened entries per file: two 25-entry writes, not one rewrite
+        // of the file's stats per promoted column. A file's second write
+        // has the same shape as its first but goes in a later statement:
+        // UPDATE ... FROM would apply only one of them.
+        val alter = seen.drop(start).single { "/tx " in it && "table_altered" in it }
+        assertThat(alter.windowed("json_set(stats_json".length).count { it == "json_set(stats_json" }).isEqualTo(2)
+        for (file in store.listFiles(c, "ns", "t")) {
+            val stats = store.fileStats(c, "ns", "t", file.dataFileId).columns
+            assertThat(stats).hasSize(50)
+            val n = file.path.substringAfterLast("wide-").substringBefore(".").toLong()
+            stats.forEach {
+                val expected = n * 100 + it.fieldId
+                assertThat(IcebergSingleValue.decode(ColType.LONG, it.stats.lowerBound!!)).isEqualTo(expected)
+                assertThat(IcebergSingleValue.decode(ColType.LONG, it.stats.upperBound!!)).isEqualTo(expected)
+            }
+        }
+    }
+
+    @Test
+    fun `a concurrent stats change outside the bounds survives the promote`() {
+        val bound = IcebergSingleValue.encode(ColType.INT, 7)
+        val c = statsTable(listOf(ColumnStats(1, 10, 0, null, null, bound, bound)))
+        val before = head(c)
+        // Same bounds, another null count: the promote patches only the
+        // bounds, so the concurrent write is not lost and is no conflict.
+        val hook = statsChange(c, listOf(ColumnStats(1, 10, 1, null, null, bound, bound)))
+        hooks += hook
+        val start = seen.size
+        val result = pstore.alters.alterTable(c, "ns", "t", listOf(AlterOp.PromoteColumn("id", ColType.LONG)))
+        assertThat(hook.remaining).isZero()
+        assertThat(seen.drop(start).count { "/tx " in it && "table_altered" in it }).isEqualTo(1)
+        assertThat(result.readSnapshotId).isEqualTo(before + 1)
+        assertThat(result.columns.single().def.type).isEqualTo(ColType.LONG)
+        val widened = IcebergSingleValue.encode(ColType.LONG, 7L)
+        assertThat(q(c, "SELECT stats_json FROM files").firstRow()!![0].asString())
+            .isEqualTo(store.json.writeValueAsString(listOf(ColumnStats(1, 10, 1, null, null, widened, widened))))
     }
 
     @Test
@@ -1706,7 +1823,13 @@ class HogliteExtendedGuardRaceIntegrationTest {
         // live table under the name or silently retire the newcomer.
         val hook =
             Hook(
-                { m, p, b -> m == "POST" && p.endsWith("/query") && "SELECT t.id, t.table_uuid FROM tables t" in b },
+                {
+                        m,
+                        p,
+                        b,
+                    ->
+                    m == "POST" && p.endsWith("/query") && "SELECT t.id, t.table_uuid, t.name FROM tables t" in b
+                },
                 after = { store.createTable(c, "ns", "fresh", listOf(ColumnDef("id", ColType.LONG))) },
             )
         hooks += hook
@@ -1722,8 +1845,11 @@ class HogliteExtendedGuardRaceIntegrationTest {
     fun `a view create re-asserts its namespace inside the transaction`() {
         val c = freshCatalog()
         store.createNamespace(c, "vns")
-        // The create has resolved the namespace; the namespace is dropped
-        // (no views yet, so the drop's check passes) before the insert.
+        // The create has resolved the namespace (liveNamespace: a read-only
+        // `/tx` carrying the meta row and the namespace); the namespace is
+        // dropped (no views yet, so the drop's check passes) before the
+        // insert. The write tx re-asserts the namespace with similar SQL,
+        // so the match is pinned to the read batch.
         val hook =
             Hook(
                 {
@@ -1731,7 +1857,8 @@ class HogliteExtendedGuardRaceIntegrationTest {
                         p,
                         b,
                     ->
-                    m == "POST" && p.endsWith("/query") && "FROM namespaces WHERE name = ?" in b
+                    m == "POST" && p.endsWith("/tx") && isReadBatch(b) &&
+                        "FROM namespaces WHERE name = ? COLLATE NOCASE" in b
                 },
                 after = { store.dropNamespace(c, "vns", null, "test", "drop") },
             )
@@ -1898,7 +2025,7 @@ class HogliteExtendedGuardRaceIntegrationTest {
     ) = m == "POST" &&
         (p.endsWith("/query") || (p.endsWith("/tx") && isReadBatch(b))) &&
         "t.next_row_id, t.schema_version" in b &&
-        "FROM table_versions v" in b
+        "table_versions v" in b
 
     @Test
     fun `a commit plans with one read-only transaction, not one query per read`() {
@@ -2202,5 +2329,180 @@ class HogliteExtendedGuardRaceIntegrationTest {
         assertThat(result.exceptionOrNull()).isExactlyInstanceOf(HoglakeException.NotFound::class.java)
         val row = client.query(old, "SELECT snapshot_retention_seconds, consumer_floor FROM meta").firstRow()!!
         assertThat(row.map { it.asLong() }).containsExactly(100L, 1L)
+    }
+
+    // ---- identifier case (docs/identifier-case.md): the in-tx halves ----
+
+    @Test
+    fun `a namespace of another spelling created and dropped during a containment mark refuses it`() {
+        val c = freshCatalog()
+        store.createNamespace(c, "Team_5")
+        // The pre-read saw no reused name; the guard in the mark's own
+        // transaction must, by fold.
+        hooks +=
+            Hook({ m, p, b -> isTx(m, p, b) && "SET contained_field" in b }, before = {
+                store.createNamespace(c, "TEAM_5")
+                store.dropNamespace(c, "TEAM_5", null, "p", "p", false)
+            })
+        assertThatThrownBy {
+            pstore.setNamespaceContainment(
+                c,
+                "team_5",
+                NamespaceContainment("team_id", 5),
+                "op",
+            )
+        }.hasMessageContaining("has belonged to another, dropped namespace")
+        assertThat(store.liveContainment(c, "Team_5")).isNull()
+    }
+
+    @Test
+    fun `a table recreated in another spelling during a guarded commit is table_recreated`() {
+        val (c, t) = setup()
+        // Dropped and recreated as `T` between the plan and the write: the
+        // classification after the rollback finds the successor by fold.
+        hooks +=
+            Hook({ m, p, b -> isTx(m, p, b) && "raced-case.parquet" in b }, before = {
+                store.dropTable(c, "ns", "t", null, "p", "p")
+                store.createTable(c, "ns", "T", listOf(ColumnDef("id", ColType.LONG)), "p", "p")
+            })
+        assertThatThrownBy { pstore.commit(c, appendReq(c, "raced-case.parquet", expected = t.tableUuid)) }
+            .isInstanceOf(HoglakeException.TableRecreated::class.java)
+    }
+
+    @Test
+    fun `a table dropped during a guarded commit is table_dropped despite a fold-equal table in a twin namespace`() {
+        val c = freshCatalog()
+        store.createNamespace(c, "Ns")
+        store.createNamespace(c, "NS")
+        val t = store.createTable(c, "Ns", "t", listOf(ColumnDef("id", ColType.LONG)))
+        store.createTable(c, "NS", "T", listOf(ColumnDef("id", ColType.LONG)))
+        // Dropped between the plan and the write: the classification after the
+        // rollback must look for a successor in `Ns` only, not in its twin.
+        hooks +=
+            Hook({ m, p, b -> isTx(m, p, b) && "twin-ns.parquet" in b }, before = {
+                store.dropTable(c, "Ns", "t", null, "p", "p")
+            })
+        val request =
+            CommitRequest(
+                idempotencyKey = UUID.randomUUID(),
+                appends =
+                    listOf(
+                        TableAppend(
+                            "Ns",
+                            "t",
+                            listOf(FileRegistration("s3://hoglake-it/$c/data/twin-ns.parquet", 10, 100, 50)),
+                            expectedTableUuid = t.tableUuid,
+                        ),
+                    ),
+            )
+        assertThatThrownBy { pstore.commit(c, request) }.isInstanceOf(HoglakeException.TableDropped::class.java)
+    }
+
+    @Test
+    fun `a replace-if-absent raced by a create in another spelling inside publish is target_changed`() {
+        val c = freshCatalog()
+        store.createNamespace(c, "ns")
+        val op = UUID.randomUUID()
+        val prepared =
+            pstore.tableCreations.prepare(
+                c,
+                op,
+                com.posthog.hoglake.service.TableCreationDefinition(
+                    "ns",
+                    "events",
+                    listOf(ColumnDef("id", ColType.LONG)),
+                    replacement = com.posthog.hoglake.service.ReplacementTarget(null, head(c)),
+                    author = "p",
+                    message = "p",
+                ),
+            )
+        // Created after the publish preflight read, before its transaction:
+        // only the in-transaction guard can see it, and it must fold.
+        hooks +=
+            Hook({ m, p, b -> isTx(m, p, b) && "raced-rif.parquet" in b }, before = {
+                store.createTable(c, "ns", "Events", listOf(ColumnDef("id", ColType.LONG)), "p", "p")
+            })
+        val done =
+            pstore.tableCreations.publish(
+                c,
+                op,
+                listOf(FileRegistration(prepared.writePath + "raced-rif.parquet", 10, 100, 50)),
+            )
+        assertThat(done.state to done.reason).isEqualTo("rejected" to "target_changed")
+        assertThat(store.listTables(c, "ns", null, null).map { it.name }).containsExactly("Events")
+    }
+
+    /**
+     * With HOGLAKE_REFUSE_COLLIDING_NAMES on, the fold guard is IN the
+     * create's transaction: a twin created after every read the create made,
+     * before its write, still refuses it, naming the twin, and nothing of the
+     * create is applied.
+     */
+    private fun refusing() =
+        HogliteCatalogStore(
+            proxyClient,
+            HogliteConformanceEngine.TENANTS,
+            collidingNames = CollidingNames(refuse = true),
+        )
+
+    /** The write transaction that inserts [name] into [table]. */
+    private fun writeOf(
+        table: String,
+        name: String,
+    ): (String, String, String) -> Boolean =
+        { m, p, b -> isTx(m, p, b) && "INSERT INTO $table(" in b && "\"$name\"" in b }
+
+    @Test
+    fun `with the flag on a table twin created inside the create's window refuses it in the transaction`() {
+        val c = freshCatalog()
+        store.createNamespace(c, "ns")
+        val hook =
+            Hook(writeOf("tables", "events"), before = {
+                store.createTable(c, "ns", "EVENTS", listOf(ColumnDef("id", ColType.LONG)), "p", "p")
+            })
+        hooks += hook
+        assertThatThrownBy {
+            refusing().createTable(
+                c,
+                "ns",
+                "events",
+                listOf(ColumnDef("id", ColType.LONG)),
+                "p",
+                "p",
+            )
+        }
+            .isInstanceOf(HoglakeException.AlreadyExists::class.java)
+            .hasMessage("table 'EVENTS' already exists in namespace 'ns'")
+        assertThat(hook.remaining).isZero()
+        assertThat(store.listTables(c, "ns", null, null).map { it.name }).containsExactly("EVENTS")
+    }
+
+    @Test
+    fun `with the flag on a view twin created inside the create's window refuses it in the transaction`() {
+        val c = freshCatalog()
+        store.createNamespace(c, "ns")
+        val hook =
+            Hook(
+                writeOf("views", "daily"),
+                before = { store.views.create(c, "ns", "DAILY", "SELECT 1", "trino", "p", "p") },
+            )
+        hooks += hook
+        assertThatThrownBy { refusing().views.create(c, "ns", "daily", "SELECT 2", "trino", "p", "p") }
+            .isInstanceOf(HoglakeException.AlreadyExists::class.java)
+            .hasMessage("view 'DAILY' already exists in namespace 'ns'")
+        assertThat(hook.remaining).isZero()
+        assertThat(store.views.list(c, "ns").map { it.name }).containsExactly("DAILY")
+    }
+
+    @Test
+    fun `with the flag on a namespace twin created inside the create's window refuses it in the transaction`() {
+        val c = freshCatalog()
+        val hook = Hook(writeOf("namespaces", "sales"), before = { store.createNamespace(c, "SALES") })
+        hooks += hook
+        assertThatThrownBy { refusing().createNamespace(c, "sales", "p", "p") }
+            .isInstanceOf(HoglakeException.AlreadyExists::class.java)
+            .hasMessage("namespace 'SALES' already exists")
+        assertThat(hook.remaining).isZero()
+        assertThat(store.listNamespaces(c).map { it.name }).containsExactly("SALES")
     }
 }

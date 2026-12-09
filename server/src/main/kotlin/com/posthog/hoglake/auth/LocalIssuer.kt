@@ -50,6 +50,7 @@ class LocalIssuer(
         user: String? = null,
         placement: Placement? = null,
         audience: String = this.audience,
+        tables: Map<String, List<String>> = emptyMap(),
     ): String =
         sign(
             tenantClaims(
@@ -65,6 +66,7 @@ class LocalIssuer(
                 audience,
                 clock(),
                 tokenId(),
+                tables,
             ),
         )
 
@@ -82,6 +84,70 @@ class LocalIssuer(
             operatorClaims(subject, clientName, ttlSeconds, org, catalog, placement, audience, clock(), tokenId()),
         )
 
+    /** A fleet-wide operator token with read access only. */
+    fun readOnlyOperator(
+        subject: String,
+        clientName: String,
+        ttlSeconds: Long,
+        dedicatedAudience: String,
+    ): String = sign(readOnlyOperatorClaims(subject, clientName, ttlSeconds, dedicatedAudience, clock(), tokenId()))
+
+    internal fun readOnlyOperatorClaims(
+        subject: String,
+        clientName: String,
+        ttlSeconds: Long,
+        audience: String,
+        issuedAt: Long,
+        jti: String,
+    ): ObjectNode {
+        val dedicated =
+            requireNotNull(ReadOnlyOperator.configuredAudience(audience, this.audience)) {
+                "${ReadOnlyOperator.AUDIENCE_ENV} is required for read-only operator tokens"
+            }
+        require(ttlSeconds > 0) { "ttl must be positive" }
+        return mapper.createObjectNode().apply {
+            put("iss", issuer)
+            put("aud", dedicated)
+            put("sub", subject)
+            put("jti", jti)
+            put("ten", ReadOnlyOperator.KIND)
+            put("cli", clientName)
+            times(this, issuedAt, ttlSeconds)
+        }
+    }
+
+    /** A fleet-wide console operator token with local read-write access. */
+    fun readWriteOperator(
+        subject: String,
+        clientName: String,
+        ttlSeconds: Long,
+        dedicatedAudience: String,
+    ): String = sign(readWriteOperatorClaims(subject, clientName, ttlSeconds, dedicatedAudience, clock(), tokenId()))
+
+    internal fun readWriteOperatorClaims(
+        subject: String,
+        clientName: String,
+        ttlSeconds: Long,
+        audience: String,
+        issuedAt: Long,
+        jti: String,
+    ): ObjectNode {
+        val dedicated =
+            requireNotNull(ReadWriteOperator.configuredAudience(audience, this.audience)) {
+                "${ReadWriteOperator.AUDIENCE_ENV} is required for read-write operator tokens"
+            }
+        require(ttlSeconds > 0) { "ttl must be positive" }
+        return mapper.createObjectNode().apply {
+            put("iss", issuer)
+            put("aud", dedicated)
+            put("sub", subject)
+            put("jti", jti)
+            put("ten", ReadWriteOperator.KIND)
+            put("cli", clientName)
+            times(this, issuedAt, ttlSeconds)
+        }
+    }
+
     /** The claims a tenant or scoped token carries, in the order the token carries them. */
     fun tenantClaims(
         subject: String,
@@ -96,9 +162,41 @@ class LocalIssuer(
         audience: String,
         issuedAt: Long,
         jti: String,
+        tables: Map<String, List<String>> = emptyMap(),
     ): ObjectNode {
         require(catalogs.isNotEmpty()) { "a tenant token names at least one catalog" }
         require(ttlSeconds > 0) { "ttl must be positive" }
+        val hasAppend = catalogs.values.any { it == Scope.APPEND }
+        if (hasAppend || tables.isNotEmpty()) {
+            require(predicate == null) { "a scoped token cannot carry append or tables" }
+            require(placement == null) { "an append token cannot carry placement" }
+            require(catalogs.values.all { it == Scope.APPEND }) {
+                "an append token must grant append alone on every catalog"
+            }
+            require(tables.keys == catalogs.keys) {
+                "an append token requires tables for every granted catalog"
+            }
+            val totalTables = tables.values.sumOf { it.size }
+            require(totalTables <= JwtVerifier.MAX_TOTAL_TABLE_ENTRIES) {
+                "an append token may list at most ${JwtVerifier.MAX_TOTAL_TABLE_ENTRIES} total table UUIDs"
+            }
+            tables.forEach { (catalog, uuids) ->
+                require(uuids.isNotEmpty() && uuids.size <= JwtVerifier.MAX_TABLE_ENTRIES) {
+                    "tables for '$catalog' must contain 1 to ${JwtVerifier.MAX_TABLE_ENTRIES} UUIDs"
+                }
+                val distinct = LinkedHashSet<String>()
+                uuids.forEach { raw ->
+                    val parsed =
+                        try {
+                            UUID.fromString(raw)
+                        } catch (_: IllegalArgumentException) {
+                            throw IllegalArgumentException("table '$raw' is not a canonical lowercase UUID")
+                        }
+                    require(parsed.toString() == raw) { "table '$raw' is not a canonical lowercase UUID" }
+                    require(distinct.add(raw)) { "duplicate table '$raw' for catalog '$catalog'" }
+                }
+            }
+        }
         if (predicate != null) {
             require(catalogs.values.all { it == Scope.READ || it == Scope.WRITE }) {
                 "a scoped token's catalog scopes are read or write only"
@@ -116,6 +214,13 @@ class LocalIssuer(
         claims.put("ten", if (predicate == null) "tenant" else "scoped")
         claims.put("org", org)
         claims.set<JsonNode>("cat", cat(catalogs))
+        if (tables.isNotEmpty()) {
+            claims.putObject("tab").apply {
+                tables.forEach { (catalog, uuids) ->
+                    putArray(catalog).apply { uuids.forEach(::add) }
+                }
+            }
+        }
         claims.put("cli", clientName)
         if (delegates) claims.put("dlg", true)
         if (predicate != null) {

@@ -140,7 +140,17 @@ const SIGNED_OUT: AuthState = {
   dismissed: false,
 };
 
+/** The authenticated proxy serves this marker in its index. */
+export function proxyAuthEnabled(): boolean {
+  return typeof document !== "undefined" &&
+    document.querySelector('meta[name="hoglake-ui-auth"][content="proxy"]') !== null;
+}
+
 function load(): AuthState {
+  if (proxyAuthEnabled()) {
+    persist(null);
+    return SIGNED_OUT;
+  }
   let token: string | null = null;
   try {
     token = storage()?.getItem(STORAGE_KEY) ?? null;
@@ -184,6 +194,7 @@ export function getAuthState(): AuthState {
  * anonymous rather than 401-ing it) still gets the user back to the panel.
  */
 export function currentToken(now = Date.now()): string | null {
+  if (proxyAuthEnabled()) return null;
   if (state.token !== null && isExpired(state.claims, now)) {
     persist(null);
     set({ ...SIGNED_OUT, prompt: true, notice: "expired" });
@@ -198,6 +209,7 @@ export function currentToken(now = Date.now()): string | null {
  * never quotes the input.
  */
 export function signIn(raw: string, now = Date.now()): string | null {
+  if (proxyAuthEnabled()) return "This console does not accept access tokens.";
   // Tolerate a pasted header value or the token with stray whitespace.
   const token = raw.trim().replace(/^bearer\s+/i, "").trim();
   if (token === "") return "Paste an access token.";
@@ -218,6 +230,7 @@ export function signOut() {
 }
 
 export function openSignIn() {
+  if (proxyAuthEnabled()) return;
   set({ ...state, prompt: true });
 }
 
@@ -238,6 +251,7 @@ export function challengeError(header: string | null): string | undefined {
  * token that replaced it. [reason] is the server's closed reason code.
  */
 export function unauthorized(sent: string | null, reason: string | undefined) {
+  if (proxyAuthEnabled()) return;
   if (sent !== null) {
     if (state.token !== sent) return;
     persist(null);

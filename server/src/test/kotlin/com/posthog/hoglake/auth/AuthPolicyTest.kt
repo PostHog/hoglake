@@ -92,9 +92,49 @@ class AuthPolicyTest {
         // vacuous pass would be worse than a failure.
         assertThat(published).hasSizeGreaterThan(60)
 
+        // The local-only routes have no policy entry. The plugin decides them before the policy table
+        // (AuthPlugin.kt, selectLocalOnly), with the dedicated read verifier only.
+        val (localOnly, ordinary) = published.partition { (_, path) -> ReadSessionProfile.isLocalOnlyPath(path) }
         val missing =
-            published.filter { (method, path) -> AuthPolicy.match(HttpMethod.parse(method.uppercase()), path) == null }
+            ordinary.filter { (method, path) -> AuthPolicy.match(HttpMethod.parse(method.uppercase()), path) == null }
         assertThat(missing).describedAs("routes published in the OpenAPI spec with no AuthPolicy entry").isEmpty()
+
+        // Each local-only route matches an allowed (method, canonicalPattern) pair in LOCAL_ONLY_ALLOWED_METHODS.
+        val publishedLocalOnly =
+            localOnly.map { (method, path) ->
+                val canonical = ReadSessionProfile.canonicalLocalOnlyPath(path)
+                val matched = canonical?.let { ReadSessionProfile.matchLocalOnlyRoute(it) }
+                assertThat(matched).describedAs("local-only route $method $path").isNotNull()
+                HttpMethod.parse(method.uppercase()) to matched!!.pattern
+            }.toSet()
+        val expectedLocalOnly =
+            ReadSessionProfile.LOCAL_ONLY_ALLOWED_METHODS.flatMap { (pattern, methods) ->
+                methods.map { it to pattern }
+            }.toSet()
+        assertThat(publishedLocalOnly).isEqualTo(expectedLocalOnly)
+    }
+
+    /**
+     * Each local-only read reaches the owner's verifier, whose 401 for a
+     * token hoglake accepted is 403 `backend_refused_authority` (#681), so
+     * each documents that 403.
+     */
+    @Test
+    fun `every local-only read documents the owner's 403`() {
+        val text =
+            checkNotNull(javaClass.getResourceAsStream("/openapi/hoglake.yaml")) {
+                "openapi/hoglake.yaml is not on the test classpath"
+            }.bufferedReader().readText()
+        val blocks =
+            Regex("""\n  (/local-only/\S*):\n""").findAll(text).map { header ->
+                val rest = text.substring(header.range.last + 1)
+                header.groupValues[1] to rest.substring(0, Regex("\n  /").find(rest)?.range?.first ?: rest.length)
+            }.toList()
+        val forbidden = "\"403\": { \$ref: \"#/components/responses/LocalOnlyForbidden\" }"
+        assertThat(blocks).hasSameSizeAs(ReadSessionProfile.LOCAL_ONLY_PATTERNS)
+        assertThat(blocks.filterNot { (_, block) -> forbidden in block })
+            .describedAs("local-only reads without the owner's 403")
+            .isEmpty()
     }
 
     @Test
@@ -152,7 +192,7 @@ class AuthPolicyTest {
     fun `a percent-encoded catalog is authorized as the catalog it decodes to`() {
         assertThat(AuthPolicy.match(HttpMethod.Get, "/v1/catalogs/la%6Be")?.catalog).isEqualTo("lake")
         assertThat(AuthPolicy.match(HttpMethod.Post, "/v1/catalogs/lake/%63ommit")?.requirement)
-            .isEqualTo(Requirement.WRITE)
+            .isEqualTo(Requirement.APPEND)
         // A segment the router cannot decode routes nowhere; it authorizes nothing.
         assertThat(AuthPolicy.match(HttpMethod.Get, "/v1/catalogs/%")).isNull()
     }
@@ -231,6 +271,50 @@ class AuthPolicyTest {
             .isEqualTo(AuthDecision.Allow)
         assertThat(AuthPolicy.authorize(caller, AuthPolicy.match(HttpMethod.Get, "/v1/catalogs/anything")))
             .isEqualTo(AuthDecision.Allow)
+    }
+
+    @Test
+    fun `a catalog-bound operator reaches its catalog and provisioning, and nothing fleet-wide`() {
+        val caller = boundOperator("lake")
+        // Its own catalog, the operator-only containment route included.
+        assertThat(AuthPolicy.authorize(caller, AuthPolicy.match(HttpMethod.Get, "/v1/catalogs/lake")))
+            .isEqualTo(AuthDecision.Allow)
+        assertThat(AuthPolicy.authorize(caller, AuthPolicy.match(HttpMethod.Delete, "/v1/catalogs/lake")))
+            .isEqualTo(AuthDecision.Allow)
+        assertThat(
+            AuthPolicy.authorize(
+                caller,
+                AuthPolicy.match(HttpMethod.Put, "/v1/catalogs/lake/namespaces/ns/containment"),
+            ),
+        ).isEqualTo(AuthDecision.Allow)
+        // Another catalog: the 404 a tenant gets, on both route shapes.
+        assertThat(AuthPolicy.authorize(caller, AuthPolicy.match(HttpMethod.Get, "/v1/catalogs/other")))
+            .isEqualTo(AuthDecision.UnknownCatalog("other"))
+        assertThat(
+            AuthPolicy.authorize(
+                caller,
+                AuthPolicy.match(HttpMethod.Put, "/v1/catalogs/other/namespaces/ns/containment"),
+            ),
+        ).isEqualTo(AuthDecision.UnknownCatalog("other"))
+        // Provisioning names its catalog in the body: let through to the handler, which holds it.
+        assertThat(AuthPolicy.authorize(caller, AuthPolicy.match(HttpMethod.Post, "/v1/catalogs")))
+            .isEqualTo(AuthDecision.Allow)
+        // MUTATION: `caller.kind.isOperator()` in place of `fleetWide` and these are Allow.
+        for ((method, path) in listOf(
+            HttpMethod.Get to "/metrics",
+            HttpMethod.Get to "/v1/database/health",
+            HttpMethod.Post to "/v1/debug/decode-bound",
+            HttpMethod.Get to "/v1/maintenance/status",
+            HttpMethod.Get to "/v1/maintenance/runs",
+        )) {
+            assertThat(AuthPolicy.authorize(caller, AuthPolicy.match(method, path)))
+                .describedAs(path)
+                .isEqualTo(AuthDecision.InsufficientScope(path, Scope.ADMIN))
+        }
+        // The listing is filtered by the handler to what the caller sees.
+        assertThat(AuthPolicy.authorize(caller, AuthPolicy.match(HttpMethod.Get, "/v1/catalogs")))
+            .isEqualTo(AuthDecision.Allow)
+        assertThat(caller.visibleCatalogs()).containsExactly("lake")
     }
 
     @Test
@@ -325,13 +409,76 @@ class AuthPolicyTest {
             val rule = AuthPolicy.rules.singleOrNull { it.method == method && it.pattern == pattern }
             assertThat(rule).describedAs("%s %s is in the table", method.value, pattern).isNotNull()
             assertThat(rule!!.requirement).describedAs("%s %s", method.value, pattern)
-                .isIn(Requirement.READ, Requirement.WRITE)
+                .isIn(Requirement.READ, Requirement.APPEND, Requirement.WRITE)
         }
         // A body-scoped route either names no namespace in its path, or is
         // listed there because its path cannot name all it touches.
         for ((_, pattern) in AuthPolicy.BODY_SCOPED_ROUTES) {
             assertThat(pattern).describedAs(pattern).doesNotContain("{namespace}")
         }
+    }
+
+    @Test
+    fun `append-only table caller is restricted to TAB_ROUTES ahead of the scope check`() {
+        val appendCaller =
+            Caller(
+                subject = "hlc_stream",
+                orgId = "org-1",
+                kind = Caller.Kind.TENANT,
+                catalogScopes = mapOf("lake" to setOf(Scope.APPEND)),
+                tokenId = "jti",
+                clientName = "stream-writer",
+                tables = mapOf("lake" to setOf("0190c1d2-e3f4-7a5b-8c9d-0e1f2a3b4c5d")),
+            )
+        assertThat(appendCaller.requiresEnforcement()).isTrue()
+        for (rule in AuthPolicy.rules) {
+            val path = rule.pattern.replace("{catalog}", "lake").replace(Regex("\\{[a-zA-Z]+}"), "x")
+            val match = AuthPolicy.match(rule.method, path)!!
+            val decision = AuthPolicy.authorize(appendCaller, match)
+            val route = rule.method to rule.pattern
+            when {
+                rule.requirement == Requirement.PUBLIC ->
+                    assertThat(decision).describedAs(rule.pattern).isEqualTo(AuthDecision.Allow)
+                route in AuthPolicy.TAB_ROUTES ->
+                    assertThat(decision).describedAs(rule.pattern).isEqualTo(AuthDecision.Allow)
+                else ->
+                    assertThat(decision)
+                        .describedAs("%s %s", rule.method.value, rule.pattern)
+                        .isInstanceOf(AuthDecision.InsufficientScope::class.java)
+            }
+        }
+        // Unentitled catalog still answers 404, never 403.
+        val other = AuthPolicy.match(HttpMethod.Get, "/v1/catalogs/other/namespaces/ns/tables/t")!!
+        assertThat(AuthPolicy.authorize(appendCaller, other)).isEqualTo(AuthDecision.UnknownCatalog("other"))
+        val otherDelete = AuthPolicy.match(HttpMethod.Delete, "/v1/catalogs/other/namespaces/ns/tables/t")!!
+        assertThat(AuthPolicy.authorize(appendCaller, otherDelete)).isEqualTo(AuthDecision.UnknownCatalog("other"))
+    }
+
+    @Test
+    fun `every TAB_ROUTES entry exists in the route table with AUTHENTICATED, READ, or APPEND`() {
+        for ((method, pattern) in AuthPolicy.TAB_ROUTES) {
+            val rule = AuthPolicy.rules.singleOrNull { it.method == method && it.pattern == pattern }
+            assertThat(rule).describedAs("%s %s is in the table", method.value, pattern).isNotNull()
+            assertThat(rule!!.requirement).describedAs("%s %s", method.value, pattern)
+                .isIn(Requirement.AUTHENTICATED, Requirement.READ, Requirement.APPEND)
+        }
+        // Commit routes require APPEND; other commit routes stay WRITE.
+        assertThat(AuthPolicy.match(HttpMethod.Post, "/v1/catalogs/lake/commit")!!.requirement)
+            .isEqualTo(Requirement.APPEND)
+        assertThat(AuthPolicy.match(HttpMethod.Post, "/v1/catalogs/lake/commit/prepared")!!.requirement)
+            .isEqualTo(Requirement.APPEND)
+        assertThat(AuthPolicy.match(HttpMethod.Post, "/v1/catalogs/lake/commit/deletes/prepared")!!.requirement)
+            .isEqualTo(Requirement.WRITE)
+        assertThat(AuthPolicy.match(HttpMethod.Post, "/v1/catalogs/lake/commit/transaction")!!.requirement)
+            .isEqualTo(Requirement.WRITE)
+        assertThat(AuthPolicy.match(HttpMethod.Post, "/v1/catalogs/lake/commit/uploads")!!.requirement)
+            .isEqualTo(Requirement.WRITE)
+        // Scope ordering: read < append < write.
+        assertThat(Scope.READ.satisfies(Scope.APPEND)).isFalse()
+        assertThat(Scope.APPEND.satisfies(Scope.READ)).isTrue()
+        assertThat(Scope.APPEND.satisfies(Scope.APPEND)).isTrue()
+        assertThat(Scope.APPEND.satisfies(Scope.WRITE)).isFalse()
+        assertThat(Scope.WRITE.satisfies(Scope.APPEND)).isTrue()
     }
 
     @Test
@@ -435,6 +582,9 @@ class AuthPolicyTest {
     }
 
     private fun operator() = Caller("sa:test", null, Caller.Kind.OPERATOR, emptyMap(), "jti", null)
+
+    private fun boundOperator(catalog: String) =
+        Caller("sa:test", "org-1", Caller.Kind.OPERATOR, mapOf(catalog to setOf(Scope.ADMIN)), "jti", null)
 
     /**
      * Read `paths:` out of the OpenAPI document.

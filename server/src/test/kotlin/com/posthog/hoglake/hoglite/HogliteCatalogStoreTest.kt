@@ -2,15 +2,21 @@ package com.posthog.hoglake.hoglite
 
 import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
+import com.posthog.hoglake.RequestAdmission
 import com.posthog.hoglake.api.toDto
 import com.posthog.hoglake.compaction.CompactionConfig
 import com.posthog.hoglake.hydrator.ObjectStore
+import com.posthog.hoglake.model.CatalogInfo
 import com.posthog.hoglake.model.CatalogNotEmptyReason
 import com.posthog.hoglake.model.DroppedCatalog
 import com.posthog.hoglake.model.HoglakeException
+import com.posthog.hoglake.model.MaintenanceTask
 import com.posthog.hoglake.model.MaintenanceTrigger
 import com.posthog.hoglake.model.NamespaceContainment
+import com.posthog.hoglake.model.WriteReplay
 import com.posthog.hoglake.observability.Metrics
+import com.posthog.hoglake.service.Identifiers
+import com.posthog.hoglake.service.NameResolution
 import com.posthog.hoglake.service.RemovalStore
 import com.sun.net.httpserver.HttpExchange
 import com.sun.net.httpserver.HttpServer
@@ -20,13 +26,20 @@ import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.assertj.core.api.Assertions.catchThrowable
 import org.assertj.core.api.Assertions.entry
 import org.junit.jupiter.api.AfterEach
+import org.junit.jupiter.api.Assertions.assertTimeoutPreemptively
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.params.ParameterizedTest
+import org.junit.jupiter.params.provider.CsvSource
 import org.junit.jupiter.params.provider.ValueSource
 import java.net.InetSocketAddress
+import java.time.Duration
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
@@ -75,6 +88,11 @@ class HogliteCatalogStoreTest {
 
         fun live(name: String) = namespaces.firstOrNull { it.name == name && !it.dropped }
 
+        /** The live namespaces fold-equal to [name], exact spelling first, then by bytes: the store's candidate read. */
+        fun candidates(name: String) =
+            namespaces.filter { !it.dropped && Identifiers.foldEquals(it.name, name) }
+                .sortedWith(compareBy<Ns>({ it.name != name }, { it.name })).take(NameResolution.CANDIDATE_LIMIT)
+
         fun byId(id: Long) = namespaces.first { it.id == id }
     }
 
@@ -92,8 +110,11 @@ class HogliteCatalogStoreTest {
     /** When set, the /query probe is refused with this (status, body) instead of answered. */
     private var probeRefusal: Pair<Int, Map<String, Any?>>? = null
 
-    /** The storage-usage read's row: file bytes, DV bytes, undrained removals. */
+    /** The storage-usage reads' answer: file bytes, DV bytes, undrained removals, in one range. */
     private var usage: List<Long> = listOf(0, 0, 0)
+
+    /** The keys (table id, begin snapshot, id) the file range-end lookups return, in order; the last repeats. */
+    private val rangeEnds = ArrayDeque<List<Long>>()
 
     /** The SQL of every statement of every write /tx, in order. */
     private val txStatements = CopyOnWriteArrayList<List<String>>()
@@ -104,6 +125,25 @@ class HogliteCatalogStoreTest {
     /** When set, a containment scan read answers with this (status, body). */
     private var scanAnswer: Pair<Int, Map<String, Any?>>? = null
     private var authorityRefusal: Pair<String, Int>? = null
+
+    /**
+     * The statuses the next tenant DELETEs answer, in order, before the
+     * fake serves them normally: a 504 deletes the tenant and loses the
+     * answer (`outcome_unknown`), a 500 or 502 deletes it and then
+     * fails (an engine or proxy after the delete), a [RESET] deletes it
+     * and drops the connection after the request arrived, any other
+     * status refuses.
+     */
+    private val deleteScript = ArrayDeque<Int>()
+
+    /** When set, every /query-batch item answers with this (status, body): a per-tenant failure the list retries. */
+    private var batchItemAnswer: Pair<Int, Map<String, Any?>>? = null
+
+    /**
+     * When set, a request ("METHOD path") this names a latch for parks on
+     * it, after it is recorded and before it is served: a stalled engine.
+     */
+    private var park: ((String) -> CountDownLatch?)? = null
 
     private val server: HttpServer =
         HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0).apply {
@@ -122,9 +162,13 @@ class HogliteCatalogStoreTest {
             "t-$catalog-1"
         })
 
+    /** The executors of [concurrentServer]s: shut down after each test, with their servers stopped. */
+    private val executors = mutableListOf<ExecutorService>()
+
     @AfterEach
     fun stop() {
         server.stop(0)
+        executors.forEach { it.shutdownNow() }
     }
 
     private fun handle(ex: HttpExchange) {
@@ -133,6 +177,7 @@ class HogliteCatalogStoreTest {
         val tenantId = path.removePrefix("/v1/t/").removePrefix("/v1/tenants/").substringBefore('/')
         val first = body?.get("statements")?.get(0)?.get("sql")?.asText()
         requests += "${ex.requestMethod} $path" + (first?.let { " :: $it" } ?: "")
+        park?.invoke("${ex.requestMethod} $path")?.await(10, TimeUnit.SECONDS)
         val (status, answer) =
             when {
                 path == authorityRefusal?.first ->
@@ -177,10 +222,27 @@ class HogliteCatalogStoreTest {
                         200 to mapOf("tenant" to tenantId, "owner" to "pod-1")
                     }
                 }
-                ex.requestMethod == "DELETE" -> {
-                    tenants.remove(tenantId)
-                    200 to mapOf("ok" to true)
-                }
+                ex.requestMethod == "DELETE" ->
+                    when (val scripted = deleteScript.removeFirstOrNull()) {
+                        null -> {
+                            tenants.remove(tenantId)
+                            200 to mapOf("ok" to true)
+                        }
+                        504 -> {
+                            tenants.remove(tenantId)
+                            504 to mapOf("code" to "outcome_unknown", "error" to "answer lost")
+                        }
+                        500, 502 -> {
+                            tenants.remove(tenantId)
+                            scripted to mapOf("error" to "failed after the delete")
+                        }
+                        RESET -> {
+                            tenants.remove(tenantId)
+                            // HttpServer closes the connection on a handler's exception.
+                            throw IllegalStateException("scripted connection reset")
+                        }
+                        else -> scripted to mapOf("code" to "refused", "error" to "authority refused")
+                    }
                 path == "/v1/query-batch" -> 200 to mapOf("results" to body!!["queries"].map { batchItem(it) })
                 path.endsWith("/release") -> 200 to mapOf("ok" to true)
                 tenants[tenantId] == null -> 404 to mapOf("error" to "tenant does not exist")
@@ -247,21 +309,31 @@ class HogliteCatalogStoreTest {
             sql == HogliteCatalogStore.META_TABLE_EXISTS_SQL ->
                 result(listOf(if (t.name == null && !t.metaRowDeleted) 0 else 1))
             sql.startsWith("SELECT name, data_path,") -> if (t.name == null) result() else result(metaRow(t))
-            sql == HogliteCatalogStore.STORAGE_USAGE_SQL -> result(usage)
-            sql.startsWith("SELECT id, name, contained_field, contained_value FROM namespaces WHERE name = ?") ->
-                t.live(args!![0].asText())?.let { result(nsRow(it)) } ?: result()
-            sql.startsWith("SELECT id, name, contained_field, contained_value FROM namespaces WHERE dropped") ->
+            // One range: a file, a DV and the staging removals, fewer than a
+            // range of each, and no other removal.
+            sql == HogliteCatalogStore.STORAGE_RANGE_SQL ->
+                result(listOf(1, usage[0], 1, 1, usage[1], 1, usage[2], 0, usage[2], null, 0, 0))
+            sql.contains("INDEXED BY files_table") ->
+                result(if (rangeEnds.size > 1) rangeEnds.removeFirst() else rangeEnds.first())
+            sql == HogliteNames.LIVE_NAMESPACE_CANDIDATES ->
+                result(*t.candidates(args!![0].asText()).map { nsRow(it) }.toTypedArray())
+            // The listing's one page of live namespaces at head 0 (fewer
+            // than a page), and none dropped after head 0.
+            sql.startsWith(
+                "SELECT id, name, contained_field, contained_value FROM namespaces INDEXED BY namespaces_live",
+            ) ->
                 result(*t.namespaces.filter { !it.dropped }.sortedBy { it.name }.map { nsRow(it) }.toTypedArray())
-            sql.startsWith("SELECT contained_field, contained_value FROM namespaces WHERE name = ?") ->
-                t.live(args!![0].asText())?.let { result(listOf(it.field, it.value)) } ?: result()
+            sql.startsWith(
+                "SELECT id, name, contained_field, contained_value, dropped_snapshot FROM namespaces WHERE",
+            ) -> result()
             sql.startsWith("SELECT contained_field, contained_value FROM namespaces WHERE id = ?") ->
                 t.byId(args!![0].asLong()).let { result(listOf(it.field, it.value)) }
             sql.startsWith("SELECT (SELECT next_file_id") -> result(listOf(1, 0, 0))
             sql.startsWith("SELECT (SELECT COUNT(*) FROM table_versions") ->
-                result(listOf(if (t.live(args!![0].asText())?.id in t.held) 1 else 0))
-            sql.startsWith("SELECT COUNT(*) FROM namespaces WHERE name = ? AND id <> (") -> {
-                val live = t.live(args!![0].asText())
-                result(listOf(t.namespaces.count { it.name == args[0].asText() && it !== live }))
+                result(listOf(if (t.candidates(args!![0].asText()).firstOrNull()?.id in t.held) 1 else 0))
+            sql.startsWith("SELECT COUNT(*) FROM namespaces WHERE name = ? COLLATE NOCASE AND id <> (") -> {
+                val live = t.candidates(args!![0].asText()).firstOrNull()
+                result(listOf(t.namespaces.count { Identifiers.foldEquals(it.name, args[0].asText()) && it !== live }))
             }
             sql.contains("instr(path, '%') > 0 ORDER BY path") -> {
                 val table = sql.substringAfter("FROM ").substringBefore(" ")
@@ -283,6 +355,7 @@ class HogliteCatalogStoreTest {
         }
 
     private fun batchItem(q: JsonNode): Map<String, Any?> {
+        batchItemAnswer?.let { return mapOf("status" to it.first, "body" to it.second) }
         val t =
             tenants[q["tenant"].asText()]
                 ?: return mapOf("status" to 404, "body" to mapOf("error" to "tenant does not exist"))
@@ -303,7 +376,8 @@ class HogliteCatalogStoreTest {
         return when {
             sql.contains("sqlite_master") && sql.contains("'meta'") -> if (t.name == null) 0 else 1
             sql == HogliteCatalogStore.FOREIGN_KEYS_PROBE_SQL -> foreignKeys
-            sql.contains("dropping = 0") -> if (t.dropping) 0 else 1
+            sql == HogliteCatalogStore.NAME_GUARD_SQL -> if (t.name == args!![0].asText()) 1 else 0
+            sql == HogliteCatalogStore.DROP_FENCE_SQL -> if (t.dropping) 0 else 1
             nonEmpty != null && sql.contains(nonEmpty!!.first) -> nonEmpty!!.second
             sql == "SELECT COUNT(*) FROM namespaces WHERE id = ? AND dropped_snapshot IS NULL" ->
                 if (nsArg().dropped) 0 else 1
@@ -314,8 +388,10 @@ class HogliteCatalogStoreTest {
                 if (args!![0].asLong() in t.held) 1 else 0
             sql.startsWith("SELECT COUNT(*) FROM tables WHERE namespace_id = ?") ->
                 if (args!![0].asLong() in t.liveTables) 1 else 0
-            sql == "SELECT COUNT(*) FROM namespaces WHERE name = ? AND id <> ?" ->
-                t.namespaces.count { it.name == args!![0].asText() && it.id != args[1].asLong() }.toLong()
+            sql == "SELECT COUNT(*) FROM namespaces WHERE name = ? COLLATE NOCASE AND id <> ?" ->
+                t.namespaces.count {
+                    Identifiers.foldEquals(it.name, args!![0].asText()) && it.id != args[1].asLong()
+                }.toLong()
             sql.startsWith("SELECT (SELECT COUNT(*) FROM files WHERE path >= ?") -> t.raceHits
             sql.startsWith("SELECT COUNT(*) FROM namespaces WHERE contained_field = ?") ->
                 t.namespaces.count {
@@ -358,7 +434,13 @@ class HogliteCatalogStoreTest {
                 }
             }
         }
-        return 200 to mapOf("results" to statements.map { result() })
+        // A create reads its meta row back in the transaction (#682).
+        val results =
+            statements.map {
+                val sql = it["sql"].asText()
+                if (sql == store.metaSql && t.name != null) result(metaRow(t)) else result()
+            }
+        return 200 to mapOf("results" to results)
     }
 
     private fun seed(
@@ -395,7 +477,17 @@ class HogliteCatalogStoreTest {
         assertThat(requests[3]).startsWith("POST /v1/t/t-wh-1/tx :: SELECT COUNT(*) FROM sqlite_master")
         // The enforcement probe is statement 1, still before any DDL.
         assertThat(txStatements.single()[1]).isEqualTo(HogliteCatalogStore.FOREIGN_KEYS_PROBE_SQL)
-        // The read-back of the new catalog reuses the operation's binding.
+        // Snapshot 0 is stamped by the engine's clock in the transaction, not
+        // a time this pod bound (#672): author and message are the only
+        // parameters.
+        val boot = txStatements.single()
+        assertThat(boot[boot.size - 2]).isEqualTo(
+            "INSERT INTO snapshots(id, ts, author, message, schema_version) " +
+                "VALUES (0, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), ?, ?, 0)",
+        )
+        // The new catalog is read back in the transaction, not after it (#682).
+        assertThat(boot.last()).isEqualTo(store.metaSql)
+        assertThat(requests).hasSize(4)
         assertThat(resolved.get()).isEqualTo(1)
     }
 
@@ -692,12 +784,12 @@ class HogliteCatalogStoreTest {
         assertThat(dropped?.dataPath).isEqualTo("s3://bucket/wh")
         assertThat(requests.map { it.substringBefore(" ::") })
             .containsExactly(
-                // The create, whole, under the lock.
+                // The create, whole, under the lock: its answer is read in
+                // the boot transaction (#682), so nothing follows it.
                 "POST /v1/t/t-wh-1/query",
                 "PUT /v1/tenants/t-wh-1",
                 "POST /v1/t/t-wh-1/query",
                 "POST /v1/t/t-wh-1/tx",
-                "POST /v1/t/t-wh-1/query",
                 // Then the drop: a bootstrapped catalog, so fenced before deleted.
                 "POST /v1/t/t-wh-1/query",
                 "POST /v1/t/t-wh-1/query",
@@ -922,6 +1014,62 @@ class HogliteCatalogStoreTest {
     }
 
     @Test
+    fun `create refuses a data_path overlapping another backend's catalog before any request`() {
+        // The selector's view of the other backend: one PostgreSQL catalog.
+        val peers = listOf(CatalogInfo(7, "pg", "s3://bucket/pg", 0, 0))
+        val checked = HogliteCatalogStore(client, { "t-$it-1" }, peerCatalogs = { peers })
+
+        // Equal, trailing-slash, nested-under and parent-of, as the
+        // PostgreSQL check refuses them (CatalogServiceIntegrationTest).
+        for (bad in listOf("s3://bucket/pg", "s3://bucket/pg/", "s3://bucket/pg/deeper", "s3://bucket")) {
+            assertThat(catchThrowable { checked.createCatalog("wh", bad, null, null) })
+                .`as`(bad)
+                .isInstanceOf(HoglakeException.Validation::class.java)
+                .hasMessageContaining("overlaps catalog 'pg'")
+        }
+        // A same-name catalog on the other backend is another catalog, not a recreate.
+        assertThat(catchThrowable { checked.createCatalog("pg", "s3://bucket/pg", null, null) })
+            .isInstanceOf(HoglakeException.Validation::class.java)
+            .hasMessageContaining("overlaps catalog 'pg'")
+        // Refused before the tenant PUT: no tenant to clean up.
+        assertThat(requests).isEmpty()
+        assertThat(tenants).isEmpty()
+
+        // The string-prefix sibling stays legal.
+        assertThat(checked.createCatalog("wh", "s3://bucket/pg2", null, null).dataPath).isEqualTo("s3://bucket/pg2")
+        assertThat(tenants.keys).containsExactly("t-wh-1")
+    }
+
+    @Test
+    fun `with a data_path template the placement is checked first and the overlap check still runs`() {
+        // HOGLAKE_HOGLITE_DATA_PATH_TEMPLATE keeps hoglite placements apart,
+        // not off a PostgreSQL catalog under the same prefix.
+        val reads = AtomicInteger()
+        val peers = listOf(CatalogInfo(7, "pg", "s3://warehouse", 0, 0))
+        val checked =
+            HogliteCatalogStore(
+                client,
+                { "t-$it-1" },
+                peerCatalogs = { peers.also { reads.incrementAndGet() } },
+                dataPathTemplate = "s3://warehouse/{catalog}",
+            )
+
+        // A misplaced create is the template's 422, and reads no peers.
+        assertThat(catchThrowable { checked.createCatalog("wh", "s3://elsewhere/wh", null, null) })
+            .isInstanceOf(HoglakeException.Validation::class.java)
+            .hasMessageContaining("HOGLAKE_HOGLITE_DATA_PATH_TEMPLATE")
+        assertThat(reads.get()).isZero()
+
+        // Its own placement, nested under the PostgreSQL catalog, is the overlap 422.
+        assertThat(catchThrowable { checked.createCatalog("wh", "s3://warehouse/wh", null, null) })
+            .isInstanceOf(HoglakeException.Validation::class.java)
+            .hasMessageContaining("overlaps catalog 'pg'")
+        assertThat(reads.get()).isOne()
+        assertThat(requests).isEmpty()
+        assertThat(tenants).isEmpty()
+    }
+
+    @Test
     fun `create accepts a numeric-leading name as Postgres does since V13`() {
         val name = "0e9b1c52-7f3a-4d6e-9a41-2b8c5d7e1f60"
 
@@ -938,9 +1086,8 @@ class HogliteCatalogStoreTest {
         assertThat(footprint.trackedBytes).isEqualTo(120)
         assertThat(footprint.pendingDeleteFiles).isEqualTo(3)
         // StorageUsageRepo's contract: ended rows still occupy storage.
-        assertThat(HogliteCatalogStore.STORAGE_USAGE_SQL)
-            .doesNotContain("end_snapshot")
-            .contains("FROM removals WHERE drained_at IS NULL")
+        assertThat(HogliteCatalogStore.STORAGE_RANGE_SQL).doesNotContain("end_snapshot")
+        assertThat(HogliteCatalogStore.STORAGE_RANGE_SQL).contains("FROM removals WHERE drained_at IS NULL")
     }
 
     @Test
@@ -952,10 +1099,130 @@ class HogliteCatalogStoreTest {
     }
 
     @Test
+    fun `a file range end that does not pass the range start fails the read`() {
+        seed("t-wh-1", "wh")
+        rangeEnds.addAll(listOf(listOf(1, 5, 10), listOf(1, 4, 20)))
+        val ranges = AtomicInteger()
+
+        // Without the guard the walk reads the same range forever.
+        val thrown =
+            catchThrowable {
+                assertTimeoutPreemptively(Duration.ofSeconds(10)) {
+                    store.catalogOperation("wh") {
+                        store.fileRanges("wh", listOf(1L), 5, 10) { ranges.incrementAndGet() }
+                    }
+                }
+            }
+
+        assertThat(thrown)
+            .isInstanceOf(IllegalStateException::class.java)
+            .hasMessageContaining("FileKey(tableId=1, begin=4, id=20)")
+            .hasMessageContaining("FileKey(tableId=1, begin=5, id=10)")
+        assertThat(ranges.get()).isEqualTo(1)
+    }
+
+    @Test
     fun `get of a catalog whose tenant does not exist is NotFound`() {
         assertThat(catchThrowable { store.getCatalog("gone") })
             .isInstanceOf(HoglakeException.NotFound::class.java)
             .hasMessageContaining("'gone'")
+    }
+
+    /**
+     * The resolver is the caller's mapping, and a wrong one (a token whose
+     * `cat` is one catalog and whose `rtg.t` is another's tenant) must not
+     * serve the other catalog under the requested name (#670). The answer
+     * is the missing-catalog 404, naming only the requested catalog.
+     */
+    @Test
+    fun `get of a catalog whose tenant holds another catalog is NotFound and does not name that catalog`() {
+        seed("t-acme-1", "globex") // acme's tenant id holds globex
+
+        val failure = catchThrowable { store.getCatalog("acme") }
+
+        assertThat(failure)
+            .isInstanceOf(HoglakeException.NotFound::class.java)
+            .hasMessageContaining("'acme'")
+        assertThat(failure.message).doesNotContain("globex")
+    }
+
+    @Test
+    fun `a read of a catalog whose tenant holds another catalog is NotFound`() {
+        seed("t-acme-1", "globex")
+        usage = listOf(100, 20, 3)
+
+        assertThat(catchThrowable { store.storageUsage("acme") })
+            .isInstanceOf(HoglakeException.NotFound::class.java)
+            .hasMessageContaining("'acme'")
+        // The containment read answers "no catalog" rather than globex's mark.
+        tenants["t-acme-1"]!!.namespaces += Ns(1, "team_42", field = "team_id", value = 42)
+        assertThat(store.liveContainment("acme", "team_42")).isNull()
+    }
+
+    /**
+     * A namespace- or table-scoped write answers from its pre-flight read
+     * before the transaction: a stale expected id is a 409, a contained
+     * namespace a 403, a stale table UUID a 409 carrying the live one.
+     * Under a mis-mapped tenant those would be the OTHER catalog's rows,
+     * so the pre-flight read (liveNamespace, with the meta row) refuses
+     * first with the plain missing-catalog 404, and nothing is sent.
+     */
+    @Test
+    fun `a write to a catalog whose tenant holds another catalog is NotFound before its pre-flight answers`() {
+        seed("t-acme-1", "globex")
+        val t = tenants["t-acme-1"]!!.apply { namespaces += Ns(1, "team_42", field = "team_id", value = 42) }
+
+        // Would be CommitConflict (identity) or Forbidden (contained) from globex's rows.
+        val drop = catchThrowable { store.dropNamespace("acme", "team_42", 99, "me", "drop", false) }
+        // Would be TableRecreated, naming globex's live table UUID.
+        val truncate = catchThrowable { store.truncateTable("acme", "team_42", "t", UUID.randomUUID(), "me", "cut") }
+
+        for (failure in listOf(drop, truncate)) {
+            assertThat(failure)
+                .isExactlyInstanceOf(HoglakeException.NotFound::class.java)
+                .hasMessageContaining("'acme'")
+            assertThat(failure.message).doesNotContain("globex", "contained", "identity", "incarnation")
+        }
+        assertThat(writes()).isEmpty()
+        assertThat(t.byId(1).dropped).isFalse()
+    }
+
+    /**
+     * A write whose pre-flight reads pass (here, the tenant is remapped
+     * between them and the transaction; the same shape as a write with
+     * no pre-flight read) reaches the engine, and the fence's name guard
+     * refuses it inside the transaction, so nothing is written to the
+     * other catalog and the answer is the plain missing-catalog 404.
+     */
+    @Test
+    fun `a write that reaches another catalog's tenant is refused by the name guard and writes nothing`() {
+        seed("t-acme-1", "acme")
+        val t = tenants["t-acme-1"]!!.apply { namespaces += Ns(1, "ns") }
+        beforeWrite = { it.name = "globex" }
+
+        val failure = catchThrowable { store.dropNamespace("acme", "ns", null, "me", "drop", true) }
+
+        assertThat(failure)
+            .isInstanceOf(HoglakeException.NotFound::class.java)
+            .hasMessageContaining("'acme'")
+        assertThat(failure.message).doesNotContain("globex", "being dropped")
+        assertThat(writes().single()[0]).isEqualTo(HogliteCatalogStore.NAME_GUARD_SQL)
+        assertThat(t.byId(1).dropped).isFalse()
+    }
+
+    @Test
+    fun `drop of a catalog whose tenant holds another catalog is NotFound and deletes nothing`() {
+        seed("t-acme-1", "globex")
+
+        val failure = catchThrowable { store.dropCatalog("acme", null, null) }
+
+        assertThat(failure)
+            .isInstanceOf(HoglakeException.NotFound::class.java)
+            .hasMessageContaining("'acme'")
+        assertThat(failure.message).doesNotContain("globex")
+        assertThat(tenants["t-acme-1"]!!.name).isEqualTo("globex")
+        assertThat(tenants["t-acme-1"]!!.dropping).isFalse()
+        assertThat(requests.filterNot { it.contains("/query") }).isEmpty()
     }
 
     @Test
@@ -1002,6 +1269,443 @@ class HogliteCatalogStoreTest {
     }
 
     @Test
+    fun `a list's fan-out runs under the one permit its request holds, and the next request is refused`() {
+        // #679's own scenario: an owner failover answers every batch
+        // item 503, so the list retries each catalog on its own, on the
+        // fan-out pool, while the request thread waits — and the engine
+        // stalls those retries. With one permit, the request holds it for
+        // the whole list: the workers' reads reach the engine (they run
+        // under the request's permit, not as background, and not waiting
+        // for a second one), a second request is refused before it sends
+        // anything, and the list completes once the engine answers.
+        //
+        // MUTATION: drop `underRequestPermit` around `readMetas` and the
+        // refusal reds (the second request is served). Drop the
+        // `holders.add` check in the client and the workers wait 200 ms
+        // for the permit the request holds, are refused, and the list
+        // fails instead of naming both catalogs. (That the workers carry
+        // the admission at all is the budget test below.)
+        seed("t-a-1", "a")
+        seed("t-b-1", "b")
+        batchItemAnswer = 503 to mapOf("error" to "owner lost")
+        val parked = CountDownLatch(1)
+        park = { if (it.endsWith("/query")) parked else null }
+        val engine = concurrentServer()
+        try {
+            val (gated, gatedStore) = gatedStore(engine)
+
+            var listed: List<CatalogInfo>? = null
+            val lister = Thread { listed = underRequest { gatedStore.listCatalogs(setOf("a", "b")) } }
+            lister.start()
+            await { requests.count { it.endsWith("/query") } == 2 }
+            assertThat(gated.callsInFlight).describedAs("one permit for the whole list").isEqualTo(1)
+
+            val sent = requests.size
+            val refused = underRequest { catchThrowable { gatedStore.getCatalog("a") } }
+            assertThat(refused)
+                .isInstanceOf(HoglakeException.BackendUnavailable::class.java)
+                .hasMessageContaining("max_concurrent_calls")
+            assertThat(requests).describedAs("a refused operation sends nothing").hasSize(sent)
+
+            parked.countDown()
+            lister.join(10_000)
+            assertThat(listed!!.map { it.name }).containsExactly("a", "b")
+            assertThat(gated.callsInFlight).isEqualTo(0)
+        } finally {
+            parked.countDown()
+            engine.stop(0)
+        }
+    }
+
+    @Test
+    fun `a list's fan-out reads run under the request's budget cap, not the configured retry budget`() {
+        // What proves the workers CARRY the request's admission
+        // (`RequestAdmission.carrying` in `parallelReads`): a request that
+        // queued 29.5 s of its 30 s bound has the 1 s floor left, so its
+        // calls — the workers' retries included — are capped at 1 s of
+        // the client's 10 s retry budget. The engine parks every read for
+        // 3 s: the workers give up at ~1 s and the list fails naming the
+        // cap. A worker reading with no admission would be background
+        // work with the full 10 s, would wait out the 3 s, and the list
+        // would SUCCEED — for a caller the dispatcher had already charged
+        // 29.5 s.
+        //
+        // MUTATION: drop `RequestAdmission.carrying` from `parallelReads`
+        // (submit `read(i)` bare) and this reds: no throw, after 3 s.
+        seed("t-a-1", "a")
+        seed("t-b-1", "b")
+        batchItemAnswer = 503 to mapOf("error" to "owner lost")
+        val parked = CountDownLatch(1)
+        park = { if (it.endsWith("/query")) parked else null }
+        Thread {
+            Thread.sleep(3_000)
+            parked.countDown()
+        }.apply { isDaemon = true }.start()
+        val engine = concurrentServer()
+        try {
+            val (_, gatedStore) = gatedStore(engine)
+            val started = System.nanoTime()
+            val failure =
+                underRequest(admission(queuedMs = 29_500)) {
+                    catchThrowable { gatedStore.listCatalogs(setOf("a", "b")) }
+                }
+            assertThat((System.nanoTime() - started) / 1_000_000).isLessThan(2_500)
+            assertThat(failure)
+                .isInstanceOf(HoglakeException.BackendUnavailable::class.java)
+                .hasMessageContaining("1000ms retry budget")
+                .hasMessageContaining("capped")
+        } finally {
+            parked.countDown()
+            engine.stop(0)
+        }
+    }
+
+    @Test
+    fun `an interrupted list keeps its permit until its fan-out reads have finished`() {
+        // The request thread is told to leave while its workers are
+        // parked on the engine. It does not leave them behind: the
+        // admission they carry is only good while the request holds its
+        // permit, so the thread waits for them (they finish within their
+        // own budget), then restores the interrupt and fails the list as
+        // the client fails an interrupted call. Leaving at once would
+        // release the permit under two running reads, and the next read
+        // to start would take a permit of its own.
+        //
+        // MUTATION: let `f.get()`'s InterruptedException propagate (the
+        // plain `try { f.get() }` loop) and the lister is gone within the
+        // join: `isAlive` reds, `callsInFlight` reds at 0 under two parked
+        // reads, and the outcome is a raw InterruptedException.
+        seed("t-a-1", "a")
+        seed("t-b-1", "b")
+        batchItemAnswer = 503 to mapOf("error" to "owner lost")
+        val parked = CountDownLatch(1)
+        park = { if (it.endsWith("/query")) parked else null }
+        val engine = concurrentServer()
+        try {
+            val (gated, gatedStore) = gatedStore(engine)
+            var outcome: Throwable? = null
+            var interruptRestored = false
+            val lister =
+                Thread {
+                    outcome = underRequest { catchThrowable { gatedStore.listCatalogs(setOf("a", "b")) } }
+                    interruptRestored = Thread.currentThread().isInterrupted
+                }
+            lister.start()
+            await { requests.count { it.endsWith("/query") } == 2 }
+
+            lister.interrupt()
+            lister.join(500)
+            assertThat(lister.isAlive).describedAs("waits for its workers").isTrue()
+            assertThat(gated.callsInFlight).describedAs("the permit outlives the interrupt").isEqualTo(1)
+
+            parked.countDown()
+            lister.join(10_000)
+            assertThat(outcome)
+                .isInstanceOf(HoglakeException.BackendUnavailable::class.java)
+                .hasMessageContaining("interrupted")
+            assertThat(interruptRestored).describedAs("the interrupt is restored").isTrue()
+            assertThat(gated.callsInFlight).isEqualTo(0)
+        } finally {
+            parked.countDown()
+            engine.stop(0)
+        }
+    }
+
+    @Test
+    fun `a recorded maintenance run holds its request's permit from before its first call to after the ledger write`() {
+        // What makes a manual sweep (POST .../maintenance/compact, and
+        // its kin) ONE bulkhead permit rather than one per store call
+        // (#679): the executor runs the sweep inside `recorded`, and
+        // `recorded` is one catalog operation. Between two store calls of
+        // the body — while it does no hoglite work at all — the permit is
+        // still held: a rival request is refused, and the body's later
+        // call runs under the same permit rather than taking a second.
+        //
+        // MUTATION: drop `catalogOperation` from `recorded` (run the body
+        // and the ledger write bare) and the first in-body assertion reds
+        // at 0, and the rival is served.
+        seed("t-wh-1", "wh")
+        seed("t-rival-1", "rival")
+        val engine = concurrentServer()
+        try {
+            val (gated, gatedStore) = gatedStore(engine)
+            val swept =
+                underRequest {
+                    gatedStore.recorded("wh", MaintenanceTask.COMPACTION, MaintenanceTrigger.MANUAL) {
+                        gatedStore.getCatalog("wh")
+                        assertThat(gated.callsInFlight).describedAs("held between the sweep's calls").isEqualTo(1)
+                        val rival = underRequest(admission()) { catchThrowable { gatedStore.getCatalog("rival") } }
+                        assertThat(rival)
+                            .isInstanceOf(HoglakeException.BackendUnavailable::class.java)
+                            .hasMessageContaining("max_concurrent_calls")
+                        gatedStore.getCatalog("wh")
+                        assertThat(gated.callsInFlight).describedAs("no second permit for a later call").isEqualTo(1)
+                        "swept"
+                    }
+                }
+            assertThat(swept).isEqualTo("swept")
+            assertThat(gated.callsInFlight).isEqualTo(0)
+            assertThat(requests.filter { it.contains("t-rival-1") }).describedAs("the rival sent nothing").isEmpty()
+            assertThat(requests.last()).startsWith("POST /v1/t/t-wh-1/tx :: ")
+        } finally {
+            engine.stop(0)
+        }
+    }
+
+    @Test
+    fun `a create that has probed its tenant is not refused its boot transaction`() {
+        // The operation-level hold of `catalogOperation` (#679): with a
+        // rival queued for the one permit while the foreign-keys probe is
+        // in flight, the create's boot transaction runs under the permit
+        // the create took before its first call. Were the permit per
+        // call, the fair semaphore would hand it to the rival the moment
+        // the probe returned it; the rival's read is parked, so the create
+        // would wait 200 ms and be refused before it bootstrapped. The
+        // create reads its answer in the boot transaction (#682), so no
+        // call follows that one.
+        //
+        // MUTATION: make `catalogOperation` run its body bare (no
+        // `underRequestPermit`) and the create fails BackendUnavailable
+        // after the probe.
+        seed("t-rival-1", "rival")
+        val engine = concurrentServer()
+        try {
+            val (gated, gatedStore) = gatedStore(engine)
+            val (created, failure) =
+                heldAcross(gated, gatedStore, parkedCall = "POST /v1/t/t-wh-1/query") {
+                    gatedStore.createCatalog("wh", "s3://bucket/wh", "me", null)
+                }
+            assertThat(failure).isNull()
+            assertThat(created!!.name).isEqualTo("wh")
+            assertThat(requests.count { it == "POST /v1/t/t-wh-1/query" })
+                .describedAs("the tenant and enforcement probes only: the answer is read in the boot transaction")
+                .isEqualTo(2)
+            assertThat(requests.last { !it.contains("t-rival-1") }).startsWith("POST /v1/t/t-wh-1/tx :: ")
+        } finally {
+            engine.stop(0)
+        }
+    }
+
+    @Test
+    fun `a create reads the other backend's catalogs before it takes its bulkhead permit`() {
+        // The peer read waits on PostgreSQL (its pool, a lazy open, a 5 s
+        // socket bound), so it must not hold a permit of this backend
+        // while it does: a rival request is served during it, and the
+        // create then takes the permit for its engine calls.
+        //
+        // MUTATION: move the `peerCatalogs()` overlap check back inside
+        // `catalogOperation` and the read sees a permit held, and the
+        // rival is refused.
+        seed("t-rival-1", "rival")
+        val engine = concurrentServer()
+        try {
+            val gated =
+                HogliteClient(
+                    "http://127.0.0.1:${engine.address.port}",
+                    retryBudgetMs = 10_000,
+                    maxConcurrentCalls = 1,
+                    sleeper = {},
+                )
+            var heldDuringRead = -1
+            var rival: Throwable? = IllegalStateException("never read")
+            lateinit var checked: HogliteCatalogStore
+            checked =
+                HogliteCatalogStore(
+                    gated,
+                    { "t-$it-1" },
+                    peerCatalogs = {
+                        heldDuringRead = gated.callsInFlight
+                        rival = underRequest(admission()) { catchThrowable { checked.getCatalog("rival") } }
+                        listOf(CatalogInfo(7, "pg", "s3://bucket/pg", 0, 0))
+                    },
+                )
+
+            val created = underRequest { checked.createCatalog("wh", "s3://bucket/wh", null, null) }
+
+            assertThat(heldDuringRead).describedAs("permits held during the peer read").isZero()
+            assertThat(rival).describedAs("a rival during the peer read is served").isNull()
+            assertThat(created.name).isEqualTo("wh")
+            assertThat(gated.callsInFlight).isZero()
+        } finally {
+            engine.stop(0)
+        }
+    }
+
+    @Test
+    fun `a drop that has fenced is not refused its release and delete`() {
+        // The same hold for `dropCatalog`, which runs outside
+        // `catalogOperation` and takes its permit itself: with a rival
+        // queued while the fence transaction is in flight, the release
+        // and the tenant delete run under the drop's permit (#683's
+        // half-way drop is a transport failure's to cause, not the
+        // bulkhead's).
+        //
+        // MUTATION: call `dropHeld` bare in `dropCatalog` and the drop
+        // fails BackendUnavailable with the catalog fenced and its tenant
+        // still there.
+        seed("t-wh-1", "wh")
+        seed("t-rival-1", "rival")
+        val engine = concurrentServer()
+        try {
+            val (gated, gatedStore) = gatedStore(engine)
+            val (dropped, failure) =
+                heldAcross(gated, gatedStore, parkedCall = "POST /v1/t/t-wh-1/tx") {
+                    gatedStore.dropCatalog("wh", null, null)
+                }
+            assertThat(failure).isNull()
+            assertThat(dropped!!.name).isEqualTo("wh")
+            assertThat(tenants.keys).containsExactly("t-rival-1")
+            assertThat(requests.filter { it.contains("t-wh-1") }.takeLast(2))
+                .containsExactly("POST /v1/t/t-wh-1/release", "DELETE /v1/tenants/t-wh-1")
+        } finally {
+            engine.stop(0)
+        }
+    }
+
+    @Test
+    fun `a late drop's release and delete run on the full retry budget, not the request's capped remainder`() {
+        // A drop for a request that queued 29.5 s of its 30 s bound has
+        // the 1 s floor left for its reads, and the engine takes 1.5 s
+        // over the release and again over the delete. Neither carries a
+        // txid, but neither is a read: after the fence has committed,
+        // one cut to 1 s would fail the drop with the catalog fenced
+        // against writes and its tenant still there. Both run on the
+        // client's retry budget, as the fence does, and the drop
+        // completes.
+        //
+        // MUTATION: drop `lifecycle = true` from `release` (or from
+        // `deleteTenant`) and this reds: BackendUnavailable naming the
+        // capped 1000ms budget, with the tenant still there.
+        seed("t-wh-1", "wh")
+        park = { call ->
+            if (call == "POST /v1/t/t-wh-1/release" || call == "DELETE /v1/tenants/t-wh-1") {
+                CountDownLatch(1).also { slow ->
+                    Thread {
+                        Thread.sleep(1_500)
+                        slow.countDown()
+                    }.apply { isDaemon = true }.start()
+                }
+            } else {
+                null
+            }
+        }
+        val engine = concurrentServer()
+        try {
+            val (gated, gatedStore) = gatedStore(engine)
+            val dropped = underRequest(admission(queuedMs = 29_500)) { gatedStore.dropCatalog("wh", null, null) }
+            assertThat(dropped.name).isEqualTo("wh")
+            assertThat(tenants.keys).isEmpty()
+            assertThat(requests.takeLast(2))
+                .containsExactly("POST /v1/t/t-wh-1/release", "DELETE /v1/tenants/t-wh-1")
+            assertThat(gated.callsInFlight).isEqualTo(0)
+        } finally {
+            engine.stop(0)
+        }
+    }
+
+    /**
+     * Run [operation] under a request on a one-permit store while a RIVAL
+     * request queues for that permit from the moment [parkedCall] (one of
+     * the operation's calls, "METHOD path", parked on the engine) is in
+     * flight. The permit is fair, so the rival is served the moment the
+     * permit is given back: an operation that gave it back between two
+     * calls would find the rival holding it (the rival's read is parked)
+     * past the 200 ms it waits, and be refused midway. Returns what
+     * [operation] did; the rival's read, if it got one, is checked to
+     * have come after the operation's last call.
+     */
+    private fun <T> heldAcross(
+        gated: HogliteClient,
+        gatedStore: HogliteCatalogStore,
+        parkedCall: String,
+        operation: () -> T,
+    ): Pair<T?, Throwable?> {
+        val parkedOperation = CountDownLatch(1)
+        val parkedRival = CountDownLatch(1)
+        park = { call ->
+            when (call) {
+                parkedCall -> parkedOperation
+                "POST /v1/t/t-rival-1/query" -> parkedRival
+                else -> null
+            }
+        }
+        var result: T? = null
+        var failure: Throwable? = null
+        val runner =
+            Thread {
+                try {
+                    result = underRequest { operation() }
+                } catch (e: Throwable) {
+                    failure = e
+                }
+            }
+        runner.start()
+        try {
+            await { requests.any { it.startsWith(parkedCall) } }
+            val rival = Thread { underRequest { catchThrowable { gatedStore.getCatalog("rival") } } }
+            rival.start()
+            await { gated.permitWaiters == 1 }
+            parkedOperation.countDown()
+            runner.join(10_000)
+            parkedRival.countDown()
+            rival.join(10_000)
+        } finally {
+            parkedOperation.countDown()
+            parkedRival.countDown()
+        }
+        val rivalRead = requests.indexOfFirst { it == "POST /v1/t/t-rival-1/query" }
+        if (rivalRead >= 0) {
+            assertThat(rivalRead)
+                .describedAs("the rival read only after the operation's last call")
+                .isGreaterThan(requests.indexOfLast { !it.contains("t-rival-1") })
+        }
+        assertThat(gated.callsInFlight).isEqualTo(0)
+        return result to failure
+    }
+
+    /**
+     * A server that serves exchanges concurrently: the shared [server]
+     * answers one at a time, which would make the engine the bulkhead.
+     */
+    private fun concurrentServer(): HttpServer =
+        HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0).apply {
+            executor = Executors.newCachedThreadPool().also { executors += it }
+            createContext("/") { ex -> handle(ex) }
+            start()
+        }
+
+    /** A store on [engine] whose client admits one request thread at a time, with a budget the cap can bite into. */
+    private fun gatedStore(engine: HttpServer): Pair<HogliteClient, HogliteCatalogStore> {
+        val gated =
+            HogliteClient(
+                "http://127.0.0.1:${engine.address.port}",
+                retryBudgetMs = 10_000,
+                maxConcurrentCalls = 1,
+                sleeper = {},
+            )
+        return gated to HogliteCatalogStore(gated, { "t-$it-1" })
+    }
+
+    /** An admission that queued [queuedMs] of a 30 s bound and was admitted now. */
+    private fun admission(queuedMs: Long = 0): RequestAdmission =
+        RequestAdmission(System.nanoTime() - TimeUnit.MILLISECONDS.toNanos(queuedMs), 30_000)
+            .also { it.admit(System.nanoTime()) }
+
+    /** Run [block] under an ambient [admission], as the dispatch seam's context element leaves a handler. */
+    private fun <T> underRequest(
+        admission: RequestAdmission = admission(),
+        block: () -> T,
+    ): T = RequestAdmission.carrying(admission, block)
+
+    private fun await(condition: () -> Boolean) {
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+        while (!condition()) {
+            check(System.nanoTime() < deadline) { "condition not met within 5s" }
+            Thread.sleep(10)
+        }
+    }
+
+    @Test
     fun `drop fences the catalog, then releases and deletes its tenant`() {
         seed("t-wh-1", "wh")
 
@@ -1012,7 +1716,7 @@ class HogliteCatalogStoreTest {
         assertThat(tenants).isEmpty()
         val writes = requests.filterNot { it.contains("/query") }
         assertThat(writes).hasSize(3)
-        assertThat(writes[0]).startsWith("POST /v1/t/t-wh-1/tx :: SELECT COUNT(*) FROM namespaces")
+        assertThat(writes[0]).startsWith("POST /v1/t/t-wh-1/tx :: ${HogliteCatalogStore.NAME_GUARD_SQL}")
         assertThat(writes[1]).isEqualTo("POST /v1/t/t-wh-1/release")
         assertThat(writes[2]).isEqualTo("DELETE /v1/tenants/t-wh-1")
     }
@@ -1039,22 +1743,67 @@ class HogliteCatalogStoreTest {
         assertThat(requests.filter { it.startsWith("DELETE") || it.endsWith("/release") }).isEmpty()
     }
 
+    /** A drop that failed after its fence (release or delete) is resumed by a retry, not refused as "being dropped". */
+    @Test
+    fun `a retried drop of a fenced catalog releases and deletes its tenant`() {
+        seed("t-wh-1", "wh")
+        tenants["t-wh-1"]!!.dropping = true
+
+        assertThat(store.dropCatalog("wh", null, null).name).isEqualTo("wh")
+
+        assertThat(tenants).isEmpty()
+        val writes = requests.filterNot { it.contains("/query") }
+        assertThat(writes).containsExactly(
+            writes[0],
+            "POST /v1/t/t-wh-1/release",
+            "DELETE /v1/tenants/t-wh-1",
+        )
+        assertThat(writes[0]).startsWith("POST /v1/t/t-wh-1/tx :: ${HogliteCatalogStore.NAME_GUARD_SQL}")
+        // The fake passes a guard whose SQL it does not recognise, so
+        // pin the fence: its only statement naming `dropping` is the
+        // UPDATE. Any guard on `dropping` would refuse every retry.
+        val fence = txStatements.single()
+        assertThat(fence.filter { "dropping" in it })
+            .containsExactly("UPDATE meta SET dropping = 1 WHERE id = 1")
+        assertThat(fence.last()).isEqualTo("UPDATE meta SET dropping = 1 WHERE id = 1")
+    }
+
     // ---- namespace containment -------------------------------------------
 
+    /**
+     * An authority refusal after the fence keeps its status, but its
+     * detail names the fence it leaves behind (#680: a token can expire
+     * inside the release/delete loop).
+     */
     @ParameterizedTest
     @ValueSource(ints = [401, 403])
-    fun `release authority refusal retains its definite API type`(status: Int) {
+    fun `release authority refusal retains its definite API type and names the fence`(status: Int) {
         seed("t-wh-1", "wh")
         authorityRefusal = "/v1/t/t-wh-1/release" to status
         val expected =
-            if (status == 401) HoglakeException.Unauthenticated::class.java else HoglakeException.Forbidden::class.java
-        assertThat(catchThrowable { store.dropCatalog("wh", null, null) }).isInstanceOf(expected)
+            if (status == 401) {
+                HoglakeException.BackendRefusedAuthority::class.java
+            } else {
+                HoglakeException.Forbidden::class.java
+            }
+        val failure = catchThrowable { store.dropCatalog("wh", null, null) }
+        assertThat(failure).isExactlyInstanceOf(expected)
+        assertThat(failure).hasMessageContaining("the catalog is fenced")
+        assertThat(failure).hasMessageContaining("sending DELETE again with valid authority finishes the drop")
+        assertThat(failure.cause).isExactlyInstanceOf(expected)
+        assertThat(tenants["t-wh-1"]!!.dropping).isTrue()
         assertThat(requests.none { it.startsWith("DELETE") }).isTrue()
     }
 
+    /**
+     * The fence has applied by the time the release runs, so any other
+     * refusal of it (a proxy's 502 included) is the fence's unknown
+     * outcome (#682), not a raw [HogliteRejected] that answers 500. A 409
+     * is "not owned here", and the delete goes ahead.
+     */
     @ParameterizedTest
-    @ValueSource(ints = [404, 409, 413])
-    fun `release preserves existing non-authentication refusal semantics`(status: Int) {
+    @ValueSource(ints = [404, 409, 413, 502])
+    fun `a release refusal after the fence is the fence's unknown outcome`(status: Int) {
         seed("t-wh-1", "wh")
         authorityRefusal = "/v1/t/t-wh-1/release" to status
         val failure = catchThrowable { store.dropCatalog("wh", null, null) }
@@ -1062,10 +1811,141 @@ class HogliteCatalogStoreTest {
             assertThat(failure).isNull()
             assertThat(requests.any { it.startsWith("DELETE") }).isTrue()
         } else {
-            assertThat(failure).isExactlyInstanceOf(HogliteRejected::class.java)
-            assertThat((failure as HogliteRejected).status).isEqualTo(status)
+            assertThat(failure).isInstanceOf(HoglakeException.CommitOutcomeUnknown::class.java)
+            val unknown = failure as HoglakeException.CommitOutcomeUnknown
+            assertThat(unknown.txid).startsWith("drop-fence:")
+            assertThat(unknown.replay).isEqualTo(WriteReplay.DDL)
+            assertThat(unknown.cause).isNotInstanceOf(HogliteRejected::class.java)
+            assertThat(tenants["t-wh-1"]!!.dropping).isTrue()
             assertThat(requests.none { it.startsWith("DELETE") }).isTrue()
         }
+    }
+
+    /**
+     * A DELETE that removed the tenant but lost its answer (a 504, or a
+     * connection reset after it was sent) is retried, and a 401 or 403 on
+     * the retry cannot say the catalog is still fenced: it may be gone,
+     * and a DELETE with fresh authority may drop a replacement under the
+     * name. The outcome is unknown, with no Retry-After, and the detail
+     * tells the original from a replacement by a namespace create, not
+     * by data_path. Both through the shared client, where the 401 reaches
+     * the store as a refusal, and a request-bound one, where the client
+     * makes it the fence's partly applied outcome (#680).
+     *
+     * MUTATION: in HogliteClient's transport arm, only flag a tx
+     * (`if (txid != null && !neverSent(e))`) and the reset rows red: the
+     * 401 or 403 keeps its type and says "with valid authority".
+     */
+    @ParameterizedTest
+    @CsvSource(
+        "504,401,false",
+        "504,403,false",
+        "504,401,true",
+        "504,403,true",
+        "$RESET,401,false",
+        "$RESET,403,false",
+        "$RESET,401,true",
+        "$RESET,403,true",
+    )
+    fun `an authority refusal after a lost DELETE answer is an unknown outcome, not a fence`(
+        lost: Int,
+        status: Int,
+        bound: Boolean,
+    ) {
+        seed("t-wh-1", "wh")
+        deleteScript += listOf(lost, status)
+        val dropper = if (bound) HogliteCatalogStore(client.forRequest(null), { "t-wh-1" }) else store
+        val failure = catchThrowable { dropper.dropCatalog("wh", null, null) }
+
+        assertThat(failure).isExactlyInstanceOf(HoglakeException.CommitOutcomeUnknown::class.java)
+        val unknown = failure as HoglakeException.CommitOutcomeUnknown
+        assertThat(unknown.txid).startsWith("drop-fence:")
+        assertThat(unknown.replay).isEqualTo(WriteReplay.DDL)
+        assertThat(unknown.replaySafe).isFalse()
+        assertThat(unknown.applied).isTrue()
+        assertThat(unknown.tokenLapsed).isEqualTo(status == 401)
+        assertThat(unknown.cause).isInstanceOf(HogliteDeleteOutcomeUnknown::class.java)
+        assertThat(unknown.message)
+            .contains(
+                "may have applied",
+                "answers 404 the drop finished",
+                "POST a namespace create",
+                "only a 404 whose detail says 'being dropped' means it is this catalog",
+                "Any other answer (a 201, or a 409 because the namespace already exists)",
+                "means it is a replacement created since: do not send DELETE for the catalog",
+                "drop the probe namespace only if the probe answered 201",
+                "not atomic",
+            ).doesNotContain("with valid authority", "while it stays fenced", "data_path", "a 201 means")
+        assertThat(tenants).doesNotContainKey("t-wh-1")
+        assertThat(requests.count { it.startsWith("DELETE") }).isEqualTo(2)
+    }
+
+    /**
+     * An initial 500 or 502 on the tenant DELETE (an engine or a proxy
+     * failing after the delete took effect) is not retried and cannot
+     * say the catalog is still fenced: it is the same unknown outcome as
+     * a lost answer, with the namespace-create probe in its detail.
+     *
+     * MUTATION: in HogliteClient.deleteTenant, drop the `500, 502` arm
+     * and both rows red: the drop's cause is the bare status, and its
+     * detail says "while it stays fenced".
+     */
+    @ParameterizedTest
+    @ValueSource(ints = [500, 502])
+    fun `an initial 500 or 502 on the tenant DELETE is an unknown outcome, not a fence`(status: Int) {
+        seed("t-wh-1", "wh")
+        deleteScript += status
+        val failure = catchThrowable { store.dropCatalog("wh", null, null) }
+
+        assertThat(failure).isExactlyInstanceOf(HoglakeException.CommitOutcomeUnknown::class.java)
+        val unknown = failure as HoglakeException.CommitOutcomeUnknown
+        assertThat(unknown.txid).startsWith("drop-fence:")
+        assertThat(unknown.replay).isEqualTo(WriteReplay.DDL)
+        assertThat(unknown.replaySafe).isFalse()
+        assertThat(unknown.applied).isTrue()
+        assertThat(unknown.tokenLapsed).isFalse()
+        assertThat(unknown.cause).isInstanceOf(HogliteDeleteOutcomeUnknown::class.java)
+        assertThat((unknown.cause as HogliteDeleteOutcomeUnknown).failure)
+            .isInstanceOf(HogliteRejected::class.java)
+            .extracting { (it as HogliteRejected).status }
+            .isEqualTo(status)
+        assertThat(unknown.message)
+            .contains(
+                "may have applied",
+                "answers 404 the drop finished",
+                "POST a namespace create",
+                "only a 404 whose detail says 'being dropped' means it is this catalog",
+                "means it is a replacement created since: do not send DELETE for the catalog",
+            ).doesNotContain("while it stays fenced", "with valid authority")
+        assertThat(requests.count { it.startsWith("DELETE") }).isEqualTo(1)
+    }
+
+    /** A 401 or 403 on a DELETE with no lost answer before it: the tenant is there, fenced. */
+    @ParameterizedTest
+    @ValueSource(ints = [401, 403])
+    fun `a DELETE authority refusal with no lost answer before it keeps its type and names the fence`(status: Int) {
+        seed("t-wh-1", "wh")
+        deleteScript += status
+        val failure = catchThrowable { store.dropCatalog("wh", null, null) }
+        val expected =
+            if (status == 401) {
+                HoglakeException.BackendRefusedAuthority::class.java
+            } else {
+                HoglakeException.Forbidden::class.java
+            }
+        assertThat(failure).isExactlyInstanceOf(expected)
+        assertThat(failure).hasMessageContaining("sending DELETE again with valid authority finishes the drop")
+        assertThat(tenants["t-wh-1"]!!.dropping).isTrue()
+    }
+
+    /** A lost DELETE answer alone settles on the retry: the tenant is gone (404) or deleted now. */
+    @Test
+    fun `a DELETE retried after a lost answer finishes the drop`() {
+        seed("t-wh-1", "wh")
+        deleteScript += 504
+        assertThat(store.dropCatalog("wh", null, null).name).isEqualTo("wh")
+        assertThat(tenants).isEmpty()
+        assertThat(requests.count { it.startsWith("DELETE") }).isEqualTo(2)
     }
 
     @Test
@@ -1138,8 +2018,9 @@ class HogliteCatalogStoreTest {
         assertThat(t.byId(1).field).isEqualTo("team_id")
         assertThat(t.byId(1).value).isEqualTo(42)
         val tx = writes().single()
-        // The drop fence, then the guards in CatalogService's order, then the UPDATE.
+        // The fence (name guard, drop fence), then the guards in CatalogService's order, then the UPDATE.
         assertThat(tx.map { it.substringBefore(" WHERE") }).containsExactly(
+            "SELECT COUNT(*) FROM meta",
             "SELECT COUNT(*) FROM meta",
             "SELECT COUNT(*) FROM namespaces",
             "SELECT COUNT(*) FROM namespaces",
@@ -1150,8 +2031,10 @@ class HogliteCatalogStoreTest {
             "SELECT COUNT(*) FROM namespaces",
             "UPDATE namespaces SET contained_field = ?, contained_value = ?",
         )
-        assertThat(tx[2]).contains("contained_field IS NOT NULL")
-        assertThat(tx[7]).contains("contained_field = ? AND contained_value = ?")
+        assertThat(tx[0]).isEqualTo(HogliteCatalogStore.NAME_GUARD_SQL)
+        assertThat(tx[1]).isEqualTo(HogliteCatalogStore.DROP_FENCE_SQL)
+        assertThat(tx[3]).contains("contained_field IS NOT NULL")
+        assertThat(tx[8]).contains("contained_field = ? AND contained_value = ?")
     }
 
     @Test
@@ -1293,6 +2176,22 @@ class HogliteCatalogStoreTest {
         }
     }
 
+    /** A token that lapses mid-request is not a scan that ran out of time. */
+    @Test
+    fun `a refused token during a containment scan after an applied transaction keeps the unknown outcome`() {
+        seedNamespaces()
+        val request = HogliteCatalogStore(client.forRequest("synthetic-expiring"), { "t-$it-1" })
+        request.setNamespaceContainment("wh", "team_42", team42, null)
+        val marked = writes().size
+        scanAnswer = 401 to mapOf("error" to "request not authorized", "code" to "refused")
+
+        val failure =
+            catchThrowable { request.setNamespaceContainment("wh", "other", NamespaceContainment("team_id", 43), null) }
+        assertThat(failure).isExactlyInstanceOf(HoglakeException.CommitOutcomeUnknown::class.java)
+        assertThat((failure as HoglakeException.CommitOutcomeUnknown).applied).isTrue()
+        assertThat(writes()).hasSize(marked)
+    }
+
     @Test
     fun `a write between the pre-flight and the mark is refused by the guards`() {
         val t = seedNamespaces()
@@ -1388,5 +2287,11 @@ class HogliteCatalogStoreTest {
         val failure = catchThrowable { store.createNamespace("wh", "ns", null, null) }
 
         assertThat(failure).isInstanceOf(HoglakeException.NotFound::class.java).hasMessageContaining("being dropped")
+        assertThat(tenants["t-wh-1"]!!.namespaces).isEmpty()
+    }
+
+    private companion object {
+        /** A [deleteScript] entry: delete the tenant, then drop the connection unanswered. */
+        const val RESET = 0
     }
 }

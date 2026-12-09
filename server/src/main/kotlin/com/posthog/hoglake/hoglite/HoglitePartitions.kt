@@ -29,6 +29,9 @@ import com.posthog.hoglake.service.PartitionStatsService
  * catalog's own file: this implementation reads its whole live manifest
  * and computes exact results, still subject to the engine's read limits.
  * The API caps below do not make that scan bounded or repair capacity.
+ * What the walk holds is bounded instead: a report whose groups and
+ * small files pass [HogliteCatalogStore.partitionReportHeldBytes]
+ * refuses ([groupsAt]).
  * The wire shape keeps the sampler's fields
  * (`sampledAt` null — "no sample" — with every group present).
  *
@@ -48,99 +51,239 @@ internal class HoglitePartitions(
 ) : PartitionStatsBackend, PartitionListingBackend {
     // ---- the shared read: live files grouped by (table, spec, values) ----
 
-    private data class FileEntry(
-        val sizeBytes: Long,
-        val recordCount: Long,
-        val beginSnapshot: Long,
-    )
-
-    private data class Group(
+    /**
+     * One (table, spec, values) group's live files, summed as the walk
+     * reads them (#686): every file's count, bytes, records and begin,
+     * and the sizes of the small files only, which the planner's pack
+     * ([debt]) sorts whole. A file at or over the threshold is held as
+     * nothing but its sums.
+     */
+    private class Group(
         val tableId: Long,
         val namespace: String,
         val table: String,
         val tableUuid: String,
         val specId: Long?,
         val values: List<String?>?,
-        val thresholdBytes: Long,
-        val files: MutableList<FileEntry> = mutableListOf(),
-        var dvCount: Long = 0,
+        /** The table's spec at the walk's snapshot, read in its tables page; null when it has none. */
+        val headSpecId: Long?,
     ) {
-        val fileCount: Long get() = files.size.toLong()
-        val smallFiles: List<FileEntry> get() = files.filter { it.sizeBytes < thresholdBytes }
-        val smallFileCount: Long get() = smallFiles.size.toLong()
-        val totalBytes: Long get() = files.sumOf { it.sizeBytes }
-        val smallFileBytes: Long get() = smallFiles.sumOf { it.sizeBytes }
-        val recordCount: Long get() = files.sumOf { it.recordCount }
-        val newestBeginSnapshot: Long? get() = files.maxOfOrNull { it.beginSnapshot }
+        var fileCount = 0L
+            private set
+        var totalBytes = 0L
+            private set
+        var smallFileBytes = 0L
+            private set
+        var recordCount = 0L
+            private set
+        var newestBeginSnapshot: Long? = null
+            private set
+        var dvCount = 0L
+            private set
+        private var smallSizes = LongArray(4)
+        var smallFileCount = 0
+            private set
+
+        /** Sum one live file; true when it is small, so its size is now held. */
+        fun add(
+            sizeBytes: Long,
+            records: Long,
+            beginSnapshot: Long,
+            dvs: Long,
+            threshold: Long,
+        ): Boolean {
+            fileCount++
+            totalBytes += sizeBytes
+            recordCount += records
+            newestBeginSnapshot = maxOf(newestBeginSnapshot ?: beginSnapshot, beginSnapshot)
+            dvCount += dvs
+            if (sizeBytes >= threshold) return false
+            if (smallFileCount == smallSizes.size) smallSizes = smallSizes.copyOf(smallFileCount * 2)
+            smallSizes[smallFileCount++] = sizeBytes
+            smallFileBytes += sizeBytes
+            return true
+        }
 
         /**
          * Actionable debt: files the planner's pack would select. Runs the
-         * same grouping arithmetic HogliteCompaction plans with.
+         * same grouping arithmetic HogliteCompaction plans with; the pack
+         * selects by size alone, so the order the sizes were read in does
+         * not change it.
          */
         fun debt(
             threshold: Long,
             minFiles: Int,
             maxFiles: Int,
         ): Long {
-            val small = files.filter { it.sizeBytes < threshold }
-            if (small.size < minFiles) return 0
+            if (smallFileCount < minFiles) return 0
             val packed =
                 CompactionGrouping.of(threshold).groups(
-                    small,
+                    smallSizes.asList().subList(0, smallFileCount),
                     minFiles,
                     maxFiles,
-                ) { it.sizeBytes }
+                ) { it }
             return packed.sumOf { it.size }.toLong()
         }
     }
 
-    /** The live-manifest group read for one catalog, optionally one table. */
-    private fun groups(
+    /**
+     * [read] at the head it reads first, in one attempt of
+     * [HogliteCatalogStore.headRetried]: everything a report resolves
+     * (the table, its spec, its groups) comes from the same head, so an
+     * attempt that expiry outruns resolves them all again, never decodes
+     * one table's groups with another's spec.
+     */
+    private fun <T> atHead(
         catalog: String,
-        namespace: String?,
-        table: String?,
+        read: (Long) -> T,
+    ): T =
+        store.headRetried(true) {
+            val head = store.meta(catalog).head
+            store.retainedRead(catalog, head) { read(head) }
+        }
+
+    /**
+     * The live-manifest groups of one catalog, of the namespace
+     * [namespaceId] or of the table [tableId], at [at], both resolved at
+     * [at] by the caller. Under hoglited's 100k-row, 64 MiB and 5 s caps
+     * (#686) it reads the tables a keyset page at a time and their files
+     * a [HogliteCatalogStore.fileRanges] range at a time, all pinned at
+     * [at], so a commit between two reads neither counts a file twice
+     * nor drops one. A table-scoped read seeks the one table by id and a
+     * namespace-scoped one walks `table_versions_name` from the
+     * namespace's id, so neither reads another table's versions. Each
+     * tables page also reads its tables' specs at [at] ([Group.headSpecId]),
+     * so a report counts its stale-spec groups without a read per table.
+     *
+     * The groups are summed as the files are read ([Group]), so what the
+     * walk holds is a group per (table, spec, values) and a size per
+     * small file, estimated against
+     * [HogliteCatalogStore.partitionReportHeldBytes]; past it the report
+     * refuses ([HoglakeException.Validation], naming [scope] and
+     * [narrow]) before the walk reads further, rather than hold a
+     * manifest's worth of files in the server's heap. [tooMany], when
+     * given, is thrown as soon as the groups pass
+     * [PartitionListingService.MAX_GROUPS].
+     */
+    private fun groupsAt(
+        catalog: String,
+        namespaceId: Long?,
+        tableId: Long?,
+        at: Long,
+        scope: String,
+        narrow: String = "",
+        tooMany: (() -> Throwable)? = null,
     ): List<Group> {
-        val m = store.meta(catalog)
-        val nsFilter = if (namespace != null) "AND v.namespace = ?" else ""
-        val tFilter = if (table != null) "AND v.name = ?" else ""
-        val args =
-            buildList {
-                if (namespace != null) add(namespace)
-                if (table != null) add(table)
-            }
-        val rows =
-            store.queryCatalog(
-                catalog,
-                "SELECT t.id, v.namespace, v.name, t.table_uuid, f.spec_id, f.partition_values_json, " +
-                    "f.file_size_bytes, f.record_count, f.begin_snapshot, " +
-                    "(SELECT COUNT(*) FROM dvs d WHERE d.data_file_id = f.id AND d.end_snapshot IS NULL) " +
-                    "FROM files f " +
-                    "JOIN tables t ON t.id = f.table_id AND t.dropped_snapshot IS NULL " +
-                    "JOIN table_versions v ON v.table_id = t.id AND v.end_snapshot IS NULL " +
-                    "WHERE f.end_snapshot IS NULL $nsFilter $tFilter",
-                *args.toTypedArray(),
-            ).rows
+        val columns =
+            "SELECT t.id, v.namespace, v.name, t.table_uuid, " +
+                "(SELECT s.spec_id FROM partition_specs s WHERE s.table_id = t.id AND s.begin_snapshot <= ? " +
+                "AND (s.end_snapshot IS NULL OR s.end_snapshot > ?) ORDER BY s.spec_id DESC LIMIT 1) " +
+                "FROM tables t JOIN table_versions v ON v.table_id = t.id " +
+                "AND v.begin_snapshot <= ? AND (v.end_snapshot IS NULL OR v.end_snapshot > ?) " +
+                "WHERE t.created_snapshot <= ? AND (t.dropped_snapshot IS NULL OR t.dropped_snapshot > ?)"
+        val visible = " AND (f.end_snapshot IS NULL OR f.end_snapshot > ?)"
+        val budget = store.partitionReportHeldBytes
+        var held = 0L
+        var smallFiles = 0L
         val byKey = linkedMapOf<List<Any?>, Group>()
-        for (r in rows) {
-            val values =
-                (r[5] as? String)?.let {
-                    store.json.readValue(it, Array<String?>::class.java).toList()
+        store.keysetPages(null) { last ->
+            val page =
+                when {
+                    tableId != null ->
+                        store.queryCatalog(catalog, "$columns AND t.id = ?", at, at, at, at, at, at, tableId).rows
+                    // The namespace's tables in table_versions_name's (name) order.
+                    namespaceId != null ->
+                        store.queryCatalog(
+                            catalog,
+                            "$columns AND v.namespace_id = ?" +
+                                (if (last == null) "" else " AND (v.name, t.id) > (?, ?)") +
+                                " ORDER BY v.name, t.id LIMIT ${HogliteCatalogStore.LISTING_PAGE_SIZE}",
+                            at,
+                            at,
+                            at,
+                            at,
+                            at,
+                            at,
+                            namespaceId,
+                            *(last?.let { arrayOf(it[2], it[0]) } ?: emptyArray()),
+                        ).rows
+                    else ->
+                        store.queryCatalog(
+                            catalog,
+                            columns + (if (last == null) "" else " AND t.id > ?") +
+                                " ORDER BY t.id LIMIT ${HogliteCatalogStore.LISTING_PAGE_SIZE}",
+                            at,
+                            at,
+                            at,
+                            at,
+                            at,
+                            at,
+                            *(last?.let { arrayOf(it[0]) } ?: emptyArray()),
+                        ).rows
                 }
-            val key = listOf(r[0].asLong(), r[4].asLongOrNull(), values)
-            val g =
-                byKey.getOrPut(key) {
-                    Group(
-                        tableId = r[0].asLong(),
-                        namespace = r[1].asString(),
-                        table = r[2].asString(),
-                        tableUuid = r[3].asString(),
-                        specId = r[4].asLongOrNull(),
-                        values = values,
-                        thresholdBytes = smallFileThresholdBytes,
+            val tables = page.associateBy { it[0].asLong() }
+            store.fileRanges(catalog, tables.keys, at, store.partitionRangeSize) { arms ->
+                val (files, fileArgs) =
+                    store.filesIn(
+                        arms,
+                        "f.id, f.table_id, f.spec_id, f.partition_values_json, f.file_size_bytes, " +
+                            "f.record_count, f.begin_snapshot",
+                        visible,
+                        listOf(at),
                     )
+                // A file's DV at `at` is its newest epoch begun by then, if
+                // that epoch had not ended: epochs begin in order and each
+                // ends as the next begins. The lookup walks the primary
+                // key's (data_file_id, epoch) backwards from the newest
+                // epoch and stops at the first begun by `at`, never at the
+                // file's whole retained DV history. 1, 0, or NULL with no DV.
+                val rows =
+                    store.queryCatalog(
+                        catalog,
+                        "SELECT r.table_id, r.spec_id, r.partition_values_json, r.file_size_bytes, " +
+                            "r.record_count, r.begin_snapshot, " +
+                            "(SELECT d.end_snapshot IS NULL OR d.end_snapshot > ? FROM dvs d " +
+                            "WHERE d.data_file_id = r.id AND d.begin_snapshot <= ? " +
+                            "ORDER BY d.epoch DESC LIMIT 1) FROM ($files) r",
+                        at,
+                        at,
+                        *fileArgs,
+                    ).rows
+                for (r in rows) {
+                    val t = tables.getValue(r[0].asLong())
+                    val json = r[2] as? String
+                    val values = json?.let { store.json.readValue(it, Array<String?>::class.java).toList() }
+                    val key = listOf(r[0].asLong(), r[1].asLongOrNull(), values)
+                    val g =
+                        byKey.getOrPut(key) {
+                            held += HogliteCatalogStore.PARTITION_GROUP_ENTRY_BYTES + 2L * (json?.length ?: 0)
+                            Group(
+                                tableId = r[0].asLong(),
+                                namespace = t[1].asString(),
+                                table = t[2].asString(),
+                                tableUuid = t[3].asString(),
+                                specId = r[1].asLongOrNull(),
+                                values = values,
+                                headSpecId = t[4].asLongOrNull(),
+                            )
+                        }
+                    val dvs = r[6].asLongOrNull() ?: 0L
+                    if (g.add(r[3].asLong(), r[4].asLong(), r[5].asLong(), dvs, smallFileThresholdBytes)) {
+                        held += HogliteCatalogStore.PARTITION_SMALL_FILE_BYTES
+                        smallFiles++
+                    }
+                    if (tooMany != null && byKey.size > PartitionListingService.MAX_GROUPS) throw tooMany()
+                    if (held > budget) {
+                        throw HoglakeException.Validation(
+                            "the partition report of $scope needs more than $budget bytes of heap to compute " +
+                                "exactly (${byKey.size} partition groups and $smallFiles small files read so far): " +
+                                "hoglite computes it from the live manifest at request time and refuses above " +
+                                "that.$narrow",
+                        )
+                    }
                 }
-            g.files += FileEntry(r[6].asLong(), r[7].asLong(), r[8].asLong())
-            g.dvCount += r[9].asLong()
+            }
+            page
         }
         return byKey.values.toList()
     }
@@ -183,15 +326,6 @@ internal class HoglitePartitions(
         }
     }
 
-    /** The live head spec per table (for stale-spec counting and the listing's summary). */
-    private fun headSpec(
-        catalog: String,
-        tableId: Long,
-    ): com.posthog.hoglake.model.PartitionSpec? {
-        val head = store.meta(catalog).head
-        return store.specAt(catalog, tableId, head)
-    }
-
     // ---- stats: the catalog-wide debt ranking -------------------------------
 
     override fun partitionStats(
@@ -208,15 +342,54 @@ internal class HoglitePartitions(
                 throw HoglakeException.Validation("limit must be positive (got $limit)")
             }
             val cappedLimit = limit.coerceAtMost(PartitionStatsService.MAX_LIMIT)
+            // The 404 before the read, as on the Postgres path.
             if (namespace != null) {
                 store.liveNamespace(catalog, namespace)
                 if (table != null) store.liveTable(catalog, namespace, table)
             }
-            val groups = groups(catalog, namespace, table)
-            val names = fieldNames(catalog, groups.map { it.tableId }.distinct())
-            val headSpecs = groups.map { it.tableId }.distinct().associateWith { headSpec(catalog, it)?.specId }
-            val debts =
-                groups.map { g ->
+            val groups =
+                atHead(catalog) { head ->
+                    // The namespace and table this head sees, resolved by
+                    // fold and then by id, so the walk reads only theirs.
+                    val ns = namespace?.let { store.namespaceAt(catalog, it, head) }
+                    val t = table?.let { store.tableAt(catalog, ns!!.namespaceId, namespace!!, it, head, ns.name) }
+                    groupsAt(
+                        catalog,
+                        ns?.namespaceId,
+                        t?.tableId,
+                        head,
+                        scope =
+                            when {
+                                table != null -> "table '$namespace.$table'"
+                                namespace != null -> "namespace '$namespace'"
+                                else -> "catalog '$catalog'"
+                            },
+                        narrow =
+                            when {
+                                table != null -> ""
+                                namespace != null -> " Narrow it with 'table'."
+                                else -> " Narrow it with 'namespace' or 'table'."
+                            },
+                    )
+                }
+            val order =
+                compareByDescending<Pair<Group, Long>> { it.second }
+                    .thenByDescending { it.first.smallFileBytes }
+                    .thenBy { it.first.namespace }
+                    .thenBy { it.first.table }
+                    .thenBy { it.first.specId }
+                    .thenComparator { a, b -> compareStatsValues(a.first.values, b.first.values) }
+            // The top `cappedLimit` groups, a heap of that many with the
+            // lowest-ranked on top, so only the rows returned are built.
+            val top = java.util.PriorityQueue(cappedLimit + 1, order.reversed())
+            for (g in groups) {
+                top += g to g.debt(smallFileThresholdBytes, minInputFiles, maxInputFiles)
+                if (top.size > cappedLimit) top.poll()
+            }
+            // Labels for the rows returned only: two reads per table.
+            val names = fieldNames(catalog, top.map { it.first.tableId }.distinct())
+            val partitions =
+                top.sortedWith(order).map { (g, debt) ->
                     val fieldNames = g.specId?.let { names[g.tableId to it] } ?: emptyList()
                     PartitionDebt(
                         namespace = g.namespace,
@@ -228,28 +401,19 @@ internal class HoglitePartitions(
                             },
                         specId = g.specId,
                         fileCount = g.fileCount,
-                        smallFileCount = g.smallFileCount,
+                        smallFileCount = g.smallFileCount.toLong(),
                         totalBytes = g.totalBytes,
                         smallFileBytes = g.smallFileBytes,
                         avgFileBytes = if (g.fileCount > 0) g.totalBytes / g.fileCount else 0,
                         dvCount = g.dvCount,
-                        debtScore = g.debt(smallFileThresholdBytes, minInputFiles, maxInputFiles),
-                    ) to g.values
+                        debtScore = debt,
+                    )
                 }
-            val ordered =
-                debts.sortedWith(
-                    compareByDescending<Pair<PartitionDebt, List<String?>?>> { it.first.debtScore }
-                        .thenByDescending { it.first.smallFileBytes }
-                        .thenBy { it.first.namespace }
-                        .thenBy { it.first.table }
-                        .thenBy { it.first.specId }
-                        .thenComparator { a, b -> compareStatsValues(a.second, b.second) },
-                )
             return PartitionStatsReport(
-                partitions = ordered.take(cappedLimit).map { it.first },
-                truncated = ordered.size > cappedLimit,
+                partitions = partitions,
+                truncated = groups.size > cappedLimit,
                 staleSpecGroups =
-                    groups.count { it.specId != headSpecs[it.tableId] }.toLong(),
+                    groups.count { it.specId != it.headSpecId }.toLong(),
                 smallFileThresholdBytes = smallFileThresholdBytes,
                 sampledAt = null,
             )
@@ -266,6 +430,7 @@ internal class HoglitePartitions(
         limit: Int,
         offset: Int,
         filters: List<PartitionListingService.Filter>,
+        allowedTableUuids: Set<String>?,
     ): PartitionListing =
         store.catalogOperation(catalog) {
             if (limit <= 0) throw HoglakeException.Validation("limit must be positive (got $limit)")
@@ -273,28 +438,44 @@ internal class HoglitePartitions(
             val cappedLimit = limit.coerceAtMost(PartitionListingService.MAX_LIMIT)
             val descending = desc ?: sort.descendingByDefault
 
-            val headSpec =
-                run {
-                    val t = store.liveTable(catalog, namespace, table)
-                    headSpec(catalog, t.tableId)
+            // The 404 before the read, as on the Postgres path.
+            val live = store.liveTable(catalog, namespace, table)
+            if (allowedTableUuids != null && live.tableUuid.toString() !in allowedTableUuids) {
+                throw HoglakeException.NotFound(
+                    "table '$namespace.$table' in catalog '$catalog'",
+                    auditAt = "append_table",
+                )
+            }
+            val (t, headSpec, groups) =
+                atHead(catalog) { head ->
+                    // Both resolved at this head, as the manifest is.
+                    val ns = store.namespaceAt(catalog, namespace, head)
+                    val t = store.tableAt(catalog, ns.namespaceId, namespace, table, head, ns.name)
+                    if (allowedTableUuids != null && t.tableUuid.toString() !in allowedTableUuids) {
+                        throw HoglakeException.NotFound(
+                            "table '$namespace.$table' in catalog '$catalog'",
+                            auditAt = "append_table",
+                        )
+                    }
+                    val headSpec = store.specAt(catalog, t.tableId, head)
+                    val arity = headSpec?.fields?.size ?: 0
+                    filters.firstOrNull { it.keyIndex < 0 || it.keyIndex >= arity }?.let {
+                        throw HoglakeException.Validation(
+                            "partition key_index ${it.keyIndex} is out of range for table " +
+                                "'$namespace.$table' ($arity partition keys)",
+                        )
+                    }
+                    val groups =
+                        groupsAt(catalog, ns.namespaceId, t.tableId, head, "table '$namespace.$table'") {
+                            HoglakeException.Validation(
+                                "table '$namespace.$table' has more than ${PartitionListingService.MAX_GROUPS} " +
+                                    "partition groups; this listing decodes, sorts and pages them in memory and " +
+                                    "refuses above that. A 'filter' does not help (it is applied after the read). " +
+                                    "Use GET /v1/catalogs/{catalog}/stats/partitions for the catalog-wide ranking.",
+                            )
+                        }
+                    Triple(t, headSpec, groups)
                 }
-            val arity = headSpec?.fields?.size ?: 0
-            filters.firstOrNull { it.keyIndex < 0 || it.keyIndex >= arity }?.let {
-                throw HoglakeException.Validation(
-                    "partition key_index ${it.keyIndex} is out of range for table " +
-                        "'$namespace.$table' ($arity partition keys)",
-                )
-            }
-            val t = store.liveTable(catalog, namespace, table)
-            val groups = groups(catalog, namespace, table)
-            if (groups.size > PartitionListingService.MAX_GROUPS) {
-                throw HoglakeException.Validation(
-                    "table '$namespace.$table' has more than ${PartitionListingService.MAX_GROUPS} partition groups; " +
-                        "this listing decodes, sorts and pages them in memory and refuses above that. " +
-                        "A 'filter' does not help (it is applied after the read). Use " +
-                        "GET /v1/catalogs/{catalog}/stats/partitions for the catalog-wide ranking.",
-                )
-            }
             val names = fieldNames(catalog, listOf(t.tableId))
             // Field labels WITH transforms for decoding (PartitionFieldLabels'
             // Field carries transform + param; rebuild that here — the names
@@ -340,7 +521,7 @@ internal class HoglitePartitions(
                                 specId = g.specId,
                                 values = values,
                                 fileCount = g.fileCount,
-                                smallFileCount = g.smallFileCount,
+                                smallFileCount = g.smallFileCount.toLong(),
                                 totalBytes = g.totalBytes,
                                 smallFileBytes = g.smallFileBytes,
                                 avgFileBytes = if (g.fileCount > 0) g.totalBytes / g.fileCount else 0,
@@ -373,6 +554,7 @@ internal class HoglitePartitions(
                 total = matching.size,
                 staleSpecGroups = matching.count { it.specId != headSpec?.specId },
                 partitions = ordered.drop(offset).take(cappedLimit).map { it.group },
+                tableUuid = t.tableUuid,
             )
         }
 

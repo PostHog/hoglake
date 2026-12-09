@@ -7,6 +7,7 @@ import io.micrometer.core.instrument.Gauge
 import io.micrometer.core.instrument.MeterRegistry
 import io.micrometer.core.instrument.Timer
 import java.time.Duration
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -365,6 +366,22 @@ object Metrics {
     }
 
     /**
+     * hoglake_hoglite_data_path_placement_mismatch_total{catalog,surface}
+     * — a Hoglite catalog whose TRUSTED data_path (the tenant manifest's)
+     * is not its placement under HOGLAKE_HOGLITE_DATA_PATH_TEMPLATE, by
+     * the storage-acting path that refused it (`cleanup`, `compaction`,
+     * `hydrator`). Both must agree before hoglake touches the prefix; a
+     * nonzero count is a catalog created before the template (or under
+     * another one), which needs an operator.
+     */
+    fun hogliteDataPathPlacementMismatch(
+        catalog: String,
+        surface: String,
+    ) {
+        increment("hoglake_hoglite_data_path_placement_mismatch_total", 1.0, "catalog", catalog, "surface", surface)
+    }
+
+    /**
      * hoglake_path_outside_data_path_total{catalog,surface} — an object
      * path of [catalog] that does not lie under its data_path, by where
      * it was caught: `object_store` and `removal_store` (a catalog storage
@@ -426,6 +443,29 @@ object Metrics {
     fun statsRepaired(source: String) = increment("hoglake_stats_repaired_total", 1.0, "source", source)
 
     /**
+     * hoglake_colliding_names_total{catalog,kind} — requests that would
+     * create a name colliding with a live sibling after ASCII case
+     * folding, counted per occurrence whether the request was then
+     * accepted or refused (docs/identifier-case.md, "Rollout").
+     *
+     * What says whether anyone still sends such names, refused by
+     * default and accepted only where HOGLAKE_REFUSE_COLLIDING_NAMES is
+     * set false, and a counter for the reason the blind-append one below
+     * is: the WARN beside it fires once per parent per pod (and only
+     * where the request is accepted), so only a rate can say that the
+     * fleet has stopped. `kind` is `CollidingNames.Kind.wire`: what
+     * collided, which is also who has to act (`namespace`, `table`,
+     * `view`, `table_view` for a table and a view sharing a name,
+     * `column`, `reserved_column` for the `_hog` prefix in another case).
+     * No name is a label: a name is caller-supplied, and one series per
+     * spelling a client cares to send is unbounded.
+     */
+    fun collidingName(
+        catalog: String,
+        kind: String,
+    ) = increment("hoglake_colliding_names_total", 1.0, "catalog", catalog, "kind", kind)
+
+    /**
      * hoglake_blind_partitioned_appends_total{catalog,namespace,table} —
      * prepared appends that carried partition values with NO
      * read_snapshot, counted per occurrence.
@@ -467,12 +507,23 @@ object Metrics {
     fun statsHydrated(result: String) = increment("hoglake_stats_hydrated_total", 1.0, "result", result)
 
     /**
-     * hoglake_hydrator_transient_errors_total — footer fetches that
-     * failed transiently (S3 throttle/5xx, connection/timeout): the
-     * file STAYS 'pending' and the next sweep retries it, so this is
-     * the only trace a throttle storm leaves.
+     * hoglake_hydrator_transient_errors_total{reason} — files the
+     * hydrator left 'pending' for the next sweep to retry, the ledger's
+     * `transient`, so this is the only trace a throttle storm leaves.
+     * `object_store`: a footer fetch failed transiently (S3
+     * throttle/5xx, connection/timeout). `backend_result_too_large`: a
+     * Hoglite catalog read the engine's result cap refused, which recurs
+     * every sweep until the catalog changes, so a steady rate is a file
+     * that never hydrates. `promote_fence`: a PostgreSQL sweep's files
+     * with bounds a promote could widen, while a promote held the
+     * catalog's promote stats fence. `staged_budget`: such files past
+     * the sweep's budget of their stats entries, footer read and
+     * discarded. The last two count only when the sweep commits.
      */
-    fun hydratorTransientError() = increment("hoglake_hydrator_transient_errors_total", 1.0)
+    fun hydratorTransientError(
+        reason: String,
+        files: Long = 1,
+    ) = increment("hoglake_hydrator_transient_errors_total", files.toDouble(), "reason", reason)
 
     /**
      * hoglake_mount_integrity_errors_total — mount reads refused because
@@ -1093,6 +1144,33 @@ object Metrics {
      */
     fun reindexGaugeRefreshFailure() = increment("hoglake_reindex_gauge_refresh_failures_total", 1.0)
 
+    /**
+     * hoglake_scan_requests_total{mode} and the hoglake_scan_files summary
+     * {mode}: one count per scan plan or page served, and the files it
+     * returned. `mode` is `unpaged` (GET .../scan), `first` or
+     * `continuation` (GET .../scan/pages), or `read_session` (a read
+     * session's served plan on GET .../scan, a caller that cannot page).
+     * The unpaged and read-session series show how close the fleet is to
+     * HOGLAKE_SCAN_UNPAGED_MAX_FILES before it is turned on.
+     * No catalog or table label.
+     */
+    fun scanServed(
+        mode: String,
+        files: Int,
+    ) {
+        val r = registry ?: return
+        r.counter("hoglake_scan_requests_total", "mode", mode).increment()
+        r.summary("hoglake_scan_files", "mode", mode).record(files.toDouble())
+    }
+
+    /**
+     * hoglake_scan_page_token_refusals_total{reason}: paged scan pages
+     * refused for their token, `malformed`, `mismatch` (another request's
+     * token) or `expired` (the pinned snapshot expired since the first page).
+     */
+    fun scanPageTokenRefused(reason: String) =
+        increment("hoglake_scan_page_token_refusals_total", 1.0, "reason", reason)
+
     /** hoglake_background_loop_failures_total{loop} — iterations that threw (loop continued). */
     fun backgroundLoopFailure(loop: String) = increment("hoglake_background_loop_failures_total", 1.0, "loop", loop)
 
@@ -1207,10 +1285,27 @@ object Metrics {
      */
     fun requestShed() = increment("hoglake_requests_shed_total", 1.0)
 
+    /**
+     * `hoglake_hoglite_bulkhead_refusals_total` — hoglite calls refused
+     * because the backend already held its `max_concurrent_calls`
+     * request threads (#679): the 503 `backend_unavailable` a caller
+     * saw instead of a wait. Rising while `hoglake_request_pool_active`
+     * is below `_max` is the bulkhead working — PostgreSQL is still
+     * being served — and the sign to look at the hoglite side (tenant
+     * stalls, owner churn) rather than at the dispatcher.
+     */
+    fun hogliteBulkheadRefused() = increment("hoglake_hoglite_bulkhead_refusals_total", 1.0)
+
     /** The commit counter's result tag for a failed commit. */
     fun commitFailureResult(e: HoglakeException): String? =
         when (e) {
             is HoglakeException.CommitOutcomeUnknown -> "commit_outcome_unknown"
+            // A caller's clock or hoglake's skew, not the database failing to
+            // answer: its own outcome, though the wire code is backend_unavailable.
+            // Before BackendUnavailable: it is one. Only Hoglite raises it, and
+            // Hoglite commits do not reach this counter yet (#677): the arm
+            // keeps the outcome apart for then.
+            is HoglakeException.BackendTokenNotYetValid -> "backend_token_not_yet_valid"
             is HoglakeException.BackendUnavailable -> "backend_unavailable"
             is HoglakeException.BackendResultTooLarge -> "backend_result_too_large"
             is HoglakeException.BackendQueryTimeout -> "backend_query_timeout"
@@ -1237,6 +1332,11 @@ object Metrics {
             is HoglakeException.PartitionSpecMismatch -> "partition_spec_mismatch"
             is HoglakeException.CommitConflict -> "conflict"
             is HoglakeException.Validation -> "validation"
+            // A 422 the caller fixes by spelling a name exactly, as it
+            // fixes "unknown table" (a Validation). Not a Validation
+            // subclass, so without this arm it fell to the `else` and the
+            // refused commit was not counted at all.
+            is HoglakeException.AmbiguousName -> "validation"
             // Distinct, so "which writers still miss the object-prefix
             // layout" is a series rather than a slice of `validation`.
             is HoglakeException.ObjectPrefixViolation -> "object_prefix_violation"
@@ -1364,6 +1464,52 @@ object Metrics {
             "hoglake_health_probe_attempts_hung",
             "Health-probe attempts started and not finished (2 = the cap; the pod is stuck)",
         ) { outstandingAttempts() }
+    }
+
+    /**
+     * `hoglake_hoglite_backend_reachable{backend}` — one series per
+     * configured hoglite backend: 1 when its standard pool answered the
+     * last probe of the `hoglite_health` loop
+     * (`HOGLAKE_HOGLITE_HEALTH_INTERVAL_MS`), 0 when it did not, answered
+     * past its deadline, or is still in flight past it, NaN before the
+     * first answer landed
+     * (`HogliteBackendHealth`).
+     *
+     * This is where hoglite health is READ, because it is no longer in
+     * `/healthz`'s status (#678): a backend every pod shares cannot be a
+     * per-pod readiness condition without making the whole fleet
+     * unready at once. Alert on the series, not on pod readiness.
+     *
+     * `hoglake_hoglite_health_probe_attempts_hung{backend}` is the
+     * sampler's `hoglake_health_probe_attempts_hung`, per backend:
+     * attempts started and not finished. 1 is an ordinary in-flight
+     * probe; 2 (the cap) is both of the backend's probe threads parked
+     * on calls nothing can interrupt, the series above reading 0 until
+     * one returns. Alert on `== 2` held, not on `> 0`.
+     */
+    fun registerHogliteBackendHealthGauges(
+        registry: MeterRegistry,
+        backends: Set<UUID>,
+        reachable: (UUID) -> Double,
+        outstandingAttempts: (UUID) -> Int,
+    ) {
+        for (id in backends) {
+            Gauge.builder("hoglake_hoglite_backend_reachable") { reachable(id) }
+                .description(
+                    "1 when the hoglite backend answered its last health probe, 0 when not, NaN before the first",
+                )
+                .tag("backend", id.toString())
+                .strongReference(true)
+                .register(registry)
+            Gauge.builder("hoglake_hoglite_health_probe_attempts_hung") { outstandingAttempts(id).toDouble() }
+                .description(
+                    "Hoglite health-probe attempts of the backend started and not finished " +
+                        "(2 = the cap; the pod is stuck)",
+                )
+                .tag("backend", id.toString())
+                .strongReference(true)
+                .register(registry)
+        }
     }
 
     private fun gauge(

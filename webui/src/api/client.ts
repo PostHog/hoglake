@@ -650,3 +650,35 @@ export async function checkHealth(): Promise<boolean> {
     return false;
   }
 }
+
+// -- proxy session ----------------------------------------------------------
+
+export interface UiSession {
+  user: string | null;
+  access: "read_only" | "read_write";
+  logout_url: string | null;
+}
+
+export async function getUiSession(): Promise<UiSession | null> {
+  try {
+    const res = await fetch("/__hoglake_ui_session", {
+      headers: { Accept: "application/json" },
+    });
+    if (!res.ok) return null;
+    const json = (await res.json()) as unknown;
+    if (!json || typeof json !== "object" || Array.isArray(json)) return null;
+    const data = json as Record<string, unknown>;
+    const user =
+      typeof data.user === "string" && data.user.trim() !== "" ? data.user : null;
+    const access = data.access === "read_write" ? "read_write" : "read_only";
+    const logoutUrl =
+      typeof data.logout_url === "string" &&
+      data.logout_url.startsWith("/") &&
+      !data.logout_url.startsWith("//")
+        ? data.logout_url
+        : null;
+    return { user, access, logout_url: logoutUrl };
+  } catch {
+    return null;
+  }
+}

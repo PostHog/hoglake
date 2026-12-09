@@ -1,5 +1,6 @@
 package com.posthog.hoglake.hoglite
 
+import com.posthog.hoglake.RequestAdmission
 import com.posthog.hoglake.model.ExpiryResult
 import com.posthog.hoglake.model.HoglakeException
 import com.posthog.hoglake.model.MaintenanceTask
@@ -8,7 +9,8 @@ import com.posthog.hoglake.observability.Audit
 import com.posthog.hoglake.observability.Metrics
 import com.posthog.hoglake.persistence.PartialResult
 import com.posthog.hoglake.service.ExpiryBackend
-import java.time.Instant
+import io.github.oshai.kotlinlogging.KotlinLogging
+import java.time.DateTimeException
 
 /**
  * Port [com.posthog.hoglake.service.ExpiryService]'s two-phase sweep to one tenant.
@@ -19,26 +21,97 @@ import java.time.Instant
  * Each page commits its deletions and removal rows together.
  *
  * Hoglite serializes writes per tenant. It needs no PostgreSQL advisory lock or statement-timeout ladder.
- * The page size and wall-clock budget retain their PostgreSQL meanings.
+ * The page size and wall-clock budget retain their PostgreSQL meanings, except that phase B starts no
+ * page after half of [RETIREMENT_WINDOW_MAX_MS] whatever the budget, so a standing purge backlog leaves
+ * retirement the rest of its window. That is a page-start cutoff: the page in flight still finishes
+ * within its calls' retry budgets.
+ *
+ * Hoglite has no retirement loop, so a successful sweep runs [retirement] after it (#674): the floor it
+ * just advanced is what makes a dropped table eligible. Retirement records its own ledger run; its failure
+ * is logged and does not fail the sweep, which has already committed, except a token that lapsed during
+ * it, its backlog count and ledger row included ([HoglakeException.CommitOutcomeUnknown.tokenLapsed]),
+ * which answers 503 as a lapse in phase B
+ * does (docs/auth.md). The response waits for it, so it
+ * starts no batch past twice the purge budget, at most [RETIREMENT_WINDOW_MAX_MS], from the request's
+ * arrival (queue wait included), except one it owes, so neither a zero budget nor a sweep that used the
+ * whole window stops it. Its backend calls and bookkeeping end within [HogliteRetirement.OVERRUN_MS] +
+ * [HogliteRetirement.BOOKKEEPING_MS] of that window, or of its own start if later. A sweep that ends too
+ * late for that to land by [RETIREMENT_END_MS] skips retirement, with a `retirement` audit event
+ * (`skipped_late`) and no ledger row, so it never pushes the response past that; the next expiry
+ * continues any backlog. Retirement's queue ceiling leaves room for the rows this sweep's purge queued
+ * ([HogliteRetirement.runUntil]'s allowance), so a standing purge backlog cannot fill the queue ahead of
+ * every retirement run.
  */
 internal class HogliteExpiry(
     private val store: HogliteCatalogStore,
     private val purgePage: Int,
     private val purgeBudgetMs: Long,
+    internal val retirement: HogliteRetirement? = null,
 ) : ExpiryBackend {
+    private val log = KotlinLogging.logger {}
+
     init {
         require(purgePage > 0) { "expiry purge page must be positive (got $purgePage)" }
         require(purgeBudgetMs >= 0) { "expiry purge budget must be >= 0 (got $purgeBudgetMs)" }
     }
 
+    /** Phase B's budget: the configured one, capped so purge cannot take retirement's window. */
+    private val purgeWindowMs = minOf(purgeBudgetMs, RETIREMENT_WINDOW_MAX_MS / 2)
+
     override fun runOnce(
         catalog: String,
         batchSize: Int,
         trigger: MaintenanceTrigger,
-    ): ExpiryResult =
-        store.recorded(catalog, MaintenanceTask.EXPIRY, trigger) {
+    ): ExpiryResult {
+        val arrived = RequestAdmission.current()?.enqueuedNanos ?: System.nanoTime()
+        return store.recorded(catalog, MaintenanceTask.EXPIRY, trigger) {
             runSweep(catalog, batchSize)
+        }.also { retire(catalog, trigger, arrived, it.dataFilesQueued + it.deleteFilesQueued) }
+    }
+
+    /** Run [retirement], whose queue ceiling leaves room for the [queued] rows this sweep's purge added. */
+    private fun retire(
+        catalog: String,
+        trigger: MaintenanceTrigger,
+        arrived: Long,
+        queued: Long,
+    ) {
+        val retirement = retirement ?: return
+        val latestStart =
+            RETIREMENT_END_MS - HogliteRetirement.OVERRUN_MS - HogliteRetirement.BOOKKEEPING_MS
+        val sinceArrivalMs = (System.nanoTime() - arrived) / 1_000_000
+        if (sinceArrivalMs > latestStart) {
+            // No ledger row: it would cost the time the run lacks. The audit line is its trace.
+            log.warn {
+                "expiry for catalog '$catalog' ended over $latestStart ms after its request arrived; " +
+                    "retirement waits for the next expiry"
+            }
+            Audit.event(
+                "retirement",
+                catalog,
+                null,
+                outcome = "skipped_late",
+                detail = "since_arrival_ms=$sinceArrivalMs latest_start_ms=$latestStart",
+            )
+            return
         }
+        val window = 2 * purgeWindowMs
+        try {
+            retirement.runUntil(catalog, trigger, arrived + window * 1_000_000, owed = true, allowance = queued)
+        } catch (e: Exception) {
+            if (e is InterruptedException) Thread.currentThread().interrupt()
+            // A lapse means the request partly ran: hiding it behind a 200 is what #680 ruled out,
+            // also when retirement wrapped it with the batches it committed first, or its bookkeeping
+            // (the backlog count, the ledger row) met it after another failure.
+            HogliteCatalogStore.tokenLapse(e)?.let { lapse ->
+                if (lapse !== e) log.warn(e) { "retirement after expiry failed for catalog '$catalog'" }
+                throw lapse
+            }
+            log.error(e) {
+                "retirement after expiry failed for catalog '$catalog'"
+            }
+        }
+    }
 
     private fun runSweep(
         catalog: String,
@@ -59,7 +132,19 @@ internal class HogliteExpiry(
             }
         val attempt = runCatching { advanceFloor(catalog, pre, batchSize) }
         // Drain an earlier sweep's backlog even when this floor advance failed.
-        val purge = purge(catalog, pre.earliestSnapshotId)
+        val purge =
+            try {
+                purge(catalog, pre.earliestSnapshotId)
+            } catch (e: HoglakeException.CommitOutcomeUnknown) {
+                // The lapse wins, but a failed floor advance is still counted and audited.
+                attempt.exceptionOrNull()?.let { a ->
+                    Metrics.expiryAdvanceFailures(catalog)
+                    Audit.event("expiry", catalog, null, Audit.failureOutcome(a), a.message)
+                    if (a !== e) e.addSuppressed(a)
+                }
+                Audit.event("expiry", catalog, null, Audit.failureOutcome(e), e.message)
+                throw e
+            }
         Metrics.expiryPurgeRows(catalog, purge.dataRows + purge.deleteRows)
         Metrics.expiryPurgeFailures(catalog, purge.failures)
         if (purge.truncated) Metrics.expiryPurgeTruncated(catalog)
@@ -103,7 +188,7 @@ internal class HogliteExpiry(
             )
         }
         result.flooredByConsumer?.let { consumer ->
-            io.github.oshai.kotlinlogging.KotlinLogging.logger {}.warn {
+            log.warn {
                 "expiry for catalog '$catalog' floored by consumer '$consumer' " +
                     "(earliest stays at ${result.newEarliestSnapshotId})"
             }
@@ -182,15 +267,35 @@ internal class HogliteExpiry(
             pre.retentionSeconds
                 ?: return Advance(0, pre.earliestSnapshotId, null, released)
 
-        val now = Instant.now()
-        val cutoff = HogliteSchema.fmt(now.minusSeconds(retention))
-        val firstFresh =
+        // Oldest snapshot still inside the retention window, the cutoff
+        // on the ENGINE's clock: the one that stamped every ts
+        // (insertSnapshotRow), as ExpiryService's `snapshot_time >= now()
+        // - make_interval(secs => :retention)` has both sides on the
+        // database clock. A cutoff from this pod's clock expired early or
+        // late by the skew between the two (#672).
+        //
+        // The cutoff rides the same read, because SQLite answers a date
+        // its calendar cannot hold with NULL, not an error: `ts >= NULL`
+        // matches nothing, and a null floor candidate below means "every
+        // retained snapshot is stale", so a retention past the calendar
+        // would have expired the catalog up to head. PostgreSQL's
+        // make_interval raises on that retention and the sweep writes
+        // nothing; a NULL cutoff fails this one the same way (the
+        // DateTimeException Instant.minusSeconds threw for it before).
+        val (cutoff, firstFresh) =
             store.queryCatalog(
                 catalog,
-                "SELECT MIN(id) FROM snapshots WHERE id >= ? AND ts >= ?",
+                "SELECT c, (SELECT MIN(id) FROM snapshots WHERE id >= ? AND ts >= c) " +
+                    "FROM (SELECT ${HogliteSchema.NOW_MINUS_SECONDS_SQL} AS c)",
                 pre.earliestSnapshotId,
-                cutoff,
-            ).firstRow()!![0].asLongOrNull()
+                retention,
+            ).firstRow()!!.let { it[0] as? String to it[1].asLongOrNull() }
+        if (cutoff == null) {
+            throw DateTimeException(
+                "snapshot_retention_seconds=$retention puts the retention cutoff outside the engine's " +
+                    "calendar; the floor stays at ${pre.earliestSnapshotId}",
+            )
+        }
 
         val minOffset =
             if (pre.consumerFloor) {
@@ -320,6 +425,18 @@ internal class HogliteExpiry(
         val floor: Long,
     )
 
+    /**
+     * [runCatching] for phase B's best-effort steps, except that a token
+     * that lapsed after phase A committed escapes
+     * ([HoglakeException.CommitOutcomeUnknown.tokenLapsed], #680): the
+     * request partly applied, and a 200 with a purge failure count would
+     * hide that and its transaction, also when it ended a page whose own
+     * outcome is unknown. A page's unknown outcome with no lapse stays a
+     * purge failure, as on PostgreSQL.
+     */
+    private inline fun <T> recovering(block: () -> T): Result<T> =
+        runCatching(block).onFailure { if (it is HoglakeException.CommitOutcomeUnknown && it.tokenLapsed) throw it }
+
     private fun purge(
         catalog: String,
         knownFloor: Long,
@@ -328,7 +445,7 @@ internal class HogliteExpiry(
         // least phase A's. A floor of 0 skips the phase: every ended
         // row's end_snapshot >= 1, so nothing is eligible.
         val floor =
-            runCatching { store.meta(catalog).earliestSnapshotId }.getOrNull()
+            recovering { store.meta(catalog).earliestSnapshotId }.getOrNull()
                 ?: return Purge(0, 0, 0, 1, truncated = true, remaining = null, floor = knownFloor)
         if (floor <= 0) return Purge(0, 0, 0, 0, truncated = false, remaining = 0, floor = floor)
 
@@ -339,7 +456,7 @@ internal class HogliteExpiry(
         var failures = 0L
         var truncated = false
 
-        fun overBudget() = (System.nanoTime() - started) / 1_000_000 >= purgeBudgetMs
+        fun overBudget() = (System.nanoTime() - started) / 1_000_000 >= purgeWindowMs
 
         // Arm 1: superseded vectors with nothing to ride — their own
         // end_snapshot below the floor, data file wherever it is.
@@ -349,7 +466,7 @@ internal class HogliteExpiry(
                 break
             }
             val page =
-                runCatching {
+                recovering {
                     store.queryCatalog(
                         catalog,
                         "SELECT delete_file_id, path FROM dvs " +
@@ -364,24 +481,35 @@ internal class HogliteExpiry(
                 }
             if (page.isEmpty()) break
             val ids = page.map { it[0].asLong() }
-            runCatching {
+            val victimIds = ids.joinToString(",")
+            recovering {
                 val tx = HogliteTx()
-                // Queue from transaction-local rows, not the page's stale paths.
+                // Queue from transaction-local rows only when no remaining file,
+                // deletion vector, or active upload still references the path
+                // (mirrors HogliteRetirement.retireBatch, PostHog/hoglake#773).
                 tx.add(
                     "INSERT INTO removals(path, file_kind, reason, queued_snapshot, queued_at) " +
-                        "SELECT path, 'delete', 'snapshot_expiry', ?, ? FROM dvs " +
-                        "WHERE delete_file_id IN (${ids.joinToString(",") { "?" }}) " +
-                        "AND end_snapshot IS NOT NULL AND end_snapshot <= ?",
+                        "SELECT r.path, 'delete', 'snapshot_expiry', ?, ? FROM (" +
+                        "SELECT DISTINCT path FROM dvs " +
+                        "WHERE delete_file_id IN ($victimIds) " +
+                        "AND end_snapshot IS NOT NULL AND end_snapshot <= ?" +
+                        ") r " +
+                        "WHERE NOT EXISTS (SELECT 1 FROM files o WHERE o.path = r.path) " +
+                        "AND NOT EXISTS (" +
+                        "SELECT 1 FROM dvs o WHERE o.path = r.path " +
+                        "AND NOT (o.delete_file_id IN ($victimIds) " +
+                        "AND o.end_snapshot IS NOT NULL AND o.end_snapshot <= ?)" +
+                        ") " +
+                        "AND NOT EXISTS (SELECT 1 FROM uploads u WHERE u.path = r.path AND u.state = 'active')",
                     floor,
                     HogliteSchema.now(),
-                    *ids.toTypedArray(),
+                    floor,
                     floor,
                 )
                 val deleted =
                     tx.add(
-                        "DELETE FROM dvs WHERE delete_file_id IN (${ids.joinToString(",") { "?" }}) " +
+                        "DELETE FROM dvs WHERE delete_file_id IN ($victimIds) " +
                             "AND end_snapshot IS NOT NULL AND end_snapshot <= ?",
-                        *ids.toTypedArray(),
                         floor,
                     )
                 val results = store.runTx(catalog, HogliteCatalogStore.freshTxid("expiry-purge-dv"), null, tx)
@@ -404,7 +532,7 @@ internal class HogliteExpiry(
                 break
             }
             val page =
-                runCatching {
+                recovering {
                     store.queryCatalog(
                         catalog,
                         "SELECT id, path FROM files " +
@@ -419,44 +547,60 @@ internal class HogliteExpiry(
                 }
             if (page.isEmpty()) break
             val ids = page.map { it[0].asLong() }
-            runCatching {
+            val victimIds = ids.joinToString(",")
+            recovering {
                 val tx = HogliteTx()
                 // The riding vectors' removals come from the same
                 // predicate INSIDE the transaction: a DV that lands
                 // between the page read and this tx is queued AND
-                // deleted atomically, never orphaned.
-                val dvQueue =
-                    tx.add(
-                        "INSERT INTO removals(path, file_kind, reason, queued_snapshot, queued_at) " +
-                            "SELECT path, 'delete', 'snapshot_expiry', ?, ? FROM dvs " +
-                            "WHERE data_file_id IN (${ids.joinToString(",") { "?" }})",
-                        floor,
-                        HogliteSchema.now(),
-                        *ids.toTypedArray(),
-                    )
-                tx.add(
-                    "DELETE FROM dvs WHERE data_file_id IN (${ids.joinToString(",") { "?" }})",
-                    *ids.toTypedArray(),
-                )
+                // deleted atomically, never orphaned. Queue each path
+                // once and only when no remaining file, DV, or active
+                // upload still references it (PostHog/hoglake#773).
                 tx.add(
                     "INSERT INTO removals(path, file_kind, reason, queued_snapshot, queued_at) " +
-                        "SELECT path, 'data', 'snapshot_expiry', ?, ? FROM files " +
-                        "WHERE id IN (${ids.joinToString(",") { "?" }}) " +
-                        "AND end_snapshot IS NOT NULL AND end_snapshot <= ?",
+                        "SELECT r.path, 'delete', 'snapshot_expiry', ?, ? FROM (" +
+                        "SELECT DISTINCT path FROM dvs WHERE data_file_id IN ($victimIds)" +
+                        ") r " +
+                        "WHERE NOT EXISTS (" +
+                        "SELECT 1 FROM files o WHERE o.path = r.path " +
+                        "AND NOT (o.id IN ($victimIds) AND o.end_snapshot IS NOT NULL AND o.end_snapshot <= ?)" +
+                        ") " +
+                        "AND NOT EXISTS (" +
+                        "SELECT 1 FROM dvs o WHERE o.path = r.path AND o.data_file_id NOT IN ($victimIds)" +
+                        ") " +
+                        "AND NOT EXISTS (SELECT 1 FROM uploads u WHERE u.path = r.path AND u.state = 'active')",
                     floor,
                     HogliteSchema.now(),
-                    *ids.toTypedArray(),
+                    floor,
+                )
+                val deletedDvs =
+                    tx.add("DELETE FROM dvs WHERE data_file_id IN ($victimIds)")
+                tx.add(
+                    "INSERT INTO removals(path, file_kind, reason, queued_snapshot, queued_at) " +
+                        "SELECT r.path, 'data', 'snapshot_expiry', ?, ? FROM (" +
+                        "SELECT DISTINCT path FROM files " +
+                        "WHERE id IN ($victimIds) " +
+                        "AND end_snapshot IS NOT NULL AND end_snapshot <= ?" +
+                        ") r " +
+                        "WHERE NOT EXISTS (" +
+                        "SELECT 1 FROM files o WHERE o.path = r.path " +
+                        "AND NOT (o.id IN ($victimIds) AND o.end_snapshot IS NOT NULL AND o.end_snapshot <= ?)" +
+                        ") " +
+                        "AND NOT EXISTS (SELECT 1 FROM dvs o WHERE o.path = r.path) " +
+                        "AND NOT EXISTS (SELECT 1 FROM uploads u WHERE u.path = r.path AND u.state = 'active')",
+                    floor,
+                    HogliteSchema.now(),
+                    floor,
                     floor,
                 )
                 val deleted =
                     tx.add(
-                        "DELETE FROM files WHERE id IN (${ids.joinToString(",") { "?" }}) " +
+                        "DELETE FROM files WHERE id IN ($victimIds) " +
                             "AND end_snapshot IS NOT NULL AND end_snapshot <= ?",
-                        *ids.toTypedArray(),
                         floor,
                     )
                 val results = store.runTx(catalog, HogliteCatalogStore.freshTxid("expiry-purge-data"), null, tx)
-                deleteRows += results[dvQueue].affected
+                deleteRows += results[deletedDvs].affected
                 dataRows += results[deleted].affected
             }.onFailure {
                 failures++
@@ -469,7 +613,7 @@ internal class HogliteExpiry(
 
         val remaining =
             if (truncated) {
-                runCatching {
+                recovering {
                     val cap = PURGE_REMAINING_CAP
                     store.queryCatalog(
                         catalog,
@@ -498,5 +642,11 @@ internal class HogliteExpiry(
 
         /** ExpiryService.VERSIONED_TABLES_NEVER_CLEARED over the tenant schema; see the class KDoc. */
         val VERSIONED_TABLES_NEVER_CLEARED = listOf("partition_specs")
+
+        /** The latest, after the request arrived, that retirement's window closes, whatever the purge budget. */
+        const val RETIREMENT_WINDOW_MAX_MS = 20_000L
+
+        /** The latest, after the request arrived, that retirement ends: inside pyhoglake's 30 s read timeout. */
+        const val RETIREMENT_END_MS = 25_000L
     }
 }
