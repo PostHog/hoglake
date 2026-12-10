@@ -59,6 +59,18 @@ describe("cmpText", () => {
     expect(cmpText("part-2", "part-10")).toBeLessThan(0);
   });
 
+  it("orders per-team namespace names by team id", () => {
+    // As plain strings these sort team_150522, team_18219, team_2.
+    const names = ["team_150522", "team_2", "team_18219", "events", "team_9"];
+    expect([...names].sort(cmpText)).toEqual([
+      "events",
+      "team_2",
+      "team_9",
+      "team_18219",
+      "team_150522",
+    ]);
+  });
+
   it("keeps ISO timestamps in chronological order", () => {
     expect(cmpText("2026-09-18T09:00:00Z", "2026-09-18T10:00:00Z")).toBeLessThan(0);
     expect(cmpText("2026-09-18T23:00:00Z", "2026-09-19T01:00:00Z")).toBeLessThan(0);
