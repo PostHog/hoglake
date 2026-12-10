@@ -24,7 +24,7 @@ import org.junit.jupiter.api.TestInstance
  * The migration RUNS here — arriving at V15 first, seeding the rows it
  * will run against, and then calling [Database.migrate] — rather than
  * being inspected on a fully-migrated database. Two reasons, both
- * AGENT.md's: the schema-equivalence gate already folds every migration
+ * AGENTS.md's: the schema-equivalence gate already folds every migration
  * onto a virgin database, so a test that only looks at the result
  * asserts nothing about what this file did; and **an index proves
  * itself against the query it serves**, which means EXPLAINing the
@@ -642,7 +642,7 @@ class V16FileRemovalPathIndexMigrationIntegrationTest {
         // manifest, which this change does not touch.
         //
         // THE `Planning:` SECTION IS EXCLUDED, and that is this file's
-        // own rule applied to itself. AGENT.md (and the KDoc further up
+        // own rule applied to itself. AGENTS.md (and the KDoc further up
         // this class) says to take buffers from the SCAN NODES rather
         // than from the plan's maximum, because EXPLAIN's `Planning:`
         // block carries a `Buffers:` line that dwarfs a well-indexed
@@ -695,7 +695,7 @@ class V16FileRemovalPathIndexMigrationIntegrationTest {
 
     @Test
     fun `V16 does not change how the cleanup drain reads the queue`() {
-        // AGENT.md: an index nothing chooses must not be added — and the
+        // AGENTS.md: an index nothing chooses must not be added — and the
         // twin failure is a new index that STEALS a query it serves
         // worse. `hog_file_removal_undrained_path` orders by `path`, so
         // the planner choosing it here would put a Sort over every
@@ -801,7 +801,7 @@ class V16FileRemovalPathIndexMigrationIntegrationTest {
                     .map { rs, _ -> rs.getBoolean("partial") to rs.getBoolean("is_unique") }.one()
             }
         // Asserted through pg_index.indpred rather than by counting rows
-        // (AGENT.md).
+        // (AGENTS.md).
         assertThat(partial).describedAs("pg_index.indpred").isTrue()
         assertThat(def).contains("drained_at IS NULL")
         // The KEY, in order, resolved through pg_index.indkey. NOT a

@@ -8,7 +8,7 @@ import java.nio.file.Files
 import java.nio.file.Path
 
 /**
- * AGENT.md's migration rule, enforced against the FILES.
+ * AGENTS.md's migration rule, enforced against the FILES.
  *
  * > Every heavy-lock statement runs inside the `lock_timeout` window.
  * > `ALTER TABLE` (ADD COLUMN included — it is ACCESS EXCLUSIVE even
@@ -18,7 +18,7 @@ import java.nio.file.Path
  * > INDEX CONCURRENTLY` sit outside it, because both wait out older
  * > transactions by design.
  *
- * NOTHING PINNED THAT. The rule has been stated in AGENT.md since V9,
+ * NOTHING PINNED THAT. The rule has been stated in AGENTS.md since V9,
  * broken by V10 (ADD COLUMN after the restore), broken by V11 and V12
  * (no guard at all), and broken again by V14's first draft — and it was
  * found by review every time, because deleting the `SET`/restore pair
@@ -34,7 +34,7 @@ import java.nio.file.Path
  * lane, within a second of the mistake.
  *
  * SCOPE: V14 and up. V9-V13 are grandfathered, and deliberately: V10,
- * V11 and V12 violate the rule TODAY, that is recorded in AGENT.md as a
+ * V11 and V12 violate the rule TODAY, that is recorded in AGENTS.md as a
  * known defect, and retro-fixing frozen migrations is a separate change
  * with its own risk. The gate is for what lands next.
  *
@@ -76,7 +76,7 @@ class MigrationLockWindowTest {
          * as a line-level pattern over the migration text.
          *
          * `CREATE INDEX` and `DROP INDEX` count only when NOT
-         * `CONCURRENTLY` — those are the two AGENT.md exempts (each
+         * `CONCURRENTLY` — those are the two AGENTS.md exempts (each
          * waits out older transactions by design, under SHARE UPDATE
          * EXCLUSIVE, which blocks no write), and the exemption is the
          * whole reason the pattern has to look at the modifier rather

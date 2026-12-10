@@ -1515,7 +1515,7 @@ SQL_NULL = object()
 def test_written_files_are_the_oracles_stamp_and_read_back_as_written(
     decl, nullable, field_id, values
 ):
-    """AGENT.md's round-trip fuzzer for the splice and the writer, over
+    """AGENTS.md's round-trip fuzzer for the splice and the writer, over
     qe_prop_variant_codec's declarations and values. The oracles are ground
     truth: the generic codec's re-encoded footer (footer_oracle), the plan's
     expected elements, and the source rows read back. A SQL NULL row in a

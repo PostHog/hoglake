@@ -1792,7 +1792,7 @@ class ExpiryPurgeIntegrationTest {
 
     @Test
     fun `a page's cost is the page, not the backlog's, on 200k eligible rows`() {
-        // AGENT.md's plan rule: prove the plan on a production-shaped
+        // AGENTS.md's plan rule: prove the plan on a production-shaped
         // fixture, and assert ROWS EXAMINED AND BUFFERS rather than only
         // the index name. The statement is EXPLAINed as PRODUCTION runs
         // it — `ExpiryService`'s own constant, bound to the production

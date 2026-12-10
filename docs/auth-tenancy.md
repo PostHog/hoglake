@@ -27,7 +27,7 @@ warehouse-scoped machine credentials and an ES256 verifier all already exist
 there. hoglake stays a resource server, and the rest of this document is the
 reasoning that got here rather than the build plan. Read §17 before §5 or §14.
 Replaces the one-line position in
-[AGENT.md](../AGENT.md) §Known deferrals ("Auth: out of scope for v1; audit actor
+[AGENTS.md](../AGENTS.md) §Known deferrals ("Auth: out of scope for v1; audit actor
 is `anonymous` until it lands") and the matching sentence in the OpenAPI
 `info.description`.
 
@@ -1942,7 +1942,7 @@ indefinitely rather than being deleted after the migration.
 
 ## 12. Testing
 
-The repo's existing discipline (`AGENT.md` §Pre-push) already demands the shape.
+The repo's existing discipline (`AGENTS.md` §Pre-push) already demands the shape.
 The additions specific to auth:
 
 | Test | What it pins |

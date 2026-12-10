@@ -114,7 +114,7 @@ import org.jdbi.v3.core.statement.UnableToExecuteStatementException
  * who knows it rather than discovered by a rollback.
  *
  * THE FOUR THINGS THE COMMIT LOCK SERIALIZES A BATCH AGAINST, stated
- * because taking that lock at all is a deliberate act (AGENT.md: the
+ * because taking that lock at all is a deliberate act (AGENTS.md: the
  * per-catalog commit lock is for commits, and nothing takes it unless
  * it settles state inside a commit transaction — this does):
  *

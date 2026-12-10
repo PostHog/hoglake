@@ -49,7 +49,7 @@ enum class CommitLockPath(val label: String) {
  * real ones (the advisory-lock statement, and the JDBI handle's
  * commit/rollback/close hooks).
  *
- * Passive (AGENT.md invariant 8): nothing here issues a statement, and a
+ * Passive (AGENTS.md invariant 8): nothing here issues a statement, and a
  * settle that throws is logged and swallowed, because it runs inside
  * JDBI's commit/rollback and must never turn a committed transaction
  * into a failed call.

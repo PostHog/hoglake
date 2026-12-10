@@ -28,7 +28,7 @@
 -- buys a backstop for a column only server code writes.
 --
 -- A metadata-only ADD COLUMN (no default, no rewrite), but still ACCESS
--- EXCLUSIVE, so it sits inside the lock_timeout window (AGENT.md's
+-- EXCLUSIVE, so it sits inside the lock_timeout window (AGENTS.md's
 -- migration rule; MigrationLockWindowTest reads this file). V16's
 -- transactional shape: no `.conf`, so `SET LOCAL` expires with the
 -- transaction, and a failure rolls back without writing a history row.

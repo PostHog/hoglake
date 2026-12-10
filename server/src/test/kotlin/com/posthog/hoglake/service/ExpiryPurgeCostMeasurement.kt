@@ -17,7 +17,7 @@ import org.junit.jupiter.api.TestInstance
  * WHERE `HOGLAKE_EXPIRY_PURGE_PAGE`'s default comes from, measured —
  * and what the per-row cost actually consists of.
  *
- * AGENT.md: "Measure per-row cost, not per-statement cost. A statement's
+ * AGENTS.md: "Measure per-row cost, not per-statement cost. A statement's
  * plan says which index it uses; the per-row cost on production's access
  * pattern is what decides whether a 50k-row batch takes 1 s or 50 s.
  * Expiry's 700 us/file versus retirement's 20 us/row for the same CTE

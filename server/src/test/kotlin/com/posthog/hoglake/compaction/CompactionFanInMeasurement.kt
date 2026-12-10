@@ -78,7 +78,7 @@ import org.junit.jupiter.api.TestInstance
  * FALLS as the list grows (34 -> 16 us), which is the direction that
  * makes the arithmetic extrapolate — a cost that grew with the list
  * length would make the 64-input figure useless for 2,048 — and 16 us
- * sits right on AGENT.md's retirement anchor of 19.6 us/row for the
+ * sits right on AGENTS.md's retirement anchor of 19.6 us/row for the
  * same access pattern (a keyed UPDATE over scattered rows).
  *
  * The sweep's LOCK DUTY CYCLE, which is the number the doctrine asks

@@ -19,7 +19,7 @@ import kotlin.reflect.full.primaryConstructor
  * hardcoded the six commit paths, so a seventh route would have passed
  * exactly the way `/commit/transaction` did when it was missed the first
  * time; and its field assertions constructed the exceptions and read
- * their own arguments back, which is the shape AGENT.md calls out — "one
+ * their own arguments back, which is the shape AGENTS.md calls out — "one
  * that reconstructs its own expectation cannot fail at all" — and is why
  * the `ApiError.tables` prose could be wrong with a green suite.
  *

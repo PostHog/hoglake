@@ -175,7 +175,7 @@ class ExpiryService(
      * commits. With the hint, sweep one ends at 250, sweep two fails once
      * and then commits pages at 125, sweep three spends its whole budget
      * purging. The stack measurement that showed nine halvings in one
-     * sweep came from a trigger that raised INSTANTLY; AGENT.md's own
+     * sweep came from a trigger that raised INSTANTLY; AGENTS.md's own
      * trap, and the reason this had to be measured against `pg_sleep`.
      *
      * IN MEMORY, NOT IN THE DATABASE, and per arm rather than per
@@ -273,7 +273,7 @@ class ExpiryService(
          * forever. The check asserts the invariant this query enforces,
          * so it asks THIS clause rather than a restatement of it: a copy
          * that lost the join would let the check pass on exactly the
-         * rows the sweep ignores (AGENT.md — a parity test that
+         * rows the sweep ignores (AGENTS.md — a parity test that
          * restates its subject asserts only that the file compiles).
          *
          * Binds `:catalogId`. No interpolated values (invariant 9
@@ -1482,7 +1482,7 @@ class ExpiryService(
      * bearing, and either arm stopping early simply leaves work for the
      * next sweep.
      *
-     * PER-ROW COST, which is what sizes the page (AGENT.md: measure per
+     * PER-ROW COST, which is what sizes the page (AGENTS.md: measure per
      * row, not per statement). The dominant term is the cascade, not the
      * heap delete: `hog_file_column_stats` is ~26 rows per file on
      * production's 25-column tables and lives in a 66 GiB relation, and
@@ -1513,7 +1513,7 @@ class ExpiryService(
      * rediscovered. The cleanup drain's `still_referenced` asks whether
      * an undrained queue row's path is still claimed by a file row, LIVE
      * OR HISTORICAL — deliberately, because a historical row still
-     * claims its object — and AGENT.md's invariant 4 calls
+     * claims its object — and AGENTS.md's invariant 4 calls
      * `still_referenced > 0` an ALERTED violation. (`/verify`'s
      * `removal_queue` asked the same question until #261; the test-side
      * `CatalogInvariants.assertRemovalQueueUnreferenced` still does.)

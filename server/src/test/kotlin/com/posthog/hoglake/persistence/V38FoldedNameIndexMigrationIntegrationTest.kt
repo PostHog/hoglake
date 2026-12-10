@@ -22,7 +22,7 @@ import org.junit.jupiter.api.TestInstance
  * EXPLAINed, then [Database.migrate] applies V38 and the same statements
  * are EXPLAINed again on the same rows.
  *
- * The fixture is the design's, scaled past the 100,000-row floor AGENT.md
+ * The fixture is the design's, scaled past the 100,000-row floor AGENTS.md
  * sets for a plan test: in the measured catalog one namespace holds
  * [LIVE_TABLES] live tables, each with an ENDED version row (a renamed
  * history), so [LIVE_TABLES] x 2 version rows; [NAMESPACES] namespaces;

@@ -1548,7 +1548,7 @@ class CommitService(
                     // success, which is what every idempotency-key API
                     // does). The second is a NEW 4xx on a path deployed
                     // writers use, for a whole retention window, caused by
-                    // OUR format change: the failure AGENT.md's "stage
+                    // OUR format change: the failure AGENTS.md's "stage
                     // every refusal a live client could hit" forbids.
                     //
                     // Counted, because it is otherwise invisible: a

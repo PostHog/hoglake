@@ -63,7 +63,7 @@ class CollidingNames(val refuse: Boolean = true) {
      *
      * The WARN dedupes on those and on nothing a caller supplies: a key
      * holding a requested name lets one client fill [MAX_WARNED] and
-     * silence the line for everyone else (AGENT.md, invariant 12).
+     * silence the line for everyone else (AGENTS.md, invariant 12).
      */
     fun at(
         catalog: String,

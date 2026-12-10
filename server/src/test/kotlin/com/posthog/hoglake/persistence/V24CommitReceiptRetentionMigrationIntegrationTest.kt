@@ -34,7 +34,7 @@ import org.junit.jupiter.api.TestInstance
  * THE "BEFORE" PLAN IS THIS MIGRATION MINUS ITS INDEX, not the database
  * at V22. The purge's statement reads `created_at`, which V24 itself
  * adds, so there is no V22 form of it to explain — a rewritten
- * "pre-V24 statement" would be a different statement, and AGENT.md is
+ * "pre-V24 statement" would be a different statement, and AGENTS.md is
  * explicit that a copy asserts only that it compiles. Dropping the index
  * leaves the same rows, the same statistics and the same statement with
  * the one thing under test removed — and the drop happens INSIDE the
@@ -50,7 +50,7 @@ class V24CommitReceiptRetentionMigrationIntegrationTest {
         /**
          * Receipts seeded before the migration.
          *
-         * 100,000 is AGENT.md's floor for a plan test on a hot statement,
+         * 100,000 is AGENTS.md's floor for a plan test on a hot statement,
          * and it is the right order for this one: gigahog-prod-us holds
          * 366,740. Below ~10k rows the planner picks a sequential scan for
          * the purge's page whatever indexes exist, and the test would pass
@@ -134,7 +134,7 @@ class V24CommitReceiptRetentionMigrationIntegrationTest {
         // catalog's range in two, and SCATTER it: `random()` rather than a
         // function of `g`, because rows ordered by insertion would put
         // every eligible row on the same heap pages and flatter the index
-        // exactly the way AGENT.md records for V19.
+        // exactly the way AGENTS.md records for V19.
         db.jdbi.useHandleUnchecked { h ->
             h.createUpdate(
                 """
@@ -306,7 +306,7 @@ class V24CommitReceiptRetentionMigrationIntegrationTest {
             }
         // Resolved through pg_index.indkey, not by grepping indexdef — a
         // `contains("created_at")` over the definition is satisfied by the
-        // index's own NAME (AGENT.md).
+        // index's own NAME (AGENTS.md).
         assertThat(key).containsExactly("catalog_id", "created_at")
     }
 
@@ -341,7 +341,7 @@ class V24CommitReceiptRetentionMigrationIntegrationTest {
         // NOTHING filtered and NOTHING sorted: the index range IS the
         // eligible set, in `created_at` order, so the page is one descent
         // and a walk. A plan that reads the catalog's receipts and demotes
-        // `created_at` to a Filter says so here — the assertion AGENT.md
+        // `created_at` to a Filter says so here — the assertion AGENTS.md
         // records as the one that separates a driving index from a leading
         // column that merely admits the scan.
         assertThat(rowsRemoved(planWithIndex))

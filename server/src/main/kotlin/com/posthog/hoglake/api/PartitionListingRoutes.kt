@@ -129,7 +129,7 @@ private fun ApplicationCall.partitionFilters(): List<PartitionListingService.Fil
  *
  * Top-level and `internal` rather than a method on the call, so
  * `WireDtoParseFuzzTest` can drive it over arbitrary bytes the way it
- * drives `parseLongQuery` and `parseScanRequest` — AGENT.md asks new
+ * drives `parseLongQuery` and `parseScanRequest` — AGENTS.md asks new
  * parse surface to join an existing target, and a parser that needs an
  * `ApplicationCall` cannot. Everything it can throw is a
  * [BadRequestException], which ErrorMapping turns into a 400.

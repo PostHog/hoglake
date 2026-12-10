@@ -6,7 +6,7 @@ the server's to own — so this test PARSES them out of
 ``server/src/main/kotlin/com/posthog/hoglake/service/TableMetadata.kt``
 rather than restating them. A bound that drifts on the server fails here;
 a test that restated the constant would only assert the file compiles
-(AGENT.md).
+(AGENTS.md).
 """
 
 import dataclasses

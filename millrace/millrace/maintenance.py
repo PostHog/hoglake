@@ -339,7 +339,7 @@ class MaintenanceKnobs:
 
 @dataclass(frozen=True, slots=True)
 class SweepReport:
-    """The ledger of one GC sweep (AGENT.md scale doctrine: bounded work per
+    """The ledger of one GC sweep (AGENTS.md scale doctrine: bounded work per
     run, and the report records when the bound truncated).
 
     ``debt_samples`` counts the DBs whose compactor state view was read

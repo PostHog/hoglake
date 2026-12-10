@@ -23,7 +23,7 @@
 -- When a retirement sweep FIRST observed this dropped table at or below
 -- the floor. NULL default, no rewrite, metadata-only — but still
 -- ACCESS EXCLUSIVE, so it sits inside the lock_timeout window like
--- every other ALTER TABLE (AGENT.md's migration rule;
+-- every other ALTER TABLE (AGENTS.md's migration rule;
 -- `MigrationLockWindowTest` reads this file off disk and enforces it).
 --
 -- Nothing on the request path reads it. `/verify`'s orphans check does:
@@ -39,7 +39,7 @@
 -- 2. hog_maintenance_run.task gains 'retirement'
 -- ============================================================
 --
--- A CHECK-constrained vocabulary (AGENT.md's deliberate choice over PG
+-- A CHECK-constrained vocabulary (AGENTS.md's deliberate choice over PG
 -- enums while the vocabulary churns), so a new task is a constraint
 -- swap. `NOT VALID` then `VALIDATE CONSTRAINT`, per the rule for a
 -- CHECK over a table that is not known-tiny: the ledger holds seven

@@ -2,7 +2,7 @@
 
 This file is the PRE-DEPLOY PROJECTION, written from bench figures before
 hoglake ran in production. Where production has since measured a number this
-file predicts, the measured one is in [AGENT.md](../AGENT.md) §Scale doctrine
+file predicts, the measured one is in [AGENTS.md](../AGENTS.md) §Scale doctrine
 and [server/README.md](../server/README.md); read those first, and this for
 the shape of the problem.
 

@@ -17,7 +17,7 @@ import org.junit.jupiter.api.TestInstance
 
 /**
  * Plans of the four extended catalog-metrics statements on a
- * PRODUCTION-SHAPED fixture (AGENT.md, scale doctrine), each against the
+ * PRODUCTION-SHAPED fixture (AGENTS.md, scale doctrine), each against the
  * worst case it has to survive:
  *
  *  - catalog `prod` (one dominant catalog, as gigahog-prod-us is):

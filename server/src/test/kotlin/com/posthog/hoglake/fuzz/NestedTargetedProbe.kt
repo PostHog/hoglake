@@ -70,7 +70,7 @@ object NestedTargetedProbe {
      * column. The rewriter locates the row-id carrier by NAME ONLY, so
      * it reads the USER's values as hoglake row ids — and stamps them
      * into the output's real carrier. Row ids are the lineage guarantee
-     * (AGENT.md invariant 2: assigned server-side, never reused); here
+     * (AGENTS.md invariant 2: assigned server-side, never reused); here
      * a client chooses them.
      */
     private fun probeRowIdCarrierHijack(tmp: Path) {

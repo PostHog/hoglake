@@ -31,7 +31,7 @@ import java.util.concurrent.CopyOnWriteArrayList
  * The migration RUNS here — the database arrives at V16, the rows are
  * seeded, and then [Database.migrate] applies V17 — so the before half
  * is a MEASUREMENT on the same rows rather than a claim about a file
- * that is not there. That is V16's shape and AGENT.md's rule; what this
+ * that is not there. That is V16's shape and AGENTS.md's rule; what this
  * class adds is where the statement comes from.
  *
  * THE STATEMENT IS CAPTURED, NOT RESTATED. `CleanupService`'s reference
@@ -1003,7 +1003,7 @@ class V17FilePathIndexMigrationIntegrationTest {
 
     @Test
     fun `V17 does not steal the manifest read`() {
-        // AGENT.md's twin failure: a new index that takes a query it
+        // AGENTS.md's twin failure: a new index that takes a query it
         // serves worse. `FileRepo.listAt` is the scan path's manifest
         // read — (catalog_id, table_id, snapshot), with no path
         // predicate at all — and a `(catalog_id, path)` index can only
@@ -1056,7 +1056,7 @@ class V17FilePathIndexMigrationIntegrationTest {
                     ).bind("n", name)
                         .map { rs, _ -> rs.getBoolean("partial") to rs.getBoolean("is_unique") }.one()
                 }
-            // Through pg_index.indpred, not by counting rows (AGENT.md).
+            // Through pg_index.indpred, not by counting rows (AGENTS.md).
             // NOT PARTIAL is the load-bearing half: the check covers
             // "any file row, live or not", so a partial index on
             // liveness would hide exactly the rows whose absence

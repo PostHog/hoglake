@@ -314,7 +314,7 @@ class CatalogService(
      *    staging tickets, so a compactor mid-upload refuses the drop too.
      *  - consumer offsets: a consumer's position is the one piece of
      *    state here owned by somebody outside the catalog, and offsets
-     *    survive table drops on purpose (AGENT.md: whatever mints a new
+     *    survive table drops on purpose (AGENTS.md: whatever mints a new
      *    identity releases the old one's consumers — a drop mints
      *    nothing). THERE IS NO OFFSET-DELETE API, so today an operator
      *    clears these by hand; the refusal names the consumers.
@@ -1386,7 +1386,7 @@ class CatalogService(
      *    the generation does not cover the table, which is "not yet
      *    sampled" and never 0.
      *
-     * WHY THE SAMPLER AND NOT A SOURCE OF ITS OWN: AGENT.md's rule for
+     * WHY THE SAMPLER AND NOT A SOURCE OF ITS OWN: AGENTS.md's rule for
      * this path, in the maintenance section — "Dashboard and
      * partition-debt requests read persisted asynchronous summaries,
      * NEVER the manifest", which `MaintenanceStatusService`'s KDoc

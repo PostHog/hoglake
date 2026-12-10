@@ -220,7 +220,7 @@ object PgTestSupport {
      * arrives at V16 because that is where V17's indexes are absent, and
      * it captures its statement off a real cleanup drain — whose claim
      * needs V21's `claimed_at`/`claimed_by`. The alternative, restating
-     * the DDL in the test, is the shape AGENT.md calls out: a copy
+     * the DDL in the test, is the shape AGENTS.md calls out: a copy
      * asserts only that it compiles, and it would silently stop matching
      * the day the migration moved.
      *

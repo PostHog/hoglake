@@ -286,7 +286,7 @@ open class RemovalStore private constructor(
      * 50/h this file records below, that is the eight-day drain. Kept for
      * now because the outcome cannot be reconstructed after the delete
      * and the scrubber will want it — but keep-or-drop is a DECISION
-     * somebody has to make (tracked in AGENT.md's follow-up line), not a
+     * somebody has to make (tracked in AGENTS.md's follow-up line), not a
      * standing property of the drain. Everything else goes through
      * [deleteBatch].
      */
@@ -1583,7 +1583,7 @@ class CleanupService(
      * implemented as "outlive everything". On gigahog-prod-us that was
      * 366,740 rows and 58.2 GiB (58.1 of it TOAST) by 2026-09-30, growing
      * ~4 GiB/day and 4-5x that after pyhoglake #234. V24 takes the body
-     * out; this is the other half, and AGENT.md's rule is explicit that a
+     * out; this is the other half, and AGENTS.md's rule is explicit that a
      * table written per commit needs a retention AND a bounded purge from
      * the day it is created.
      *

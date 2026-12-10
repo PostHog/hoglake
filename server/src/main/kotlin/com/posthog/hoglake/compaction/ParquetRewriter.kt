@@ -326,7 +326,7 @@ object ParquetRewriter {
 
     /**
      * Reserved parquet field id for [ROW_ID_COLUMN] (documented in
-     * V1__init.sql on hog_data_file.explicit_row_ids and in AGENT.md):
+     * V1__init.sql on hog_data_file.explicit_row_ids and in AGENTS.md):
      * Int.MAX_VALUE - 1, far outside hog_table.next_field_id's reach.
      */
     const val ROW_ID_FIELD_ID = 2147483646
@@ -1600,7 +1600,7 @@ object ParquetRewriter {
      * POSITIONAL.
      *
      * THE FLAG DECIDES, NEVER THE FILE'S OWN FIELD IDS. That is
-     * AGENT.md invariant 2 and duckdb-client/DESIGN.md's read path,
+     * AGENTS.md invariant 2 and duckdb-client/DESIGN.md's read path,
      * both of which also require the reader to REFUSE a file that
      * disagrees with its registration IN EITHER DIRECTION — "each by
      * its own explicit check (never a fall-through)" — because the
@@ -1668,7 +1668,7 @@ object ParquetRewriter {
                         "'${Identifiers.cap(schema.fields[reserved].name)}'. The reserved id is " +
                         "never allocatable to a real column, so the file and its registration " +
                         "contradict each other and its row ids cannot be trusted " +
-                        "(AGENT.md invariant 2)",
+                        "(AGENTS.md invariant 2)",
                 )
             }
             return null

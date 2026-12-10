@@ -37,7 +37,7 @@ import java.util.Locale
 class PartitionValueDecodingTest {
     private companion object {
         /**
-         * The shared table, parsed — not restated. AGENT.md: "a parity
+         * The shared table, parsed — not restated. AGENTS.md: "a parity
          * test must PARSE the other side's artifact or share a fixture;
          * a test that restates the constant it claims to mirror asserts
          * only that the file compiles." `webui/test/partitions.test.ts`

@@ -257,7 +257,7 @@ const RELEASES_URL = "https://github.com/PostHog/hoglake/releases";
 
 function releaseNotesUrl(version: string | undefined): string {
   // A plain X.Y.Z links to its tag. main carries the LAST released
-  // version (Sampo; AGENT.md § Versioning), so a main build links to
+  // version (Sampo; AGENTS.md § Versioning), so a main build links to
   // that release's notes. BuildInfo answers "unknown" when it cannot
   // read its version, and anything not X.Y.Z lands on the newest release.
   return version && /^\d+\.\d+\.\d+$/.test(version)

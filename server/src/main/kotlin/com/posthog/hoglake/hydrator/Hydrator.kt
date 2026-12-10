@@ -1323,7 +1323,7 @@ class Hydrator(
 
         /**
          * The sweep's claim, `internal` so the plan test EXPLAINs the
-         * SQL PRODUCTION runs rather than a lookalike (AGENT.md: V14's
+         * SQL PRODUCTION runs rather than a lookalike (AGENTS.md: V14's
          * first index was proven against a predicate no code path
          * issues).
          *

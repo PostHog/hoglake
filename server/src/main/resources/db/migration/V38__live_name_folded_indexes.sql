@@ -59,7 +59,7 @@
 -- row to its commit, and SHARE queues behind that. A sweep that outlasts
 -- the 5 s `lock_timeout` below rolls this file back whole, writes no
 -- history row, and the pod retries on its next start. That is the
--- designed behaviour (AGENT.md, V19 and V20), and a deploy that looks
+-- designed behaviour (AGENTS.md, V19 and V20), and a deploy that looks
 -- hung: check `pg_stat_activity` for a running sweep before promoting.
 --
 -- `IF NOT EXISTS`, so an operator may build any of the three by hand
@@ -68,7 +68,7 @@
 -- so two hand builds would otherwise pass for it and leave every folded
 -- lookup filtering, with nothing to say so: an INVALID index, which is
 -- what a cancelled or failed `CREATE INDEX CONCURRENTLY` leaves behind
--- (AGENT.md, the CIC rule), and a valid one over another expression, such
+-- (AGENTS.md, the CIC rule), and a valid one over another expression, such
 -- as `lower(name)` without `COLLATE "C"`, which no lookup's predicate
 -- matches. The DO block below drops either before the create. It compares
 -- `pg_get_indexdef` with the schema qualifier removed against the text

@@ -14,7 +14,7 @@
 -- are post-run, best-effort inserts. Every statement sits inside the
 -- lock_timeout window (`MigrationLockWindowTest`).
 --
--- If another V25 lands first, renumber this file and its test (freshDatabaseAt, the >= 25 assertion) and the AGENT.md reference.
+-- If another V25 lands first, renumber this file and its test (freshDatabaseAt, the >= 25 assertion) and the AGENTS.md reference.
 --
 -- TRANSACTIONAL (no `.conf`): a failure rolls the whole file back and
 -- writes no history row, so the next pod simply runs it again. The

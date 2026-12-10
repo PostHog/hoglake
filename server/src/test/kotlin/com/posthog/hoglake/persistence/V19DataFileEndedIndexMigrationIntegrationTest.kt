@@ -22,7 +22,7 @@ import org.junit.jupiter.api.TestInstance
  * THE MIGRATION RUNS HERE — the database arrives at V17, the rows are
  * seeded, and then [Database.migrate] applies V19 — so the BEFORE half
  * is a measurement on the same rows rather than a claim about a file
- * that is not there. That is V16's and V17's shape, and AGENT.md's
+ * that is not there. That is V16's and V17's shape, and AGENTS.md's
  * rule.
  *
  * THE ENDED ROWS ARE SCATTERED, AND THAT IS THE WHOLE FIXTURE.
@@ -101,7 +101,7 @@ class V19DataFileEndedIndexMigrationIntegrationTest {
          * `end_snapshot` the only way to find a page of ended rows is to
          * read the manifest, so the page bounds the rows DELETED and
          * leaves the rows EXAMINED at O(the catalog) — the distinction
-         * AGENT.md's bound-every-fetch rule is about, and the reason the
+         * AGENTS.md's bound-every-fetch rule is about, and the reason the
          * index and the page are two fixes rather than one.
          *
          * AFTER V19 THE PAGE IS THE BOUND, and only because the

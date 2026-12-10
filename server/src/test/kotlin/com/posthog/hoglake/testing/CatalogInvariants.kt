@@ -146,7 +146,7 @@ object CatalogInvariants {
      * NO LIVENESS FILTER, deliberately, and this is the one place the
      * rule reads backwards: a row that is end-snapshotted still FENCES
      * its object against physical deletion until retirement deletes the
-     * row (AGENT.md invariant 11, the "path-keyed liveness" carve-out —
+     * row (AGENTS.md invariant 11, the "path-keyed liveness" carve-out —
      * `CleanupService.referencedPaths` asks the same question the same
      * way). Adding `end_snapshot IS NULL` here would silently weaken the
      * check to a third of its reach and was the first version of this

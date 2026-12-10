@@ -202,7 +202,7 @@ async def test_sweep_covers_all_dbs_when_under_budget():
 async def test_sweep_budget_pages_through_the_fleet():
     """5 DBs, budget 2: sweeps cover [0,1], [2,3], [4], then restart —
     bounded work per run, every DB visited once per pass, truncation
-    ledgered on the report (AGENT.md doctrine)."""
+    ledgered on the report (AGENTS.md doctrine)."""
     keys = _keys(("t", 0), ("t", 1), ("t", 2), ("t", 3), ("t", 4))
     service, maintainer = _service(keys, knobs=MaintenanceKnobs(max_dbs_per_sweep=2))
     seen: list[list[str]] = []

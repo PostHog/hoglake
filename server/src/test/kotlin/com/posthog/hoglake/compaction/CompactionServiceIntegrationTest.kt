@@ -3490,7 +3490,7 @@ class CompactionServiceIntegrationTest {
 
     @Test
     fun `the ticket re-read takes the row lock it holds until the settle`() {
-        // AGENT.md names "FOR UPDATE dropped" as a mutation that must red
+        // AGENTS.md names "FOR UPDATE dropped" as a mutation that must red
         // a test. The behavioural version needs a latch inside
         // `commitGroup` that has no seam today, so this is the statement
         // assertion: without the row lock the re-read and the

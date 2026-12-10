@@ -994,7 +994,7 @@ data class TableInfo(
      *
      * A head read serves them from the MAINTENANCE SAMPLER's published
      * generation (`hog_maintenance_summary_tier`, summed per table), not
-     * from the manifest — AGENT.md's rule that a dashboard read never
+     * from the manifest — AGENTS.md's rule that a dashboard read never
      * scans the manifest. Null then means "the published generation does
      * not cover this table": the sampler has never published for the
      * catalog, or the table was created after the published generation's

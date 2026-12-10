@@ -132,7 +132,7 @@
 -- idempotency_key)`, and an idempotency key is a random UUID, so it
 -- carries no time locality at all: without this index the statement is a
 -- scan of the catalog's entire receipt history to find the oldest 1,000
--- of them, which is the 2026-09-28 expiry shape (AGENT.md, Scale
+-- of them, which is the 2026-09-28 expiry shape (AGENTS.md, Scale
 -- doctrine) applied to a second table. With it the eligible rows are a
 -- dense PREFIX of the catalog's index range, so a page is one descent
 -- and a walk, and the cursor never needs to skip anything.
@@ -160,7 +160,7 @@
 -- The assertions are structural rather than on those numbers: the index
 -- name appears, `Seq Scan on hog_commit_receipt` does not, nothing is
 -- `Rows Removed by Filter` and nothing is sorted — which is the set
--- AGENT.md says actually separates an index that drives the predicate
+-- AGENTS.md says actually separates an index that drives the predicate
 -- from one whose leading column merely admits the scan.
 --
 -- BUILT CONCURRENTLY, and the measurement is this table's, not V17's.

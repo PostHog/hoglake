@@ -20,7 +20,7 @@ means the PR has review approval and is waiting on CI or a merge.
 ## Phase 0 — write the design down
 
 - [x] **hoglake** `docs/auth.md`, the canonical description, and the stale
-      texts brought in line (README, AGENT.md, OpenAPI, pyhoglake, client
+      texts brought in line (README, AGENTS.md, OpenAPI, pyhoglake, client
       READMEs, `auth-tenancy.md` banner) — [#575](https://github.com/PostHog/hoglake/pull/575)
 - [x] **hoglake** The storage credential provider for the server's own jobs
       (`ambient` | `static` | `broker`) — [#579](https://github.com/PostHog/hoglake/pull/579)

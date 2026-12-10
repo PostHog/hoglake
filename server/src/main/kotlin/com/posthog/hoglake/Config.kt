@@ -1260,7 +1260,7 @@ data class Config(
      * The refusal is 409 for a namespace, table or view and 422 for a
      * column, the bodies an exact duplicate gets.
      *
-     * Staged behind a flag as AGENT.md's scale doctrine requires of a new
+     * Staged behind a flag as AGENTS.md's scale doctrine requires of a new
      * refusal on a path deployed writers use, and now ON by default: while
      * it was off, `events` created beside a live `Events` was accepted,
      * and a client that lowercases names (Trino) then resolved `events`

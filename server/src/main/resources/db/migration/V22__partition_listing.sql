@@ -131,7 +131,7 @@
 -- appears, `Seq Scan` does not, and nothing is `Rows Removed by Filter`.
 --
 -- NOT built CONCURRENTLY, and that is a measurement rather than a
--- preference (AGENT.md: the CIC trade is per migration). This table is
+-- preference (AGENTS.md: the CIC trade is per migration). This table is
 -- not `hog_data_file`. PRODUCTION SIZE, gigahog-prod-us: ~3.5k LIVE rows
 -- for the whole catalog, ~5.6k tuples counting dead ones (~38% bloat
 -- from the per-batch ON CONFLICT churn) — two orders of magnitude under

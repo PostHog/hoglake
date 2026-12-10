@@ -2,8 +2,8 @@
 
 Phase 0's meta-test (docs/kafka-ingestion-plan.md): a workflow that
 path-filters itself out of a PR leaves its required check "expected"
-forever (AGENT.md, #299), and a gate that does not need a leaf job
-cannot see that job fail (AGENT.md, #304). Both failure modes are
+forever (AGENTS.md, #299), and a gate that does not need a leaf job
+cannot see that job fail (AGENTS.md, #304). Both failure modes are
 pinned here, and so are the image's hand-pinned codec build tools.
 """
 

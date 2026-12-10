@@ -203,7 +203,7 @@ class CompactionBucketProbePlanIntegrationTest {
             }
             // ONE generate_series for every table, so the subject's
             // buckets and the neighbours' files are INTERLEAVED in both
-            // heaps — AGENT.md records what a clustered fixture does to
+            // heaps — AGENTS.md records what a clustered fixture does to
             // a measurement of this kind.
             h.createUpdate(
                 """

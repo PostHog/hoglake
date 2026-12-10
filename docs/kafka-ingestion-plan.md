@@ -5,10 +5,10 @@ is the build-and-test sequence. The plan is test-led because the design's
 risks are behavioural (durability ordering, retry taxonomy, per-key
 scheduling under skew), not algorithmic: every phase lands its tests with
 its code, and no phase is done while its tests are local-only — *a suite
-that only runs locally rots* (AGENT.md).
+that only runs locally rots* (AGENTS.md).
 
 Sources of discipline, and where each is applied below:
-**hoglake/AGENT.md** (CI gates, no-skip live suites, mutation-tested
+**hoglake/AGENTS.md** (CI gates, no-skip live suites, mutation-tested
 predicates, growth arithmetic), **hedgerow** (scripted fakes +
 adversarial layers, persisted prepared requests, viaduck lessons),
 **millpond/AGENT.md** (deterministic commit messages, injected clocks,
@@ -52,7 +52,7 @@ Hard rules, inherited verbatim:
   Zipf-α≈1 tenant distribution, because every interesting failure lives
   in the skew.
 - PR bodies carry **growth arithmetic** for anything written per commit
-  or per file (AGENT.md scale doctrine), even though this component
+  or per file (AGENTS.md scale doctrine), even though this component
   writes no server SQL — it *drives* the tables the doctrine protects.
 
 ## Phase 0 — scaffold, CI, and the gates
@@ -69,11 +69,11 @@ pytest, hypothesis, pytest-httpx. Module skeleton: `config.py`,
   picks up the tree.
 - `ci-python.yml`: `changes` job gains `millrace/**`; the millrace checks
   fan into the **`python-checks` gate** — require the gate, never a leaf
-  (AGENT.md: #304's lesson).
+  (AGENTS.md: #304's lesson).
 - `ci/live-millrace.sh` modeled on `ci/live-python.sh`: isolated PG /
   server-from-checkout / MinIO / kafka on high ports, JUnit + logs to
   `.artifacts/live-millrace/`, services torn down on exit.
-- AGENT.md gains the component row (name, stack, test story).
+- AGENTS.md gains the component row (name, stack, test story).
 
 **Tests.** A trivial unit suite plus one meta-test that fails if the
 millrace suite is absent from the gate's inputs — the "workflow that

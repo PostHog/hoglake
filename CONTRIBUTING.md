@@ -1,7 +1,7 @@
 # Contributing
 
 [README.md § Development](README.md#development) covers the toolchain and the
-test and lint recipes. [AGENT.md](AGENT.md) holds the pre-push checklist and
+test and lint recipes. [AGENTS.md](AGENTS.md) holds the pre-push checklist and
 the repository invariants.
 
 ## Adding a changeset
@@ -9,7 +9,7 @@ the repository invariants.
 Releases are cut from changesets ([Sampo](https://github.com/bruits/sampo)):
 a small markdown file in `.sampo/changesets/` that names what your PR
 changes, how big the bump is, and what a user of the release should read.
-Merging one to `main` starts the release flow (AGENT.md § Versioning); the
+Merging one to `main` starts the release flow (AGENTS.md § Versioning); the
 version strings in the tree are never edited by hand.
 
 Two packages can be named:

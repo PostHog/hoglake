@@ -34,7 +34,7 @@ import org.junit.jupiter.api.TestInstance
  * index would look free.
  *
  * `Rows Removed by Filter` is the assertion that matters, not the index
- * name: AGENT.md records V16's case, where a guard no btree could drive
+ * name: AGENTS.md records V16's case, where a guard no btree could drive
  * still produced an index scan because the leading column alone was
  * enough and the rest was demoted to a Filter. A plan that reads the
  * other four tables' buckets and discards them says so there.
@@ -198,7 +198,7 @@ class V22PartitionListingMigrationIntegrationTest {
             }
         // Resolved through pg_index.indkey, not by grepping indexdef —
         // a `contains("table_id")` over the definition is satisfied by
-        // the index's own NAME (AGENT.md).
+        // the index's own NAME (AGENTS.md).
         assertThat(key).containsExactly("catalog_id", "generation", "table_id")
     }
 
