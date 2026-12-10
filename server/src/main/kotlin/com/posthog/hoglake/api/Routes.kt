@@ -1891,7 +1891,6 @@ private suspend fun handleServedReadSessionScan(
     val missing = HoglakeException.NotFound("table '${call.namespace()}.$table' in catalog '$catalog'")
     val grants = call.verifiedBackendAuthority?.storageGrants ?: throw missing
     val binding = selector.resolve(call, catalog) as? CatalogBinding.Served ?: throw missing
-    if (binding.reader.table(table, query.snapshot, null, totals = false).tableUuid != query.tableUuid) throw missing
     val checkGrants: (List<com.posthog.hoglake.model.ScanFile>) -> Unit = { files ->
         for (file in files) {
             val vector = file.deleteFile
@@ -1911,8 +1910,8 @@ private suspend fun handleServedReadSessionScan(
             splitOffsets = query.splitOffsets,
             validateFiles = checkGrants,
             pageable = false,
+            expectedTableUuid = query.tableUuid,
         )
-    checkGrants(files)
     Metrics.scanServed("read_session", files.size)
     call.respond(files.map { it.toDto() })
 }

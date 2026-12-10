@@ -286,4 +286,60 @@ class NamespaceListingQueryPlanIntegrationTest {
         // at base + NAMESPACES + 2997, after it.
         assertThat(names).doesNotContain("ns3").contains("ns1", "ns2997")
     }
+
+    @Test
+    fun `findAt probes hog_namespace_name_folded in custom and generic plans`() {
+        fun explainFindAt(
+            shape: Shape,
+            probeName: String,
+        ): String =
+            db.jdbi.inTransactionUnchecked { h ->
+                h.execute("SET LOCAL max_parallel_workers_per_gather = 0")
+                when (shape) {
+                    Shape.CUSTOM ->
+                        h.createQuery(explain + NamespaceRepo.FIND_AT_SQL)
+                            .bind("catalogId", catalogId)
+                            .bind("name", probeName)
+                            .bind("snapshot", pin)
+                            .mapTo(String::class.java).list().joinToString("\n")
+                    Shape.GENERIC -> {
+                        h.execute("SET LOCAL plan_cache_mode = force_generic_plan")
+                        val sql =
+                            NamespaceRepo.FIND_AT_SQL
+                                .replace(":catalogId", "$1")
+                                .replace(":name", "$2")
+                                .replace(":snapshot", "$3")
+                        h.execute("PREPARE nsfind_generic(bigint, text, bigint) AS $sql")
+                        try {
+                            h.createQuery("${explain}EXECUTE nsfind_generic($catalogId, '$probeName', $pin)")
+                                .mapTo(String::class.java).list().joinToString("\n")
+                        } finally {
+                            h.execute("DEALLOCATE nsfind_generic")
+                        }
+                    }
+                }
+            }
+
+        for (shape in Shape.entries) {
+            // ns2997 was dropped after the pin (dropped = true, visible at pin), probed in opposite case.
+            val text = explainFindAt(shape, "NS2997")
+            assertThat(text)
+                .describedAs("%s plan must use hog_namespace_name_folded:\n%s", shape, text)
+                .containsPattern("(Index Scan using|Bitmap Index Scan on) hog_namespace_name_folded")
+                .doesNotContain("Seq Scan on hog_namespace")
+            val nsScan = scans(text, "hog_namespace").single()
+            assertThat(nsScan.rowsTouched)
+                .describedAs("%s hog_namespace scan should touch 1 row:\n%s", shape, text)
+                .isLessThanOrEqualTo(1L)
+            val changeScan = scans(text, "hog_snapshot_change").single()
+            assertThat(changeScan.index).isEqualTo("hog_snapshot_change_conflict")
+            assertThat(changeScan.loops).isEqualTo(1L)
+        }
+
+        // Functional check: dropped after pin is found by folded name; dropped before pin is absent.
+        db.jdbi.withHandleUnchecked { h ->
+            assertThat(NamespaceRepo.findAt(h, catalogId, "NS2997", pin)?.name).isEqualTo("ns2997")
+            assertThat(NamespaceRepo.findAt(h, catalogId, "NS3", pin)).isNull()
+        }
+    }
 }

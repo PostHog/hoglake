@@ -329,6 +329,7 @@ internal class BoundCatalogStore(
         splitOffsets: Boolean,
         validateFiles: ((List<ScanFile>) -> Unit)?,
         pageable: Boolean,
+        expectedTableUuid: UUID?,
     ): List<ScanFile> {
         val stored = grant.readAt(catalog, namespace, snapshot, atTimestamp)
         return inner.planScan(
@@ -341,6 +342,7 @@ internal class BoundCatalogStore(
             splitOffsets,
             validateFiles,
             pageable,
+            expectedTableUuid,
         )
     }
 

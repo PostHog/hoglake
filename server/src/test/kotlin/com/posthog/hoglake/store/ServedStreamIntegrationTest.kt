@@ -702,11 +702,11 @@ class ServedStreamIntegrationTest {
             scan.forEach { assertThat(it["data_file"]["column_stats"]).describedAs(it.toString()).hasSize(1) }
             val first = scan.single { it["data_file"]["data_file_id"].asLong() == 1L }
             assertThat(first["data_file"]["split_offsets"].map { it.asLong() }).containsExactly(4L, 100L)
-            // One statistics statement, entered from the plan's own file ids: never the whole table's.
-            assertThat(statistics(sent)).containsExactly(FileRepo.scopedColumnStatsSql(filtered = false).trim())
+            // One statistics statement, entered directly from the plan's own file ids: never the whole table's.
+            assertThat(statistics(sent)).containsExactly(FileRepo.directColumnStatsSql(filtered = false).trim())
             val narrowed = "$ns/tables/events/scan?include=column_stats&stats_fields=$teamFieldId"
             assertThat(statistics(captured { json(get(port, narrowed, scoped())) }))
-                .containsExactly(FileRepo.scopedColumnStatsSql(filtered = true).trim())
+                .containsExactly(FileRepo.directColumnStatsSql(filtered = true).trim())
             assertThat(captured { json(get(port, "$ns/tables/events/scan", scoped())) })
                 .noneMatch { "hog_file_column_stats" in it }
         }

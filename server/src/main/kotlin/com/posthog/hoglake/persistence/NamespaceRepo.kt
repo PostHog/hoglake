@@ -91,11 +91,11 @@ object NamespaceRepo {
         ) { it.name }
 
     /**
-     * [findAt]'s statement, `internal` so the plan test EXPLAINs it. A
-     * read at a snapshot has no name index (a dropped namespace's row
-     * is not in the live indexes), so the fold changes this statement's
-     * filter and not its plan: it reads the catalog's namespaces through
-     * the primary key, one LATERAL probe each, as [LIST_AT_SQL] does.
+     * [findAt]'s statement, `internal` so the plan test EXPLAINs it. Probes
+     * `hog_namespace_name_folded` (`(catalog_id, lower(name COLLATE "C"))`,
+     * unfiltered on `dropped` so namespaces dropped after `:snapshot` are
+     * still reached), then runs one LATERAL probe per matching row on
+     * `hog_snapshot_change_conflict`.
      */
     internal val FIND_AT_SQL =
         """

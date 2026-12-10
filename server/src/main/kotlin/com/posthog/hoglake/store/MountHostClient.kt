@@ -13,6 +13,7 @@ import io.github.oshai.kotlinlogging.KotlinLogging
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
+import io.ktor.http.parseHeaderValue
 import io.ktor.server.application.ApplicationCall
 import io.ktor.server.netty.NettyApplicationCall
 import io.ktor.server.response.respondBytes
@@ -39,6 +40,7 @@ import java.util.concurrent.CompletionException
 import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
+import java.util.zip.GZIPInputStream
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
@@ -217,9 +219,14 @@ class MountHostClient(
         if (call.verifiedBackendAuthority?.isReadSession == true) {
             call.response.headers.append(HttpHeaders.CacheControl, "no-store")
         }
-        exchange(call, subject, URI.create(base + path + query(call))) { body, deadline ->
+        val gzipRequested = rewrite == null && acceptsGzip(call)
+        exchange(call, subject, URI.create(base + path + query(call)), gzipRequested) { body, deadline, isGzip ->
             val head = read(body, prebufferBytes, mounts, deadline)
             if (head.size > maxResponseBytes) throw tooLarge(mounts)
+            if (isGzip) {
+                call.response.headers.append(HttpHeaders.ContentEncoding, "gzip")
+                call.response.headers.append(HttpHeaders.Vary, HttpHeaders.AcceptEncoding)
+            }
             if (head.size <= prebufferBytes) {
                 // The whole body is in hand: answered complete, or not at all.
                 val whole = if (rewrite == null) head else withContext(io) { rewrite.feed(head) + rewrite.end() }
@@ -271,16 +278,17 @@ class MountHostClient(
 
     /**
      * One request to the Host under the cap and the deadline. [onOk] gets
-     * the body of a 200 JSON answer; every other answer is thrown as the
-     * typed error the caller is given. Counted and timed against the
-     * [subject]'s labels: mount names the caller's verified `cat` holds, or
-     * a remote schema's local name.
+     * the body of a 200 JSON answer (and whether it is gzip-encoded); every
+     * other answer is thrown as the typed error the caller is given. Counted
+     * and timed against the [subject]'s labels: mount names the caller's
+     * verified `cat` holds, or a remote schema's local name.
      */
     private suspend fun <T> exchange(
         call: ApplicationCall,
         subject: Subject,
         uri: URI,
-        onOk: suspend (body: InputStream, deadline: Deadline) -> T,
+        gzipRequested: Boolean,
+        onOk: suspend (body: InputStream, deadline: Deadline, isGzip: Boolean) -> T,
     ): T {
         val mounts = subject.labels
         val authorization =
@@ -304,6 +312,7 @@ class MountHostClient(
                         .timeout(Duration.ofMillis(timeoutMs))
                         .GET()
                         .header(HttpHeaders.Accept, "application/json")
+                        .header(HttpHeaders.AcceptEncoding, if (gzipRequested) "gzip" else "identity")
                         .header(HttpHeaders.UserAgent, USER_AGENT)
                         .header(HttpHeaders.Authorization, authorization)
                         .also { builder -> call.requestId?.let { builder.header(REQUEST_ID_HEADER, it) } }
@@ -330,10 +339,18 @@ class MountHostClient(
                     try {
                         if (response.statusCode() == HttpStatusCode.OK.value) {
                             if (!isJson(response)) throw invalid(mounts, "a 200 that is not JSON")
-                            if (!isFramed(response)) throw invalid(mounts, "a 200 body with no length and no chunking")
-                            onOk(body, deadline)
+                            val encoded = contentEncoding(response)
+                            if (!isFramed(response, encoded, gzipRequested)) {
+                                throw invalid(mounts, "a 200 body with no length and no chunking")
+                            }
+                            onOk(body, deadline, encoded == "gzip")
                         } else {
-                            throw refusal(mounts, response, read(body, ERROR_BODY_BYTES, mounts, deadline))
+                            throw refusal(
+                                mounts,
+                                response,
+                                read(body, ERROR_BODY_BYTES, mounts, deadline),
+                                gzipRequested,
+                            )
                         }
                     } finally {
                         deadline.cancel()
@@ -387,11 +404,25 @@ class MountHostClient(
         mounts: Set<String>,
         response: HttpResponse<*>,
         bytes: ByteArray,
+        gzipRequested: Boolean,
     ): HoglakeException {
         val status = response.statusCode()
+        val encoded = contentEncoding(response)
+        val encodingOk = encoded == "identity" || (gzipRequested && encoded == "gzip")
+        if (!encodingOk || status !in RELAYED_STATUSES || bytes.size > ERROR_BODY_BYTES) {
+            return invalid(mounts, "status $status without a typed error")
+        }
+        val payload =
+            if (encoded == "gzip") {
+                runCatching {
+                    GZIPInputStream(bytes.inputStream()).use { it.readNBytes(ERROR_BODY_BYTES + 1) }
+                }.getOrNull()?.takeIf { it.size <= ERROR_BODY_BYTES }
+                    ?: return invalid(mounts, "status $status with invalid gzip error body")
+            } else {
+                bytes
+            }
         val node =
-            bytes.takeIf { status in RELAYED_STATUSES && it.size <= ERROR_BODY_BYTES }
-                ?.let { runCatching { json.readTree(it) }.getOrNull() }
+            runCatching { json.readTree(payload) }.getOrNull()
                 ?.takeIf { it.isObject }
         val code = node?.get("error")?.takeIf(JsonNode::isTextual)?.asText()?.takeIf(ERROR_CODE::matches)
         if (node == null || code == null) return invalid(mounts, "status $status without a typed error")
@@ -413,17 +444,55 @@ class MountHostClient(
             ?.let { runCatching { ContentType.parse(it) }.getOrNull() }
             ?.match(ContentType.Application.Json) == true
 
+    private fun acceptsGzip(call: ApplicationCall): Boolean {
+        val headers = call.request.headers.getAll(HttpHeaders.AcceptEncoding) ?: return false
+        var accepted = false
+        for (header in headers) {
+            for (entry in parseHeaderValue(header)) {
+                val coding = entry.value.trim().lowercase()
+                if (coding == "gzip") {
+                    val qParam = entry.params.firstOrNull { it.name.equals("q", ignoreCase = true) }
+                    if (qParam != null) {
+                        val q = qParam.value.toDoubleOrNull() ?: return false
+                        if (q <= 0.0) return false
+                    }
+                    accepted = true
+                }
+            }
+        }
+        return accepted
+    }
+
+    private fun contentEncoding(response: HttpResponse<*>): String? {
+        val values =
+            response.headers().allValues(HttpHeaders.ContentEncoding)
+                .flatMap { it.split(',') }
+                .map { it.trim().lowercase() }
+                .filter { it.isNotEmpty() }
+        return when (values.size) {
+            0 -> "identity"
+            1 -> values[0]
+            else -> null
+        }
+    }
+
     /**
      * A body whose end the JDK client can tell from a cut connection: it
-     * has a length or is chunked, and is not encoded. Without either, a
-     * truncated body would read as a complete one.
+     * has a length or is chunked, and carries an encoding this relay
+     * requested (`identity`, or `gzip` when [gzipRequested] is true). Without
+     * either framing, a truncated body would read as a complete one.
      */
-    private fun isFramed(response: HttpResponse<*>): Boolean {
+    private fun isFramed(
+        response: HttpResponse<*>,
+        encoded: String?,
+        gzipRequested: Boolean,
+    ): Boolean {
+        val encodingOk = encoded == "identity" || (gzipRequested && encoded == "gzip")
+        if (!encodingOk) return false
         val headers = response.headers()
-        val encoded = headers.firstValue(HttpHeaders.ContentEncoding).orElse("identity").trim().lowercase()
         val chunked = headers.allValues(HttpHeaders.TransferEncoding).any { "chunked" in it.lowercase() }
         val length = headers.firstValue(HttpHeaders.ContentLength).orElse(null)?.trim()?.toLongOrNull()
-        return encoded == "identity" && (chunked || length != null)
+        return chunked || length != null
     }
 
     private fun unreachable(

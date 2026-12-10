@@ -59,12 +59,19 @@ import com.posthog.hoglake.store.PostgresCatalogStore
 import com.posthog.hoglake.store.StaticMountHosts
 import com.zaxxer.hikari.HikariDataSource
 import io.ktor.http.ContentType
+import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.serialization.jackson.jackson
 import io.ktor.server.application.Application
 import io.ktor.server.application.install
 import io.ktor.server.metrics.micrometer.MicrometerMetrics
 import io.ktor.server.plugins.calllogging.CallLogging
+import io.ktor.server.plugins.compression.Compression
+import io.ktor.server.plugins.compression.CompressionConfig
+import io.ktor.server.plugins.compression.condition
+import io.ktor.server.plugins.compression.gzip
+import io.ktor.server.plugins.compression.matchContentType
+import io.ktor.server.plugins.compression.minimumSize
 import io.ktor.server.plugins.contentnegotiation.ContentNegotiation
 import io.ktor.server.plugins.statuspages.StatusPages
 import io.ktor.server.response.respondText
@@ -178,7 +185,6 @@ class App private constructor(
     private val mountReadService by lazy {
         MountReadService(
             jdbi,
-            { catalogStore },
             fileBudget = cfg.mountScanFileBudget,
             scanDeadlineMs = cfg.mountScanDeadlineMs,
             maxConcurrentScans = cfg.mountScanMaxConcurrent,
@@ -581,6 +587,7 @@ class App private constructor(
             // behaviour (api/WireJson.kt).
             jackson { configureHoglakeWire() }
         }
+        app.installJsonCompression()
         app.install(MicrometerMetrics) {
             registry = meterRegistry
             // The JVM binders belong to the process, not to a listener: bound
@@ -847,5 +854,24 @@ class App private constructor(
         healthProbe.close()
         hogliteBackendHealth.close()
         postgresRuntime?.close()
+    }
+}
+
+/**
+ * Compress JSON responses >= 1024 bytes with gzip when the client accepts it,
+ * skipping responses that already carry a `Content-Encoding` header (such as
+ * gzip-encoded responses relayed transparently by `MountHostClient`).
+ */
+internal fun Application.installJsonCompression() {
+    install(Compression) {
+        mode = CompressionConfig.Mode.CompressResponse
+        gzip {
+            minimumSize(1024)
+            matchContentType(ContentType.Application.Json)
+            condition { content ->
+                response.headers[HttpHeaders.ContentEncoding] == null &&
+                    content.headers[HttpHeaders.ContentEncoding] == null
+            }
+        }
     }
 }

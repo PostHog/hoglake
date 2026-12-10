@@ -7,10 +7,6 @@ import com.posthog.hoglake.service.ReservedNamespaces
 import com.posthog.hoglake.service.TeamNamespaces
 import com.posthog.hoglake.store.MountNames
 import io.ktor.http.HttpMethod
-import java.nio.ByteBuffer
-import java.nio.CharBuffer
-import java.nio.charset.CodingErrorAction
-import java.nio.charset.StandardCharsets
 import java.util.UUID
 
 /**
@@ -436,19 +432,33 @@ internal class ReadSessionProfile(
             return bucket to key
         }
 
-        private fun strictUtf8ByteLength(
-            value: String,
+        internal fun strictUtf8ByteLength(
+            value: CharSequence,
             maxBytes: Int,
         ): Int? {
-            val encoder =
-                StandardCharsets.UTF_8
-                    .newEncoder()
-                    .onMalformedInput(CodingErrorAction.REPORT)
-                    .onUnmappableCharacter(CodingErrorAction.REPORT)
-            val output = ByteBuffer.allocate(maxBytes)
-            val result = encoder.encode(CharBuffer.wrap(value), output, true)
-            if (!result.isUnderflow || !encoder.flush(output).isUnderflow) return null
-            return output.position()
+            if (maxBytes < 0) return null
+            var bytes = 0
+            var i = 0
+            val len = value.length
+            while (i < len) {
+                val c = value[i]
+                val step =
+                    when {
+                        c.code < 0x80 -> 1
+                        c.code < 0x800 -> 2
+                        c.isHighSurrogate() -> {
+                            if (i + 1 >= len || !value[i + 1].isLowSurrogate()) return null
+                            i++
+                            4
+                        }
+                        c.isLowSurrogate() -> return null
+                        else -> 3
+                    }
+                bytes += step
+                if (bytes > maxBytes) return null
+                i++
+            }
+            return bytes
         }
     }
 }

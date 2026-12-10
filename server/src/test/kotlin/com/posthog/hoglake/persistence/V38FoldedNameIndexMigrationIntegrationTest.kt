@@ -3,6 +3,7 @@ package com.posthog.hoglake.persistence
 import com.posthog.hoglake.Database
 import com.posthog.hoglake.testing.PgTestSupport
 import org.assertj.core.api.Assertions.assertThat
+import org.flywaydb.core.api.MigrationVersion
 import org.jdbi.v3.core.Handle
 import org.jdbi.v3.core.kotlin.useHandleUnchecked
 import org.jdbi.v3.core.kotlin.withHandleUnchecked
@@ -79,7 +80,7 @@ class V38FoldedNameIndexMigrationIntegrationTest {
         assertThat(indexOid(TABLE_INDEX)).describedAs("%s absent before V38", TABLE_INDEX).isNull()
         for ((key, probe) in probes()) before[key] = explain(probe, generic = false)
 
-        Database.migrate(db.dataSource)
+        Database.flywayConfig(db.dataSource).target(MigrationVersion.fromVersion("38")).load().migrate()
         analyze()
         for ((key, probe) in probes()) {
             after[key] = explain(probe, generic = false)
@@ -449,7 +450,7 @@ class V38FoldedNameIndexMigrationIntegrationTest {
             assertThat(state(TABLE_INDEX).first).describedAs("the failed build is left INVALID").isFalse()
             assertThat(state(NAMESPACE_INDEX).second).doesNotContain("COLLATE")
 
-            Database.migrate(fresh.dataSource)
+            Database.flywayConfig(fresh.dataSource).target(MigrationVersion.fromVersion("38")).load().migrate()
             fresh.jdbi.useHandleUnchecked { h ->
                 for (t in listOf("hog_namespace", "hog_table", "hog_table_version")) h.execute("VACUUM (ANALYZE) $t")
             }

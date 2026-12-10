@@ -14,6 +14,7 @@ import com.posthog.hoglake.service.ScanPaging
 import com.posthog.hoglake.service.ScanService
 import com.posthog.hoglake.service.TeamNamespaces
 import java.time.Instant
+import java.util.UUID
 
 /**
  * One family of namespaces this server serves to relayed readers
@@ -220,6 +221,7 @@ class ServedNamespaceReader(
         splitOffsets: Boolean,
         validateFiles: ((List<ScanFile>) -> Unit)? = null,
         pageable: Boolean = true,
+        expectedTableUuid: UUID? = null,
     ): List<ScanFile> {
         val streamed = streamFor(table)
         if (streamed == null) authorizedAt(snapshot, atTimestamp)
@@ -236,8 +238,18 @@ class ServedNamespaceReader(
                         splitOffsets,
                         validateFiles = validateFiles,
                         pageable = pageable,
+                        expectedTableUuid = expectedTableUuid,
                     )
-            half.service.streamScan(half, published, snapshot, atTimestamp, columnStats, splitOffsets, validateFiles)
+            half.service.streamScan(
+                half,
+                published,
+                snapshot,
+                atTimestamp,
+                columnStats,
+                splitOffsets,
+                validateFiles,
+                expectedTableUuid = expectedTableUuid,
+            )
         }
     }
 

@@ -1,6 +1,7 @@
 package com.posthog.hoglake.store
 
 import com.posthog.hoglake.auth.scopedLookup
+import com.posthog.hoglake.model.Column
 import com.posthog.hoglake.model.DataFile
 import com.posthog.hoglake.model.DeleteFile
 import com.posthog.hoglake.model.HoglakeException
@@ -14,6 +15,8 @@ import com.posthog.hoglake.persistence.CatalogRepo
 import com.posthog.hoglake.persistence.FileRepo
 import com.posthog.hoglake.persistence.LayoutRepo
 import com.posthog.hoglake.persistence.NamespaceRepo
+import com.posthog.hoglake.persistence.SortRepo
+import com.posthog.hoglake.persistence.SpecRepo
 import com.posthog.hoglake.persistence.TableRepo
 import com.posthog.hoglake.persistence.TimeTravelRepo
 import com.posthog.hoglake.persistence.getBigintListOrNull
@@ -56,8 +59,6 @@ import java.util.concurrent.Semaphore
  */
 class MountReadService(
     private val jdbi: Jdbi,
-    /** The PostgreSQL store, for the table route's full [TableInfo] build. */
-    private val source: () -> CatalogStore,
     private val fileBudget: Int,
     private val scanDeadlineMs: Long,
     maxConcurrentScans: Int,
@@ -146,7 +147,7 @@ class MountReadService(
                 val at = streamAt(h, half, null, atTimestamp) ?: return@inScanTransaction emptyList()
                 half.stream.tables.mapNotNull { name ->
                     val table = streamTableAt(h, half, at, name) ?: return@mapNotNull null
-                    val fieldId = teamFieldId(h, half.field, table, at.at) ?: return@mapNotNull null
+                    val (fieldId, _, _) = teamFieldAndColumns(h, half.field, table, at.at) ?: return@mapNotNull null
                     val scope =
                         try {
                             streamScope(h, half, table, fieldId, at.at)
@@ -173,11 +174,10 @@ class MountReadService(
         }
 
     /**
-     * The definition of the published table [name], from the source store,
-     * at the one snapshot the check resolved: [snapshot] and [atTimestamp]
-     * (or the head) are resolved once, so the definition is the table that was
-     * checked. WITHOUT totals: whole-table counts are every team's. Without
-     * the table's properties: on a shared table they are PostHog's own
+     * The definition of the published table [name], resolved and loaded on
+     * a single handle at one snapshot ([snapshot] or [atTimestamp], else
+     * head). WITHOUT totals: whole-table counts are every team's. Without
+     * the table's properties: on a shared table they are internal
      * metadata, and no reader needs them to read it. 404 when it is missing
      * or cannot be scoped.
      */
@@ -186,12 +186,36 @@ class MountReadService(
         name: String,
         snapshot: Long?,
         atTimestamp: Instant?,
-    ): TableInfo {
-        val at = jdbi.withHandleUnchecked { h -> requireStreamTable(h, half, name, snapshot, atTimestamp).first }
-        // totals=false: the identity read, no manifest aggregate and no leak.
-        return source().getTable(half.stream.catalog, half.stream.namespace, name, at, null, totals = false)
-            .copy(properties = emptyMap())
-    }
+    ): TableInfo =
+        jdbi.withHandleUnchecked { h ->
+            val missing = HoglakeException.NotFound("table")
+            if (!half.stream.publishes(name)) throw missing
+            val (catalogId, at) = readSnapshot(h, half.stream.catalog, snapshot, atTimestamp, STREAM_MISSING)
+            val pinned = snapshot != null || atTimestamp != null
+            try {
+                val ns = NamespaceRepo.findAt(h, catalogId, half.stream.namespace, at) ?: throw missing
+                val table = streamTableAt(h, half, StreamAt(catalogId, at, ns.namespaceId), name) ?: throw missing
+                val (_, columns, _) = teamFieldAndColumns(h, half.field, table, at) ?: throw missing
+                TableInfo(
+                    tableId = table.tableId,
+                    tableUuid = table.tableUuid,
+                    comment = table.comment,
+                    properties = emptyMap(),
+                    namespace = table.namespace,
+                    name = table.table,
+                    columns = columns,
+                    readSnapshotId = at,
+                    recordCount = null,
+                    fileCount = null,
+                    fileSizeBytes = null,
+                    partitionSpec = SpecRepo.specAt(h, catalogId, table.tableId, at),
+                    sortSpec = SortRepo.sortSpecAt(h, catalogId, table.tableId, at),
+                    objectPrefixField = half.field,
+                )
+            } finally {
+                if (pinned) checkNotExpired(h, catalogId, at)
+            }
+        }
 
     /** The scan of the published table [name] with team `half.team`'s files only, as [scan] plans the pinned one. */
     fun streamScan(
@@ -202,8 +226,18 @@ class MountReadService(
         columnStats: ScanService.ColumnStatsRequest?,
         splitOffsets: Boolean,
         validateFiles: ((List<ScanFile>) -> Unit)? = null,
+        expectedTableUuid: UUID? = null,
     ): List<ScanFile> =
-        streamScanPage(half, name, snapshot, atTimestamp, columnStats, splitOffsets, validateFiles).files
+        streamScanPage(
+            half,
+            name,
+            snapshot,
+            atTimestamp,
+            columnStats,
+            splitOffsets,
+            validateFiles,
+            expectedTableUuid = expectedTableUuid,
+        ).files
 
     /**
      * [streamScan] as the paged route answers it: the whole scoped plan as
@@ -218,15 +252,29 @@ class MountReadService(
         columnStats: ScanService.ColumnStatsRequest?,
         splitOffsets: Boolean,
         validateFiles: ((List<ScanFile>) -> Unit)? = null,
+        expectedTableUuid: UUID? = null,
     ): ScanPage =
         underCap(half.label) {
             inScanTransaction(half.label) { h ->
-                val (at, table, fieldId) = requireStreamTable(h, half, name, snapshot, atTimestamp)
-                val scope = streamScope(h, half, table, fieldId, at)
+                val target = requireStreamTable(h, half, name, snapshot, atTimestamp)
+                if (expectedTableUuid != null && target.table.tableUuid != expectedTableUuid) {
+                    throw HoglakeException.NotFound("table")
+                }
+                val scope = streamScope(h, half, target.table, target.fieldId, target.at)
                 ScanPage(
-                    at,
-                    table.tableUuid,
-                    scopedScan(h, half.label, table, scope, at, columnStats, splitOffsets, validateFiles),
+                    target.at,
+                    target.table.tableUuid,
+                    scopedScan(
+                        h,
+                        half.label,
+                        target.table,
+                        scope,
+                        target.at,
+                        columnStats,
+                        splitOffsets,
+                        validateFiles,
+                        target.byFieldId,
+                    ),
                     null,
                 )
             }
@@ -243,11 +291,18 @@ class MountReadService(
         snapshot: Long?,
         atTimestamp: Instant?,
     ): StreamAt? {
-        val missing = "a served family's stream catalog does not exist"
-        val (catalogId, at) = readSnapshot(h, half.stream.catalog, snapshot, atTimestamp, missing)
+        val (catalogId, at) = readSnapshot(h, half.stream.catalog, snapshot, atTimestamp, STREAM_MISSING)
         val namespace = NamespaceRepo.findAt(h, catalogId, half.stream.namespace, at) ?: return null
         return StreamAt(catalogId, at, namespace.namespaceId)
     }
+
+    private data class StreamTableTarget(
+        val at: Long,
+        val table: Pinned,
+        val fieldId: Long,
+        val columns: List<Column>,
+        val byFieldId: Map<Long, Pair<String, Column>>,
+    )
 
     /**
      * The table [name] of the stream namespace at the read snapshot, or
@@ -280,8 +335,8 @@ class MountReadService(
 
     /**
      * The published table [name] at its read snapshot, with its team field
-     * id, or a 404 whose words name nothing: the reader answers it in the
-     * served namespace's terms.
+     * id and columns, or a 404 whose words name nothing: the reader answers it
+     * in the served namespace's terms.
      */
     private fun requireStreamTable(
         h: Handle,
@@ -289,30 +344,31 @@ class MountReadService(
         name: String,
         snapshot: Long?,
         atTimestamp: Instant?,
-    ): Triple<Long, Pinned, Long> {
+    ): StreamTableTarget {
         val missing = HoglakeException.NotFound("table")
         if (!half.stream.publishes(name)) throw missing
         val at = streamAt(h, half, snapshot, atTimestamp) ?: throw missing
         val table = streamTableAt(h, half, at, name) ?: throw missing
-        val fieldId = teamFieldId(h, half.field, table, at.at) ?: throw missing
-        return Triple(at.at, table, fieldId)
+        val (fieldId, columns, byFieldId) = teamFieldAndColumns(h, half.field, table, at.at) ?: throw missing
+        return StreamTableTarget(at.at, table, fieldId, columns, byFieldId)
     }
 
     /**
-     * The field a stream table is scoped on: its object-prefix field at the
-     * read snapshot, when that is the top-level column [field]. Null
-     * otherwise, and the table is not served: with no prefix field nothing
-     * proves which team a file belongs to.
+     * The field a stream table is scoped on and the columns visible at [at]:
+     * its object-prefix field at the read snapshot, when that is the top-level
+     * column [field]. Null otherwise, and the table is not served: with no
+     * prefix field nothing proves which team a file belongs to.
      */
-    private fun teamFieldId(
+    private fun teamFieldAndColumns(
         h: Handle,
         field: String,
         table: Pinned,
         at: Long,
-    ): Long? {
+    ): Triple<Long, List<Column>, Map<Long, Pair<String, Column>>>? {
         val fieldId = LayoutRepo.layoutAt(h, table.catalogId, table.tableId, at) ?: return null
-        val path = columnsByFieldId(TableRepo.columnsAt(h, table.catalogId, table.tableId, at))[fieldId]?.first
-        return fieldId.takeIf { path == field }
+        val columns = TableRepo.columnsAt(h, table.catalogId, table.tableId, at)
+        val byFieldId = columnsByFieldId(columns)
+        return if (byFieldId[fieldId]?.first == field) Triple(fieldId, columns, byFieldId) else null
     }
 
     /**
@@ -326,7 +382,17 @@ class MountReadService(
         table: Pinned,
         fieldId: Long,
         at: Long,
-    ): ReadScope = ReadScope.load(h, table.catalogId, table.tableId, at, fieldId, listOf(half.team.id), half.grant)
+    ): ReadScope =
+        ReadScope.load(
+            h,
+            table.catalogId,
+            table.tableId,
+            at,
+            fieldId,
+            listOf(half.team.id),
+            half.grant,
+            knownObjectPrefixFieldId = fieldId,
+        )
 
     // ---- internals -------------------------------------------------------
 
@@ -352,7 +418,7 @@ class MountReadService(
                 TimeTravelRepo.resolveTimestamp(
                     h,
                     cat.catalogId,
-                    TimeTravelRepo.earliestSnapshotId(h, cat.catalogId),
+                    cat.earliestSnapshotId,
                     atTimestamp,
                 )
         } else {
@@ -367,7 +433,7 @@ class MountReadService(
                 )
             }
             if (snapshot != null) {
-                val floor = TimeTravelRepo.expiryFloor(h, cat.catalogId)
+                val floor = TimeTravelRepo.ExpiryFloor(cat.earliestSnapshotId, cat.earliestSnapshotTime)
                 if (at < floor.earliestSnapshotId) {
                     throw HoglakeException.Expired(
                         "snapshot $at is below the expiry floor (earliest retained snapshot is " +
@@ -377,6 +443,20 @@ class MountReadService(
             }
         }
         return cat.catalogId to at
+    }
+
+    private fun checkNotExpired(
+        h: Handle,
+        catalogId: Long,
+        at: Long,
+    ) {
+        val floor = TimeTravelRepo.expiryFloor(h, catalogId)
+        if (at < floor.earliestSnapshotId) {
+            throw HoglakeException.Expired(
+                "snapshot $at is below the expiry floor (earliest retained snapshot is " +
+                    "${floor.earliestSnapshotId}${floor.reachedAtSuffix()}) for this export",
+            )
+        }
     }
 
     private data class Totals(val records: Long, val files: Long, val bytes: Long)
@@ -412,6 +492,7 @@ class MountReadService(
         columnStats: ScanService.ColumnStatsRequest?,
         splitOffsets: Boolean,
         validateFiles: ((List<ScanFile>) -> Unit)? = null,
+        byFieldId: Map<Long, Pair<String, Column>>,
     ): List<ScanFile> {
         if (scope.isEmpty) return emptyList()
         // key_index of the source field per spec, so each file's team id is
@@ -433,10 +514,22 @@ class MountReadService(
                            dv.file_size_bytes AS dv_file_size_bytes,
                            dv.begin_snapshot AS dv_begin_snapshot
                       FROM hog_data_file df
-                      LEFT JOIN hog_delete_file dv
-                        ON dv.catalog_id = df.catalog_id
-                       AND dv.data_file_id = df.data_file_id
-                       AND ${FileRepo.visibleAt("dv")}
+                      LEFT JOIN LATERAL (
+                            SELECT d.* FROM (
+                                SELECT d.delete_file_id, d.path, d.file_format, d.delete_count,
+                                       d.file_size_bytes, d.begin_snapshot, d.end_snapshot
+                                  FROM hog_delete_file d
+                                 WHERE d.catalog_id = df.catalog_id
+                                   AND d.data_file_id = df.data_file_id
+                                   AND d.begin_snapshot <= :snapshot
+                                 ORDER BY d.begin_snapshot DESC, d.delete_file_id DESC
+                                 LIMIT 1
+                            ) d
+                             -- Defensive: a DV ends only when its successor begins or its data
+                             -- file ends at the same snapshot, so for a visible file it never fires.
+                             WHERE d.end_snapshot IS NULL OR :snapshot < d.end_snapshot
+                            OFFSET 0
+                           ) dv ON true
                       LEFT JOIN LATERAL (
                             SELECT array_agg(v.value ORDER BY v.key_index) AS partition_values
                               FROM hog_file_partition_value v
@@ -464,7 +557,7 @@ class MountReadService(
                     "token, so this table is too large to plan through the export and must be read another way",
             )
         }
-        return if (columnStats == null) files else withScopedColumnStats(h, pinned, at, files, columnStats)
+        return if (columnStats == null) files else withScopedColumnStats(h, pinned, files, columnStats, byFieldId)
     }
 
     /**
@@ -477,12 +570,11 @@ class MountReadService(
     private fun withScopedColumnStats(
         h: Handle,
         pinned: Pinned,
-        at: Long,
         files: List<ScanFile>,
         request: ScanService.ColumnStatsRequest,
+        byFieldId: Map<Long, Pair<String, Column>>,
     ): List<ScanFile> {
         if (files.none { it.dataFile.statsState == StatsState.PROVIDED }) return files
-        val byFieldId = columnsByFieldId(TableRepo.columnsAt(h, pinned.catalogId, pinned.tableId, at))
         val leafFieldIds = byFieldId.filterValues { (_, column) -> column.children.isEmpty() }.keys
         enforceScanColumnStatsEntryCap(
             files.count { it.dataFile.statsState == StatsState.PROVIDED }.toLong(),
@@ -492,7 +584,7 @@ class MountReadService(
         )
         val provided = files.filter { it.dataFile.statsState == StatsState.PROVIDED }.map { it.dataFile.dataFileId }
         val rowsByFile =
-            FileRepo.providedColumnStatsOf(h, pinned.catalogId, pinned.tableId, provided, request.fieldIds)
+            FileRepo.columnStatsOf(h, pinned.catalogId, provided, request.fieldIds)
         return files.map { file ->
             if (file.dataFile.statsState != StatsState.PROVIDED) return@map file
             val rows = rowsByFile[file.dataFile.dataFileId].orEmpty()
@@ -575,6 +667,8 @@ class MountReadService(
         }
 
     companion object {
+        private const val STREAM_MISSING = "a served family's stream catalog does not exist"
+
         private fun isStatementTimeout(e: Throwable?): Boolean {
             var t = e
             while (t != null) {
