@@ -3563,6 +3563,8 @@ class HogliteCatalogStore(
         atTimestamp: Instant?,
         columnStats: ScanService.ColumnStatsRequest?,
         splitOffsets: Boolean,
+        validateFiles: ((List<ScanFile>) -> Unit)?,
+        pageable: Boolean,
     ): List<ScanFile> =
         catalogOperation(catalog) {
             val m = meta(catalog)
@@ -3596,11 +3598,12 @@ class HogliteCatalogStore(
                 }
                 // A file whose DV lies outside the prefix goes with it: serving
                 // the file without its vector would resurrect deleted rows.
-                return reader.attach(
+                val admitted =
                     underTrustedPrefix(catalog, m, "scan", collected) { (sf, _) ->
                         listOfNotNull(sf.dataFile.path, sf.deleteFile?.path)
-                    },
-                )
+                    }
+                validateFiles?.invoke(admitted.map { it.first })
+                return reader.attach(admitted)
             }
         }
 

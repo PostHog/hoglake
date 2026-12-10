@@ -1063,7 +1063,18 @@ fun Application.installScanRoutes(selector: CatalogStoreSelector) {
             fun joined(name: String) = call.request.queryParameters.getAll(name)?.joinToString(",")
             // A remote schema's scan is relayed as it came (plan row 1.3c):
             // the Host parses it, plans the scoped scan and applies its caps.
+            // A dedicated read session's raw query is validated here first so
+            // the relay's query re-encoding cannot normalize `%2C` or drop
+            // route-named parameters before the Host sees them.
             selector.remoteSchema(call, call.catalog())?.let { schema ->
+                if (call.isReadSession) {
+                    try {
+                        parseServedReadSessionScanCall(call)
+                    } catch (e: Throwable) {
+                        call.response.headers.append(HttpHeaders.CacheControl, "no-store")
+                        throw e
+                    }
+                }
                 return@get schema.host.schemaScan(call, schema, call.table())
             }
             if (call.isReadSession) {
@@ -1860,29 +1871,37 @@ private fun requireReadSessionListingQuery(call: ApplicationCall) {
 /**
  * A read session's scan of a served namespace (docs/auth.md, "Read sessions
  * on a remote schema"). The query requires canonical `snapshot` and
- * `table_uuid`, and optionally accepts canonical `include` (`column_stats`,
- * `split_offsets`) and `stats_fields` (when `include` names `column_stats`).
- * The table this server resolves at that snapshot must have that UUID, or
- * the answer is the 404 of a missing table. Every data file and deletion
- * vector must be inside a grant of the two remote targets, or the whole
- * answer is a redacted 403.
+ * `table_uuid` (each once), and optionally accepts `include` (`column_stats`,
+ * `split_offsets`) and `stats_fields` (positive field ids, only when
+ * `include` names `column_stats`), unioning repeated occurrences as `planScan`
+ * does. The table this server resolves at that snapshot must have that UUID,
+ * or the answer is the 404 of a missing table. Every data file and deletion
+ * vector must be inside a grant of the two remote targets BEFORE any
+ * `column_stats` cap evaluation or statistics read, or the whole answer is a
+ * redacted 403.
  */
 private suspend fun handleServedReadSessionScan(
     call: ApplicationCall,
     selector: CatalogStoreSelector,
 ) {
     call.response.headers.append(HttpHeaders.CacheControl, "no-store")
-    val uri = call.request.uri
-    val queryIndex = uri.indexOf('?')
-    if (queryIndex == -1) throw BadRequestException("invalid scoped scan request")
-    val query = parseServedReadSessionScanQuery(uri.substring(queryIndex + 1))
-    requireEmptyScopedBody(call, "invalid scoped scan request")
+    val query = parseServedReadSessionScanCall(call)
     val catalog = call.catalog()
     val table = call.table()
     val missing = HoglakeException.NotFound("table '${call.namespace()}.$table' in catalog '$catalog'")
     val grants = call.verifiedBackendAuthority?.storageGrants ?: throw missing
     val binding = selector.resolve(call, catalog) as? CatalogBinding.Served ?: throw missing
     if (binding.reader.table(table, query.snapshot, null, totals = false).tableUuid != query.tableUuid) throw missing
+    val checkGrants: (List<com.posthog.hoglake.model.ScanFile>) -> Unit = { files ->
+        for (file in files) {
+            val vector = file.deleteFile
+            if (!grants.allowsRemoteTargetObject(file.dataFile.path) ||
+                (vector != null && !grants.allowsRemoteTargetObject(vector.path))
+            ) {
+                throw HoglakeException.Forbidden("access denied")
+            }
+        }
+    }
     val files =
         binding.reader.scan(
             table,
@@ -1890,17 +1909,21 @@ private suspend fun handleServedReadSessionScan(
             null,
             columnStats = query.columnStats,
             splitOffsets = query.splitOffsets,
+            validateFiles = checkGrants,
+            pageable = false,
         )
-    for (file in files) {
-        val vector = file.deleteFile
-        if (!grants.allowsRemoteTargetObject(file.dataFile.path) ||
-            (vector != null && !grants.allowsRemoteTargetObject(vector.path))
-        ) {
-            throw HoglakeException.Forbidden("access denied")
-        }
-    }
+    checkGrants(files)
     Metrics.scanServed("read_session", files.size)
     call.respond(files.map { it.toDto() })
+}
+
+private suspend fun parseServedReadSessionScanCall(call: ApplicationCall): ServedReadSessionScanQuery {
+    val uri = call.request.uri
+    val queryIndex = uri.indexOf('?')
+    if (queryIndex == -1) throw BadRequestException("invalid scoped scan request")
+    val query = parseServedReadSessionScanQuery(uri.substring(queryIndex + 1))
+    requireEmptyScopedBody(call, "invalid scoped scan request")
+    return query
 }
 
 internal data class ServedReadSessionScanQuery(
@@ -1913,21 +1936,25 @@ internal data class ServedReadSessionScanQuery(
 /**
  * Strictly parse the query of a served read-session scan.
  *
- * Requires canonical `snapshot` and `table_uuid`, and optionally accepts
- * canonical `include` (`column_stats`, `split_offsets`, comma-separated, no
- * duplicates) and `stats_fields` (comma-separated canonical positive field
- * ids, no duplicates, bounded by [MAX_STATS_FIELDS], only when `include`
- * names `column_stats`). Each parameter key may appear at most once; any
- * unknown, empty, duplicate, or non-canonical parameter is rejected with 400.
+ * Requires canonical `snapshot` and `table_uuid` (each once) and rejects any
+ * unknown query key with 400. Optionally accepts `include` and `stats_fields`
+ * in comma-separated and/or repeated form (`style: form, explode: true`),
+ * unioning occurrences and collapsing duplicates as [parseScanRequest] does:
+ * - malformed values (empty tokens, whitespace, percent-encoding, non-positive
+ *   or non-canonical `stats_fields`, or exceeding [MAX_SCAN_INCLUDES],
+ *   [MAX_STATS_FIELDS], or [MAX_RAW_SCAN_TOKENS]) throw 400 [BadRequestException];
+ * - unknown `include` values and `stats_fields` without `include=column_stats`
+ *   throw 422 [HoglakeException.Validation], matching ordinary `planScan`.
  */
 internal fun parseServedReadSessionScanQuery(rawQuery: String): ServedReadSessionScanQuery {
     if (rawQuery.isEmpty()) throw BadRequestException("invalid scoped scan query")
-    val parts = rawQuery.split('&', limit = 5)
-    if (parts.size !in 2..4) throw BadRequestException("invalid scoped scan query")
+    val maxQueryParts = MAX_RAW_SCAN_TOKENS * 2 + 2
+    val parts = rawQuery.split('&', limit = maxQueryParts + 1)
+    if (parts.size < 2 || parts.size > maxQueryParts) throw BadRequestException("invalid scoped scan query")
     var rawSnapshot: String? = null
     var rawTableUuid: String? = null
-    var rawInclude: String? = null
-    var rawStatsFields: String? = null
+    val rawIncludes = mutableListOf<String>()
+    val rawStatsFields = mutableListOf<String>()
     for (part in parts) {
         val separator = part.indexOf('=')
         if (separator <= 0) throw BadRequestException("invalid scoped scan query")
@@ -1944,12 +1971,12 @@ internal fun parseServedReadSessionScanQuery(rawQuery: String): ServedReadSessio
                 rawTableUuid = value
             }
             "include" -> {
-                if (rawInclude != null) throw BadRequestException("invalid scoped scan query")
-                rawInclude = value
+                if (rawIncludes.size >= MAX_RAW_SCAN_TOKENS) throw BadRequestException("invalid scoped scan query")
+                rawIncludes += value
             }
             "stats_fields" -> {
-                if (rawStatsFields != null) throw BadRequestException("invalid scoped scan query")
-                rawStatsFields = value
+                if (rawStatsFields.size >= MAX_RAW_SCAN_TOKENS) throw BadRequestException("invalid scoped scan query")
+                rawStatsFields += value
             }
             else -> throw BadRequestException("invalid scoped scan query")
         }
@@ -1962,45 +1989,85 @@ internal fun parseServedReadSessionScanQuery(rawQuery: String): ServedReadSessio
         runCatching { UUID.fromString(rawTableUuid) }.getOrNull()?.takeIf { it.toString() == rawTableUuid }
             ?: throw BadRequestException("invalid scoped scan query")
     val includes =
-        if (rawInclude == null) {
+        if (rawIncludes.isEmpty()) {
             emptySet()
         } else {
-            val tokens = rawInclude.split(',', limit = SCAN_INCLUDES.size + 1)
-            if (tokens.size > SCAN_INCLUDES.size) throw BadRequestException("invalid scoped scan query")
-            val seen = HashSet<String>(tokens.size)
-            for (token in tokens) {
-                if (token !in SCAN_INCLUDES || !seen.add(token)) {
-                    throw BadRequestException("invalid scoped scan query")
+            val seen = LinkedHashSet<String>()
+            var rawTokenCount = 0
+            for (occurrence in rawIncludes) {
+                val remaining = MAX_RAW_SCAN_TOKENS - rawTokenCount
+                val tokens = occurrence.split(',', limit = remaining + 1)
+                rawTokenCount += tokens.size
+                if (rawTokenCount > MAX_RAW_SCAN_TOKENS) {
+                    throw BadRequestException(
+                        "query parameter 'include' carries more than $MAX_RAW_SCAN_TOKENS values",
+                    )
                 }
+                for (token in tokens) {
+                    if (token.isEmpty() || token.any { it.isWhitespace() || it == '%' }) {
+                        throw BadRequestException("invalid scoped scan query")
+                    }
+                    seen += token
+                }
+            }
+            if (seen.size > MAX_SCAN_INCLUDES) {
+                throw BadRequestException(
+                    "query parameter 'include' names more than $MAX_SCAN_INCLUDES distinct values",
+                )
+            }
+            val unknown = seen - SCAN_INCLUDES
+            if (unknown.isNotEmpty()) {
+                throw HoglakeException.Validation(
+                    "include: unknown value(s) ${unknown.sorted().joinToString { "'${Identifiers.cap(it)}'" }}; " +
+                        "supported: ${SCAN_INCLUDES.sorted().joinToString()}",
+                )
+            }
+            seen
+        }
+    val fieldIds =
+        if (rawStatsFields.isEmpty()) {
+            null
+        } else {
+            val seen = LinkedHashSet<Long>()
+            var rawTokenCount = 0
+            for (occurrence in rawStatsFields) {
+                val remaining = MAX_RAW_SCAN_TOKENS - rawTokenCount
+                val tokens = occurrence.split(',', limit = remaining + 1)
+                rawTokenCount += tokens.size
+                if (rawTokenCount > MAX_RAW_SCAN_TOKENS) {
+                    throw BadRequestException(
+                        "query parameter 'stats_fields' carries more than $MAX_RAW_SCAN_TOKENS values",
+                    )
+                }
+                for (token in tokens) {
+                    if (!CANONICAL_POSITIVE_ID.matches(token)) {
+                        throw BadRequestException("invalid scoped scan query")
+                    }
+                    val id = token.toLongOrNull() ?: throw BadRequestException("invalid scoped scan query")
+                    seen += id
+                }
+            }
+            if (seen.size > MAX_STATS_FIELDS) {
+                throw BadRequestException(
+                    "query parameter 'stats_fields' names more than $MAX_STATS_FIELDS distinct field ids",
+                )
             }
             seen
         }
     val includeColumnStats = "column_stats" in includes
     val splitOffsets = "split_offsets" in includes
-    if (rawStatsFields != null && !includeColumnStats) {
-        throw BadRequestException("invalid scoped scan query")
-    }
-    val columnStats =
-        if (!includeColumnStats) {
-            null
-        } else if (rawStatsFields == null) {
-            ScanService.ColumnStatsRequest(fieldIds = null)
-        } else {
-            val tokens = rawStatsFields.split(',', limit = MAX_STATS_FIELDS + 1)
-            if (tokens.size > MAX_STATS_FIELDS) throw BadRequestException("invalid scoped scan query")
-            val fieldIds = LinkedHashSet<Long>(tokens.size)
-            for (token in tokens) {
-                if (!CANONICAL_POSITIVE_ID.matches(token)) {
-                    throw BadRequestException("invalid scoped scan query")
-                }
-                val id = token.toLongOrNull() ?: throw BadRequestException("invalid scoped scan query")
-                if (!fieldIds.add(id)) {
-                    throw BadRequestException("invalid scoped scan query")
-                }
-            }
-            ScanService.ColumnStatsRequest(fieldIds = fieldIds)
+    if (!includeColumnStats) {
+        if (fieldIds != null) {
+            throw HoglakeException.Validation("stats_fields requires include=column_stats")
         }
-    return ServedReadSessionScanQuery(snapshot, uuid, columnStats, splitOffsets)
+        return ServedReadSessionScanQuery(snapshot, uuid, columnStats = null, splitOffsets = splitOffsets)
+    }
+    return ServedReadSessionScanQuery(
+        snapshot,
+        uuid,
+        columnStats = ScanService.ColumnStatsRequest(fieldIds),
+        splitOffsets = splitOffsets,
+    )
 }
 
 internal fun parseScopedScanQuery(rawQuery: String): Pair<Long, UUID> {

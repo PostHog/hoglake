@@ -249,7 +249,20 @@ class PostgresCatalogStore(
         atTimestamp: Instant?,
         columnStats: ScanService.ColumnStatsRequest?,
         splitOffsets: Boolean,
-    ): List<ScanFile> = scans.planScan(catalog, namespace, table, snapshot, atTimestamp, columnStats, splitOffsets)
+        validateFiles: ((List<ScanFile>) -> Unit)?,
+        pageable: Boolean,
+    ): List<ScanFile> =
+        scans.planScan(
+            catalog,
+            namespace,
+            table,
+            snapshot,
+            atTimestamp,
+            columnStats,
+            splitOffsets,
+            validateFiles,
+            pageable,
+        )
 
     override fun planScanPage(
         catalog: String,

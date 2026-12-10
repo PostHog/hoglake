@@ -148,6 +148,25 @@ class ScanStatsParameterParsingTest {
                     splitOffsets = true,
                 ),
             )
+        // Repeated include and stats_fields union and collapse duplicates (style: form, explode: true).
+        assertThat(parseServedReadSessionScanQuery("$base&include=column_stats&include=split_offsets"))
+            .isEqualTo(
+                ServedReadSessionScanQuery(
+                    7L,
+                    uuid,
+                    columnStats = ScanService.ColumnStatsRequest(fieldIds = null),
+                    splitOffsets = true,
+                ),
+            )
+        assertThat(parseServedReadSessionScanQuery("$base&include=column_stats,column_stats&include=column_stats"))
+            .isEqualTo(
+                ServedReadSessionScanQuery(
+                    7L,
+                    uuid,
+                    columnStats = ScanService.ColumnStatsRequest(fieldIds = null),
+                    splitOffsets = false,
+                ),
+            )
         assertThat(parseServedReadSessionScanQuery("$base&include=column_stats,split_offsets&stats_fields=1,2"))
             .isEqualTo(
                 ServedReadSessionScanQuery(
@@ -157,6 +176,18 @@ class ScanStatsParameterParsingTest {
                     splitOffsets = true,
                 ),
             )
+        assertThat(
+            parseServedReadSessionScanQuery(
+                "$base&include=column_stats&include=split_offsets&stats_fields=1&stats_fields=2&stats_fields=1,2",
+            ),
+        ).isEqualTo(
+            ServedReadSessionScanQuery(
+                7L,
+                uuid,
+                columnStats = ScanService.ColumnStatsRequest(fieldIds = setOf(1L, 2L)),
+                splitOffsets = true,
+            ),
+        )
         assertThat(parseServedReadSessionScanQuery("stats_fields=9,3&include=column_stats&$base"))
             .isEqualTo(
                 ServedReadSessionScanQuery(
@@ -177,6 +208,33 @@ class ScanStatsParameterParsingTest {
     }
 
     @Test
+    fun `served read-session scan query rejects unknown includes and stats_fields without column_stats with 422`() {
+        val uuid = "123e4567-e89b-12d3-a456-426614174000"
+        val base = "snapshot=7&table_uuid=$uuid"
+
+        for (invalid in listOf(
+            "$base&include=foo",
+            "$base&include=COLUMN_STATS",
+            "$base&include=column_stats,foo",
+            "$base&include=column_stats&include=foo",
+            "$base&stats_fields=1",
+            "$base&stats_fields=1&stats_fields=2",
+            "$base&include=split_offsets&stats_fields=1",
+        )) {
+            assertThatThrownBy { parseServedReadSessionScanQuery(invalid) }
+                .describedAs(invalid)
+                .isInstanceOf(HoglakeException.Validation::class.java)
+        }
+
+        // Distinct include cap (16) still triggers 400 before the 422 unknown-value check.
+        val sixteen = (1..MAX_SCAN_INCLUDES).joinToString(",") { "v$it" }
+        assertThatThrownBy { parseServedReadSessionScanQuery("$base&include=$sixteen") }
+            .isInstanceOf(HoglakeException.Validation::class.java)
+        assertThatThrownBy { parseServedReadSessionScanQuery("$base&include=$sixteen,v17") }
+            .isInstanceOf(BadRequestException::class.java)
+    }
+
+    @Test
     fun `served read-session scan query rejects malformed, duplicate, or unknown parameters with 400`() {
         val uuid = "123e4567-e89b-12d3-a456-426614174000"
         val base = "snapshot=7&table_uuid=$uuid"
@@ -194,19 +252,19 @@ class ScanStatsParameterParsingTest {
             "$base&snapshot=7",
             "$base&table_uuid=$uuid",
             "$base&extra=1",
+            "$base&catalog=other",
+            "$base&namespace=other",
+            "$base&table=other",
             "$base&include=",
-            "$base&include=foo",
-            "$base&include=COLUMN_STATS",
             "$base&include= column_stats",
             "$base&include=column_stats ",
             "$base&include=column_stats,",
             "$base&include=,column_stats",
-            "$base&include=column_stats,column_stats",
-            "$base&include=column_stats,split_offsets,column_stats",
+            "$base&include=column_stats,,split_offsets",
             "$base&include=column_stats%2Csplit_offsets",
-            "$base&include=column_stats&include=split_offsets",
-            "$base&stats_fields=1",
-            "$base&include=split_offsets&stats_fields=1",
+            "$base&include=column_stats&include=",
+            "$base&stats_fields=",
+            "$base&stats_fields=abc",
             "$base&include=column_stats&stats_fields=",
             "$base&include=column_stats&stats_fields=0",
             "$base&include=column_stats&stats_fields=-1",
@@ -215,11 +273,11 @@ class ScanStatsParameterParsingTest {
             "$base&include=column_stats&stats_fields=1,",
             "$base&include=column_stats&stats_fields=,1",
             "$base&include=column_stats&stats_fields=1,,2",
-            "$base&include=column_stats&stats_fields=1,1",
             "$base&include=column_stats&stats_fields=1, 2",
             "$base&include=column_stats&stats_fields=abc",
+            "$base&include=column_stats&stats_fields=1%2C2",
             "$base&include=column_stats&stats_fields=9999999999999999999",
-            "$base&include=column_stats&stats_fields=1&stats_fields=2",
+            "$base&include=column_stats&stats_fields=1&stats_fields=",
         )) {
             assertThatThrownBy { parseServedReadSessionScanQuery(bad) }
                 .describedAs(bad)

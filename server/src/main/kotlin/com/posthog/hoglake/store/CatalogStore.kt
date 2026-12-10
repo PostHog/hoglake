@@ -307,6 +307,8 @@ interface CatalogStore {
         atTimestamp: Instant? = null,
         columnStats: ScanService.ColumnStatsRequest? = null,
         splitOffsets: Boolean = false,
+        validateFiles: ((List<ScanFile>) -> Unit)? = null,
+        pageable: Boolean = true,
     ): List<ScanFile>
 
     /**

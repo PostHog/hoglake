@@ -267,6 +267,8 @@ class ScanService(
         atTimestamp: Instant? = null,
         columnStats: ColumnStatsRequest? = null,
         splitOffsets: Boolean = false,
+        validateFiles: ((List<ScanFile>) -> Unit)? = null,
+        pageable: Boolean = true,
     ): List<ScanFile> =
         jdbi.withHandleUnchecked { h ->
             val target = resolve(h, catalog, namespace, table, snapshot, atTimestamp)
@@ -310,6 +312,8 @@ class ScanService(
                 .map { rs, _ -> scanFile(rs) }
                 .list()
                 .let { files ->
+                    // Authorize or validate the bare plan before any count-bearing cap or stats read.
+                    validateFiles?.invoke(files)
                     // Read one past the cap, so a plan past it is refused without reading the rest.
                     if (unpagedMaxFiles > 0 && files.size > unpagedMaxFiles) {
                         throw HoglakeException.Validation(
@@ -328,6 +332,7 @@ class ScanService(
                             at,
                             files,
                             columnStats,
+                            pageable = pageable,
                         )
                     }
                 }
@@ -838,6 +843,7 @@ class ScanService(
         at: Long,
         files: List<ScanFile>,
         request: ColumnStatsRequest,
+        pageable: Boolean = true,
     ): List<ScanFile> {
         if (files.none { it.dataFile.statsState == StatsState.PROVIDED }) return files
         val byFieldId = columnsByFieldId(TableRepo.columnsAt(h, catalogId, tableId, at))
@@ -852,7 +858,7 @@ class ScanService(
             files.count { it.dataFile.statsState == StatsState.PROVIDED }.toLong(),
             leafFieldIds,
             request,
-            pageable = true,
+            pageable = pageable,
         )
         val rowsByFile =
             FileRepo.providedColumnStatsAt(h, catalogId, tableId, at, request.fieldIds)
@@ -918,7 +924,7 @@ internal fun enforceScanColumnStatsEntryCap(
                 " — one column costs one entry per file, so a table with more than $max files cannot carry " +
                     "column_stats at all and must be planned without bounds"
             }
-        throw HoglakeException.Validation(
+        throw HoglakeException.ColumnStatsCapExceeded(
             "column_stats would carry up to $entries entries ($providedFiles files with statistics " +
                 "x $columns requested column(s)), over the maximum $max " +
                 "per scan;$narrowed narrow it with stats_fields, naming only the field ids a " +

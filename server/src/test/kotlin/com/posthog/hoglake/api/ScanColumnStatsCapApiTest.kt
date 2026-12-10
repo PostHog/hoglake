@@ -136,6 +136,9 @@ class ScanColumnStatsCapApiTest {
                 .describedAs("%d files x %d columns is one file past the cap", AT_CAP + 1, COLUMNS)
                 .isEqualTo(HttpStatusCode.UnprocessableEntity)
             val body = refused.bodyAsText()
+            assertThat(json.readTree(body)["error"].asText())
+                .describedAs("the 422 must carry the machine-readable cap error code: %s", body)
+                .isEqualTo("column_stats_cap_exceeded")
 
             // EXACT tokens, not substrings: "1000000" matches inside
             // "10000000", so a cap that had silently gained a digit
@@ -299,7 +302,8 @@ class ScanColumnStatsCapApiTest {
         val over = ScanService.SCAN_COLUMN_STATS_MAX_ENTRIES + 1
         assertThatThrownBy {
             enforceScanColumnStatsEntryCap(over, setOf(1L), ScanService.ColumnStatsRequest(), pageable = false)
-        }.isInstanceOf(HoglakeException.Validation::class.java)
+        }.isInstanceOf(HoglakeException.ColumnStatsCapExceeded::class.java)
+            .isInstanceOf(HoglakeException.Validation::class.java)
             .hasMessageContaining("stats_fields")
             .hasMessageContaining("planned without bounds")
             .hasMessageNotContaining("scan/pages")

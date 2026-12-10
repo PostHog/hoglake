@@ -201,7 +201,9 @@ class MountReadService(
         atTimestamp: Instant?,
         columnStats: ScanService.ColumnStatsRequest?,
         splitOffsets: Boolean,
-    ): List<ScanFile> = streamScanPage(half, name, snapshot, atTimestamp, columnStats, splitOffsets).files
+        validateFiles: ((List<ScanFile>) -> Unit)? = null,
+    ): List<ScanFile> =
+        streamScanPage(half, name, snapshot, atTimestamp, columnStats, splitOffsets, validateFiles).files
 
     /**
      * [streamScan] as the paged route answers it: the whole scoped plan as
@@ -215,6 +217,7 @@ class MountReadService(
         atTimestamp: Instant?,
         columnStats: ScanService.ColumnStatsRequest?,
         splitOffsets: Boolean,
+        validateFiles: ((List<ScanFile>) -> Unit)? = null,
     ): ScanPage =
         underCap(half.label) {
             inScanTransaction(half.label) { h ->
@@ -223,7 +226,7 @@ class MountReadService(
                 ScanPage(
                     at,
                     table.tableUuid,
-                    scopedScan(h, half.label, table, scope, at, columnStats, splitOffsets),
+                    scopedScan(h, half.label, table, scope, at, columnStats, splitOffsets, validateFiles),
                     null,
                 )
             }
@@ -408,6 +411,7 @@ class MountReadService(
         at: Long,
         columnStats: ScanService.ColumnStatsRequest?,
         splitOffsets: Boolean,
+        validateFiles: ((List<ScanFile>) -> Unit)? = null,
     ): List<ScanFile> {
         if (scope.isEmpty) return emptyList()
         // key_index of the source field per spec, so each file's team id is
@@ -451,6 +455,8 @@ class MountReadService(
                 .bind("fileLimit", fileBudget.toLong() + 1)
                 .map { rs, _ -> scanRow(rs, keyBySpec) }
                 .list()
+        // Authorize or validate the bare plan before any count-bearing cap or stats read.
+        validateFiles?.invoke(files)
         if (files.size > fileBudget) {
             Metrics.mountRefused(label, "mount_scan_too_many_files")
             throw HoglakeException.MountScanTooManyFiles(
