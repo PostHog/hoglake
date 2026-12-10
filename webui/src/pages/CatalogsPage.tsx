@@ -5,6 +5,7 @@ import { createCatalog, listCatalogs } from "../api/client";
 import type { Catalog } from "../api/types";
 import { useProxySession } from "../components/Auth";
 import { ErrorBox } from "../components/ErrorBox";
+import { PathCell } from "../components/PathCell";
 import { SkeletonRows } from "../components/Skeleton";
 import { SnapshotId } from "../components/SnapshotId";
 import { formatAge, formatBytes, formatCount } from "../lib/format";
@@ -178,7 +179,7 @@ export function CatalogsPage() {
                       {c.name}
                     </Link>
                   </td>
-                  <td className="mono">{c.data_path}</td>
+                  <PathCell path={c.data_path} label={`${c.name} data_path`} />
                   {/* An em dash where the sampler has not reached this
                       catalog yet: zero would claim it is empty. */}
                   <td className="num mono">

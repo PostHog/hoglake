@@ -13,6 +13,7 @@ import {
 import type { PartitionLookupRequest } from "../lib/partitionLookup";
 import { CopyButton } from "./CopyButton";
 import { ErrorBox } from "./ErrorBox";
+import { PathCell } from "./PathCell";
 import { SkeletonBlock } from "./Skeleton";
 import { SnapshotId } from "./SnapshotId";
 import { StatsStateBadge } from "./badges";
@@ -219,7 +220,7 @@ export function PartitionLookupPanel({ catalog, namespace, table, defaultSpecId,
                 <Fragment key={file.data_file_id}>
                   <tr>
                     <td className="num mono">{file.data_file_id}</td>
-                    <td className="path-cell"><span className="mono path-text" title={file.path}>{file.path}</span><CopyButton text={file.path} label={`file ${file.data_file_id} path`} /></td>
+                    <PathCell path={file.path} label={`file ${file.data_file_id} path`} />
                     <td className="num mono">{formatCount(file.record_count)}</td>
                     <td className="num mono">{formatBytes(file.file_size_bytes)}</td>
                     <td><StatsStateBadge state={file.stats_state} /></td>
