@@ -29,7 +29,7 @@ test-hoglite filter='com.posthog.hoglake.hoglite.*IntegrationTest':
 
 # Style gates: ktlint (server) + ruff check/format (pyhoglake, hedgerow,
 # millrace), every tool pinned. bench is not wired in yet — it passes
-# `ruff check` but carries a formatting backlog; see AGENT.md open items.
+# `ruff check` but carries a formatting backlog; see AGENTS.md open items.
 lint-all:
     just server lint
     just pyhoglake lint

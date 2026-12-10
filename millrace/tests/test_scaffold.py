@@ -9,7 +9,7 @@ def test_package_imports():
 
 
 def test_version_carries_the_dev_suffix():
-    # AGENT.md versioning: an unreleased build never claims a released number.
+    # AGENTS.md versioning: an unreleased build never claims a released number.
     assert millrace.__version__.endswith("dev0")
 
 

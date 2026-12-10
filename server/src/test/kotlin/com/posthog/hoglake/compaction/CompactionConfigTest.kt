@@ -1020,7 +1020,7 @@ class CompactionConfigTest {
 
     @Test
     fun `the commit admission bound reaches compaction's own commits`() {
-        // AGENT.md's rule is that every acquirer of the per-catalog
+        // AGENTS.md's rule is that every acquirer of the per-catalog
         // commit lock passes commitLockTimeoutMs, and compaction was the
         // standing exception. Under concurrency the exception stops
         // being survivable: N workers queue on that lock holding N

@@ -41,7 +41,7 @@ jobs:
   # A second job in THIS reusable workflow rather than a new workflow: every
   # caller (server.yml's server-checks gate, pyhoglake-checks.yml under
   # python-checks, bench-image.yml's publish gate) fans it in with no new
-  # required-check name — "require the gate, not the leaf" (AGENT.md), and
+  # required-check name — "require the gate, not the leaf" (AGENTS.md), and
   # no suite lives outside CI. Fails on skips the same as live-python.sh.
   live-millrace:
     runs-on: ubuntu-latest

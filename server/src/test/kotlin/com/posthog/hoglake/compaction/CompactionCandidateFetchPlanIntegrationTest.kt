@@ -219,7 +219,7 @@ class CompactionCandidateFetchPlanIntegrationTest {
             }
             // THE SUBJECT TABLE, in one generate_series so the three
             // populations are INTERLEAVED in the heap rather than
-            // clustered — AGENT.md records what a clustered fixture does
+            // clustered — AGENTS.md records what a clustered fixture does
             // to a measurement of this kind. Some of its files are not
             // VERIFIED in the object-prefix sense (pending where
             // id % 11 = 0, quarantined where id % 13 = 0), scattered the

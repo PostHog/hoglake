@@ -570,7 +570,7 @@ class PartitionListingService(
         /**
          * The listing's one aggregation, `internal` so the V22 migration
          * test can EXPLAIN the statement the service actually issues
-         * rather than a restatement of it (AGENT.md: an index proves
+         * rather than a restatement of it (AGENTS.md: an index proves
          * itself against the query it serves).
          */
         internal const val GROUP_ROWS_SQL = """

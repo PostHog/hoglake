@@ -25,7 +25,7 @@ Properties:
 - aware datetimes: those whose UTC time Python holds round-trip, the rest
   are refused (timestamp_out_of_range), never written one-way;
 - robustness: bytes mutated from valid encodings read, or are refused with
-  VariantEncodingError, never another exception (AGENT.md's fuzzing rule
+  VariantEncodingError, never another exception (AGENTS.md's fuzzing rule
   for a new decoder of bytes from anywhere).
 """
 

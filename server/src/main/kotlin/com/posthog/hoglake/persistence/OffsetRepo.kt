@@ -199,7 +199,7 @@ object OffsetRepo {
      * subsystem's `offset_release` check could ASK the same question this
      * DELETE answers rather than restate it — a check that restates the
      * predicate it claims to mirror asserts only that the file compiles
-     * (AGENT.md). #261 removed that check, so the constant now has
+     * (AGENTS.md). #261 removed that check, so the constant now has
      * exactly ONE consumer and the reason for the split is historical.
      *
      * Kept as a named constant anyway, and not inlined: a scrubber that

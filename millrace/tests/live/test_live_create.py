@@ -11,7 +11,7 @@ path. The live table carries the configured spec and sort order,
 installed in one atomic creation.
 
 Teardown drops the table and the namespace. The CATALOG leaks: the API
-has no catalog delete (tests/live/conftest.py, AGENT.md's known gap);
+has no catalog delete (tests/live/conftest.py, AGENTS.md's known gap);
 it dies with the stack.
 """
 

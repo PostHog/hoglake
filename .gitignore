@@ -2,7 +2,7 @@
 .DS_Store
 
 # Local-only working documents (bug-hunt snapshots, in-flight worklists,
-# personal trackers) — never committed; see AGENT.md doc conventions.
+# personal trackers) — never committed; see AGENTS.md doc conventions.
 #
 # The general rule first: anything named *-not-for-commit.* is local, so
 # a working document can be made unstageable by naming it, without

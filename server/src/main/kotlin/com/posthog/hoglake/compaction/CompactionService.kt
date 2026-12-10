@@ -362,7 +362,7 @@ data class CompactionConfig(
      * (`HOGLAKE_COMMIT_LOCK_TIMEOUT_MS`, shared with the commit path).
      *
      * Compaction commits used to queue on the per-catalog lock with NO
-     * bound, which AGENT.md already called out as the exception to
+     * bound, which AGENTS.md already called out as the exception to
      * "every acquirer passes `commitLockTimeoutMs`". Under
      * [parallelGroups] > 1 the exception stops being survivable: each
      * waiting worker holds a pooled connection for the whole wait, so N
@@ -2225,7 +2225,7 @@ class CompactionService(
      *
      * `internal` so the plan tests can EXPLAIN THIS STRING rather than a
      * retyped copy of it — a plan test that restates its query asserts
-     * the plan of something no code path runs (AGENT.md: an index proves
+     * the plan of something no code path runs (AGENTS.md: an index proves
      * itself against the query it serves).
      *
      * # The structure, and where each bound sits

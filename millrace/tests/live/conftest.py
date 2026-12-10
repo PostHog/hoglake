@@ -9,7 +9,7 @@ Scope layout: one session client/admin/fs over the harness's stack; one
 catalog PER TEST (``lake_home`` — cheap: two POSTs; and snapshot-count
 assertions stay catalog-clean); one kafka topic + consumer group per
 test, deleted in teardown (the suite leaves nothing behind; catalogs
-have no delete API — AGENT.md's known gap — and die with the stack).
+have no delete API — AGENTS.md's known gap — and die with the stack).
 """
 
 from __future__ import annotations

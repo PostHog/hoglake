@@ -951,7 +951,9 @@ half. Look for the same shape in new code:
   repo explains; it is not a missing file. FKs with CASCADE,
   partial indexes for hot predicates, CHECK-constrained vocabularies
   (deliberate choice over PG enums while the vocabulary churns). No
-  migration ledger hacks — Flyway owns it.
+  migration ledger hacks — Flyway owns it. Shipped migrations' comments
+  cite `AGENT.md`, this file's name before 2026-12-10; they stay as
+  written, since editing a comment changes the checksum.
   - **Every heavy-lock statement runs inside the `lock_timeout` window.**
     `ALTER TABLE` (ADD COLUMN included — it is ACCESS EXCLUSIVE even
     when metadata-only), `ADD/DROP CONSTRAINT`, `DROP INDEX` and any

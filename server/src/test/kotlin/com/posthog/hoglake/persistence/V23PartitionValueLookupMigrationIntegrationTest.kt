@@ -27,7 +27,7 @@ import org.junit.jupiter.api.TestInstance
  * rows and their partition values are seeded, and only then does
  * [Database.migrate] apply V23 — so the BEFORE half is a measurement on
  * the same rows rather than a claim about a file that is not there. That
- * is V16's, V17's, V19's and V22's shape, and AGENT.md's rule.
+ * is V16's, V17's, V19's and V22's shape, and AGENTS.md's rule.
  *
  * WHAT THE INDEX IS FOR. `hog_file_partition_value`'s primary key is
  * `(catalog_id, data_file_id, key_index)`, which answers "what are THIS
@@ -41,7 +41,7 @@ import org.junit.jupiter.api.TestInstance
  * THE BUCKETS ARE SCATTERED, AND THAT IS THE WHOLE FIXTURE. Partition
  * values are assigned round-robin over one `generate_series`, so a
  * bucket's 100 files are spread through both heaps exactly as ingest
- * leaves them. AGENT.md records what a clustered fixture does to a
+ * leaves them. AGENTS.md records what a clustered fixture does to a
  * measurement of this kind: V19's first draft read 91x on contiguous
  * rows and the honest number on scattered ones was 2.2x.
  *
@@ -320,7 +320,7 @@ class V23PartitionValueLookupMigrationIntegrationTest {
         assertThat(at).describedAs("no scan node for %s in:\n%s", relation, plan).isNotEqualTo(-1)
         // The `Buffers:` line belongs to the node above it. Taking the
         // plan's maximum instead would pick up EXPLAIN's own `Planning:`
-        // section, which AGENT.md records dwarfing a well-indexed scan.
+        // section, which AGENTS.md records dwarfing a well-indexed scan.
         val buffers = lines.drop(at + 1).firstOrNull { it.contains("Buffers:") }
         assertThat(buffers).describedAs("no Buffers line under %s's scan in:\n%s", relation, plan).isNotNull()
         return Regex("""shared (?:hit|read)=(\d+)""").findAll(buffers!!)
@@ -423,7 +423,7 @@ class V23PartitionValueLookupMigrationIntegrationTest {
             }
         // Resolved through pg_index.indkey, not by grepping indexdef — a
         // `contains("value")` over the definition is satisfied by the
-        // index's own NAME (AGENT.md). `data_file_id` last is what makes
+        // index's own NAME (AGENTS.md). `data_file_id` last is what makes
         // an arm an Index ONLY Scan; drop it and every match costs a heap
         // fetch on the largest child table in the schema.
         assertThat(key).containsExactly("catalog_id", "key_index", "value", "data_file_id")
@@ -471,7 +471,7 @@ class V23PartitionValueLookupMigrationIntegrationTest {
             .describedAs("V23's index must serve the probe:\n%s", planAfter)
             .contains(INDEX)
         // The ABSENCE of a filter is the assertion that separates "an
-        // index was used" from "the index did the work" — AGENT.md
+        // index was used" from "the index did the work" — AGENTS.md
         // records V16's case, where a guard no btree could drive still
         // produced an index scan because the leading column alone was
         // enough and the rest was demoted to a Filter.
@@ -572,7 +572,7 @@ class V23PartitionValueLookupMigrationIntegrationTest {
 
     @Test
     fun `the index-free alternative does not bound the read, which is why the index exists`() {
-        // AGENT.md: an index proves itself against the query it serves,
+        // AGENTS.md: an index proves itself against the query it serves,
         // and a new index has to beat the plan that needs no index at
         // all. This one answers the same question about the same bucket,
         // on the same rows, with NO index — which is the state it was
@@ -651,7 +651,7 @@ class V23PartitionValueLookupMigrationIntegrationTest {
 
     @Test
     fun `the concurrent build is SLOWER than a plain one, which is the trade being made`() {
-        // AGENT.md: CREATE INDEX CONCURRENTLY is not the safe default,
+        // AGENTS.md: CREATE INDEX CONCURRENTLY is not the safe default,
         // it is a trade, and it is measured PER MIGRATION. The reversal
         // is never about which build is FASTER — a concurrent build is
         // two heap passes and is always slower at any size — it is about

@@ -11,7 +11,7 @@ Three things are pinned here.
   ``VariantShreddingVectorFileTest`` checks the same file against the real
   validator. The count is pinned on both sides. The limits and
   vocabularies are PARSED out of the Kotlin source rather than restated
-  (AGENT.md: a test that restates the constant it mirrors asserts only
+  (AGENTS.md: a test that restates the constant it mirrors asserts only
   that the file compiles).
 - The DDL wire: the exact JSON ``create_table`` sends for a schema with
   declared and undeclared ``variant_field`` columns, and ``add_column``

@@ -383,7 +383,7 @@ class CatalogDropApiIntegrationTest {
             catalogs.createNamespace("cd-offset", "ns")
             val table = catalogs.createTable("cd-offset", "ns", "t", listOf(ColumnDef("id", ColType.LONG)))
             catalogs.commitOffset("cd-offset", "hedgerow-events", table.tableUuid, 1)
-            // Offsets survive the drops on purpose (AGENT.md): the consumer
+            // Offsets survive the drops on purpose (AGENTS.md): the consumer
             // still has a position after its table is gone.
             dropTableAndNamespace("cd-offset")
             val body = assertRefused("cd-offset", "consumer_offsets")

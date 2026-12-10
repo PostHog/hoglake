@@ -7,7 +7,7 @@ submission as an official DuckDB community extension.
 
 This design began as a read-only sketch and grew to cover writes; the
 DuckLake SQL-surface survey it was originally checked against has since
-been retired (see the doc index in [AGENT.md](../AGENT.md)).
+been retired (see the doc index in [AGENTS.md](../AGENTS.md)).
 
 ## Architecture
 
@@ -520,7 +520,7 @@ paths against the live server.
    excluded the field-id contract anyway). Both disagreements are refused with a typed
    error naming the file, each by its own explicit check (never a
    fall-through): flag false + reserved field id present violates the
-   reserved-id invariant (AGENT.md invariant 2) and its row ids cannot
+   reserved-id invariant (AGENTS.md invariant 2) and its row ids cannot
    be trusted; flag true + reserved column absent cannot produce row
    ids at all. Both directions are covered by tests
    (`hoglake_wire_hardening.test`). `filename` and `snapshot_id`

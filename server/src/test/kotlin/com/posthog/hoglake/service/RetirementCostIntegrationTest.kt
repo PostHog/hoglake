@@ -490,7 +490,7 @@ class RetirementCostIntegrationTest {
     /**
      * The linearity case's claim in MICROSECONDS, on a quiet host only
      * (see [Measuring]): the figure HOGLAKE_RETIREMENT_BATCH is a hold
-     * length in, and the one the 19.5 us/row in the README and AGENT.md
+     * length in, and the one the 19.5 us/row in the README and AGENTS.md
      * was read off. Same batches, same 1.5x across the 4x range, and the
      * same reason the bound is tighter than the range. On a shared CI
      * runner it is scheduler noise — it red #407's restore PR and #443

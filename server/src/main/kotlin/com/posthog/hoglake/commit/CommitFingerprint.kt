@@ -44,7 +44,7 @@ internal fun commitFingerprint(request: CommitRequest): String {
  * WITHOUT A VERSION the consequence of any of those is a **422
  * `idempotency_key reused with a different request` on a correct
  * client's legitimate replay**, for a whole retention window, which is
- * exactly the new-4xx-on-a-deployed-writer's-path that AGENT.md's
+ * exactly the new-4xx-on-a-deployed-writer's-path that AGENTS.md's
  * "stage every refusal a live client could hit" forbids. The byte does
  * not let two canonicalizations coexist — an old canonical string is
  * unrecoverable — it makes the drift DETECTABLE, and it lets the

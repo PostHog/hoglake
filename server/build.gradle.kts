@@ -18,7 +18,7 @@ val jdbiVersion = "3.55.0"
 // "PostgreSQL 18.6 is newer than this version of Flyway ... latest
 // supported is 17" on every migration run, which is what forced the bump;
 // going to the head of the line rather than the minimum that silences it
-// is the dependency convention in AGENT.md.
+// is the dependency convention in AGENTS.md.
 //
 // The jump off 11.x is NOT drop-in: `.configuration(mapOf(...))` no
 // longer accepts the postgresql namespace, so Database.flywayConfig sets

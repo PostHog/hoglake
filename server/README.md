@@ -1189,7 +1189,7 @@ from normal operation: two file rows may legitimately share one path
 (`V16`'s index is non-unique for exactly this reason), and purging one
 while the other survives queues a path the catalog still claims, which is
 what `removal_queue` and the drain's `still_referenced` report — a
-counter AGENT.md's invariant 4 calls alerted. Where the surviving row is
+counter AGENTS.md's invariant 4 calls alerted. Where the surviving row is
 LIVE that was already true before this change; what is new is that two
 rows both *eligible* can land in different pages, so the window can also
 last a page (a sweep, if the budget stops between them). Nothing is

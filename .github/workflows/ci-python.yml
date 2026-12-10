@@ -21,7 +21,7 @@ jobs:
   # EVERY PR AND MAIN PUSH RUNS THIS WORKFLOW; the path filter lives in
   # this job, not on the trigger, because `python-checks` below is a
   # REQUIRED CHECK and a required check has to be produced on every PR
-  # (AGENT.md, "Required checks run on every PR"). A job skipped by
+  # (AGENTS.md, "Required checks run on every PR"). A job skipped by
   # `if:` reports `skipped`, which the ruleset accepts.
   changes:
     runs-on: ubuntu-latest
@@ -193,7 +193,7 @@ jobs:
           - component: hedgerow
             lint: "true"
           # bench passes `ruff check` but carries a formatting backlog;
-          # lint joins when that lands as its own diff (AGENT.md open
+          # lint joins when that lands as its own diff (AGENTS.md open
           # items).
           - component: bench
             lint: "false"

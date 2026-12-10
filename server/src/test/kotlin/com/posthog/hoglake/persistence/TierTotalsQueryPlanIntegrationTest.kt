@@ -179,7 +179,7 @@ class TierTotalsQueryPlanIntegrationTest {
 
     /** Buffers attributed to the tier scan node, never the plan's maximum. */
     private fun tierScanBuffers(): Long {
-        // AGENT.md: take buffers from the SCAN NODE, not the plan's
+        // AGENTS.md: take buffers from the SCAN NODE, not the plan's
         // maximum — EXPLAIN's `Planning:` section carries a `Buffers:`
         // line that dwarfed a well-indexed scan's. So the parse walks
         // to the tier node and reads the FIRST Buffers line under it.
@@ -234,7 +234,7 @@ class TierTotalsQueryPlanIntegrationTest {
                 "both keys must be in the index CONDITION. A plan that indexes on catalog_id " +
                     "alone and demotes table_id to a Filter reads the whole catalog's " +
                     "generation and discards it — green on an index-name assertion, 200x the " +
-                    "work (AGENT.md records V16's case):%n%s",
+                    "work (AGENTS.md records V16's case):%n%s",
                 plan,
             )
             .contains("catalog_id")

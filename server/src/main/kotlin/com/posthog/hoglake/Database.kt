@@ -256,7 +256,7 @@ object Database {
             log.warn {
                 "an index build is in flight while migrating ($build): a migration that ALTERs its " +
                     "table will hit lock_timeout and one that builds an index concurrently will wait " +
-                    "out its snapshot; see AGENT.md §Reindex for the deploy note"
+                    "out its snapshot; see AGENTS.md §Reindex for the deploy note"
             }
         }
     }

@@ -360,7 +360,7 @@ that has become ambiguous since prepare is a durable `rejected`, with
   lookup resolves any spelling, a metric labelled with the requested
   name gets one series per spelling a client cares to send. The
   blind-append WARN already dedupes on `tableId` rather than on a
-  client-supplied name (AGENT.md, invariant 12), and
+  client-supplied name (AGENTS.md, invariant 12), and
   `hoglake_blind_partitioned_appends_total{catalog,namespace,table}`
   and that WARN now name the table as stored, on both stores. So do
   the commit path's refusals and their typed fields
@@ -601,7 +601,7 @@ CREATE INDEX hog_view_live_name_folded
   58 ms on an idle scratch database. `hog_table_version` rows are
   written by DDL, not by commits, so the commit path writes none of
   these indexes. The migration follows the lock-window rules in
-  AGENT.md and states its own measurement; a plain build on
+  AGENTS.md and states its own measurement; a plain build on
   `hog_table_version` waits for an expiry sweep's row lock like any
   other.
 - **Columns need no index.** A table's live columns are loaded whole
@@ -709,7 +709,7 @@ statements outside the Hoglite store.
   an audit. Resolving the namespace and table to ids once and passing
   ids down is the smaller change.
 - **Same status, code and body on both backends**, in one test class
-  parameterized over them (AGENT.md, Hoglite considerations). Hoglite's
+  parameterized over them (AGENTS.md, Hoglite considerations). Hoglite's
   refusals name the namespace and table as stored, in PostgreSQL's
   words: a namespace drop's refusals, clearing a non-empty namespace's
   containment, drop and truncate's `table_recreated`, the alter's
@@ -909,7 +909,7 @@ Two more rules fall out of keying on the resolved id:
 
 The repository's rule for a new refusal on a deployed writer's path is
 a flag that defaults off, a counter, and a flip when the counter is
-quiet (AGENT.md, Scale doctrine). This rollout shortened it: on
+quiet (AGENTS.md, Scale doctrine). This rollout shortened it: on
 2026-12-02, before any release carried the fold, the repository owner
 made the refusal the default ("we should just default
 HOGLAKE_REFUSE_COLLIDING_NAMES to on, with the goal of removing it in
@@ -1115,7 +1115,7 @@ What the tree holds, by concern. Classes named `Hoglite*` under
   runs `EXPLAIN QUERY PLAN` through hoglited for the table lookup at a
   snapshot, and `HogliteSchemaTest` pins that `table_versions` has the
   non-partial folded index.
-- **Mutation.** Done on the branch, per AGENT.md; the tree records the
+- **Mutation.** Done on the branch, per AGENTS.md; the tree records the
   tests, not the flips.
 - **Fuzzing.** The wire corpus gained case variants
   (`case_creation_colliding_columns`, `case_alter_rename`,
@@ -1139,7 +1139,7 @@ What the tree holds, by concern. Classes named `Hoglite*` under
   extension has written one, and the server has patched three places of
   its own. The shim Trino's Iceberg REST catalog uses lists remote names
   and caches the mapping; against hoglake that is the table listing,
-  9 MiB unpaged on a 54,000-table namespace (AGENT.md, Working
+  9 MiB unpaged on a 54,000-table namespace (AGENTS.md, Working
   conventions).
 - **A Unicode-aware collation** (Lakekeeper's ICU `und-u-ks-level2`).
   It needs every client to fold as ICU does, and Trino does not.

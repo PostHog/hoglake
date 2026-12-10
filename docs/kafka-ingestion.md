@@ -292,7 +292,7 @@ crashes mid-drain drains again on restart.
 - **Expiry/cleanup** are unchanged; ingest produces only ordinary
   commits.
 
-**Growth arithmetic** (per AGENT.md's doctrine; baseline = prod-us
+**Growth arithmetic** (per AGENTS.md's doctrine; baseline = prod-us
 2026-09-30: ~3,600 files added/min, 10M live file rows on the events
 table, 96% under 60 KiB): at a 15-minute deadline and ~10⁵ active
 tenants/day, worst-case arrival is of order 10⁷ small files/day —

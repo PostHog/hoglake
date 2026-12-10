@@ -26,7 +26,7 @@ import org.jdbi.v3.core.Handle
  * totals as of that generation's snapshot — already computed, already
  * paced in bounded background ticks, already indexed.
  *
- * That is also the rule, not an optimization. AGENT.md, under the
+ * That is also the rule, not an optimization. AGENTS.md, under the
  * maintenance section: "Dashboard and partition-debt requests read
  * persisted asynchronous summaries, NEVER the manifest" — which
  * `MaintenanceStatusService`'s own KDoc states as "NEVER scan the
@@ -178,7 +178,7 @@ object TierTotalsRepo {
      * `internal` so that `TierTotalsQueryPlanIntegrationTest` can EXPLAIN
      * THIS string rather than a retyped copy of it — a plan test that
      * restates its query asserts the plan of something no code path runs
-     * (AGENT.md: an index proves itself against the query it serves).
+     * (AGENTS.md: an index proves itself against the query it serves).
      *
      * LEADS ON `hog_table`, WITH THE TIER ROWS ON A LEFT JOIN, and both
      * halves are load-bearing.

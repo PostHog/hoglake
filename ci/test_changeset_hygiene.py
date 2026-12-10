@@ -26,7 +26,7 @@ class ChangesetHygieneTest(unittest.TestCase):
             "docs/auth.md",
             ".github/workflows/server.yml",
             "millrace/src/x.py",
-            "AGENT.md",
+            "AGENTS.md",
         ]
         self.assertEqual(ch.analyse(files, {}, TAGS), "")
 

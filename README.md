@@ -287,7 +287,7 @@ inside a member directory select that member against the root lock; after a
 dependency change, `uv lock` (from any member, or `just pyhoglake lock`)
 rewrites the one lock. All of them need Python 3.12 or newer.
 
-[AGENT.md](AGENT.md) holds the pre-push checklist, the repository invariants
+[AGENTS.md](AGENTS.md) holds the pre-push checklist, the repository invariants
 and the working conventions. `main` accepts only signed commits; see
 [CONTRIBUTING.md](CONTRIBUTING.md#signed-commits) for the setup.
 

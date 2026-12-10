@@ -113,7 +113,7 @@ import java.util.concurrent.CopyOnWriteArrayList
  *     statement the repo function actually ISSUES, captured with a
  *     SqlLogger, not against one this test rebuilds from a flag;
  *  4. `hog_file_column_stats` carries exactly its primary key. An index
- *     nobody chooses does not exist (AGENT.md), and the table above is
+ *     nobody chooses does not exist (AGENTS.md), and the table above is
  *     why these four do not.
  */
 @Tag("integration")
@@ -575,7 +575,7 @@ class ScanColumnStatsQueryPlanIntegrationTest {
 
     @Test
     fun `hog_file_column_stats carries its primary key and no other index`() {
-        // An index proves itself against the query it serves (AGENT.md).
+        // An index proves itself against the query it serves (AGENTS.md).
         // Four candidates this statement invites were built and
         // measured, and all four read the same 44,445 heap blocks the
         // sequential scan reads, because the heap is clustered by

@@ -13,7 +13,7 @@ import java.util.concurrent.TimeUnit
  * Both are `require`s inside `Config.init` reading the process
  * environment, and no test can set an environment variable on a modern
  * JVM — so deleting either refusal left the whole suite green, which is
- * exactly the shape AGENT.md's mutation rule exists to catch.
+ * exactly the shape AGENTS.md's mutation rule exists to catch.
  * `Config.checkRemovedEnv` takes the lookup as a parameter for that
  * reason and `init` passes `System::getenv`; these cases drive it with a
  * map.

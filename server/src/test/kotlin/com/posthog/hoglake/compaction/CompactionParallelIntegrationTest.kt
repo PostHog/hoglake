@@ -290,7 +290,7 @@ class CompactionParallelIntegrationTest {
     @Test
     fun `the per-catalog commit lock is NOT held across the rewrite or the upload`() {
         // The property that makes concurrent groups safe at all, and the
-        // one AGENT.md states as a rule: the commit lock is for commits.
+        // one AGENTS.md states as a rule: the commit lock is for commits.
         // If commitGroup's transaction were opened around the rewrite —
         // or if anything upstream of it took the lock — then N
         // concurrent groups would serialize on object-store IO AND every
@@ -1095,7 +1095,7 @@ class CompactionParallelIntegrationTest {
 
     @Test
     fun `a commit that cannot get the catalog lock in time is a counted race, not a failure`() {
-        // AGENT.md's rule is that every acquirer of the per-catalog
+        // AGENTS.md's rule is that every acquirer of the per-catalog
         // commit lock passes commitLockTimeoutMs; compaction was the
         // standing exception, and under concurrency the exception stops
         // being survivable — N workers queue on that lock each holding a

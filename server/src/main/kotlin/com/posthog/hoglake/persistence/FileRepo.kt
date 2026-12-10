@@ -297,7 +297,7 @@ object FileRepo {
     /**
      * The scan plan's stats statement, as SQL text — `internal` so the
      * query-plan test can EXPLAIN the statement production runs rather
-     * than a retyped copy of it (AGENT.md: an index proves itself
+     * than a retyped copy of it (AGENTS.md: an index proves itself
      * against the query it serves, and V14's first index was green
      * against a predicate no code path issues).
      *
