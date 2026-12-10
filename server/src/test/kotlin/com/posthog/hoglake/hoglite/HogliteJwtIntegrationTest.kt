@@ -758,6 +758,10 @@ class HogliteJwtIntegrationTest {
                             ) {
                                 refusing = true
                             }
+                            // The tenant's trusted data_path rides on every engine answer (#668).
+                            response.headers().allValues(HogliteClient.DATA_PATH_HEADER).forEach {
+                                exchange.responseHeaders.add(HogliteClient.DATA_PATH_HEADER, it)
+                            }
                             response.statusCode() to response.body()
                         }
                     exchange.sendResponseHeaders(status, if (bytes.isEmpty()) -1 else bytes.size.toLong())

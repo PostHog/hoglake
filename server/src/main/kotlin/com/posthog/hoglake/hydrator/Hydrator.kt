@@ -1233,10 +1233,12 @@ class Hydrator(
     // ---- footer fetch ------------------------------------------------------
 
     /**
-     * The store to read [catalogId]'s files with: the shared store under
-     * an unscoped provider, else a view on the catalog's own read grant,
-     * resolved once per catalog per sweep from its `data_path`. The
-     * lookup runs inside the sweep transaction, under the file's
+     * The store to read [catalogId]'s files with: a view bounded to the
+     * catalog's `data_path` (and, under `broker`, on its own read grant),
+     * resolved once per catalog per sweep. Every provider goes through
+     * the view: a file row whose path lies outside the prefix is refused
+     * before the fetch, and marked `failed` ([FooterFetch]'s classification).
+     * The lookup runs inside the sweep transaction, under the file's
      * savepoint, so the one way it can fail — a row that vanished after
      * the claim, which the claim's locks rule out — marks that file and
      * nothing else.
@@ -1246,7 +1248,6 @@ class Hydrator(
         catalogId: Long,
         stores: MutableMap<Long, ObjectStore>,
     ): ObjectStore {
-        if (!store.scoped) return store
         return stores.getOrPut(catalogId) {
             val cat =
                 h.createQuery("SELECT name, data_path FROM hog_catalog WHERE catalog_id = :id")

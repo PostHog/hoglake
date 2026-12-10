@@ -241,6 +241,12 @@ class HogliteWriteReplayIntegrationTest {
                 down.set(true)
             }
             val bytes = if (losing) "{\"error\":\"lost applied response\"}".toByteArray() else answer.body()
+            // The tenant's trusted data_path rides on every answer the engine gives (#668).
+            if (!losing) {
+                answer.headers().allValues(HogliteClient.DATA_PATH_HEADER).forEach {
+                    ex.responseHeaders.add(HogliteClient.DATA_PATH_HEADER, it)
+                }
+            }
             ex.sendResponseHeaders(
                 if (losing) 422 else answer.statusCode(),
                 if (bytes.isEmpty()) -1 else bytes.size.toLong(),

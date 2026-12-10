@@ -978,9 +978,10 @@ its own, and every session it uses is one the broker chose to grant and can
 audit. PostHog runs it, pointed at hogtower; anyone can implement the shape in
 front of their own STS wrapper or a secrets engine. Under `ambient` the
 server's role reaches every catalog it serves, which is the normal trade for a
-single-org install. A Hoglite tenant can rewrite its own `data_path` (#668), so
-a Hoglite rehydrate reads footers only under `HOGLAKE_HOGLITE_DATA_PATH_TEMPLATE`
-or the catalog's `broker` session, and under `ambient` or `static` with no
+single-org install. A Hoglite tenant can rewrite its own `meta.data_path` row
+(#668), so a Hoglite rehydrate reads footers only under the catalog's trusted
+`data_path` (the tenant manifest's), bounded by `HOGLAKE_HOGLITE_DATA_PATH_TEMPLATE`
+(which the trusted path must equal) or the catalog's `broker` session, and under `ambient` or `static` with no
 template it only requeues and records a failed `hydrator` run saying why
 (server/README).
 

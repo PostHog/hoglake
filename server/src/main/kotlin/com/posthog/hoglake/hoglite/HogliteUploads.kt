@@ -42,8 +42,10 @@ internal class HogliteUploads(
         store.catalogOperation(catalog) {
             if (kind !in setOf("data", "delete")) throw HoglakeException.Validation("invalid upload file_kind")
             val normalized = prefix.trimEnd('/')
-            // meta read: the catalog 404 and the data_path the prefix must stay under.
-            val dataPath = store.meta(catalog).dataPath
+            // meta read: the catalog 404 and the data_path the prefix must
+            // stay under — the TRUSTED one, since a claim is a licence to
+            // write there (#668).
+            val dataPath = store.trustedDataPath(catalog, store.meta(catalog))
             val path = "$normalized/trino-upload/${UUID.randomUUID()}.${if (kind == "data") "parquet" else "puffin"}"
             val root = dataPath.trimEnd('/') + "/"
             if (!pathStaysUnder(path, root)) {
@@ -78,6 +80,18 @@ internal class HogliteUploads(
             val claim = load(catalog, id)
             if (claim.owner != owner || claim.prefix != normalized || claim.fileKind != kind) {
                 throw HoglakeException.CommitConflict("upload identity was reused with a different definition")
+            }
+            // A retry returns the STORED row (INSERT OR IGNORE kept it), whose
+            // path a tenant writer can rewrite with raw SQL while keeping its
+            // owner, prefix and kind (#668). The path is a write destination,
+            // so it is held to the trusted data_path (audited and counted when
+            // outside it) and to the claim's own prefix before it is handed out.
+            val inside = store.underTrustedPrefix(catalog, dataPath, "upload", listOf(claim)) { listOf(it.path) }
+            if (inside.isEmpty() || !pathStaysUnder(claim.path, "$normalized/")) {
+                throw HoglakeException.CommitConflict(
+                    "upload '$id' has a stored path outside its prefix or the catalog data_path; " +
+                        "claim a new upload id",
+                )
             }
             return claim
         }
@@ -142,6 +156,9 @@ internal class HogliteUploads(
     ): Int =
         store.catalogOperation(catalog) {
             if (limit !in 1..10000) throw HoglakeException.Validation("limit must be between 1 and 10000")
+            // No trusted-data_path gate: the sweep only QUEUES removal rows
+            // (cleanup, gated, is what deletes; #668). The claim above is
+            // gated, because a claim licenses a write.
             store.meta(catalog)
             val now = HogliteSchema.now()
             val restBefore = HogliteSchema.fmt(Instant.now().minusSeconds(ledgerRetentionSeconds))

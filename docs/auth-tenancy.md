@@ -132,26 +132,27 @@ This is the single most important existing building block:
   422), and a catalog name holds no `/`, so two names get disjoint
   placements; one name on two Hoglite backends gets the same placement
   (#689), and a catalog created before the template is not checked.
-  Without the template, disjointness between Hoglite catalogs on one
-  backend, #666's other open direction, lands with #668, when
-  `HogliteCatalogStore.createCatalog` sends the `data_path` on
-  `PUT /v1/tenants/{tenant}` and hoglite checks it against the other
-  tenants' manifests; today the PUT carries no body and a 409/422 reads as
-  "tenant exists". Until then, and for a PostgreSQL create against Hoglite
-  catalogs, for concurrent creates, and for another server's PostgreSQL
-  catalogs, disjointness is the operator's responsibility.
+  With or without the template, `HogliteCatalogStore.createCatalog` sends
+  the `data_path` on `PUT /v1/tenants/{tenant}` (#668) and hoglite checks
+  it against the other tenants' manifests on that backend (409
+  `data_path_overlap`, answered as the PostgreSQL overlap 422). For a
+  PostgreSQL create against Hoglite catalogs, for concurrent creates
+  (hoglite's check has a two-creates race, PostHog/hoglite#27), across
+  Hoglite backends, and for another server's PostgreSQL catalogs,
+  disjointness is the operator's responsibility.
 - `validateDataPath` bounds length (512), refuses whitespace/control chars and
   dot segments, and requires an `s3://` URI.
 
 So *"a catalog cannot write outside its own prefix"* is already a repository
 invariant, and *"prefixes are disjoint"* is one among one server's PostgreSQL
 catalogs against those already visible to a create, for a Hoglite create
-against them, and between Hoglite catalogs of different names placed by
-`HOGLAKE_HOGLITE_DATA_PATH_TEMPLATE`. It is not enforced between concurrent
+against them, between Hoglite catalogs of different names placed by
+`HOGLAKE_HOGLITE_DATA_PATH_TEMPLATE`, and between Hoglite catalogs of one
+backend by hoglite's own overlap check. It is not enforced between concurrent
 creates (two PostgreSQL ones, or a Hoglite one and a PostgreSQL one), for a
-PostgreSQL create against Hoglite catalogs, between Hoglite catalogs without
-the template, or across servers; there the operator keeps prefixes
-disjoint. What is missing is that **`data_path` itself is caller-supplied**,
+PostgreSQL create against Hoglite catalogs, between Hoglite catalogs of
+different backends without the template, or across servers; there the
+operator keeps prefixes disjoint. What is missing is that **`data_path` itself is caller-supplied**,
 so the invariant is only as strong as the honesty of the caller who creates
 the catalog.
 

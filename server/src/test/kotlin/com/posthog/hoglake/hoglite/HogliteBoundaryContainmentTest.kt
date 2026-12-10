@@ -1,5 +1,8 @@
 package com.posthog.hoglake.hoglite
 
+import ch.qos.logback.classic.Logger
+import ch.qos.logback.classic.spi.ILoggingEvent
+import ch.qos.logback.core.read.ListAppender
 import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
 import com.posthog.hoglake.Config
@@ -18,15 +21,20 @@ import com.posthog.hoglake.model.Column
 import com.posthog.hoglake.model.ColumnDef
 import com.posthog.hoglake.model.ColumnStats
 import com.posthog.hoglake.model.CompactionResult
+import com.posthog.hoglake.model.HoglakeException
 import com.posthog.hoglake.model.MaintenanceTrigger
+import com.posthog.hoglake.observability.Audit
+import com.posthog.hoglake.observability.Metrics
 import com.posthog.hoglake.service.RemovalStore
 import com.posthog.hoglake.storage.StorageAccess
 import com.posthog.hoglake.storage.StorageCredentialProvider
 import com.posthog.hoglake.storage.StorageCredentialProviders
 import com.sun.net.httpserver.HttpServer
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry
 import org.assertj.core.api.Assertions.assertThat
 import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.junit.jupiter.api.Test
+import org.slf4j.LoggerFactory
 import software.amazon.awssdk.auth.credentials.AwsCredentialsProvider
 import java.net.InetSocketAddress
 import java.util.UUID
@@ -118,10 +126,16 @@ class HogliteBoundaryContainmentTest {
         }
     }
 
+    /**
+     * A hoglited stub whose `meta` row carries [dataPath] and whose tenant
+     * manifest serves [servedDataPath] in `X-Hoglite-Data-Path` (the
+     * trusted copy, #668); null serves none, a legacy tenant.
+     */
     private fun stubHoglite(
         dataPath: String,
         removalRows: List<List<Any?>> = emptyList(),
         stagingRows: List<List<Any?>> = emptyList(),
+        servedDataPath: String? = dataPath,
     ): Pair<HttpServer, MutableList<JsonNode>> {
         val statements = CopyOnWriteArrayList<JsonNode>()
         val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
@@ -181,6 +195,7 @@ class HogliteBoundaryContainmentTest {
                     handleQuery(body)
                 }
             val bytes = json.writeValueAsBytes(answer)
+            servedDataPath?.let { ex.responseHeaders.add(HogliteClient.DATA_PATH_HEADER, it) }
             ex.sendResponseHeaders(200, bytes.size.toLong())
             ex.responseBody.use { it.write(bytes) }
         }
@@ -574,6 +589,172 @@ class HogliteBoundaryContainmentTest {
                 assertThat(result.objectsRemoved).isEqualTo(2L)
             }
         } finally {
+            client.close()
+            server.stop(0)
+        }
+    }
+
+    /** The `hoglake.audit` events [block] emits, by action. */
+    private fun audited(block: () -> Unit): List<ILoggingEvent> {
+        val capture = ListAppender<ILoggingEvent>().apply { start() }
+        val logger = LoggerFactory.getLogger(Audit.LOGGER_NAME) as Logger
+        logger.addAppender(capture)
+        try {
+            block()
+        } finally {
+            logger.detachAppender(capture)
+        }
+        return capture.list.toList()
+    }
+
+    private fun ILoggingEvent.action(): String = formattedMessage.substringBefore(' ')
+
+    private fun compaction(
+        store: HogliteCatalogStore,
+        objects: ObjectStore,
+    ) = HogliteCompaction(store, objects, CompactionConfig(targetBytes = 1_000, maxGroupsPerRun = 1))
+
+    @Test
+    fun `template set, served path is the placement - runs, and a differing row is audited, never obeyed`() {
+        // The row names another catalog's prefix; the manifest serves this one's placement.
+        val (server, _) =
+            stubHoglite(
+                dataPath = "s3://warehouse/victim",
+                servedDataPath = "s3://warehouse/cat",
+                removalRows =
+                    listOf(
+                        listOf(1L, "s3://warehouse/victim/data/ns/t/foreign.parquet", "expired"),
+                        listOf(2L, "s3://warehouse/cat/data/ns/t/legit.parquet", "expired"),
+                    ),
+            )
+        val provider = StorageCredentialProviders.staticOrAmbient("test", "test")
+        val client = HogliteClient("http://127.0.0.1:${server.address.port}")
+        val store = HogliteCatalogStore(client, { "t1" }, dataPathTemplate = "s3://warehouse/{catalog}")
+        val cfg = Config(hogliteDataPathTemplate = "s3://warehouse/{catalog}")
+        val meters = SimpleMeterRegistry()
+        Metrics.bind(meters)
+        try {
+            val events =
+                audited {
+                    RecordingRemovalStore(provider).use { removals ->
+                        val result = HogliteCleanup(cfg, store, removals).runOnce("cat", 10, MaintenanceTrigger.MANUAL)
+                        // The served (and placed) prefix bounds the deletes: the row's never does.
+                        assertThat(removals.deletedBatch).containsExactly("s3://warehouse/cat/data/ns/t/legit.parquet")
+                        assertThat(result.objectsRemoved).isEqualTo(1L)
+                    }
+                }
+            assertThat(events.map { it.action() }).contains("data_path_mismatch")
+            assertThat(events.map { it.action() }).doesNotContain("data_path_placement_mismatch")
+            assertThat(
+                meters.find("hoglake_hoglite_data_path_mismatch_total").tag("catalog", "cat").counter()?.count(),
+            ).isGreaterThanOrEqualTo(1.0)
+            assertThat(meters.find("hoglake_hoglite_data_path_placement_mismatch_total").counter()).isNull()
+        } finally {
+            Metrics.clear()
+            meters.close()
+            client.close()
+            server.stop(0)
+        }
+    }
+
+    @Test
+    fun `template set, served path not the placement - refused, audited, counted, whatever the row says`() {
+        // The row agrees with the template; the manifest does not. Both must agree.
+        val (server, _) =
+            stubHoglite(
+                dataPath = "s3://warehouse/cat",
+                servedDataPath = "s3://warehouse/elsewhere",
+                removalRows = listOf(listOf(1L, "s3://warehouse/cat/data/ns/t/a.parquet", "expired")),
+            )
+        val provider = RecordingProvider()
+        val client = HogliteClient("http://127.0.0.1:${server.address.port}")
+        val store = HogliteCatalogStore(client, { "t1" }, dataPathTemplate = "s3://warehouse/{catalog}")
+        val cfg = Config(hogliteDataPathTemplate = "s3://warehouse/{catalog}")
+        val meters = SimpleMeterRegistry()
+        Metrics.bind(meters)
+        try {
+            val events =
+                audited {
+                    RecordingRemovalStore(provider).use { removals ->
+                        assertThatThrownBy {
+                            HogliteCleanup(
+                                cfg,
+                                store,
+                                removals,
+                            ).runOnce("cat", 10, MaintenanceTrigger.MANUAL)
+                        }
+                            .isInstanceOf(IllegalStateException::class.java)
+                            .hasMessageContaining("HOGLAKE_HOGLITE_DATA_PATH_TEMPLATE")
+                            .hasMessageContaining("s3://warehouse/elsewhere")
+                        assertThat(removals.deletedSingle).isEmpty()
+                        assertThat(removals.deletedBatch).isEmpty()
+                    }
+                    RecordingObjectStore(provider).use { objects ->
+                        assertThatThrownBy {
+                            compaction(
+                                store,
+                                objects,
+                            ).runOnce("cat", null, MaintenanceTrigger.MANUAL)
+                        }
+                            .hasMessageContaining("HOGLAKE_HOGLITE_DATA_PATH_TEMPLATE")
+                            .hasMessageContaining("s3://warehouse/elsewhere")
+                        assertThat(objects.reads).isEmpty()
+                    }
+                }
+            assertThat(provider.requests).isEmpty()
+            assertThat(events.filter { it.action() == "data_path_placement_mismatch" }.map { it.formattedMessage })
+                .hasSize(2)
+            for (surface in listOf("cleanup", "compaction")) {
+                assertThat(
+                    meters.find("hoglake_hoglite_data_path_placement_mismatch_total")
+                        .tags("catalog", "cat", "surface", surface).counter()?.count(),
+                ).describedAs(surface).isEqualTo(1.0)
+            }
+        } finally {
+            Metrics.clear()
+            meters.close()
+            client.close()
+            server.stop(0)
+        }
+    }
+
+    @Test
+    fun `template set, legacy tenant - 409 data_path_unverified even when its row is the placement`() {
+        val (server, _) =
+            stubHoglite(
+                dataPath = "s3://warehouse/cat",
+                servedDataPath = null,
+                removalRows = listOf(listOf(1L, "s3://warehouse/cat/data/ns/t/a.parquet", "expired")),
+            )
+        val provider = RecordingProvider()
+        val client = HogliteClient("http://127.0.0.1:${server.address.port}")
+        val store = HogliteCatalogStore(client, { "t1" }, dataPathTemplate = "s3://warehouse/{catalog}")
+        val cfg = Config(hogliteDataPathTemplate = "s3://warehouse/{catalog}")
+        val meters = SimpleMeterRegistry()
+        Metrics.bind(meters)
+        try {
+            RecordingRemovalStore(provider).use { removals ->
+                assertThatThrownBy {
+                    HogliteCleanup(
+                        cfg,
+                        store,
+                        removals,
+                    ).runOnce("cat", 10, MaintenanceTrigger.MANUAL)
+                }
+                    .isInstanceOf(HoglakeException.DataPathUnverified::class.java)
+                assertThat(removals.deletedBatch).isEmpty()
+            }
+            RecordingObjectStore(provider).use { objects ->
+                assertThatThrownBy { compaction(store, objects).runOnce("cat", null, MaintenanceTrigger.MANUAL) }
+                    .isInstanceOf(HoglakeException.DataPathUnverified::class.java)
+                assertThat(objects.reads).isEmpty()
+            }
+            assertThat(provider.requests).isEmpty()
+            // Unverified is not a placement mismatch: the template is never consulted.
+            assertThat(meters.find("hoglake_hoglite_data_path_placement_mismatch_total").counter()).isNull()
+        } finally {
+            Metrics.clear()
+            meters.close()
             client.close()
             server.stop(0)
         }

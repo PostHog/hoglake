@@ -1748,6 +1748,44 @@ class HogliteCompactionIntegrationTest {
         assertThat(live.map { it.recordCount }).containsExactlyInAnyOrder(2, 2, 6)
     }
 
+    @Test
+    fun `a window whose only admitted row is its first still advances past the rows admission skipped`() {
+        // [valid, outside, valid, valid] in ONE bucket, in candidate order.
+        // At a budget of two the first window is [v1, x2]: x2 is skipped
+        // (its path was rewritten outside the trusted prefix), so v1 alone
+        // is the bucket's admitted tail, at the window's first position.
+        // A cursor rewound to before that tail never moves, and v3 and v4
+        // are never seen; the cursor must move past x2 and carry v1.
+        val cat = fixture()
+        val paths = (1..4).map { appendReal(cat, "v$it.parquet", 4) }
+        val outside = "s3://hoglake-it/elsewhere-$cat/x2.parquet"
+        rawWrite(cat, "UPDATE files SET path = '$outside' WHERE path = '${paths[1]}'")
+        assertThat(
+            q(cat, "SELECT path FROM files WHERE table_id = 1 ORDER BY file_size_bytes, id").rows.map {
+                it[0].asString()
+            },
+        ).containsExactly(paths[0], outside, paths[2], paths[3])
+        val config = defaults().copy(maxGroupsPerRun = 1, maxCandidates = 2, candidateHeadroom = 1)
+        val cursors = HogliteCompactionCursors()
+        var compacted = 0L
+        for (call in 1..12) {
+            val result =
+                HogliteCompaction(store, objects, config, cursors = cursors)
+                    .runOnce(cat, null, MaintenanceTrigger.MANUAL)
+            assertThat(result.candidatesFetched).isLessThanOrEqualTo(2)
+            assertThat(result.failedGroups).isZero()
+            compacted += result.groupsCompacted
+            val live = store.listFiles(cat, "ingest", "events").map { it.path }
+            if (paths[2] !in live && paths[3] !in live) break
+        }
+        assertThat(compacted).isGreaterThanOrEqualTo(1)
+        val live = store.listFiles(cat, "ingest", "events").map { it.path }
+        assertThat(live).describedAs("the later valid files were compacted").doesNotContain(paths[2], paths[3])
+        assertThat(scalar(cat, "SELECT COUNT(*) FROM files WHERE path = ? AND end_snapshot IS NULL", outside))
+            .describedAs("the outside file is never an input")
+            .isEqualTo(1)
+    }
+
     private val parquetSchema =
         org.apache.parquet.schema.Types
             .buildMessage()

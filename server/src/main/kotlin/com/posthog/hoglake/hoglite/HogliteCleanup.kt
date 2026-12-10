@@ -100,21 +100,22 @@ internal class HogliteCleanup(
             throw HoglakeException.Validation("batch size must be positive (got $batchSize)")
         }
         val m = store.meta(catalog)
+        // The TRUSTED prefix (the tenant manifest's, never the meta row's):
+        // a legacy tenant is refused here (409 data_path_unverified),
+        // template or not. With HOGLAKE_HOGLITE_DATA_PATH_TEMPLATE set it
+        // must also be the catalog's placement: both must agree (#668).
+        val trusted = store.trustedDataPath(catalog, m)
         val expectedDataPath =
-            if (dataPathTemplate != null) {
-                HogliteHydrator.placement(dataPathTemplate, catalog).also { placed ->
-                    if (m.dataPath.trimEnd('/') != placed) {
-                        throw IllegalStateException(
-                            "cleanup skipped: data_path '${Identifiers.cap(m.dataPath)}' is not the catalog's " +
-                                "placement '$placed' under HOGLAKE_HOGLITE_DATA_PATH_TEMPLATE",
-                        )
-                    }
-                }
-            } else {
-                m.dataPath
+            store.placedDataPath(catalog, trusted, dataPathTemplate, "cleanup") { placed ->
+                IllegalStateException(
+                    "cleanup skipped: data_path '${Identifiers.cap(trusted)}' is not the catalog's " +
+                        "placement '$placed' under HOGLAKE_HOGLITE_DATA_PATH_TEMPLATE",
+                )
             }
         val dataPathPrefix = expectedDataPath.trimEnd('/') + "/"
         val worker = "$workerIdPrefix:${UUID.randomUUID()}"
+        // The view is bounded to that prefix: a removal row naming another
+        // prefix's object fails per key and stays queued.
         val objects = removalStore.forCatalog(catalog, expectedDataPath)
         val handled = mutableSetOf<Long>()
         var total = Tally()

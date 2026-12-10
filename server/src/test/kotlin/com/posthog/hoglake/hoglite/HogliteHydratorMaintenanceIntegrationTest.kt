@@ -820,13 +820,34 @@ class HogliteHydratorMaintenanceIntegrationTest {
     @Test
     fun `a data_path the tenant rewrote does not move the footer reads`() {
         val c = pendingCatalog()
+        append(c, "t", real(c, "f", listOf(1)))
         // Tenant-written rows (#668): the catalog's data_path and a file aimed at another catalog's object.
         val foreign = "s3://hoglake-it/victim-$c/data/ns/t/f.parquet"
-        val size = putParquet(foreign, listOf(7))
+        putParquet(foreign, listOf(7))
         write(c, "UPDATE meta SET data_path = 's3://hoglake-it/victim-$c' WHERE id = 1")
-        append(c, "t", FileRegistration(foreign, 1, size))
-        // A catalog off its placement is not swept: one failed run naming both, no file marked failed.
-        // MUTATION: drop the placement check and the file is marked failed as outside the bound.
+        write(c, "UPDATE files SET path = '$foreign' WHERE id = 1")
+        // The manifest's data_path is the placement, so the sweep runs on it: the foreign file is outside
+        // the bound and failed unread. MUTATION: read the row's data_path and the run is refused off its
+        // placement instead (or, without the template check, reads the victim's object).
+        assertThat(hydrator().hydratePending(c, null).failed).isEqualTo(1)
+        val row = fileRow(c, 1)
+        assertThat(row[0]).isEqualTo("failed")
+        assertThat(row[1]).isNull()
+        assertThat(lastRun(c).take(3)).containsExactly("hydrator", "manual", "ok")
+    }
+
+    @Test
+    fun `a catalog whose manifest data_path is off its placement is not swept`() {
+        // Created without the template, at another prefix: the manifest holds that prefix for good.
+        val c = HogliteConformanceEngine.uniqueName("hydrate")
+        store.createCatalog(c, "s3://hoglake-it/victim-$c")
+        store.createNamespace(c, "ns")
+        store.createTable(c, "ns", "t", idv)
+        val path = "s3://hoglake-it/victim-$c/data/ns/t/f.parquet"
+        append(c, "t", FileRegistration(path, 1, putParquet(path, listOf(7))))
+        // Rewriting the row to the placement does not help: the manifest and the template must agree.
+        write(c, "UPDATE meta SET data_path = 's3://hoglake-it/$c' WHERE id = 1")
+        // One failed run naming both, no file marked failed.
         assertThatThrownBy { hydrator().hydratePending(c, null) }
             .hasMessageContaining("'s3://hoglake-it/victim-$c'")
             .hasMessageContaining("'s3://hoglake-it/$c'")
@@ -898,29 +919,26 @@ class HogliteHydratorMaintenanceIntegrationTest {
     }
 
     @Test
-    fun `without a template a data_path the tenant rewrote is the broker's to refuse`() {
+    fun `without a template a data_path the tenant rewrote never reaches the broker`() {
         val c = pendingCatalog()
+        append(c, "t", real(c, "f", listOf(1)))
+        // Tenant-written rows (#668): the catalog's data_path and a file aimed at another catalog's object.
         val foreign = "s3://hoglake-it/victim-$c/data/ns/t/f.parquet"
-        val size = putParquet(foreign, listOf(7))
+        putParquet(foreign, listOf(7))
         write(c, "UPDATE meta SET data_path = 's3://hoglake-it/victim-$c' WHERE id = 1")
-        append(c, "t", FileRegistration(foreign, 1, size))
-        // The rewritten data_path reaches the broker as the prefix asked for: only its refusal keeps the
-        // read off the victim's objects (#668). The session is resolved before any claim, so the refusal
-        // fails the run once instead of counting every file's GET transient.
-        // MUTATION: drop the resolve before the sweep and the file is claimed, its refused GET in the run.
+        write(c, "UPDATE files SET path = '$foreign' WHERE id = 1")
+        // The broker is asked for the manifest's data_path, never the row's, and the foreign file is
+        // outside the session's bound: failed unread.
+        // MUTATION: ask the broker for the row's data_path and it is asked for the victim's prefix.
         val asked = mutableListOf<Pair<String, String>>()
         brokered(asked).use { scoped ->
-            assertThatThrownBy { HogliteHydrator(store, { scoped }).hydratePending(c, null) }
-                .isInstanceOf(StorageCredentialException::class.java)
-                .hasMessageContaining("prefix_outside_catalog")
+            assertThat(HogliteHydrator(store, { scoped }).hydratePending(c, null).failed).isEqualTo(1)
         }
-        assertThat(asked).containsExactly(c to "s3://hoglake-it/victim-$c")
+        assertThat(asked).containsExactly(c to "s3://hoglake-it/$c")
         val row = fileRow(c, 1)
-        assertThat(row[0]).isEqualTo("pending")
+        assertThat(row[0]).isEqualTo("failed")
         assertThat(row[1]).isNull()
-        val run = lastRun(c)
-        assertThat(run.take(3)).containsExactly("hydrator", "manual", "failed")
-        assertThat(run[3]).describedAs("no file claimed").isNull()
+        assertThat(lastRun(c).take(3)).containsExactly("hydrator", "manual", "ok")
     }
 
     @Test
@@ -1134,16 +1152,26 @@ class HogliteHydratorMaintenanceIntegrationTest {
      * The rehydrate's requeue commits before its sweep runs, so a token that lapses in the sweep or at the
      * sweep's ledger row ends a request that partly ran: it answers 503, not a 200 with the requeue count
      * (#680). [refused] picks the request the engine refuses with 401; [hydrated] is what file 1 ends as.
-     * [offPlacement] moves the catalog's data_path off its template placement, so the sweep is skipped.
+     * [offPlacement] creates the catalog off its template placement (the manifest holds another prefix), so
+     * the sweep is skipped.
      */
     private fun lapseAfterRequeue(
         refused: (String) -> Boolean,
         hydrated: String,
         offPlacement: Boolean = false,
     ) {
-        val c = pendingCatalog()
-        append(c, "t", real(c, "f", listOf(1)))
-        if (offPlacement) write(c, "UPDATE meta SET data_path = 's3://hoglake-it/victim-$c' WHERE id = 1")
+        val c =
+            if (offPlacement) {
+                HogliteConformanceEngine.uniqueName("hydrate").also { c ->
+                    store.createCatalog(c, "s3://hoglake-it/victim-$c")
+                    store.createNamespace(c, "ns")
+                    store.createTable(c, "ns", "t", idv)
+                    val path = "s3://hoglake-it/victim-$c/data/ns/t/f.parquet"
+                    append(c, "t", FileRegistration(path, 1, putParquet(path, listOf(1))))
+                }
+            } else {
+                pendingCatalog().also { append(it, "t", real(it, "f", listOf(1))) }
+            }
         HogliteInterposer(engine.url()).use { proxy ->
             // Request-bound, so the client knows the requeue applied when the 401 arrives.
             val bound = HogliteCatalogStore(proxy.client.forRequest(null), HogliteConformanceEngine.TENANTS)

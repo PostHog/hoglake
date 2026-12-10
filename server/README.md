@@ -1217,6 +1217,54 @@ The drain checks live and historical file references and active uploads.
 It uses the server's object-store configuration, as PostgreSQL cleanup does.
 Per-call AWS identity remains separate work. Hoglite has no cleanup loop,
 catalog registry, or loop lease.
+Cleanup acts only on the catalog's trusted `data_path` (the tenant manifest's,
+served in `X-Hoglite-Data-Path`; see the top-level README). A legacy catalog,
+one whose tenant was created before hoglite held the field, answers 409
+`data_path_unverified` to it, so its removal queue never drains and a drop
+with removals queued is refused as `removals_pending` for good (the refusal
+says so). Such catalogs exist in dev only, none in prod; the procedure is to
+drop and recreate them (below). A legacy catalog with nothing queued drops as
+any other. Until then its reads and commits are bounded by its writable
+`meta.data_path` row alone: a tenant writer who rewrites the row can register
+another catalog's objects as this catalog's live files, and its scans and
+listings serve those paths; nothing deletes or rewrites them (cleanup and
+compaction refuse the catalog).
+With `HOGLAKE_HOGLITE_DATA_PATH_TEMPLATE` set, cleanup, compaction and the
+hydrator also require the trusted `data_path` to be the catalog's placement
+under the template: both must agree. A catalog whose manifest holds another
+prefix (created before the template) is refused by each, audited
+(`data_path_placement_mismatch`) and counted
+(`hoglake_hoglite_data_path_placement_mismatch_total{catalog,surface}`); a
+legacy catalog is still 409 `data_path_unverified`, template or not.
+
+**Hoglite cleanup: what an operator removes by hand.** The API never deletes
+what it cannot prove safe, so three shapes need an operator with raw access to
+the hoglite tenant (operator authority):
+
+- A removal row whose path lies outside the catalog's trusted `data_path`, on
+  any catalog (a tenant writer can queue one with raw SQL). Cleanup keeps it
+  queued for good (the bounded removal view refuses it per key before any S3
+  call; `cleanup_violation` audit,
+  `hoglake_path_outside_data_path_total{surface="removal_store"}`), and the
+  drop refuses the catalog as `removals_pending` while it stays (the refusal
+  says so). It names no object of this catalog, so nothing is deleted for it:
+  check the path is not under the catalog's `data_path`, then delete the row
+  from the tenant (`DELETE FROM removals WHERE path = ? AND drained_at IS
+  NULL`). Cleanup and the drop then proceed.
+- A legacy catalog (no trusted `data_path`) with removals queued: delete by
+  hand the objects its undrained removal rows name under its own `data_path`
+  (never under another prefix), delete its tenant with hoglite's
+  `DELETE /v1/tenants/{tid}`, and create the catalog again; the new tenant's
+  manifest holds the `data_path`.
+- A tenant with no catalog in it (a create that failed before its bootstrap).
+  The drop answers 404 and never deletes it: the same shape is a create
+  bootstrapping on another replica, and nothing fences that. If its manifest
+  holds the intended `data_path`, a create with that `data_path` completes the
+  catalog and nothing else is needed. Otherwise (an older engine's tenant
+  holds none, and a create answers 409 `already_exists`), confirm no create of
+  that name is in flight on any replica, delete the tenant with hoglite's
+  `DELETE /v1/tenants/{tid}` (it holds no hoglake rows, so no object needs
+  removing), and create the catalog again.
 
 Hoglite supports `POST /v1/catalogs/{catalog}/maintenance/compact` for the
 catalog in the token's placement. Its `CompactionStorage` adapter uses the same
@@ -3173,13 +3221,16 @@ The catalog reports on itself instead of waiting for ops SQL:
   Call it again to drain a larger backlog (`pending_files` in `GET /maintenance/status`, which
   reports the Hoglite hydrator with no loop: manual only).
   The tenant can rewrite both `files.path` and `meta.data_path` (#668), so the sweep reads only
-  under a prefix it cannot: `HOGLAKE_HOGLITE_DATA_PATH_TEMPLATE` (`s3://warehouse/{catalog}`, the
-  catalog's name substituted) when set, else the catalog's own session under the `broker`
-  provider, which the broker binds to the catalog (the broker must refuse a `prefix` outside the
-  catalog's placement, docs/auth.md). A file outside it is marked `failed` without being read.
+  under the catalog's trusted `data_path` (the tenant manifest's, `X-Hoglite-Data-Path`), and only
+  where a prefix the tenant cannot write also bounds it: `HOGLAKE_HOGLITE_DATA_PATH_TEMPLATE`
+  (`s3://warehouse/{catalog}`, the catalog's name substituted) when set, which the trusted path
+  must equal, else the catalog's own session under the `broker` provider, which the broker binds
+  to the catalog (the broker must refuse a `prefix` outside the catalog's placement, docs/auth.md).
+  A file outside it is marked `failed` without being read.
   With the template set, a Hoglite catalog create whose `data_path` is not the template with its
-  name answers 422, so no catalog sits inside another's bound; a catalog created before the
-  template, or whose tenant rewrote `meta.data_path`, is not swept. The broker session is resolved
+  name answers 422, so no catalog sits inside another's bound; a catalog whose trusted path is not
+  its placement (created before the template) is not swept, nor is a legacy catalog with no
+  trusted path. A rewritten `meta.data_path` moves nothing. The broker session is resolved
   before any file is claimed, so a refusal (`prefix_outside_catalog`) fails the run once. For that
   up-front refusal, a catalog off its placement, and `ambient` or `static` with no template, the
   requeue runs alone: the rehydrate records a failed `hydrator` run saying why, so

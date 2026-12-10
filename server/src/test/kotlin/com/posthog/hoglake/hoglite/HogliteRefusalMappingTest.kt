@@ -8,6 +8,7 @@ import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.assertj.core.api.Assertions.catchThrowable
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.params.ParameterizedTest
+import org.junit.jupiter.params.provider.CsvSource
 import org.junit.jupiter.params.provider.ValueSource
 import java.net.InetSocketAddress
 import java.util.Base64
@@ -472,19 +473,56 @@ class HogliteRefusalMappingTest {
                                 selected.listCatalogs(setOf("first", "second"))
                             }
                         }
-                    if (status == 409 && mode == "create") {
-                        // Creation's idempotent 409 proceeds to its existing bootstrap guard classification.
-                        assertThat(failure).isExactlyInstanceOf(HoglakeException.CommitConflict::class.java)
-                    } else {
-                        assertThat(failure).isExactlyInstanceOf(HogliteRejected::class.java)
-                        val refused = failure as HogliteRejected
-                        assertThat(refused.status).isEqualTo(status)
-                        assertThat(refused.body).isEqualTo(body)
-                    }
+                    // A create's first request is the probe read of the tenant;
+                    // a 404 that is not hoglite's "tenant does not exist", or
+                    // any other refusal of it, surfaces as the client raised
+                    // it, like the list's.
+                    assertThat(failure).isExactlyInstanceOf(HogliteRejected::class.java)
+                    val refused = failure as HogliteRejected
+                    assertThat(refused.status).isEqualTo(status)
+                    assertThat(refused.body).isEqualTo(body)
                 }
             } finally {
                 server.stop(0)
             }
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource(
+        delimiter = '|',
+        value = [
+            """422|{"code":"refused","error":"no such table"}""",
+            """409|{"code":"refused","error":"no such table"}""",
+            """400|{"error":"bad statement"}""",
+            """422|{"code":"out_of_memory","error":"oom"}""",
+        ],
+    )
+    fun `a create whose tenant probe the engine refuses is a 503 before any PUT`(
+        status: Int,
+        body: String,
+    ) {
+        val calls = AtomicInteger()
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/") { ex ->
+            calls.incrementAndGet()
+            ex.requestBody.readBytes()
+            val bytes = body.toByteArray()
+            ex.sendResponseHeaders(status, bytes.size.toLong())
+            ex.responseBody.use { it.write(bytes) }
+        }
+        server.start()
+        try {
+            HogliteClient("http://127.0.0.1:${server.address.port}").use { client ->
+                val selected = HogliteCatalogStore(client, { "opaque_1" })
+                // The probe is the store's own read: its refusal says the
+                // engine cannot answer, as probeForeignKeys reads one.
+                assertThatThrownBy { selected.createCatalog("cat", "s3://bucket/cat", null, null) }
+                    .isExactlyInstanceOf(HoglakeException.BackendUnavailable::class.java)
+                assertThat(calls.get()).describedAs("the probe only, no tenant PUT").isEqualTo(1)
+            }
+        } finally {
+            server.stop(0)
         }
     }
 }

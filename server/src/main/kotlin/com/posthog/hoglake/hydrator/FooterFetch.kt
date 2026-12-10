@@ -1,5 +1,6 @@
 package com.posthog.hoglake.hydrator
 
+import com.posthog.hoglake.storage.PathOutsidePrefixException
 import io.github.oshai.kotlinlogging.KotlinLogging
 import org.apache.parquet.hadoop.metadata.ParquetMetadata
 import org.apache.parquet.io.InputFile
@@ -169,7 +170,9 @@ internal class FooterFetch(
 
     /**
      * Structural iff the object is definitively absent (NoSuchKey / bare
-     * 404); everything else the store can throw — throttle, 5xx, auth
+     * 404) or its path lies outside the catalog's data_path (the store
+     * view refused it before any fetch; no retry changes a path);
+     * everything else the store can throw — throttle, 5xx, auth
      * hiccups, connection resets, timeouts — is transient: retrying is
      * free (the file just stays pending) and correct once the condition
      * clears, whereas a terminal 'failed' would permanently de-stat every
@@ -179,7 +182,7 @@ internal class FooterFetch(
         e: Exception,
         path: String,
     ): Exception =
-        if (isMissingObject(e)) {
+        if (isMissingObject(e) || e is PathOutsidePrefixException) {
             e
         } else {
             TransientFetchException("transient object-store failure fetching $path", e)

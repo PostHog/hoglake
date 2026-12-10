@@ -64,10 +64,11 @@ import io.github.oshai.kotlinlogging.KotlinLogging
  * to a prefix the tenant cannot write ([dataPathTemplate], HOGLAKE_HOGLITE_DATA_PATH_TEMPLATE), or,
  * without one, to the catalog's own `broker` session, which the broker binds to the catalog; a file
  * outside it is marked `failed` unread rather than having another catalog's bounds copied into this
- * one's stats. [HogliteCatalogStore.createCatalog] holds a catalog's `data_path` to the template; a
- * catalog whose `meta.data_path` is not its placement (created before the template, or rewritten) is
- * not swept. The broker is asked for `meta.data_path`, which the tenant can rewrite, so it must
- * refuse a prefix outside the catalog's own placement (docs/auth.md); the session is resolved before
+ * one's stats. [HogliteCatalogStore.createCatalog] holds a catalog's `data_path` to the template; the
+ * sweep reads the TRUSTED data_path (the tenant manifest's, [HogliteCatalogStore.trustedDataPath]),
+ * never `meta.data_path`, and a catalog whose trusted path is not its placement (created before the
+ * template), or that has none (a legacy tenant), is not swept. The broker is asked for that trusted
+ * path and must still refuse a prefix outside the catalog's own placement (docs/auth.md); the session is resolved before
  * any file is claimed, so a refusal fails the run once instead of every file's GET. With neither (an
  * `ambient` or `static` provider and no template) the requeue runs alone. A sweep that does not run
  * records a failed `hydrator` run saying why ([SweepSkipped]), so `GET /maintenance/status` shows it.
@@ -204,23 +205,25 @@ internal class HogliteHydrator(
      */
     private fun reach(catalog: String): Reach? {
         val base = checkNotNull(objects)()
-        val created = store.meta(catalog).dataPath
+        val m = store.meta(catalog)
+        if (dataPathTemplate == null && !base.scoped) return null
+        // The footer reads run under the TRUSTED data_path (the tenant manifest's, never the meta row's,
+        // #668): a legacy tenant has none, and its sweep is skipped (its requeue still ran).
+        val trusted =
+            try {
+                store.trustedDataPath(catalog, m)
+            } catch (e: HoglakeException.DataPathUnverified) {
+                throw SweepSkipped("hydration skipped: ${e.message}")
+            }
+        // With the template set, the trusted path must also be the catalog's placement: both must agree.
+        // Its files would all be outside the bound otherwise: one failed run, not every file marked failed.
+        // Without one, the broker only asks: it vends from its own placement and refuses a prefix outside it.
         val dataPath =
-            if (dataPathTemplate != null) {
-                placement(dataPathTemplate, catalog).also { placed ->
-                    // Its files would all be outside the bound: one failed run, not every file marked failed.
-                    if (created.trimEnd('/') != placed) {
-                        throw SweepSkipped(
-                            "hydration skipped: data_path '${Identifiers.cap(created)}' is not the catalog's " +
-                                "placement '$placed' under HOGLAKE_HOGLITE_DATA_PATH_TEMPLATE",
-                        )
-                    }
-                }
-            } else if (base.scoped) {
-                // Only asks: the broker vends from its own placement and refuses a prefix outside it.
-                created
-            } else {
-                return null
+            store.placedDataPath(catalog, trusted, dataPathTemplate, "hydrator") { placed ->
+                SweepSkipped(
+                    "hydration skipped: data_path '${Identifiers.cap(trusted)}' is not the catalog's " +
+                        "placement '$placed' under HOGLAKE_HOGLITE_DATA_PATH_TEMPLATE",
+                )
             }
         val view = base.forCatalog(catalog, dataPath, StorageAccess.READ)
         // The SDK resolves credentials per request, so a refusal would otherwise surface as each file's
