@@ -327,9 +327,21 @@ internal class BoundCatalogStore(
         atTimestamp: Instant?,
         columnStats: ScanService.ColumnStatsRequest?,
         splitOffsets: Boolean,
+        validateFiles: ((List<ScanFile>) -> Unit)?,
+        pageable: Boolean,
     ): List<ScanFile> {
         val stored = grant.readAt(catalog, namespace, snapshot, atTimestamp)
-        return inner.planScan(catalog, stored, table, snapshot, atTimestamp, columnStats, splitOffsets)
+        return inner.planScan(
+            catalog,
+            stored,
+            table,
+            snapshot,
+            atTimestamp,
+            columnStats,
+            splitOffsets,
+            validateFiles,
+            pageable,
+        )
     }
 
     /** As [planScan], per page: the grant is checked at each page's snapshot, the continuation's included. */

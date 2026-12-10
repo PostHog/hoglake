@@ -188,6 +188,11 @@ internal fun errorBody(cause: HoglakeException): Pair<HttpStatusCode, ApiErrorDt
         // CommitConflict (so an isinstance-ladder client keeps working),
         // and a `when` would otherwise answer the base code for it.
         is HoglakeException.CommitConflict -> HttpStatusCode.Conflict to apiError("commit_conflict", cause)
+        // BEFORE Validation, which it is: its own wire code lets a query engine
+        // distinguish the optional column_stats entry cap from a general validation
+        // failure and retry the same scan without column_stats.
+        is HoglakeException.ColumnStatsCapExceeded ->
+            HttpStatusCode.UnprocessableEntity to apiError("column_stats_cap_exceeded", cause)
         is HoglakeException.Validation -> HttpStatusCode.UnprocessableEntity to apiError("validation", cause)
         // A 422 that is not a plain validation failure: the writer most
         // likely does not know the table has the option, so the body says

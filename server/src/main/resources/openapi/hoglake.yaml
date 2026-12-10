@@ -1053,6 +1053,21 @@ paths:
         `at_timestamp` are resolved against the catalog that holds the
         table on the serving host, as on getTable: send the table's
         `read_snapshot_id`, never a snapshot id of this catalog.
+
+        A dedicated read session on a served namespace (docs/auth.md,
+        "Read sessions on a remote schema") requires canonical `snapshot`
+        and `table_uuid` (each once) and rejects unknown query parameter
+        keys with 400. It optionally accepts `include` and `stats_fields`
+        in comma-separated and/or repeated form (`style: form, explode:
+        true`), unioning occurrences as ordinary callers do, with literal
+        commas (no percent-encoding or whitespace) and canonical positive
+        field ids in `stats_fields`, e.g.
+        `?snapshot=7&table_uuid=123e4567-e89b-12d3-a456-426614174000&include=column_stats,split_offsets&stats_fields=3,7`.
+        Unknown `include` values and `stats_fields` without
+        `include=column_stats` return 422, matching ordinary callers;
+        malformed syntax or non-canonical encodings return 400. Every data
+        file and deletion vector is checked against the session's remote
+        storage grants before `column_stats` cap evaluation or enrichment.
       parameters:
         - { $ref: "#/components/parameters/catalog" }
         - { $ref: "#/components/parameters/namespace" }
@@ -1150,7 +1165,8 @@ paths:
           description: >
             Both snapshot and at_timestamp; an unknown include value;
             stats_fields without include=column_stats; or a column_stats
-            request whose answer would exceed 1000000 entries.
+            request whose answer would exceed 1000000 entries
+            (`column_stats_cap_exceeded`).
 
             The entry count is `provided files x requested visible leaf
             columns`. `stats_fields` divides the second factor, and
@@ -1160,7 +1176,9 @@ paths:
             file. Plan such a table with GET .../scan/pages, whose pages
             carry `column_stats` under a per-page bound instead of this
             cap; a served namespace's stream table, which answers whole on
-            both routes, is the exception and keeps it. Container (list/struct/map) field ids never count,
+            both routes, and a dedicated read session, which plans on
+            /scan only, cannot page and instead retry with narrower
+            `stats_fields` or without `column_stats`. Container (list/struct/map) field ids never count,
             because they never have a statistics row.
 
             On a Hoglite catalog, also a plan past 1000000 files, 512 MiB
@@ -1292,7 +1310,8 @@ paths:
             unknown include value; or stats_fields without
             include=column_stats; or, for a served namespace's stream
             table, which answers its whole plan as one page, a
-            column_stats request past planScan's 1000000-entry cap. A
+            column_stats request past planScan's 1000000-entry cap
+            (`column_stats_cap_exceeded`). A
             page_token whose snapshot is past the head is a 400, as any
             token this catalog did not issue.
           content:

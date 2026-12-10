@@ -218,6 +218,8 @@ class ServedNamespaceReader(
         atTimestamp: Instant?,
         columnStats: ScanService.ColumnStatsRequest?,
         splitOffsets: Boolean,
+        validateFiles: ((List<ScanFile>) -> Unit)? = null,
+        pageable: Boolean = true,
     ): List<ScanFile> {
         val streamed = streamFor(table)
         if (streamed == null) authorizedAt(snapshot, atTimestamp)
@@ -232,8 +234,10 @@ class ServedNamespaceReader(
                         atTimestamp,
                         columnStats,
                         splitOffsets,
+                        validateFiles = validateFiles,
+                        pageable = pageable,
                     )
-            half.service.streamScan(half, published, snapshot, atTimestamp, columnStats, splitOffsets)
+            half.service.streamScan(half, published, snapshot, atTimestamp, columnStats, splitOffsets, validateFiles)
         }
     }
 
@@ -311,6 +315,8 @@ class ServedNamespaceReader(
             throw HoglakeException.NotFound(missing)
         } catch (_: HoglakeException.Expired) {
             throw HoglakeException.Expired("the requested snapshot is below the expiry floor of catalog '$pathCatalog'")
+        } catch (e: HoglakeException.ColumnStatsCapExceeded) {
+            throw e
         } catch (e: HoglakeException.Validation) {
             val detail = e.message.orEmpty()
             val names = listOfNotNull(sourceCatalog, stream?.stream?.catalog, stream?.stream?.namespace)

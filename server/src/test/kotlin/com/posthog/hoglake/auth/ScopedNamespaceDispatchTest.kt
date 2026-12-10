@@ -1722,4 +1722,61 @@ class ScopedNamespaceDispatchTest {
             )
             assertThat(legacy).isEmpty()
         }
+
+    @Test
+    fun `relayed read-session scan validates the raw query before forwarding to the host`() =
+        testApplication {
+            val remoteRequests = CopyOnWriteArrayList<String>()
+            val cfg = config(withReadSession = true, mountHostsJson = teamRelay(remoteRequests), relay = true)
+            application { harness(cfg, readFixture = true) }
+            val jwt = readVector["token"].asText()
+
+            // Non-canonical encodings (%2C) and route-named parameters that MountHostClient.query would
+            // normalize or strip must be rejected at the Client with 400 and zero remote calls.
+            for (bad in listOf(
+                "$teamScanPath&include=column_stats%2Csplit_offsets",
+                "$teamScanPath&table=x",
+                "$teamScanPath&catalog=other",
+                "$teamScanPath&namespace=other",
+                "$teamScanPath&extra=1",
+                "$teamScanPath&include=",
+                "$teamScanPath&include=column_stats&stats_fields=0",
+                "$teamScanPath&snapshot=5",
+            )) {
+                val resp = client.get(bad) { header(HttpHeaders.Authorization, "Bearer $jwt") }
+                assertThat(resp.status).describedAs(bad).isEqualTo(HttpStatusCode.BadRequest)
+                assertThat(resp.headers[HttpHeaders.CacheControl]).describedAs(bad).isEqualTo("no-store")
+            }
+
+            // Unknown include values and stats_fields without column_stats answer 422 before hitting the Host.
+            for (invalid in listOf(
+                "$teamScanPath&include=foo",
+                "$teamScanPath&stats_fields=1",
+                "$teamScanPath&include=split_offsets&stats_fields=1",
+            )) {
+                val resp = client.get(invalid) { header(HttpHeaders.Authorization, "Bearer $jwt") }
+                assertThat(resp.status).describedAs(invalid).isEqualTo(HttpStatusCode.UnprocessableEntity)
+                assertThat(resp.headers[HttpHeaders.CacheControl]).describedAs(invalid).isEqualTo("no-store")
+            }
+
+            assertThat(remoteRequests).isEmpty()
+
+            // Canonical comma-separated and repeated (explode: true) include/stats_fields forward cleanly.
+            val valid =
+                listOf(
+                    "$teamScanPath&include=column_stats,split_offsets&stats_fields=1,2",
+                    "$teamScanPath&include=column_stats&include=split_offsets&stats_fields=1&stats_fields=2",
+                )
+            for (target in valid) {
+                val resp = client.get(target) { header(HttpHeaders.Authorization, "Bearer $jwt") }
+                assertThat(resp.status).describedAs(target).isEqualTo(HttpStatusCode.OK)
+                assertThat(resp.headers[HttpHeaders.CacheControl]).describedAs(target).isEqualTo("no-store")
+            }
+            assertThat(remoteRequests).containsExactly(
+                "GET $teamScanPath&include=column_stats,split_offsets&stats_fields=1,2",
+                "GET $teamScanPath&include=column_stats&include=split_offsets&stats_fields=1&stats_fields=2",
+            )
+            assertThat(requests).isEmpty()
+            assertThat(legacy).isEmpty()
+        }
 }

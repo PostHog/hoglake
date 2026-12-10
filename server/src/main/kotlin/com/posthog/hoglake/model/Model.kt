@@ -2915,12 +2915,24 @@ sealed class HoglakeException(message: String) : RuntimeException(message) {
      * own check) names a tenant, not a catalog, so it is always the
      * redacted wording, with no [overlaps].
      */
-    class Validation(
+    open class Validation(
         detail: String,
         val overlaps: String? = null,
         val redacted: String? = null,
         val auditAt: String? = null,
     ) : HoglakeException(detail)
+
+    /**
+     * A scan plan's `column_stats` payload would exceed
+     * [com.posthog.hoglake.service.ScanService.SCAN_COLUMN_STATS_MAX_ENTRIES]
+     * -> HTTP 422 `column_stats_cap_exceeded`.
+     *
+     * Subclasses [Validation] so callers branching on [Validation] keep working;
+     * its own wire code lets a query engine distinguish the optional stats cap
+     * from a malformed or invalid scan request and retry without `column_stats`
+     * (or with narrower `stats_fields`).
+     */
+    class ColumnStatsCapExceeded(detail: String) : Validation(detail)
 
     /**
      * No credential, or one that does not verify -> HTTP 401 with
