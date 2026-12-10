@@ -2,11 +2,14 @@ package com.posthog.hoglake.store
 
 import com.posthog.hoglake.App
 import com.posthog.hoglake.Config
+import com.posthog.hoglake.api.installErrorMapping
 import com.posthog.hoglake.auth.TestTokens
 import com.posthog.hoglake.commit.CommitService
 import com.posthog.hoglake.configureApiListener
+import com.posthog.hoglake.configureHoglakeWire
 import com.posthog.hoglake.model.ColType
 import com.posthog.hoglake.model.ColumnDef
+import com.posthog.hoglake.model.ColumnStats
 import com.posthog.hoglake.model.CommitRequest
 import com.posthog.hoglake.model.DeleteFileRegistration
 import com.posthog.hoglake.model.FileRegistration
@@ -17,9 +20,21 @@ import com.posthog.hoglake.observability.Metrics
 import com.posthog.hoglake.service.CatalogService
 import com.posthog.hoglake.testing.PgTestSupport
 import com.posthog.hoglake.wireObjectMapper
+import io.ktor.client.request.get
+import io.ktor.client.request.header
+import io.ktor.client.statement.bodyAsText
+import io.ktor.http.HttpHeaders
+import io.ktor.http.HttpStatusCode
+import io.ktor.serialization.jackson.jackson
+import io.ktor.server.application.install
 import io.ktor.server.engine.connector
 import io.ktor.server.engine.embeddedServer
 import io.ktor.server.netty.Netty
+import io.ktor.server.plugins.contentnegotiation.ContentNegotiation
+import io.ktor.server.plugins.statuspages.StatusPages
+import io.ktor.server.routing.get
+import io.ktor.server.routing.routing
+import io.ktor.server.testing.testApplication
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry
 import kotlinx.coroutines.runBlocking
 import org.assertj.core.api.Assertions.assertThat
@@ -31,7 +46,10 @@ import java.net.URI
 import java.net.http.HttpClient
 import java.net.http.HttpRequest
 import java.net.http.HttpResponse
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.nio.file.Files
+import java.util.UUID
 
 /**
  * A dedicated read session on the Host (docs/auth.md, "Read sessions on a
@@ -97,14 +115,38 @@ abstract class ServedReadSessionCases(authMode: String) {
         catalogs.setNamespaceContainment(source, "team_43", NamespaceContainment("team_id", 43, orgA))
         catalogs.setNamespaceContainment(source, "team_46", NamespaceContainment("team_id", 46, orgB))
         for (name in listOf("team_42", "team_43", "team_46")) {
-            catalogs.createTable(source, name, "events", listOf(ColumnDef("v", ColType.LONG)))
+            catalogs.createTable(
+                source,
+                name,
+                "events",
+                listOf(ColumnDef("v", ColType.LONG), ColumnDef("w", ColType.LONG)),
+            )
         }
+        val eventStats =
+            listOf(
+                ColumnStats(1L, 10, 0, null, null, le8(100), le8(200)),
+                ColumnStats(2L, 10, 1, null, null, le8(10), le8(50)),
+            )
         commits.commit(
             source,
             CommitRequest(
                 appends =
                     listOf(
-                        TableAppend("team_42", "events", listOf(FileRegistration(filePath, 10, 1_000, 20, null, null))),
+                        TableAppend(
+                            "team_42",
+                            "events",
+                            listOf(
+                                FileRegistration(
+                                    filePath,
+                                    10,
+                                    1_000,
+                                    20,
+                                    eventStats,
+                                    null,
+                                    splitOffsets = listOf(4L, 512L),
+                                ),
+                            ),
+                        ),
                     ),
             ),
         )
@@ -168,8 +210,8 @@ abstract class ServedReadSessionCases(authMode: String) {
                 h.execute(
                     "INSERT INTO hog_data_file (catalog_id, data_file_id, table_id, begin_snapshot, " +
                         "end_snapshot, path, record_count, file_size_bytes, row_id_start, spec_id, " +
-                        "stats_state, prefix_quarantined) VALUES (?, ?, ?, 1, NULL, ?, 10, 1000, ?, 1, " +
-                        "'provided', false)",
+                        "stats_state, prefix_quarantined, split_offsets) VALUES (?, ?, ?, 1, NULL, " +
+                        "?, 10, 1000, ?, 1, 'provided', false, ARRAY[4, 512]::bigint[])",
                     catId,
                     id,
                     pageviews.tableId,
@@ -183,6 +225,20 @@ abstract class ServedReadSessionCases(authMode: String) {
                     id,
                     team,
                 )
+                for ((fieldId, lo, hi) in listOf(
+                    Triple(teamField, team.toLong(), team.toLong()),
+                    Triple(pageviews.columns.single { it.def.name == "v" }.fieldId, id * 10, id * 20),
+                )) {
+                    h.execute(
+                        "INSERT INTO hog_file_column_stats (catalog_id, data_file_id, field_id, " +
+                            "value_count, null_count, lower_bound, upper_bound) VALUES (?, ?, ?, 10, 0, ?, ?)",
+                        catId,
+                        id,
+                        fieldId,
+                        le8(lo),
+                        le8(hi),
+                    )
+                }
             }
         }
         val stream = """"stream":{"catalog":"$streamSource","namespace":"ingest","tables":["pageviews"]}"""
@@ -281,6 +337,9 @@ abstract class ServedReadSessionCases(authMode: String) {
 
     private fun tableUuid(): String = catalogs.getTable(source, "team_42", "events").tableUuid.toString()
 
+    private fun le8(value: Long): ByteArray =
+        ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putLong(value).array()
+
     protected fun scanPath(
         snapshot: Long = head(),
         uuid: String = tableUuid(),
@@ -336,7 +395,141 @@ abstract class ServedReadSessionCases(authMode: String) {
             val files = mapper.readTree(scan.body())
             assertThat(files.map { it["data_file"]["path"].asText() }).containsExactly(filePath)
             assertThat(files[0]["delete_file"]["path"].asText()).endsWith("/dv/a.dv")
+            // Backwards compatibility: without `include`, neither stats nor split_offsets are returned.
+            assertThat(files[0]["data_file"].has("column_stats")).isFalse()
+            assertThat(files[0]["data_file"].has("split_offsets")).isFalse()
             assertThat(scan.headers().firstValue("Cache-Control")).hasValue("no-store")
+        }
+    }
+
+    @Test
+    fun `served read-session scan returns requested column_stats and split_offsets while enforcing grants`() {
+        for (port in ports) {
+            val statsOnly = send(port, "${scanPath()}&include=column_stats", session())
+            assertThat(statsOnly.statusCode()).describedAs(statsOnly.body()).isEqualTo(200)
+            assertThat(statsOnly.headers().firstValue("Cache-Control")).hasValue("no-store")
+            val statsFile = mapper.readTree(statsOnly.body())[0]["data_file"]
+            assertThat(statsFile["column_stats"].map { it["field_id"].asLong() }).containsExactly(1L, 2L)
+            assertThat(statsFile.has("split_offsets")).isFalse()
+
+            val offsetsOnly = send(port, "${scanPath()}&include=split_offsets", session())
+            assertThat(offsetsOnly.statusCode()).describedAs(offsetsOnly.body()).isEqualTo(200)
+            assertThat(offsetsOnly.headers().firstValue("Cache-Control")).hasValue("no-store")
+            val offsetsFile = mapper.readTree(offsetsOnly.body())[0]["data_file"]
+            assertThat(offsetsFile.has("column_stats")).isFalse()
+            assertThat(offsetsFile["split_offsets"].map { it.asLong() }).containsExactly(4L, 512L)
+
+            for (inc in listOf("column_stats,split_offsets", "split_offsets,column_stats")) {
+                val both = send(port, "${scanPath()}&include=$inc", session())
+                assertThat(both.statusCode()).describedAs("$inc: ${both.body()}").isEqualTo(200)
+                assertThat(both.headers().firstValue("Cache-Control")).hasValue("no-store")
+                val bothFile = mapper.readTree(both.body())[0]["data_file"]
+                assertThat(bothFile["column_stats"].map { it["field_id"].asLong() }).containsExactly(1L, 2L)
+                assertThat(bothFile["split_offsets"].map { it.asLong() }).containsExactly(4L, 512L)
+            }
+
+            val narrowed = send(port, "${scanPath()}&include=column_stats,split_offsets&stats_fields=1", session())
+            assertThat(narrowed.statusCode()).describedAs(narrowed.body()).isEqualTo(200)
+            assertThat(narrowed.headers().firstValue("Cache-Control")).hasValue("no-store")
+            val narrowedFile = mapper.readTree(narrowed.body())[0]["data_file"]
+            assertThat(narrowedFile["column_stats"].map { it["field_id"].asLong() }).containsExactly(1L)
+            assertThat(narrowedFile["split_offsets"].map { it.asLong() }).containsExactly(4L, 512L)
+
+            val bothFields = send(port, "${scanPath()}&include=column_stats,split_offsets&stats_fields=1,2", session())
+            assertThat(bothFields.statusCode()).describedAs(bothFields.body()).isEqualTo(200)
+            val bothFieldsFile = mapper.readTree(bothFields.body())[0]["data_file"]
+            assertThat(bothFieldsFile["column_stats"].map { it["field_id"].asLong() }).containsExactly(1L, 2L)
+            assertThat(bothFieldsFile["split_offsets"].map { it.asLong() }).containsExactly(4L, 512L)
+
+            // Grant enforcement still runs on every data file and DV before returning stats or split_offsets.
+            for (imports in listOf(
+                "$source/org_id=$orgA/team_id=420/",
+                "${importsPrefix}events/",
+            )) {
+                val refused =
+                    send(
+                        port,
+                        "${scanPath()}&include=column_stats,split_offsets&stats_fields=1,2",
+                        session(imports = imports),
+                    )
+                assertThat(refused.statusCode()).describedAs(refused.body()).isEqualTo(403)
+                assertThat(refused.headers().firstValue("Cache-Control")).hasValue("no-store")
+                assertThat(refused.body())
+                    .doesNotContain("a.parquet", "a.dv", "column_stats", "split_offsets", source, orgA)
+            }
+
+            // Stream tables also return requested stats and split_offsets while enforcing team scope and grants.
+            val streamTable = mapper.readTree(send(port, "$ns/tables/pageviews?totals=false", session()).body())
+            val streamScan =
+                "$ns/tables/pageviews/scan?snapshot=${streamTable["read_snapshot_id"].asLong()}" +
+                    "&table_uuid=${streamTable["table_uuid"].asText()}"
+            val streamWithStats =
+                send(port, "$streamScan&include=column_stats,split_offsets&stats_fields=2", session())
+            assertThat(streamWithStats.statusCode()).describedAs(streamWithStats.body()).isEqualTo(200)
+            assertThat(streamWithStats.headers().firstValue("Cache-Control")).hasValue("no-store")
+            val streamFileNode = mapper.readTree(streamWithStats.body()).single()["data_file"]
+            assertThat(streamFileNode["path"].asText()).isEqualTo(streamFile)
+            assertThat(streamFileNode["column_stats"].map { it["field_id"].asLong() }).containsExactly(2L)
+            assertThat(streamFileNode["split_offsets"].map { it.asLong() }).containsExactly(4L, 512L)
+            assertThat(streamWithStats.body()).doesNotContain("s43.parquet")
+
+            val streamRefused =
+                send(
+                    port,
+                    "$streamScan&include=column_stats,split_offsets&stats_fields=2",
+                    session(events = "$streamSource/team_id=420/"),
+                )
+            assertThat(streamRefused.statusCode()).describedAs(streamRefused.body()).isEqualTo(403)
+            assertThat(streamRefused.body()).doesNotContain("s42.parquet", "column_stats", "split_offsets")
+        }
+    }
+
+    @Test
+    fun `relayed read-session scan preserves canonical include and stats_fields and rejects malformed queries`() {
+        val host =
+            MountHost(
+                id = UUID.randomUUID(),
+                match = MountMatch.NamespaceFamily("team"),
+                kind = MountHost.Kind.HOGLAKE,
+                origin = URI("http://127.0.0.1:$publicPort"),
+                auth = MountHost.Auth.FORWARD,
+                allowInsecureHttp = true,
+            )
+        MountHostClient(host).use { relay ->
+            val binding = CatalogBinding.RemoteSchema(cust, "team_42", relay, "team")
+            testApplication {
+                application {
+                    install(ContentNegotiation) { jackson { configureHoglakeWire() } }
+                    install(StatusPages) { installErrorMapping() }
+                    routing {
+                        get("$ns/tables/{table}/scan") {
+                            relay.schemaScan(call, binding, call.parameters["table"]!!)
+                        }
+                    }
+                }
+                val ok =
+                    client.get("${scanPath()}&include=column_stats,split_offsets&stats_fields=1,2") {
+                        header(HttpHeaders.Authorization, "Bearer ${session()}")
+                    }
+                assertThat(ok.status).isEqualTo(HttpStatusCode.OK)
+                val file = mapper.readTree(ok.bodyAsText()).single()["data_file"]
+                assertThat(file["column_stats"].map { it["field_id"].asLong() }).containsExactly(1L, 2L)
+                assertThat(file["split_offsets"].map { it.asLong() }).containsExactly(4L, 512L)
+
+                for (bad in listOf(
+                    "${scanPath()}&include=foo",
+                    "${scanPath()}&include=column_stats&include=split_offsets",
+                    "${scanPath()}&stats_fields=1",
+                    "${scanPath()}&include=column_stats&stats_fields=1,1",
+                    "${scanPath()}&extra=1",
+                )) {
+                    val refused =
+                        client.get(bad) {
+                            header(HttpHeaders.Authorization, "Bearer ${session()}")
+                        }
+                    assertThat(refused.status).describedAs(bad).isEqualTo(HttpStatusCode.BadRequest)
+                }
+            }
         }
     }
 
@@ -446,10 +639,27 @@ abstract class ServedReadSessionCases(authMode: String) {
                 "$ns/tables/events/scan",
                 "$ns/tables/events/scan?snapshot=${head()}",
                 "$ns/tables/events/scan?table_uuid=${tableUuid()}",
-                "${scanPath()}&include=column_stats",
                 "$ns/tables/events/scan?snapshot=0${head()}&table_uuid=${tableUuid()}",
+                "${scanPath()}&include=",
+                "${scanPath()}&include=foo",
+                "${scanPath()}&include=COLUMN_STATS",
+                "${scanPath()}&include=column_stats,",
+                "${scanPath()}&include=column_stats,column_stats",
+                "${scanPath()}&include=column_stats&include=split_offsets",
+                "${scanPath()}&include=column_stats%2Csplit_offsets",
+                "${scanPath()}&stats_fields=1",
+                "${scanPath()}&include=split_offsets&stats_fields=1",
+                "${scanPath()}&include=column_stats&stats_fields=",
+                "${scanPath()}&include=column_stats&stats_fields=0",
+                "${scanPath()}&include=column_stats&stats_fields=-1",
+                "${scanPath()}&include=column_stats&stats_fields=01",
+                "${scanPath()}&include=column_stats&stats_fields=1,1",
+                "${scanPath()}&include=column_stats&stats_fields=1&stats_fields=2",
+                "${scanPath()}&include=column_stats&extra=1",
             )) {
-                assertThat(send(port, bad, session()).statusCode()).describedAs(bad).isEqualTo(400)
+                val refused = send(port, bad, session())
+                assertThat(refused.statusCode()).describedAs(bad).isEqualTo(400)
+                assertThat(refused.headers().firstValue("Cache-Control")).describedAs(bad).hasValue("no-store")
             }
             // Another table's UUID, of the same organization.
             val other = catalogs.getTable(source, "team_43", "events").tableUuid.toString()
