@@ -14,7 +14,7 @@
 -- hog_file_removal against 67,554 index scans since the 2026-09-18
 -- restart, over a queue holding 164,307 undrained rows on catalog
 -- millpond-prod-us (#198) at ~100 commits/minute. That is exactly the
--- shape AGENTS.md's index rule forbids: a hot statement whose work is
+-- shape AGENT.md's index rule forbids: a hot statement whose work is
 -- unbounded in another subsystem's backlog.
 --
 -- PARTIAL on `drained_at IS NULL`, because both statements carry that
@@ -113,7 +113,7 @@
 -- own reasons, and neither is touched here.)
 --
 -- Every heavy-lock statement below therefore sits inside one
--- `SET LOCAL lock_timeout` window (AGENTS.md's migration rule, and
+-- `SET LOCAL lock_timeout` window (AGENT.md's migration rule, and
 -- `MigrationLockWindowTest` reads this file off disk and enforces it).
 SET LOCAL lock_timeout = '5s';
 

@@ -211,7 +211,7 @@
 --     checks that join these tables on `path`.
 --
 -- Every heavy-lock statement below sits inside the lock_timeout window
--- (AGENTS.md's migration rule; `MigrationLockWindowTest` reads this file
+-- (AGENT.md's migration rule; `MigrationLockWindowTest` reads this file
 -- off disk and enforces it). The builds themselves are the documented
 -- exemption: CONCURRENTLY waits out older transactions by design, and a
 -- 5 s bound would abort exactly that wait. This file therefore runs

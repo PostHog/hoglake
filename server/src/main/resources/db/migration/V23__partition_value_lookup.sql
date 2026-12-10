@@ -64,7 +64,7 @@
 -- tenth row so `catalog_id` leading the index means something;
 -- partition values assigned round-robin over one `generate_series` so a
 -- bucket's rows are SCATTERED through both heaps rather than contiguous
--- — AGENTS.md records what a clustered fixture does to a measurement of
+-- — AGENT.md records what a clustered fixture does to a measurement of
 -- this kind (V19's first draft read 91x and the honest number was
 -- 2.2x). `EXPLAIN (ANALYZE, BUFFERS)`, serial plan, warm, the PROBE's
 -- scan node rather than the plan's maximum:

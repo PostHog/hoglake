@@ -59,7 +59,7 @@
 --
 -- Two metadata-only ADD COLUMNs (NULL default, no rewrite) and still
 -- ACCESS EXCLUSIVE, so they sit inside the lock_timeout window
--- (AGENTS.md's migration rule; `MigrationLockWindowTest` reads this file
+-- (AGENT.md's migration rule; `MigrationLockWindowTest` reads this file
 -- off disk). V20's transactional shape: no `.conf`, so `SET LOCAL`
 -- expires with the transaction and needs no restore, and a failure rolls
 -- the whole file back and writes no history row — the next pod simply

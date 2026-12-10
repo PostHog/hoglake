@@ -21,7 +21,7 @@
 -- hydrator writes the flag explicitly on every flip, false included.
 --
 -- Metadata-only, but ACCESS EXCLUSIVE on the manifest, so it sits inside
--- the lock_timeout window (AGENTS.md; MigrationLockWindowTest reads this
+-- the lock_timeout window (AGENT.md; MigrationLockWindowTest reads this
 -- file). V18's transactional shape: no `.conf`, `SET LOCAL` expires with
 -- the transaction, and a 5 s timeout rolls the file back with no history
 -- row for the next pod to retry. IF NOT EXISTS so a re-run over its own
