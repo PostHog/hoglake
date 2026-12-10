@@ -2904,6 +2904,11 @@ class HogliteCatalogStore(
                 // nothing and keeps the engine's OFFSET.
                 val admitting = m.dataPathTrusted && limit != null
                 var skip = if (admitting) offset else 0
+                // A fetch sized to what is still wanted would walk a run of
+                // withheld rows one statement per row (limit=1). Each fetch
+                // that withholds a row doubles the next one, up to the page
+                // size, so a run of N costs O(log + N / page) statements.
+                var widen = 1L
                 while (remaining > 0) {
                     val cursor = last
                     val cursorArgs = mutableListOf<Any?>()
@@ -2929,7 +2934,7 @@ class HogliteCatalogStore(
                             val comparison = if (desc) "<" else ">"
                             " AND (${sortColumnSql(sort)} $comparison ? OR (${sortColumnSql(sort)} = ? AND f.id > ?))"
                         }
-                    val count = minOf(remaining.toLong() + skip, pageSize.toLong()).toInt()
+                    val count = minOf((remaining.toLong() + skip) * widen, pageSize.toLong()).toInt()
                     val initialOffset = if (last == null && limit != null && !admitting) offset else 0
                     val rows =
                         try {
@@ -2949,6 +2954,7 @@ class HogliteCatalogStore(
                         }
                     val served =
                         underTrustedPrefix(catalog, m, "files", rows.map { toFileRow(it) }) { listOf(it.file.path) }
+                    if (served.size < rows.size) widen = minOf(widen * 2, pageSize.toLong())
                     val skipped = minOf(skip, served.size)
                     skip -= skipped
                     val taken = served.subList(skipped, served.size).take(remaining)

@@ -324,6 +324,35 @@ class HogliteTrustedDataPathIntegrationTest {
     }
 
     @Test
+    fun `a run of withheld rows widens the listing's fetches instead of one statement per row`() {
+        val run = 600
+        val (cat, rows) =
+            catalogWithFiles("filerun") { cat ->
+                listOf("${dataPathOf(cat)}/data/ns/t/a.parquet") +
+                    (0 until run).map { "s3://${HogliteConformanceEngine.DATA_BUCKET}/elsewhere/out-$it.parquet" } +
+                    listOf("${dataPathOf(cat)}/data/ns/t/b.parquet")
+            }
+
+        fun page(offset: Int) =
+            store.listFiles(cat, "ns", "t", null, null, null, false, 1, offset, emptyMap()).map { it.path }
+        assertThat(page(0)).containsExactly(rows.first())
+        // Sized to what is still wanted, each fetch would take one row: a
+        // statement per withheld row. Doubling after every withholding fetch
+        // crosses the run in about log2(page) + run / page statements.
+        val before = queryCount()
+        assertThat(page(1)).containsExactly(rows.last())
+        assertThat(queryCount() - before).isLessThan(30)
+        assertThat(counter("hoglake_path_outside_data_path_total", "catalog", cat, "surface", "files"))
+            .isEqualTo(run.toDouble())
+    }
+
+    private fun queryCount(): Long =
+        HttpClient.newHttpClient().send(
+            HttpRequest.newBuilder(URI.create("${engine.url()}/metrics")).build(),
+            HttpResponse.BodyHandlers.ofString(),
+        ).body().lineSequence().first { it.startsWith("hoglite_queries_total ") }.substringAfter(' ').toLong()
+
+    @Test
     fun `withheld scan rows are charged to a page's skip allowance and end it with a token`() {
         val (cat, rows) =
             catalogWithFiles("scanskip") { cat ->
