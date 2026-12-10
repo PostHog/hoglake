@@ -18,6 +18,25 @@ describe("CatalogsPage", () => {
     expect(screen.getByRole("heading", { name: "Create catalog" })).toBeInTheDocument();
   });
 
+  it("truncates data_path like the other storage paths, with the full path on hover and copy", async () => {
+    // jsdom applies no stylesheet, so this pins the markup the
+    // truncation hangs on: the path-cell / path-text pair, the whole
+    // path in the tooltip, and a copy button that names its row.
+    mockFetch((url) =>
+      url === "/v1/catalogs" ? jsonResponse(catalogsFixture) : undefined,
+    );
+    renderApp("/");
+    const text = (await screen.findByText("s3://hog-lake/analytics")).closest(".path-text");
+    expect(text).toHaveAttribute("title", "s3://hog-lake/analytics");
+    expect(text?.closest("td")).toHaveClass("path-cell");
+    // The path sits in a left-to-right isolate: without it the rtl
+    // truncation moves a trailing "/" to the front of the path.
+    expect(text?.querySelector("bdi")).toHaveAttribute("dir", "ltr");
+    expect(
+      screen.getByRole("button", { name: "Copy analytics data_path" }),
+    ).toBeInTheDocument();
+  });
+
   it("shows the empty state when no catalogs exist", async () => {
     mockFetch((url) => (url === "/v1/catalogs" ? jsonResponse([]) : undefined));
     renderApp("/");
