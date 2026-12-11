@@ -1,4 +1,4 @@
-import { render, screen, within } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { Link, MemoryRouter, useLocation, useNavigate } from "react-router-dom";
@@ -361,6 +361,26 @@ describe("CatalogPage namespaces panel", () => {
   const noShowMore = () =>
     expect(screen.queryByRole("button", { name: /^Show more/ })).not.toBeInTheDocument();
 
+  const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+  /**
+   * mockFetch, with the requests [held] picks answered only when the
+   * returned `release` is called (with the response to give).
+   */
+  function mockFetchHolding(
+    handler: (url: string, init?: RequestInit) => Response | undefined,
+    held: (url: string, init?: RequestInit) => boolean,
+  ) {
+    let release: (r: Response) => void = () => {};
+    const pending = new Promise<Response>((r) => (release = r));
+    const fetchMock = mockFetch(handler);
+    const inner = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async (input, init) =>
+      held(String(input), init) ? pending : inner(input, init),
+    );
+    return { fetchMock, release: (r: Response) => release(r) };
+  }
+
   /**
    * The app with test-only navigation beside it: the current URL, a Back
    * button, and a link straight from one catalog to another (the console
@@ -377,6 +397,7 @@ describe("CatalogPage namespaces panel", () => {
           test-back
         </button>
         <Link to="/catalogs/scratch">test-scratch</Link>
+        <Link to="/catalogs/analytics">test-analytics</Link>
       </>
     );
   }
@@ -508,16 +529,86 @@ describe("CatalogPage namespaces panel", () => {
     expect(names()).toHaveLength(100);
 
     // The same filter with a trailing space, or in another case, matches
-    // the same rows: the expanded list stays expanded.
+    // the same rows: the expanded list stays expanded. The case change is
+    // one edit (a typed-over selection), never passing another filter.
     await user.type(filterBox(), " ");
     expect(names()).toHaveLength(100);
-    await user.clear(filterBox());
-    await user.type(filterBox(), "TEAM_");
+    const box = filterBox() as HTMLInputElement;
+    box.setSelectionRange(0, 1);
+    await user.keyboard("T");
+    expect(box).toHaveValue("Team_ ");
     expect(names()).toHaveLength(100);
 
     // A different filter does not carry the larger cap along.
     await user.clear(filterBox());
     expect(names()).toHaveLength(50);
+  });
+
+  it("starts at one page again on returning to a filter expanded earlier", async () => {
+    mockFetch(manyHandler);
+    renderApp("/catalogs/analytics");
+    const user = userEvent.setup();
+    await findHeading("Namespaces (123)");
+
+    await user.type(filterBox(), "team_");
+    await user.click(showMore());
+    expect(names()).toHaveLength(100);
+
+    await user.type(filterBox(), "1");
+    expect(heading("Namespaces (33 of 123)")).toBeInTheDocument();
+    await user.type(filterBox(), "{Backspace}");
+    expect(heading("Namespaces (121 of 123)")).toBeInTheDocument();
+    expect(names()).toHaveLength(50);
+  });
+
+  it("keeps the caret in place when the filter is edited mid-string", async () => {
+    mockFetch(manyHandler);
+    renderApp("/catalogs/analytics");
+    const user = userEvent.setup();
+    await findHeading("Namespaces (123)");
+
+    await user.type(filterBox(), "tm_1");
+    const box = filterBox() as HTMLInputElement;
+    box.setSelectionRange(1, 1);
+    // Two keystrokes: the second lands after the first only if the caret
+    // did not jump to the end in between.
+    await user.keyboard("ea");
+    expect(box).toHaveValue("team_1");
+    expect(box.selectionStart).toBe(3);
+    expect(heading("Namespaces (33 of 123)")).toBeInTheDocument();
+  });
+
+  it("lists a namespace named exactly as the filter before a page of longer matches", async () => {
+    // 60 names that contain "zebra" and sort before it.
+    const archives: Namespace[] = Array.from({ length: 60 }, (_, i) => ({
+      name: `archive_zebra_${i + 1}`,
+    }));
+    mockFetch(namespacesOf([...archives, { name: "Zebra" }, { name: "events" }]));
+    renderApp("/catalogs/analytics?ns=zebra");
+
+    expect(await findHeading("Namespaces (61 of 62)")).toBeInTheDocument();
+    expect(names()).toHaveLength(50);
+    expect(names().slice(0, 2)).toEqual(["Zebra", "archive_zebra_1"]);
+  });
+
+  it("lists an exact-match remote schema first too, with its badge", async () => {
+    mockFetch(
+      namespacesOf([
+        ...Array.from({ length: 60 }, (_, i) => ({ name: `archive_zebra_${i + 1}` })),
+        { name: "zebra", remote: true },
+        { name: "zebra_remote", remote: true },
+      ]),
+    );
+    renderApp("/catalogs/analytics?ns=zebra");
+    const user = userEvent.setup();
+
+    expect(await findHeading("Namespaces (62 of 62)")).toBeInTheDocument();
+    expect(names()[0]).toBe("zebra");
+    const row = screen.getByRole("link", { name: "zebra" }).closest("tr")!;
+    expect(within(row).getByText("remote")).toBeInTheDocument();
+    // Any other remote schema stays in the trailing group.
+    await user.click(showMore());
+    expect(names().slice(-2)).toEqual(["archive_zebra_60", "zebra_remote"]);
   });
 
   it("finds a remote schema past the first page and keeps its badge and link", async () => {
@@ -536,20 +627,19 @@ describe("CatalogPage namespaces panel", () => {
   });
 
   it("has no filter box while loading or on a catalog with no namespaces", async () => {
-    let release: (r: Response) => void = () => {};
-    const pending = new Promise<Response>((r) => (release = r));
-    const fetchMock = mockFetch(happyHandler);
-    const inner = fetchMock.getMockImplementation()!;
-    fetchMock.mockImplementation(async (input, init) =>
-      String(input) === `${base}/namespaces` ? pending : inner(input, init),
+    const { release } = mockFetchHolding(
+      happyHandler,
+      (url) => url === `${base}/namespaces`,
     );
-    renderApp("/catalogs/analytics");
+    // A filter in the URL, as a link or Back can carry one here.
+    renderApp("/catalogs/analytics?ns=x");
 
     await screen.findByText("data_path");
     expect(heading("Namespaces")).toBeInTheDocument();
     expect(screen.queryByLabelText("filter namespaces")).not.toBeInTheDocument();
 
     release(jsonResponse([]));
+    // Not "0 of 0": there is nothing for the filter to be a part of.
     expect(await findHeading("Namespaces (0)")).toBeInTheDocument();
     expect(screen.getByText("No namespaces yet.")).toBeInTheDocument();
     expect(screen.queryByLabelText("filter namespaces")).not.toBeInTheDocument();
@@ -607,11 +697,22 @@ describe("CatalogPage namespaces panel", () => {
     await user.click(showMore());
     expect(names()).toHaveLength(100);
 
-    // Same route, new :catalog — the page component stays mounted.
+    // Same route, new :catalog — the page component stays mounted, and
+    // with no filter on either side only the key resets the cap.
     await user.click(screen.getByRole("link", { name: "test-scratch" }));
     expect(await findHeading("Namespaces (120)")).toBeInTheDocument();
     expect(names()).toHaveLength(50);
     expect(filterBox()).toHaveValue("");
+
+    // And back, this time leaving a filter and an expanded list behind.
+    await user.type(filterBox(), "team_");
+    await user.click(showMore());
+    expect(names()).toHaveLength(100);
+    expect(screen.getByTestId("url")).toHaveTextContent("/catalogs/scratch?ns=team_");
+    await user.click(screen.getByRole("link", { name: "test-analytics" }));
+    expect(await findHeading("Namespaces (123)")).toBeInTheDocument();
+    expect(filterBox()).toHaveValue("");
+    expect(names()).toHaveLength(50);
   });
 
   it("filters to a namespace it has just created, so the new row is on screen", async () => {
@@ -635,5 +736,63 @@ describe("CatalogPage namespaces panel", () => {
     expect(await findHeading("Namespaces (1 of 124)")).toBeInTheDocument();
     expect(filterBox()).toHaveValue("zebra");
     expect(names()).toEqual(["zebra"]);
+  });
+
+  it("shows a created namespace before the listing is fetched again", async () => {
+    let posted = false;
+    const { release } = mockFetchHolding(
+      (url, init) => {
+        if (url === `${base}/namespaces` && init?.method === "POST") {
+          posted = true;
+          return jsonResponse({ name: "zebra" }, 201);
+        }
+        return manyHandler(url);
+      },
+      // The refetch the create triggers, not the first load.
+      (url, init) => url === `${base}/namespaces` && init?.method !== "POST" && posted,
+    );
+    renderApp("/catalogs/analytics");
+    const user = userEvent.setup();
+
+    await findHeading("Namespaces (123)");
+    await user.type(screen.getByLabelText("name"), "zebra");
+    await user.click(screen.getByRole("button", { name: "Create" }));
+
+    // The refetch is still out: the row is there and no "no match" shows.
+    expect(await findHeading("Namespaces (1 of 124)")).toBeInTheDocument();
+    expect(names()).toEqual(["zebra"]);
+    expect(screen.queryByText("No namespaces match.")).not.toBeInTheDocument();
+
+    release(jsonResponse([...many, { name: "zebra" }]));
+    await pause(20);
+    expect(names()).toEqual(["zebra"]);
+  });
+
+  it("leaves the URL alone when a create answers after the page was left", async () => {
+    const { fetchMock, release } = mockFetchHolding(
+      (url) =>
+        url.startsWith(`${base}/namespaces/Events/`) ? jsonResponse([]) : manyHandler(url),
+      (url, init) => url === `${base}/namespaces` && init?.method === "POST",
+    );
+    renderWithNav("/catalogs/analytics");
+    const user = userEvent.setup();
+
+    await findHeading("Namespaces (123)");
+    await user.type(screen.getByLabelText("name"), "zebra");
+    await user.click(screen.getByRole("button", { name: "Create" }));
+    await waitFor(() =>
+      expect(
+        fetchMock.mock.calls.some((c) => (c[1] as RequestInit | undefined)?.method === "POST"),
+      ).toBe(true),
+    );
+
+    // Away to a namespace while the POST is still out.
+    await user.click(screen.getByRole("link", { name: "Events" }));
+    const there = "/catalogs/analytics/namespaces/Events";
+    expect(screen.getByTestId("url")).toHaveTextContent(there);
+
+    release(jsonResponse({ name: "zebra" }, 201));
+    await pause(50);
+    expect(screen.getByTestId("url")).toHaveTextContent(new RegExp(`^${there}$`));
   });
 });

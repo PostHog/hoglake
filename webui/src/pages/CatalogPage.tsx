@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Link, useParams, useSearchParams } from "react-router-dom";
 import {
   useInfiniteQuery,
@@ -14,6 +14,7 @@ import {
   listSnapshots,
 } from "../api/client";
 import { addInt64, compareInt64 } from "../api/int64";
+import type { Namespace } from "../api/types";
 import { useProxySession } from "../components/Auth";
 import { ClampedText } from "../components/ClampedText";
 import { ErrorBox } from "../components/ErrorBox";
@@ -128,11 +129,17 @@ function CreateNamespaceForm({
   const [name, setName] = useState("");
   const nameError = identifierError(name);
   const mutation = useMutation({
-    mutationFn: () => createNamespace(catalog, name),
+    mutationFn: (newName: string) => createNamespace(catalog, newName),
+    // Cache work only: this callback still runs if the POST answers after
+    // the page has been left.
     onSuccess: (created) => {
-      setName("");
+      // The row is in the listing at once, not after the refetch below.
+      queryClient.setQueryData<Namespace[]>(["namespaces", catalog], (old) =>
+        old === undefined || old.some((ns) => ns.name === created.name)
+          ? old
+          : [...old, created],
+      );
       void queryClient.invalidateQueries({ queryKey: ["namespaces", catalog] });
-      onCreated(created.name);
     },
   });
   return (
@@ -141,7 +148,14 @@ function CreateNamespaceForm({
       onSubmit={(e) => {
         e.preventDefault();
         if (nameError) return;
-        mutation.mutate();
+        // Per-call, so it is skipped once the form has unmounted: a slow
+        // POST must not rewrite the URL of the page navigated to since.
+        mutation.mutate(name, {
+          onSuccess: (created) => {
+            setName("");
+            onCreated(created.name);
+          },
+        });
       }}
     >
       <h3>Create namespace</h3>
@@ -173,11 +187,20 @@ function NamespacesPanel({ catalog }: { catalog: string }) {
     queryFn: () => listNamespaces(catalog),
   });
   // The filter lives in the URL (?ns=), so Back from a namespace returns
-  // to the same filtered list. Replaced, not pushed: one history entry
-  // per page, not one per keystroke.
+  // to the same filtered list. The box itself is local state: the router
+  // applies a URL change in a transition, and a controlled input whose
+  // value arrives a render late loses its caret on a mid-string edit.
   const [searchParams, setSearchParams] = useSearchParams();
-  const filter = searchParams.get("ns") ?? "";
+  const urlFilter = searchParams.get("ns") ?? "";
+  const [filter, setFilterText] = useState(urlFilter);
+  // Values written to the URL that it has not shown yet, so that their
+  // arrival is not mistaken for a navigation and typed over the box.
+  const written = useRef<string[]>([]);
+  const lastUrlFilter = useRef(urlFilter);
   const setFilter = (value: string) => {
+    setFilterText(value);
+    written.current.push(value);
+    // Replaced, not pushed: one history entry per page, not per keystroke.
     setSearchParams(
       (prev) => {
         const next = new URLSearchParams(prev);
@@ -188,12 +211,35 @@ function NamespacesPanel({ catalog }: { catalog: string }) {
       { replace: true },
     );
   };
+  useEffect(() => {
+    if (urlFilter === filter) {
+      written.current = [];
+      lastUrlFilter.current = urlFilter;
+      return;
+    }
+    // The box is ahead of the URL: its own write is still on the way.
+    if (urlFilter === lastUrlFilter.current) return;
+    lastUrlFilter.current = urlFilter;
+    const echo = written.current.indexOf(urlFilter);
+    if (echo >= 0) {
+      written.current.splice(0, echo + 1);
+      return;
+    }
+    // Back, Forward or a link changed ?ns=: the box follows the URL.
+    written.current = [];
+    setFilterText(urlFilter);
+  }, [urlFilter, filter]);
   const needle = filter.trim().toLowerCase();
-  // The row cap belongs to the filter it was raised under: a different
-  // filter is a different list and starts at one page, while a keystroke
-  // that leaves the match unchanged (a trailing space) keeps the rows.
-  const [cap, setCap] = useState({ needle, limit: NAMESPACE_PAGE_SIZE });
-  const limit = cap.needle === needle ? cap.limit : NAMESPACE_PAGE_SIZE;
+  // The row cap belongs to one filter: any change of the effective filter
+  // starts the list at one page again, also when it returns to a filter
+  // expanded earlier. An edit that leaves it unchanged (a trailing space,
+  // a change of case) keeps the rows.
+  const [limit, setLimit] = useState(NAMESPACE_PAGE_SIZE);
+  const [limitNeedle, setLimitNeedle] = useState(needle);
+  if (limitNeedle !== needle) {
+    setLimitNeedle(needle);
+    setLimit(NAMESPACE_PAGE_SIZE);
+  }
   // GET .../namespaces is unpaged: this is the catalog's whole listing,
   // which is the precondition lib/sort.ts sets for sorting client-side.
   // Names in natural order (team_2 before team_18219), with remote
@@ -207,18 +253,20 @@ function NamespacesPanel({ catalog }: { catalog: string }) {
       ),
     [data],
   );
-  const matching = useMemo(
-    () =>
-      needle === ""
-        ? sorted
-        : sorted.filter((ns) => ns.name.toLowerCase().includes(needle)),
-    [sorted, needle],
-  );
+  // A namespace named exactly as the filter leads the matches, local or
+  // remote: it is the one asked for by name (a namespace just created
+  // above all), and a page of longer names containing it would hide it.
+  const matching = useMemo(() => {
+    if (needle === "") return sorted;
+    const found = sorted.filter((ns) => ns.name.toLowerCase().includes(needle));
+    const exact = (ns: Namespace) => ns.name.toLowerCase() === needle;
+    return [...found.filter(exact), ...found.filter((ns) => !exact(ns))];
+  }, [sorted, needle]);
   const shown = matching.slice(0, limit);
   const count =
     data === undefined
       ? null
-      : needle === ""
+      : needle === "" || data.length === 0
         ? formatCount(data.length)
         : `${formatCount(matching.length)} of ${formatCount(data.length)}`;
   return (
@@ -287,9 +335,7 @@ function NamespacesPanel({ catalog }: { catalog: string }) {
             <button
               type="button"
               className="load-more"
-              onClick={() =>
-                setCap({ needle, limit: limit + NAMESPACE_PAGE_SIZE })
-              }
+              onClick={() => setLimit(limit + NAMESPACE_PAGE_SIZE)}
             >
               {`Show more (${formatCount(shown.length)} of ${formatCount(matching.length)} shown)`}
             </button>
