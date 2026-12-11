@@ -95,22 +95,32 @@ internal class HogliteViews(
                     ) { CollidingNames.viewExists(name, ns.name) }
                 } else {
                     if (expectedViewUuid != null) {
+                        val targetId = existing!!.viewId
                         tx.expectOne(
-                            "SELECT COUNT(*) FROM views WHERE namespace_id = ? " +
-                                "AND name = ? AND dropped_snapshot IS NULL AND view_uuid = ?",
-                            ns.namespaceId,
-                            name,
+                            "SELECT COUNT(*) FROM views WHERE id = ? " +
+                                "AND dropped_snapshot IS NULL AND view_uuid = ?",
+                            targetId,
                             expectedViewUuid.toString(),
                         ) { HoglakeException.CommitConflict("view '$namespace.$name' expected_view_uuid mismatch") }
                     }
                     if (expectedDialect != null) {
-                        tx.expectZero(
-                            "SELECT COUNT(*) FROM views WHERE namespace_id = ? " +
-                                "AND name = ? AND dropped_snapshot IS NULL AND lower(dialect) != lower(?)",
-                            ns.namespaceId,
-                            name,
-                            expectedDialect,
-                        ) { HoglakeException.CommitConflict("view '$namespace.$name' dialect mismatch") }
+                        if (existing != null) {
+                            tx.expectZero(
+                                "SELECT COUNT(*) FROM views WHERE id = ? " +
+                                    "AND dropped_snapshot IS NULL AND lower(dialect) != lower(?)",
+                                existing.viewId,
+                                expectedDialect,
+                            ) { HoglakeException.CommitConflict("view '$namespace.$name' dialect mismatch") }
+                        } else {
+                            tx.expectZero(
+                                "SELECT COUNT(*) FROM views WHERE namespace_id = ? " +
+                                    "AND name = ? COLLATE NOCASE AND dropped_snapshot IS NULL " +
+                                    "AND lower(dialect) != lower(?)",
+                                ns.namespaceId,
+                                name,
+                                expectedDialect,
+                            ) { HoglakeException.CommitConflict("view '$namespace.$name' dialect mismatch") }
+                        }
                     }
                 }
                 val site = store.collidingNames.at(catalog, ns.namespaceId)
