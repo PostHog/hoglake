@@ -880,6 +880,7 @@ abstract class ServedReadSessionCases(authMode: String) {
             assertThat(totalsJson["file_count"].asLong()).isGreaterThan(0L)
             assertThat(totalsJson["file_size_bytes"].asLong()).isGreaterThan(0L)
             assertThat(totalsJson["delete_count"].asLong()).isGreaterThan(0L)
+            assertThat(totalsJson.has("totals_snapshot_id")).isFalse()
             assertThat(send(port, "$ns/tables/events?totals=TRUE", session()).statusCode()).isEqualTo(400)
             assertThat(send(port, "$ns/tables/events?snapshot=${head()}", session()).statusCode()).isEqualTo(400)
         }

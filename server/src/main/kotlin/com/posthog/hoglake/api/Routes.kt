@@ -566,7 +566,6 @@ fun Application.installApiRoutes(
                                                         fileCount = files.size.toLong(),
                                                         fileSizeBytes = fileSizeBytes,
                                                         deleteCount = deleteCount,
-                                                        totalsSnapshotId = base.readSnapshotId,
                                                     )
                                             }
                                         }
