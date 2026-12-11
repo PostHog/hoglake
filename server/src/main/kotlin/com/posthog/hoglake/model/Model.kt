@@ -1012,6 +1012,7 @@ data class TableInfo(
     val recordCount: Long?,
     val fileCount: Long?,
     val fileSizeBytes: Long?,
+    val deleteCount: Long? = null,
     /**
      * The snapshot the totals above are exact AS OF — the snapshot the
      * sampler captured when the published generation's scan began.

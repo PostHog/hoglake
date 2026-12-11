@@ -872,7 +872,15 @@ abstract class ServedReadSessionCases(authMode: String) {
                 send(port, scanPath(uuid = "00000000-0000-4000-8000-000000000000"), session()),
                 "an unknown uuid",
             )
-            assertThat(send(port, "$ns/tables/events?totals=true", session()).statusCode()).isEqualTo(400)
+            // Valid totals=true returns exact grant-checked counts; malformed values are rejected.
+            val totalsResp = send(port, "$ns/tables/events?totals=true", session())
+            assertThat(totalsResp.statusCode()).describedAs(totalsResp.body()).isEqualTo(200)
+            val totalsJson = mapper.readTree(totalsResp.body())
+            assertThat(totalsJson["record_count"].asLong()).isGreaterThan(0L)
+            assertThat(totalsJson["file_count"].asLong()).isGreaterThan(0L)
+            assertThat(totalsJson["file_size_bytes"].asLong()).isGreaterThan(0L)
+            assertThat(totalsJson["delete_count"].asLong()).isGreaterThan(0L)
+            assertThat(send(port, "$ns/tables/events?totals=TRUE", session()).statusCode()).isEqualTo(400)
             assertThat(send(port, "$ns/tables/events?snapshot=${head()}", session()).statusCode()).isEqualTo(400)
         }
     }
@@ -889,6 +897,10 @@ abstract class ServedReadSessionCases(authMode: String) {
                 val scan = send(port, scanPath(), session(imports = imports))
                 assertThat(scan.statusCode()).describedAs(scan.body()).isEqualTo(403)
                 assertThat(scan.body()).doesNotContain("a.parquet", "a.dv", "bucket", source, orgA)
+                val totals = send(port, "$ns/tables/events?totals=true", session(imports = imports))
+                assertThat(totals.statusCode()).describedAs(totals.body()).isEqualTo(403)
+                assertThat(totals.body())
+                    .doesNotContain("a.parquet", "a.dv", "bucket", source, orgA, "record_count", "delete_count")
             }
         }
     }

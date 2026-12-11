@@ -395,7 +395,7 @@ class CatalogStoreSelector(
                 throw HoglakeException.Validation("invalid create table body")
             }
             val colName = colObj.get("name")?.textValue() ?: throw HoglakeException.Validation("invalid column name")
-            if (colName.startsWith("_hog")) {
+            if (colName.lowercase(java.util.Locale.ROOT).startsWith("_hog")) {
                 throw HoglakeException.Validation("column name '$colName' uses reserved prefix '_hog'")
             }
         }
@@ -441,12 +441,12 @@ class CatalogStoreSelector(
                 throw HoglakeException.Validation("invalid alter table body")
             }
             val colName = colObj.get("name")?.textValue() ?: throw HoglakeException.Validation("invalid column name")
-            if (colName.startsWith("_hog")) {
+            if (colName.lowercase(java.util.Locale.ROOT).startsWith("_hog")) {
                 throw HoglakeException.Validation("column name '$colName' uses reserved prefix '_hog'")
             }
         }
         node.get("to")?.textValue()?.let { toName ->
-            if (toName.startsWith("_hog")) {
+            if (toName.lowercase(java.util.Locale.ROOT).startsWith("_hog")) {
                 throw HoglakeException.Validation("column name '$toName' uses reserved prefix '_hog'")
             }
         }
@@ -462,7 +462,7 @@ class CatalogStoreSelector(
         val node =
             parseStrictObject(
                 requestBody,
-                setOf("name", "dialect", "sql", "replace"),
+                setOf("name", "dialect", "sql", "replace", "expected_view_uuid", "expected_dialect"),
                 "invalid create view body",
             )
         return scopedJson.writeValueAsBytes(node)

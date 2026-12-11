@@ -1235,7 +1235,7 @@ class HogliteCatalogStore(
                 site,
                 CollidingNames.Kind.TABLE_VIEW,
                 HogliteNames.VIEW_FOLD_COLLISION,
-                listOf(namespace, name),
+                listOf(namespace, name, -1L),
                 name,
             ) { CollidingNames.viewExists(it, namespace) }
         return { results ->

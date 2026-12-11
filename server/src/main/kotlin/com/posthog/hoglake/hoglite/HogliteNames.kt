@@ -103,7 +103,12 @@ internal object HogliteNames {
         "FROM tables WHERE namespace = ? AND name = ? COLLATE NOCASE " +
             "AND dropped_snapshot IS NULL AND id <> ?"
 
-    /** Live views of a namespace fold-equal to a name. Args: namespace, name. */
+    /**
+     * Live views of a namespace (by STORED name) fold-equal to a name,
+     * other than the view with id `?` (the view being renamed or replaced;
+     * -1 for a create). Args: namespace, name, id.
+     */
     const val VIEW_FOLD_COLLISION =
-        "FROM views WHERE namespace = ? AND name = ? COLLATE NOCASE AND dropped_snapshot IS NULL"
+        "FROM views WHERE namespace = ? AND name = ? COLLATE NOCASE " +
+            "AND dropped_snapshot IS NULL AND id <> ?"
 }

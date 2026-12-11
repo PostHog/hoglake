@@ -26,7 +26,12 @@ class TableSpecParityTest {
     fun `every property the spec declares is sent by a full table answer, and nothing else is`() {
         val full =
             minimal.copy(
-                recordCount = 1, fileCount = 1, fileSizeBytes = 1, totalsSnapshotId = 8, totalsAsOf = Instant.EPOCH,
+                recordCount = 1,
+                fileCount = 1,
+                fileSizeBytes = 1,
+                deleteCount = 0,
+                totalsSnapshotId = 8,
+                totalsAsOf = Instant.EPOCH,
                 partitionSpec = AlterPartitionSpecDto(1, emptyList()), sortSpec = AlterSortSpecDto(1, emptyList()),
                 objectPrefixField = "team_id", comment = "c", snapshotId = 9, remote = true,
             )

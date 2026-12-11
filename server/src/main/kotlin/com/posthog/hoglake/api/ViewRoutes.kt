@@ -50,6 +50,8 @@ fun Application.installViewRoutes(
                         call.actorOrRefuse(req.author),
                         req.message,
                         req.replace,
+                        req.expectedViewUuid,
+                        req.expectedDialect,
                     ).toDto(),
                 )
             }

@@ -1794,14 +1794,24 @@ class ScopedNamespaceDispatchTest {
             val localBase = "$LOCAL_ONLY_PREFIX/catalogs/example-catalog/namespaces/reports"
             val tableItem = "$localBase/tables/metrics"
 
-            // Table totals opt-in forwards ?totals=true on local-only table GET.
-            body = tableSuccess
+            // Table totals opt-in forwards ?totals=true on local-only table GET and preserves count fields.
+            body =
+                tableSuccess.replace(
+                    "\"read_snapshot_id\": 5,",
+                    "\"read_snapshot_id\": 5, \"record_count\": 120, \"file_count\": 2, " +
+                        "\"file_size_bytes\": 4096, \"delete_count\": 5,",
+                )
             val totalsResp =
                 client.get("$tableItem?totals=true") {
                     header(HttpHeaders.Authorization, "Bearer $readOnlyJwt")
                 }
             assertThat(totalsResp.status).isEqualTo(HttpStatusCode.OK)
             assertThat(totalsResp.headers[LOCAL_ONLY_MARKER]).isEqualTo("true")
+            val totalsJson = mapper.readTree(totalsResp.bodyAsText())
+            assertThat(totalsJson["record_count"].asLong()).isEqualTo(120L)
+            assertThat(totalsJson["file_count"].asLong()).isEqualTo(2L)
+            assertThat(totalsJson["file_size_bytes"].asLong()).isEqualTo(4096L)
+            assertThat(totalsJson["delete_count"].asLong()).isEqualTo(5L)
 
             // Read-only session is refused on alter, truncate, view mutations, and CTAS.
             for (denied in listOf(
@@ -1841,8 +1851,23 @@ class ScopedNamespaceDispatchTest {
                 }
             assertThat(badGrantCtas.status).isEqualTo(HttpStatusCode.Forbidden)
 
-            // Writable session forwards alter, truncate, view CRUD/rename, and in-grant CTAS.
+            // Writable session forwards in-grant CTAS, alter, truncate, and view CRUD/rename.
             body = tableSuccess
+            assertThat(
+                client.post("$localBase/tables") {
+                    header(HttpHeaders.Authorization, "Bearer $writeJwt")
+                    header(HttpHeaders.ContentType, "application/json")
+                    setBody(
+                        """
+                        {
+                          "name": "ctas_ok",
+                          "columns": [{"name": "id", "type": "long", "nullable": true}],
+                          "add_files": [{"path": "s3://example-customer/data/team_42/part-1.parquet", "record_count": 3, "file_size_bytes": 1024}]
+                        }
+                        """.trimIndent(),
+                    )
+                }.status,
+            ).isEqualTo(HttpStatusCode.OK)
             assertThat(
                 client.post("$tableItem/alter") {
                     header(HttpHeaders.Authorization, "Bearer $writeJwt")
@@ -1899,6 +1924,7 @@ class ScopedNamespaceDispatchTest {
             val metaPrefix = "/v1/t/fixture_3/metadata/v1/catalogs/example-catalog/namespaces/reports"
             assertThat(requests.map { it.first }).containsExactly(
                 "GET $metaPrefix/tables/metrics?totals=true",
+                "POST $metaPrefix/tables",
                 "POST $metaPrefix/tables/metrics/alter",
                 "POST $metaPrefix/tables/metrics/truncate",
                 "GET $metaPrefix/views?after=v0",

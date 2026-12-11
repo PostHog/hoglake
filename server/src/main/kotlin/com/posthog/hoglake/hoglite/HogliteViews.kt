@@ -35,6 +35,8 @@ internal class HogliteViews(
         author: String?,
         message: String?,
         replace: Boolean,
+        expectedViewUuid: UUID?,
+        expectedDialect: String?,
     ): ViewInfo =
         Audit.audited(
             if (replace) "view_replace" else "view_create",
@@ -48,8 +50,30 @@ internal class HogliteViews(
                 Identifiers.validate("view", name)
                 if (sql.isBlank()) throw HoglakeException.Validation("view sql must not be blank")
                 if (dialect.isBlank()) throw HoglakeException.Validation("view dialect must not be blank")
+                if (expectedViewUuid != null && !replace) {
+                    throw HoglakeException.Validation("expected_view_uuid requires replace=true")
+                }
+                if (expectedDialect != null) {
+                    if (!replace) throw HoglakeException.Validation("expected_dialect requires replace=true")
+                    if (expectedDialect.isBlank()) {
+                        throw HoglakeException.Validation("expected_dialect must not be blank")
+                    }
+                }
                 val ns = store.liveNamespace(catalog, namespace)
                 val existing = if (replace) viewRow(catalog, ns, name) else null
+                if (expectedViewUuid != null && existing?.viewUuid != expectedViewUuid) {
+                    throw HoglakeException.CommitConflict(
+                        "view '$namespace.$name' expected_view_uuid mismatch",
+                    )
+                }
+                if (expectedDialect != null &&
+                    existing != null &&
+                    !existing.dialect.equals(expectedDialect, ignoreCase = true)
+                ) {
+                    throw HoglakeException.CommitConflict(
+                        "view '$namespace.$name' has dialect '${existing.dialect}', not '$expectedDialect'",
+                    )
+                }
 
                 val tx = HogliteTx()
                 // The namespace read above is a preflight: a dropNamespace that
@@ -62,27 +86,44 @@ internal class HogliteViews(
                     "SELECT COUNT(*) FROM namespaces WHERE id = ? AND dropped_snapshot IS NULL",
                     ns.namespaceId,
                 ) { HoglakeException.NotFound("namespace '$namespace' in catalog '$catalog'") }
-                val site = store.collidingNames.at(catalog, ns.namespaceId)
-                val views =
-                    if (!replace) {
-                        tx.expectZero(
+                if (!replace) {
+                    tx.expectZero(
+                        "SELECT COUNT(*) FROM views WHERE namespace_id = ? " +
+                            "AND name = ? AND dropped_snapshot IS NULL",
+                        ns.namespaceId,
+                        name,
+                    ) { CollidingNames.viewExists(name, ns.name) }
+                } else {
+                    if (expectedViewUuid != null) {
+                        tx.expectOne(
                             "SELECT COUNT(*) FROM views WHERE namespace_id = ? " +
-                                "AND name = ? AND dropped_snapshot IS NULL",
+                                "AND name = ? AND dropped_snapshot IS NULL AND view_uuid = ?",
                             ns.namespaceId,
                             name,
-                        ) { CollidingNames.viewExists(name, ns.name) }
-                        store.stageCollision(
-                            catalog,
-                            tx,
-                            site,
-                            CollidingNames.Kind.VIEW,
-                            HogliteNames.VIEW_FOLD_COLLISION,
-                            listOf(ns.name, name),
-                            name,
-                        ) { CollidingNames.viewExists(it, ns.name) }
-                    } else {
-                        { _ -> }
+                            expectedViewUuid.toString(),
+                        ) { HoglakeException.CommitConflict("view '$namespace.$name' expected_view_uuid mismatch") }
                     }
+                    if (expectedDialect != null) {
+                        tx.expectZero(
+                            "SELECT COUNT(*) FROM views WHERE namespace_id = ? " +
+                                "AND name = ? AND dropped_snapshot IS NULL AND lower(dialect) != lower(?)",
+                            ns.namespaceId,
+                            name,
+                            expectedDialect,
+                        ) { HoglakeException.CommitConflict("view '$namespace.$name' dialect mismatch") }
+                    }
+                }
+                val site = store.collidingNames.at(catalog, ns.namespaceId)
+                val views =
+                    store.stageCollision(
+                        catalog,
+                        tx,
+                        site,
+                        CollidingNames.Kind.VIEW,
+                        HogliteNames.VIEW_FOLD_COLLISION,
+                        listOf(ns.name, name, existing?.viewId ?: -1L),
+                        name,
+                    ) { CollidingNames.viewExists(it, ns.name) }
                 val tables =
                     store.stageCollision(
                         catalog,
@@ -97,16 +138,20 @@ internal class HogliteViews(
                 tx.insertSnapshotRow(author, message)
                 if (replace) {
                     if (existing != null) {
+                        tx.expectOne(
+                            "SELECT COUNT(*) FROM views WHERE id = ? AND dropped_snapshot IS NULL",
+                            existing.viewId,
+                        ) { HoglakeException.CommitConflict("view '$namespace.$name' changed concurrently") }
                         tx.add(
                             "INSERT INTO changes(snapshot_id, kind, object_id) " +
                                 "VALUES (${HogliteSchema.HEAD_SQL}, 'view_dropped', ?)",
                             existing.viewId,
                         )
-                        tx.add(
+                        tx.affectOne(
                             "UPDATE views SET dropped_snapshot = ${HogliteSchema.HEAD_SQL} " +
                                 "WHERE id = ? AND dropped_snapshot IS NULL",
                             existing.viewId,
-                        )
+                        ) { HoglakeException.CommitConflict("view '$namespace.$name' changed concurrently") }
                     } else {
                         tx.add(
                             "INSERT INTO changes(snapshot_id, kind, object_id) " +
@@ -329,7 +374,7 @@ internal class HogliteViews(
                         site,
                         CollidingNames.Kind.VIEW,
                         HogliteNames.VIEW_FOLD_COLLISION,
-                        listOf(ns.name, newName),
+                        listOf(ns.name, newName, view.viewId),
                         newName,
                     ) { CollidingNames.viewExists(it, ns.name) }
                 val tables =

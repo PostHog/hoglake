@@ -16,6 +16,7 @@ import org.jdbi.v3.core.Handle
 import org.jdbi.v3.core.Jdbi
 import org.jdbi.v3.core.kotlin.inTransactionUnchecked
 import org.jdbi.v3.core.kotlin.withHandleUnchecked
+import java.util.UUID
 
 /**
  * View DDL + reads, following the CatalogService commit pattern: one
@@ -46,6 +47,8 @@ class ViewService(
         author: String?,
         message: String?,
         replace: Boolean,
+        expectedViewUuid: UUID?,
+        expectedDialect: String?,
     ): ViewInfo =
         Audit.audited(
             if (replace) "view_replace" else "view_create",
@@ -58,6 +61,13 @@ class ViewService(
             Identifiers.validate("view", name)
             if (sql.isBlank()) throw HoglakeException.Validation("view sql must not be blank")
             if (dialect.isBlank()) throw HoglakeException.Validation("view dialect must not be blank")
+            if (expectedViewUuid != null && !replace) {
+                throw HoglakeException.Validation("expected_view_uuid requires replace=true")
+            }
+            if (expectedDialect != null) {
+                if (!replace) throw HoglakeException.Validation("expected_dialect requires replace=true")
+                if (expectedDialect.isBlank()) throw HoglakeException.Validation("expected_dialect must not be blank")
+            }
             jdbi.inTransactionUnchecked { h ->
                 val cat = requireCatalog(h, catalog)
                 Locks.acquireCatalogCommitLock(h, cat.catalogId, cat.name, CommitLockPath.DDL)
@@ -68,18 +78,30 @@ class ViewService(
                     } else {
                         null
                     }
-                if (existing == null) {
-                    // Against live views AND live tables: one name scope.
-                    RelationNames.requireFree(
-                        h,
-                        cat.catalogId,
-                        cat.name,
-                        ns,
-                        name,
-                        CollidingNames.Kind.VIEW,
-                        collidingNames,
+                if (expectedViewUuid != null && existing?.viewUuid != expectedViewUuid) {
+                    throw HoglakeException.CommitConflict(
+                        "view '$namespace.$name' expected_view_uuid mismatch",
                     )
                 }
+                if (expectedDialect != null &&
+                    existing != null &&
+                    !existing.dialect.equals(expectedDialect, ignoreCase = true)
+                ) {
+                    throw HoglakeException.CommitConflict(
+                        "view '$namespace.$name' has dialect '${existing.dialect}', not '$expectedDialect'",
+                    )
+                }
+                // Check against live views AND live tables (excluding only the view being replaced).
+                RelationNames.requireFree(
+                    h,
+                    cat.catalogId,
+                    cat.name,
+                    ns,
+                    name,
+                    CollidingNames.Kind.VIEW,
+                    collidingNames,
+                    selfViewId = existing?.viewId,
+                )
                 val alloc = CatalogRepo.allocateSnapshot(h, cat.catalogId)
                 SnapshotRepo.insert(h, cat.catalogId, alloc.snapshotId, alloc.schemaVersion, author, message)
                 if (existing != null) {
@@ -223,6 +245,7 @@ class ViewService(
                     newName,
                     CollidingNames.Kind.VIEW,
                     collidingNames,
+                    selfViewId = view.viewId,
                 )
                 val alloc = CatalogRepo.allocateSnapshot(h, cat.catalogId)
                 SnapshotRepo.insert(h, cat.catalogId, alloc.snapshotId, alloc.schemaVersion, author, message)

@@ -1472,8 +1472,8 @@ paths:
       summary: Dedicated read session only. The bound local table, never a relay.
       description: >
         As getLocalOnlyNamespace, for the bound table. The only accepted
-        query is none or exactly `totals=false`. The answer sets
-        `Cache-Control: no-store` and omits totals.
+        query is none, `totals=false`, or `totals=true`. The answer sets
+        `Cache-Control: no-store` and omits totals unless `totals=true`.
       parameters:
         - { $ref: "#/components/parameters/catalog" }
         - { $ref: "#/components/parameters/namespace" }
@@ -1481,7 +1481,7 @@ paths:
         - in: query
           name: totals
           required: false
-          schema: { type: boolean, enum: [false] }
+          schema: { type: boolean }
       responses:
         "200":
           description: Table
@@ -1555,6 +1555,24 @@ paths:
         - { $ref: "#/components/parameters/catalog" }
         - { $ref: "#/components/parameters/namespace" }
         - { $ref: "#/components/parameters/table" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [table_uuid, op]
+              properties:
+                table_uuid: { type: string, format: uuid }
+                base_snapshot_id: { type: integer, format: int64 }
+                op: { type: string, enum: [add_column, drop_column, rename_column, set_column_type, rename_table] }
+                new_name: { type: string }
+                column: { type: object }
+                from: { type: string }
+                to: { type: string }
+                name: { type: string }
+                type: { type: string }
+                type_params: { type: object }
       responses:
         "200":
           description: Altered table metadata
@@ -1578,6 +1596,15 @@ paths:
         - { $ref: "#/components/parameters/catalog" }
         - { $ref: "#/components/parameters/namespace" }
         - { $ref: "#/components/parameters/table" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [table_uuid]
+              properties:
+                table_uuid: { type: string, format: uuid }
       responses:
         "200":
           description: Truncated snapshot
@@ -1619,6 +1646,20 @@ paths:
       parameters:
         - { $ref: "#/components/parameters/catalog" }
         - { $ref: "#/components/parameters/namespace" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, dialect, sql]
+              properties:
+                name: { type: string }
+                dialect: { type: string }
+                sql: { type: string }
+                replace: { type: boolean, default: false }
+                expected_view_uuid: { type: string, format: uuid }
+                expected_dialect: { type: string }
       responses:
         "201":
           description: Created or replaced view
@@ -1694,6 +1735,15 @@ paths:
           in: path
           required: true
           schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [new_name]
+              properties:
+                new_name: { type: string }
       responses:
         "200":
           description: Renamed view
@@ -2668,6 +2718,9 @@ paths:
                   pattern: "^[A-Za-z_][A-Za-z0-9_-]{0,127}$"
                 sql: { type: string }
                 dialect: { type: string, default: trino }
+                replace: { type: boolean, default: false }
+                expected_view_uuid: { type: string, format: uuid }
+                expected_dialect: { type: string }
       responses:
         "201":
           description: Created
@@ -2729,6 +2782,19 @@ paths:
           in: path
           required: true
           schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [new_name]
+              properties:
+                author: { $ref: "#/components/schemas/OperationAuthor" }
+                message: { $ref: "#/components/schemas/OperationMessage" }
+                new_name:
+                  type: string
+                  pattern: "^[A-Za-z_][A-Za-z0-9_-]{0,127}$"
       responses:
         "200":
           description: Renamed view
@@ -5564,6 +5630,14 @@ components:
           type: integer
           format: int64
           description: Bytes across those files. Absent on the same terms.
+        delete_count:
+          type: integer
+          format: int64
+          description: >
+            Rows deleted by active deletion vectors across live data files.
+            Present on exact grant-checked totals responses (served read-session
+            and scoped local table GET with totals=true); absent on sampled or
+            totals-omitted responses.
         totals_snapshot_id:
           type: integer
           format: int64

@@ -509,14 +509,68 @@ fun Application.installApiRoutes(
                                             } else {
                                                 true
                                             }
-                                        val served =
+                                        val base =
                                             binding.reader.table(
                                                 call.table(),
                                                 call.longQuery("snapshot"),
                                                 call.instantQuery("at_timestamp"),
-                                                totals = includeTotals,
-                                            ).toDto().copy(remote = true)
-                                        call.respond(if (!includeTotals) served.withoutTotals() else served)
+                                                totals = !readSession && includeTotals,
+                                            )
+                                        var served = base.toDto().copy(remote = true)
+                                        if (readSession) {
+                                            served = served.withoutTotals()
+                                            if (includeTotals) {
+                                                val missing =
+                                                    HoglakeException.NotFound(
+                                                        "table '${call.namespace()}.${call.table()}' " +
+                                                            "in catalog '${call.catalog()}'",
+                                                    )
+                                                val grants =
+                                                    call.verifiedBackendAuthority?.storageGrants ?: throw missing
+                                                val checkGrants: (List<com.posthog.hoglake.model.ScanFile>) -> Unit =
+                                                    { files ->
+                                                        for (file in files) {
+                                                            val vector = file.deleteFile
+                                                            if (!grants.allowsRemoteTargetObject(file.dataFile.path) ||
+                                                                (
+                                                                    vector != null &&
+                                                                        !grants.allowsRemoteTargetObject(vector.path)
+                                                                )
+                                                            ) {
+                                                                throw HoglakeException.Forbidden("access denied")
+                                                            }
+                                                        }
+                                                    }
+                                                val files =
+                                                    binding.reader.scan(
+                                                        call.table(),
+                                                        base.readSnapshotId,
+                                                        null,
+                                                        columnStats = null,
+                                                        splitOffsets = false,
+                                                        validateFiles = checkGrants,
+                                                        pageable = false,
+                                                        expectedTableUuid = base.tableUuid,
+                                                    )
+                                                var recordCount = 0L
+                                                var fileSizeBytes = 0L
+                                                var deleteCount = 0L
+                                                for (file in files) {
+                                                    recordCount += file.dataFile.recordCount
+                                                    fileSizeBytes += file.dataFile.fileSizeBytes
+                                                    deleteCount += file.deleteFile?.deleteCount ?: 0L
+                                                }
+                                                served =
+                                                    served.copy(
+                                                        recordCount = recordCount,
+                                                        fileCount = files.size.toLong(),
+                                                        fileSizeBytes = fileSizeBytes,
+                                                        deleteCount = deleteCount,
+                                                        totalsSnapshotId = base.readSnapshotId,
+                                                    )
+                                            }
+                                        }
+                                        call.respond(served)
                                     }
                                     is CatalogBinding.Local -> {
                                         val reqSnapshot = call.longQuery("snapshot")

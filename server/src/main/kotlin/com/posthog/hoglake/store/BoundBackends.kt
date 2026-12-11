@@ -167,9 +167,22 @@ internal class BoundViews(
         author: String?,
         message: String?,
         replace: Boolean,
+        expectedViewUuid: UUID?,
+        expectedDialect: String?,
     ): ViewInfo {
         val stored = grant.write(catalog, namespace)
-        return inner.create(catalog, stored, name, sql, dialect, author, message, replace)
+        return inner.create(
+            catalog,
+            stored,
+            name,
+            sql,
+            dialect,
+            author,
+            message,
+            replace,
+            expectedViewUuid,
+            expectedDialect,
+        )
     }
 
     override fun get(

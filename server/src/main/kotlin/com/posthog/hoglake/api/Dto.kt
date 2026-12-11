@@ -444,6 +444,7 @@ fun TableInfo.toDto() =
         recordCount = recordCount,
         fileCount = fileCount,
         fileSizeBytes = fileSizeBytes,
+        deleteCount = deleteCount,
         totalsSnapshotId = totalsSnapshotId,
         totalsAsOf = totalsAsOf,
         partitionSpec = partitionSpec?.toAlterDto(),
@@ -965,6 +966,8 @@ data class CreateViewRequestDto(
     val sql: String,
     val dialect: String = "trino",
     val replace: Boolean = false,
+    val expectedViewUuid: UUID? = null,
+    val expectedDialect: String? = null,
     @JsonDeserialize(using = OperationTextDeserializer::class)
     val author: String? = null,
     @JsonDeserialize(using = OperationTextDeserializer::class)

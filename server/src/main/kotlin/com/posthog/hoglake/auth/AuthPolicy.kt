@@ -612,6 +612,7 @@ object AuthPolicy {
             HttpMethod.Post to "/v1/catalogs/$CATALOG/namespaces/{namespace}/tables/{table}/alter",
             HttpMethod.Post to "/v1/catalogs/$CATALOG/namespaces/{namespace}/views",
             HttpMethod.Delete to "/v1/catalogs/$CATALOG/namespaces/{namespace}/views/{view}",
+            HttpMethod.Post to "/v1/catalogs/$CATALOG/namespaces/{namespace}/views/{view}/rename",
             HttpMethod.Post to "/v1/catalogs/$CATALOG/uploads/renew",
             HttpMethod.Post to "/v1/catalogs/$CATALOG/uploads/abandon",
         )
