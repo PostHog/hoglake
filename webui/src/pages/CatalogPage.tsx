@@ -1,5 +1,5 @@
-import { useState } from "react";
-import { Link, useParams } from "react-router-dom";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { Link, useParams, useSearchParams } from "react-router-dom";
 import {
   useInfiniteQuery,
   useMutation,
@@ -14,6 +14,7 @@ import {
   listSnapshots,
 } from "../api/client";
 import { addInt64, compareInt64 } from "../api/int64";
+import type { Namespace } from "../api/types";
 import { useProxySession } from "../components/Auth";
 import { ClampedText } from "../components/ClampedText";
 import { ErrorBox } from "../components/ErrorBox";
@@ -21,10 +22,15 @@ import { formatSeconds } from "../components/maintenance";
 import { SkeletonBlock, SkeletonRows } from "../components/Skeleton";
 import { SnapshotId } from "../components/SnapshotId";
 import { ChangeBadge, RemoteBadge } from "../components/badges";
-import { formatTime } from "../lib/format";
+import { formatCount, formatTime } from "../lib/format";
 import { identifierError } from "../lib/names";
+import { cmpText } from "../lib/sort";
 
 const SNAPSHOT_PAGE_SIZE = 50;
+
+// Namespace rows shown before "Show more", and added by each click. One
+// page of snapshots' worth, so the two panels open about the same height.
+const NAMESPACE_PAGE_SIZE = SNAPSHOT_PAGE_SIZE;
 
 // Chars of a one-line message shown before it earns an expand control.
 // A millpond summary line runs ~110 chars, so this keeps the common case
@@ -112,14 +118,27 @@ function CatalogHeader({ catalog }: { catalog: string }) {
   );
 }
 
-function CreateNamespaceForm({ catalog }: { catalog: string }) {
+function CreateNamespaceForm({
+  catalog,
+  onCreated,
+}: {
+  catalog: string;
+  onCreated: (name: string) => void;
+}) {
   const queryClient = useQueryClient();
   const [name, setName] = useState("");
   const nameError = identifierError(name);
   const mutation = useMutation({
-    mutationFn: () => createNamespace(catalog, name),
-    onSuccess: () => {
-      setName("");
+    mutationFn: (newName: string) => createNamespace(catalog, newName),
+    // Cache work only: this callback still runs if the POST answers after
+    // the page has been left.
+    onSuccess: (created) => {
+      // The row is in the listing at once, not after the refetch below.
+      queryClient.setQueryData<Namespace[]>(["namespaces", catalog], (old) =>
+        old === undefined || old.some((ns) => ns.name === created.name)
+          ? old
+          : [...old, created],
+      );
       void queryClient.invalidateQueries({ queryKey: ["namespaces", catalog] });
     },
   });
@@ -129,7 +148,14 @@ function CreateNamespaceForm({ catalog }: { catalog: string }) {
       onSubmit={(e) => {
         e.preventDefault();
         if (nameError) return;
-        mutation.mutate();
+        // Per-call, so it is skipped once the form has unmounted: a slow
+        // POST must not rewrite the URL of the page navigated to since.
+        mutation.mutate(name, {
+          onSuccess: (created) => {
+            setName("");
+            onCreated(created.name);
+          },
+        });
       }}
     >
       <h3>Create namespace</h3>
@@ -160,44 +186,165 @@ function NamespacesPanel({ catalog }: { catalog: string }) {
     queryKey: ["namespaces", catalog],
     queryFn: () => listNamespaces(catalog),
   });
+  // The filter lives in the URL (?ns=), so Back from a namespace returns
+  // to the same filtered list. The box itself is local state: the router
+  // applies a URL change in a transition, and a controlled input whose
+  // value arrives a render late loses its caret on a mid-string edit.
+  const [searchParams, setSearchParams] = useSearchParams();
+  const urlFilter = searchParams.get("ns") ?? "";
+  const [filter, setFilterText] = useState(urlFilter);
+  // Values written to the URL that it has not shown yet, so that their
+  // arrival is not mistaken for a navigation and typed over the box.
+  const written = useRef<string[]>([]);
+  const lastUrlFilter = useRef(urlFilter);
+  const setFilter = (value: string) => {
+    setFilterText(value);
+    written.current.push(value);
+    // Replaced, not pushed: one history entry per page, not per keystroke.
+    setSearchParams(
+      (prev) => {
+        const next = new URLSearchParams(prev);
+        if (value === "") next.delete("ns");
+        else next.set("ns", value);
+        return next;
+      },
+      { replace: true },
+    );
+  };
+  useEffect(() => {
+    if (urlFilter === filter) {
+      written.current = [];
+      lastUrlFilter.current = urlFilter;
+      return;
+    }
+    // The box is ahead of the URL: its own write is still on the way.
+    if (urlFilter === lastUrlFilter.current) return;
+    lastUrlFilter.current = urlFilter;
+    const echo = written.current.indexOf(urlFilter);
+    if (echo >= 0) {
+      written.current.splice(0, echo + 1);
+      return;
+    }
+    // Back, Forward or a link changed ?ns=: the box follows the URL.
+    written.current = [];
+    setFilterText(urlFilter);
+  }, [urlFilter, filter]);
+  const needle = filter.trim().toLowerCase();
+  // The row cap belongs to one filter: any change of the effective filter
+  // starts the list at one page again, also when it returns to a filter
+  // expanded earlier. An edit that leaves it unchanged (a trailing space,
+  // a change of case) keeps the rows.
+  const [limit, setLimit] = useState(NAMESPACE_PAGE_SIZE);
+  const [limitNeedle, setLimitNeedle] = useState(needle);
+  if (limitNeedle !== needle) {
+    setLimitNeedle(needle);
+    setLimit(NAMESPACE_PAGE_SIZE);
+  }
+  // GET .../namespaces is unpaged: this is the catalog's whole listing,
+  // which is the precondition lib/sort.ts sets for sorting client-side.
+  // Names in natural order (team_2 before team_18219), with remote
+  // schemas kept as the trailing group the server lists them in.
+  const sorted = useMemo(
+    () =>
+      [...(data ?? [])].sort(
+        (a, b) =>
+          Number(a.remote === true) - Number(b.remote === true) ||
+          cmpText(a.name, b.name),
+      ),
+    [data],
+  );
+  // A namespace named exactly as the filter leads the matches, local or
+  // remote: it is the one asked for by name (a namespace just created
+  // above all), and a page of longer names containing it would hide it.
+  const matching = useMemo(() => {
+    if (needle === "") return sorted;
+    const found = sorted.filter((ns) => ns.name.toLowerCase().includes(needle));
+    const exact = (ns: Namespace) => ns.name.toLowerCase() === needle;
+    return [...found.filter(exact), ...found.filter((ns) => !exact(ns))];
+  }, [sorted, needle]);
+  const shown = matching.slice(0, limit);
+  const count =
+    data === undefined
+      ? null
+      : needle === "" || data.length === 0
+        ? formatCount(data.length)
+        : `${formatCount(matching.length)} of ${formatCount(data.length)}`;
   return (
     <section className="panel">
-      <h2>Namespaces</h2>
+      <h2>
+        Namespaces
+        {count !== null && (
+          <>
+            {" "}
+            <span className="subtle">{`(${count})`}</span>
+          </>
+        )}
+      </h2>
       {isError ? (
         <ErrorBox error={error} />
       ) : (
-        <table className="data-table">
-          <thead>
-            <tr>
-              <th>name</th>
-            </tr>
-          </thead>
-          {isPending ? (
-            <SkeletonRows rows={3} cols={1} />
-          ) : (
-            <tbody>
-              {data.length === 0 && (
-                <tr>
-                  <td className="empty">No namespaces yet.</td>
-                </tr>
-              )}
-              {data.map((ns) => (
-                <tr key={ns.name}>
-                  <td>
-                    <Link
-                      to={`/catalogs/${encodeURIComponent(catalog)}/namespaces/${encodeURIComponent(ns.name)}`}
-                    >
-                      {ns.name}
-                    </Link>
-                    {ns.remote === true && <> <RemoteBadge /></>}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
+        <>
+          {data !== undefined && data.length > 0 && (
+            <div className="form-row">
+              <label>
+                filter
+                <input
+                  value={filter}
+                  onChange={(e) => setFilter(e.target.value)}
+                  placeholder="namespace…"
+                  aria-label="filter namespaces"
+                />
+              </label>
+            </div>
           )}
-        </table>
+          <table className="data-table">
+            <thead>
+              <tr>
+                <th>name</th>
+              </tr>
+            </thead>
+            {isPending ? (
+              <SkeletonRows rows={3} cols={1} />
+            ) : (
+              <tbody>
+                {matching.length === 0 && (
+                  <tr>
+                    <td className="empty">
+                      {data.length === 0
+                        ? "No namespaces yet."
+                        : "No namespaces match."}
+                    </td>
+                  </tr>
+                )}
+                {shown.map((ns) => (
+                  <tr key={ns.name}>
+                    <td>
+                      <Link
+                        to={`/catalogs/${encodeURIComponent(catalog)}/namespaces/${encodeURIComponent(ns.name)}`}
+                      >
+                        {ns.name}
+                      </Link>
+                      {ns.remote === true && <> <RemoteBadge /></>}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            )}
+          </table>
+          {matching.length > limit && (
+            <button
+              type="button"
+              className="load-more"
+              onClick={() => setLimit(limit + NAMESPACE_PAGE_SIZE)}
+            >
+              {`Show more (${formatCount(shown.length)} of ${formatCount(matching.length)} shown)`}
+            </button>
+          )}
+        </>
       )}
-      {canWrite && <CreateNamespaceForm catalog={catalog} />}
+      {/* A new namespace can sort past the cap or fall outside the
+          filter; filtering to its name puts it on screen. */}
+      {canWrite && <CreateNamespaceForm catalog={catalog} onCreated={setFilter} />}
     </section>
   );
 }
@@ -345,7 +492,8 @@ export function CatalogPage() {
       </div>
       <CatalogHeader catalog={catalog} />
       <div className="two-col">
-        <NamespacesPanel catalog={catalog} />
+        {/* Keyed: the shown-row count belongs to one catalog. */}
+        <NamespacesPanel key={catalog} catalog={catalog} />
         <SnapshotsPanel catalog={catalog} />
       </div>
     </section>
