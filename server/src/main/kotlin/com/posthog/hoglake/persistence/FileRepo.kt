@@ -397,6 +397,19 @@ object FileRepo {
          ORDER BY s.data_file_id, s.field_id
         """
 
+    internal fun directColumnStatsSql(
+        filtered: Boolean,
+        sizes: Boolean = false,
+    ): String =
+        """
+        SELECT s.data_file_id, s.field_id, s.value_count, s.null_count, s.nan_count,
+               ${if (sizes) "octet_length(s.lower_bound) AS lower_bytes, octet_length(s.upper_bound) AS upper_bytes" else "s.lower_bound, s.upper_bound"}
+          FROM hog_file_column_stats s
+         WHERE s.catalog_id = :catalogId AND s.data_file_id = ANY(:fileIds)
+           ${if (filtered) "AND s.field_id = ANY(:fieldIds)" else ""}
+         ORDER BY s.data_file_id, s.field_id
+        """
+
     /**
      * The stats rows of the files [dataFileIds] of [tableId], grouped by
      * data file id as [providedColumnStatsAt] groups them. Only those
@@ -409,13 +422,50 @@ object FileRepo {
         tableId: Long,
         dataFileIds: Collection<Long>,
         fieldIds: Set<Long>?,
+    ): Map<Long, List<ColumnStats>> =
+        queryColumnStatsOf(
+            handle,
+            scopedColumnStatsSql(filtered = fieldIds != null),
+            catalogId,
+            dataFileIds,
+            fieldIds,
+            tableId = tableId,
+        )
+
+    /**
+     * Direct `hog_file_column_stats` read for callers that already proved
+     * `table_id` and `stats_state = 'provided'` on visible files
+     * ([directColumnStatsSql]). Avoids re-joining `hog_data_file`.
+     */
+    fun columnStatsOf(
+        handle: Handle,
+        catalogId: Long,
+        dataFileIds: Collection<Long>,
+        fieldIds: Set<Long>?,
+    ): Map<Long, List<ColumnStats>> =
+        queryColumnStatsOf(
+            handle,
+            directColumnStatsSql(filtered = fieldIds != null),
+            catalogId,
+            dataFileIds,
+            fieldIds,
+            tableId = null,
+        )
+
+    private fun queryColumnStatsOf(
+        handle: Handle,
+        sql: String,
+        catalogId: Long,
+        dataFileIds: Collection<Long>,
+        fieldIds: Set<Long>?,
+        tableId: Long?,
     ): Map<Long, List<ColumnStats>> {
         if (dataFileIds.isEmpty()) return emptyMap()
         val query =
-            handle.createQuery(scopedColumnStatsSql(filtered = fieldIds != null))
+            handle.createQuery(sql)
                 .bind("catalogId", catalogId)
-                .bind("tableId", tableId)
                 .bindArray("fileIds", Long::class.javaObjectType, dataFileIds.toList())
+        if (tableId != null) query.bind("tableId", tableId)
         if (fieldIds != null) query.bindArray("fieldIds", Long::class.javaObjectType, fieldIds.toList())
         return query
             .map { rs, ctx -> rs.getLong("data_file_id") to scanColumnStatsMapper.map(rs, ctx) }
@@ -445,13 +495,52 @@ object FileRepo {
         tableId: Long,
         dataFileIds: Collection<Long>,
         fieldIds: Set<Long>,
+    ): Map<Long, List<ColumnStatsSize>> =
+        queryColumnStatsSizesOf(
+            handle,
+            scopedColumnStatsSql(filtered = true, sizes = true),
+            catalogId,
+            dataFileIds,
+            fieldIds,
+            tableId = tableId,
+        )
+
+    /**
+     * Direct `hog_file_column_stats` size read for callers that already proved
+     * `table_id` and `stats_state = 'provided'` on visible files
+     * ([directColumnStatsSql] with `sizes`). Avoids re-joining `hog_data_file`.
+     */
+    fun columnStatsSizesOf(
+        handle: Handle,
+        catalogId: Long,
+        dataFileIds: Collection<Long>,
+        fieldIds: Set<Long>,
+    ): Map<Long, List<ColumnStatsSize>> =
+        queryColumnStatsSizesOf(
+            handle,
+            directColumnStatsSql(filtered = true, sizes = true),
+            catalogId,
+            dataFileIds,
+            fieldIds,
+            tableId = null,
+        )
+
+    private fun queryColumnStatsSizesOf(
+        handle: Handle,
+        sql: String,
+        catalogId: Long,
+        dataFileIds: Collection<Long>,
+        fieldIds: Set<Long>,
+        tableId: Long?,
     ): Map<Long, List<ColumnStatsSize>> {
         if (dataFileIds.isEmpty() || fieldIds.isEmpty()) return emptyMap()
-        return handle.createQuery(scopedColumnStatsSql(filtered = true, sizes = true))
-            .bind("catalogId", catalogId)
-            .bind("tableId", tableId)
-            .bindArray("fileIds", Long::class.javaObjectType, dataFileIds.toList())
-            .bindArray("fieldIds", Long::class.javaObjectType, fieldIds.toList())
+        val query =
+            handle.createQuery(sql)
+                .bind("catalogId", catalogId)
+                .bindArray("fileIds", Long::class.javaObjectType, dataFileIds.toList())
+                .bindArray("fieldIds", Long::class.javaObjectType, fieldIds.toList())
+        if (tableId != null) query.bind("tableId", tableId)
+        return query
             .map { rs, _ ->
                 rs.getLong("data_file_id") to
                     ColumnStatsSize(

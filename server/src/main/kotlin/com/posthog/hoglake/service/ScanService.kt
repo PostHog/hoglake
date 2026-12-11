@@ -20,6 +20,7 @@ import org.jdbi.v3.core.Jdbi
 import org.jdbi.v3.core.kotlin.withHandleUnchecked
 import java.sql.ResultSet
 import java.time.Instant
+import java.util.UUID
 
 /**
  * Read planning: the data files visible at a snapshot, each paired with
@@ -269,12 +270,16 @@ class ScanService(
         splitOffsets: Boolean = false,
         validateFiles: ((List<ScanFile>) -> Unit)? = null,
         pageable: Boolean = true,
+        expectedTableUuid: UUID? = null,
     ): List<ScanFile> =
         jdbi.withHandleUnchecked { h ->
             val target = resolve(h, catalog, namespace, table, snapshot, atTimestamp)
             val cat = target.cat
             val at = target.at
             val t = target.t
+            if (expectedTableUuid != null && t.tableUuid != expectedTableUuid) {
+                throw HoglakeException.NotFound("table '$namespace.$table' in catalog '$catalog'")
+            }
             h.createQuery(
                 """
             SELECT df.data_file_id, df.table_id, df.path, df.file_format,
@@ -494,7 +499,7 @@ class ScanService(
                 if (byFieldId == null || wanted == null) {
                     readBack.associate { it.dataFileId to it.file!! }
                 } else {
-                    withPageStats(h, cat.catalogId, t.tableId, readBack, wanted, byFieldId, ::extra, budget)
+                    withPageStats(h, cat.catalogId, readBack, wanted, byFieldId, ::extra, budget)
                 }
             // A visible row this statement did not read back: the next statement starts at it.
             var readOn = false
@@ -569,7 +574,6 @@ class ScanService(
     private fun withPageStats(
         h: Handle,
         catalogId: Long,
-        tableId: Long,
         readBack: List<PageRow>,
         wanted: Set<Long>,
         byFieldId: Map<Long, Pair<String, Column>>,
@@ -578,10 +582,9 @@ class ScanService(
     ): Map<Long, ScanFile> {
         fun provided(row: PageRow) = row.file!!.dataFile.statsState == StatsState.PROVIDED
         val sizes =
-            FileRepo.providedColumnStatsSizesOf(
+            FileRepo.columnStatsSizesOf(
                 h,
                 catalogId,
-                tableId,
                 readBack.filter(::provided).map { it.dataFileId },
                 wanted,
             )
@@ -602,10 +605,9 @@ class ScanService(
             if (wanted.isEmpty()) {
                 emptyMap()
             } else {
-                FileRepo.providedColumnStatsOf(
+                FileRepo.columnStatsOf(
                     h,
                     catalogId,
-                    tableId,
                     candidates.filter(::provided).map { it.dataFileId },
                     wanted,
                 )

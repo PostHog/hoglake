@@ -8,6 +8,10 @@ import org.assertj.core.api.Assertions.assertThat
 import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
+import java.nio.ByteBuffer
+import java.nio.CharBuffer
+import java.nio.charset.CodingErrorAction
+import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.UUID
@@ -321,5 +325,50 @@ class ReadSessionProfileTest {
         assertThat(
             writable.allowsPrimaryCatalogWrite("other-catalog", "s3://example-customer/data/team_42/a.parquet"),
         ).isFalse()
+    }
+
+    @Test
+    fun `strictUtf8ByteLength matches UTF-8 CodingErrorAction REPORT across valid and malformed inputs`() {
+        fun referenceUtf8Length(
+            value: String,
+            maxBytes: Int,
+        ): Int? {
+            val encoder =
+                StandardCharsets.UTF_8
+                    .newEncoder()
+                    .onMalformedInput(CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(CodingErrorAction.REPORT)
+            val output = ByteBuffer.allocate(maxBytes)
+            val result = encoder.encode(CharBuffer.wrap(value), output, true)
+            if (!result.isUnderflow || !encoder.flush(output).isUnderflow) return null
+            return output.position()
+        }
+
+        val samples =
+            listOf(
+                "",
+                "a",
+                "tables/team_id=42/part.parquet",
+                "é",
+                "é".repeat(512),
+                "€",
+                "€".repeat(341),
+                "\uD83D\uDE00",
+                "a\uD83D\uDE00b\uD83D\uDE80",
+                "\uD800",
+                "\uDC00",
+                "prefix\uD800",
+                "prefix\uD800suffix",
+                "prefix\uDC00suffix",
+                "\uDC00\uD800",
+                "\uD83D\uDE00\uD800",
+            )
+        for (sample in samples) {
+            for (maxBytes in listOf(0, 1, 2, 3, 4, 16, 1024)) {
+                assertThat(ReadSessionProfile.strictUtf8ByteLength(sample, maxBytes))
+                    .describedAs("sample=%s maxBytes=%d", sample.map { "\\u%04X".format(it.code) }, maxBytes)
+                    .isEqualTo(referenceUtf8Length(sample, maxBytes))
+            }
+        }
     }
 }

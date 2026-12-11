@@ -14,6 +14,7 @@ import com.posthog.hoglake.auth.installAuth
 import com.posthog.hoglake.auth.installNamespaceGate
 import com.posthog.hoglake.configureApiListener
 import com.posthog.hoglake.configureHoglakeWire
+import com.posthog.hoglake.installJsonCompression
 import com.posthog.hoglake.model.CatalogInfo
 import com.posthog.hoglake.observability.Metrics
 import com.posthog.hoglake.observability.RequestId
@@ -21,7 +22,9 @@ import com.sun.net.httpserver.HttpExchange
 import com.sun.net.httpserver.HttpServer
 import io.ktor.client.request.get
 import io.ktor.client.request.header
+import io.ktor.client.statement.bodyAsBytes
 import io.ktor.client.statement.bodyAsText
+import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.serialization.jackson.jackson
@@ -31,6 +34,9 @@ import io.ktor.server.engine.embeddedServer
 import io.ktor.server.netty.Netty
 import io.ktor.server.plugins.contentnegotiation.ContentNegotiation
 import io.ktor.server.plugins.statuspages.StatusPages
+import io.ktor.server.response.respondText
+import io.ktor.server.routing.get
+import io.ktor.server.routing.routing
 import io.ktor.server.testing.ApplicationTestBuilder
 import io.ktor.server.testing.testApplication
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry
@@ -41,6 +47,7 @@ import org.awaitility.Awaitility.await
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
+import java.io.ByteArrayOutputStream
 import java.lang.reflect.Proxy
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -57,6 +64,8 @@ import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.zip.GZIPInputStream
+import java.util.zip.GZIPOutputStream
 
 /**
  * The relay transport of a remote schema's Client (plan row 1.3c,
@@ -161,13 +170,16 @@ class MountHostClientTest {
     fun unbindMetrics() = Metrics.clear()
 
     /** The schema's reader: the session profile and its `remote_schemas` claim; [rtg] places `lake`. */
-    private fun scoped(rtg: String = ""): String =
+    private fun scoped(
+        rtg: String = "",
+        remoteSchemas: String = """{"posthog":["read"]}""",
+    ): String =
         TestTokens.mint(
             pair,
             TestTokens.scopedClaims(
                 catalogs = """{"lake":["read"]}""",
                 extra =
-                    TestTokens.sessionProfile("lake", """{"posthog":["read"]}""") +
+                    TestTokens.sessionProfile("lake", remoteSchemas) +
                         if (rtg.isEmpty()) "" else ""","rtg":$rtg""",
             ),
         )
@@ -195,6 +207,7 @@ class MountHostClientTest {
         installAuth(AuthService(mode, verifier))
         installNamespaceGate(selector)
         install(ContentNegotiation) { jackson { configureHoglakeWire() } }
+        installJsonCompression()
         install(StatusPages) { installErrorMapping() }
         installApiRoutes(selector)
         installScanRoutes(selector)
@@ -207,6 +220,7 @@ class MountHostClientTest {
         maxConcurrent: Int = 4,
         prebufferBytes: Int = MountHostClient.PREBUFFER_BYTES,
         match: MountMatch = MountMatch.Namespace("posthog"),
+        remoteName: String? = null,
     ) = MountHostClient(
         MountHost(
             id = UUID.randomUUID(),
@@ -219,6 +233,7 @@ class MountHostClientTest {
             maxConcurrent = maxConcurrent,
             // The stub Hosts speak http, which a remote schema's entry must opt in to.
             allowInsecureHttp = true,
+            remoteName = remoteName,
         ),
         prebufferBytes = prebufferBytes,
     )
@@ -557,11 +572,25 @@ class MountHostClientTest {
         port: Int,
         path: String,
         token: String,
+        acceptEncoding: String? = null,
     ): HttpResponse<ByteArray> =
         HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).build().use { http ->
-            val request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:$port$path")).GET()
-            http.send(request.header("Authorization", "Bearer $token").build(), HttpResponse.BodyHandlers.ofByteArray())
+            val request =
+                HttpRequest.newBuilder(URI.create("http://127.0.0.1:$port$path"))
+                    .GET()
+                    .header("Authorization", "Bearer $token")
+                    .also { builder -> acceptEncoding?.let { builder.header("Accept-Encoding", it) } }
+                    .build()
+            http.send(request, HttpResponse.BodyHandlers.ofByteArray())
         }
+
+    private fun gzipBytes(data: ByteArray): ByteArray =
+        ByteArrayOutputStream().use { out ->
+            GZIPOutputStream(out).use { it.write(data) }
+            out.toByteArray()
+        }
+
+    private fun gunzipBytes(data: ByteArray): ByteArray = GZIPInputStream(data.inputStream()).use { it.readAllBytes() }
 
     @Test
     fun `a large body is streamed through byte for byte`() {
@@ -776,6 +805,193 @@ class MountHostClientTest {
                     engine.stop(0)
                 }
             }
+        }
+    }
+
+    @Test
+    fun `prebuffered and streamed gzip responses pass through unchanged without double-compressing`() {
+        StubHost().use { host ->
+            val smallJson = ("[" + (1..40).joinToString(",") { """{"data_file_id":$it}""" } + "]").toByteArray()
+            val smallGz = gzipBytes(smallJson)
+            host.answer = { exchange ->
+                exchange.responseHeaders.add("Content-Type", "application/json")
+                exchange.responseHeaders.add("Content-Encoding", "gzip")
+                exchange.sendResponseHeaders(200, smallGz.size.toLong())
+                exchange.responseBody.use { it.write(smallGz) }
+            }
+            client(host) {
+                val response =
+                    client.get(scan) {
+                        header(HttpHeaders.Authorization, "Bearer ${scoped()}")
+                        header(HttpHeaders.AcceptEncoding, "gzip")
+                    }
+                assertThat(response.status).isEqualTo(HttpStatusCode.OK)
+                assertThat(response.headers[HttpHeaders.ContentEncoding]).isEqualTo("gzip")
+                assertThat(response.headers[HttpHeaders.Vary]).contains("Accept-Encoding")
+                // Exact raw gzipped bytes relayed without re-compressing.
+                assertThat(response.bodyAsBytes()).isEqualTo(smallGz)
+                assertThat(gunzipBytes(response.bodyAsBytes())).isEqualTo(smallJson)
+                assertThat(host.seen.single().headers["accept-encoding"]).containsExactly("gzip")
+            }
+        }
+
+        // Large streamed gzipped body (> prebufferBytes), chunked from Host, over real Netty.
+        StubHost().use { host ->
+            val largeJson =
+                ("[" + (1..80_000).joinToString(",") { """{"data_file_id":$it,"path":"s3://b/k/$it.parquet"}""" } + "]")
+                    .toByteArray()
+            val largeGz = gzipBytes(largeJson)
+            assertThat(largeGz.size).isGreaterThan(4096)
+            host.answer = { exchange ->
+                exchange.responseHeaders.add("Content-Type", "application/json")
+                exchange.responseHeaders.add("Content-Encoding", "gzip")
+                exchange.sendResponseHeaders(200, 0)
+                exchange.responseBody.use { out ->
+                    var offset = 0
+                    while (offset < largeGz.size) {
+                        val end = minOf(offset + 512, largeGz.size)
+                        out.write(largeGz, offset, end - offset)
+                        out.flush()
+                        offset = end
+                    }
+                }
+            }
+            onNetty(hostClient(host.origin, maxResponseBytes = 8L shl 20, prebufferBytes = 1_024)) { port ->
+                val response = fetch(port, scan, scoped(), acceptEncoding = "gzip")
+                assertThat(response.statusCode()).isEqualTo(200)
+                assertThat(response.headers().firstValue("Content-Encoding")).hasValue("gzip")
+                assertThat(response.headers().allValues("Vary").joinToString(",")).contains("Accept-Encoding")
+                assertThat(response.body()).isEqualTo(largeGz)
+                assertThat(gunzipBytes(response.body())).isEqualTo(largeJson)
+            }
+        }
+    }
+
+    @Test
+    fun `streamed gzip failure mid-body cuts the connection and releases permits`() {
+        val largeJson =
+            ("[" + (1..80_000).joinToString(",") { """{"data_file_id":$it,"path":"s3://b/k/$it.parquet"}""" } + "]")
+                .toByteArray()
+        val largeGz = gzipBytes(largeJson)
+        assertThat(largeGz.size).isGreaterThan(50_000)
+        val failures =
+            mapOf<String, (HttpExchange) -> Unit>(
+                "response_too_large" to { exchange ->
+                    exchange.responseHeaders.add("Content-Type", "application/json")
+                    exchange.responseHeaders.add("Content-Encoding", "gzip")
+                    exchange.sendResponseHeaders(200, 0)
+                    exchange.responseBody.use { it.write(largeGz) }
+                },
+                "unavailable" to { exchange ->
+                    exchange.responseHeaders.add("Content-Type", "application/json")
+                    exchange.responseHeaders.add("Content-Encoding", "gzip")
+                    exchange.sendResponseHeaders(200, largeGz.size.toLong())
+                    exchange.responseBody.write(largeGz, 0, 4_096)
+                    exchange.responseBody.flush()
+                },
+            )
+        for ((reason, answer) in failures) {
+            StubHost().use { host ->
+                val registry = SimpleMeterRegistry().also { Metrics.bind(it) }
+                host.answer = answer
+                val proxy = hostClient(host.origin, maxResponseBytes = 20_000, prebufferBytes = 1_024)
+                onNetty(proxy) { port ->
+                    assertThatThrownBy { fetch(port, scan, scoped(), acceptEncoding = "gzip") }
+                        .describedAs(reason)
+                        .isInstanceOf(java.io.IOException::class.java)
+                    await().atMost(Duration.ofSeconds(5)).untilAsserted {
+                        assertThat(proxy.cap.availablePermits()).isEqualTo(4)
+                    }
+                }
+                val errors = registry.find("hoglake_mount_proxy_upstream_errors_total").counters()
+                assertThat(errors.map { it.id.getTag("reason") }).containsExactly(reason)
+                assertThat(errors.single().count()).isGreaterThanOrEqualTo(1.0)
+                Metrics.clear()
+            }
+        }
+    }
+
+    @Test
+    fun `rewrite routes and q=0 requests ask for identity and reject unexpected gzip`() {
+        // Rewritten namespace route must ask Host for identity even if caller asks for gzip.
+        StubHost().use { host ->
+            val aliasedToken = scoped(remoteSchemas = """{"upstream_ns":["read"]}""")
+            host.answer = { it.json(200, """{"name":"upstream_ns"}""") }
+            client(host, client = hostClient(host.origin, remoteName = "upstream_ns")) {
+                val response =
+                    client.get(schema) {
+                        header(HttpHeaders.Authorization, "Bearer $aliasedToken")
+                        header(HttpHeaders.AcceptEncoding, "gzip")
+                    }
+                assertThat(response.status).isEqualTo(HttpStatusCode.OK)
+                assertThat(response.bodyAsText()).isEqualTo("""{"name":"posthog"}""")
+                assertThat(host.seen.single().headers["accept-encoding"]).containsExactly("identity")
+            }
+            // If Host ignores Accept-Encoding: identity on a rewritten route and sends gzip, refuse with 502.
+            host.answer = { it.json(200, "{}", headers = mapOf("Content-Encoding" to "gzip")) }
+            client(host, client = hostClient(host.origin, remoteName = "upstream_ns")) {
+                val refused =
+                    client.get(schema) {
+                        header(HttpHeaders.Authorization, "Bearer $aliasedToken")
+                        header(HttpHeaders.AcceptEncoding, "gzip")
+                    }
+                assertThat(refused.status).isEqualTo(HttpStatusCode.BadGateway)
+            }
+        }
+        // Accept-Encoding: gzip;q=0 must send identity and refuse gzip.
+        StubHost().use { host ->
+            host.answer = { it.json(200, "[]") }
+            client(host) {
+                val ok =
+                    client.get(scan) {
+                        header(HttpHeaders.Authorization, "Bearer ${scoped()}")
+                        header(HttpHeaders.AcceptEncoding, "gzip;q=0, identity")
+                    }
+                assertThat(ok.status).isEqualTo(HttpStatusCode.OK)
+                assertThat(host.seen.single().headers["accept-encoding"]).containsExactly("identity")
+            }
+            host.answer = { it.json(200, "[]", headers = mapOf("Content-Encoding" to "gzip")) }
+            client(host) {
+                val refused =
+                    client.get(scan) {
+                        header(HttpHeaders.Authorization, "Bearer ${scoped()}")
+                        header(HttpHeaders.AcceptEncoding, "gzip;q=0")
+                    }
+                assertThat(refused.status).isEqualTo(HttpStatusCode.BadGateway)
+            }
+        }
+    }
+
+    @Test
+    fun `json compression compresses uncompressed JSON at or above 1024 bytes and skips small or non-JSON responses`() {
+        testApplication {
+            application {
+                installJsonCompression()
+                routing {
+                    get("/small-json") {
+                        call.respondText("""{"ok":true}""", ContentType.Application.Json)
+                    }
+                    get("/large-json") {
+                        val items = (1..100).joinToString(",") { "$it" }
+                        val payload = """{"items":[$items],"pad":"${"x".repeat(1200)}"}"""
+                        call.respondText(payload, ContentType.Application.Json)
+                    }
+                    get("/large-text") {
+                        call.respondText("y".repeat(2048), ContentType.Text.Plain)
+                    }
+                }
+            }
+            val small = client.get("/small-json") { header(HttpHeaders.AcceptEncoding, "gzip") }
+            assertThat(small.headers[HttpHeaders.ContentEncoding]).isNull()
+            assertThat(small.bodyAsText()).isEqualTo("""{"ok":true}""")
+
+            val largeJson = client.get("/large-json") { header(HttpHeaders.AcceptEncoding, "gzip") }
+            assertThat(largeJson.headers[HttpHeaders.ContentEncoding]).isEqualTo("gzip")
+            assertThat(String(gunzipBytes(largeJson.bodyAsBytes()))).contains(""""pad":"${"x".repeat(1200)}"""")
+
+            val largeText = client.get("/large-text") { header(HttpHeaders.AcceptEncoding, "gzip") }
+            assertThat(largeText.headers[HttpHeaders.ContentEncoding]).isNull()
+            assertThat(largeText.bodyAsText()).isEqualTo("y".repeat(2048))
         }
     }
 }

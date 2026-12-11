@@ -3565,6 +3565,7 @@ class HogliteCatalogStore(
         splitOffsets: Boolean,
         validateFiles: ((List<ScanFile>) -> Unit)?,
         pageable: Boolean,
+        expectedTableUuid: UUID?,
     ): List<ScanFile> =
         catalogOperation(catalog) {
             val m = meta(catalog)
@@ -3580,6 +3581,9 @@ class HogliteCatalogStore(
                         at,
                         headRead = snapshot == null && atTimestamp == null,
                     )
+                if (expectedTableUuid != null && t.tableUuid != expectedTableUuid) {
+                    throw HoglakeException.NotFound("table '$namespace.$table' in catalog '$catalog'")
+                }
                 val reader = HogliteScanReader(this, catalog, t.tableId, at, columnStats, splitOffsets)
                 // The scan wire contract is one list: refuse an oversized plan,
                 // never truncate it. The budget is charged before a payload is

@@ -309,6 +309,7 @@ interface CatalogStore {
         splitOffsets: Boolean = false,
         validateFiles: ((List<ScanFile>) -> Unit)? = null,
         pageable: Boolean = true,
+        expectedTableUuid: UUID? = null,
     ): List<ScanFile>
 
     /**

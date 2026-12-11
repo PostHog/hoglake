@@ -142,6 +142,10 @@ CREATE UNIQUE INDEX hog_namespace_live_name
 CREATE INDEX hog_namespace_live_name_folded
     ON hog_namespace (catalog_id, lower(name COLLATE "C"))
     WHERE NOT dropped;
+-- V39: unfiltered folded-name index for pinned namespace lookups
+-- (NamespaceRepo.findAt), which must see namespaces dropped after the pin.
+CREATE INDEX hog_namespace_name_folded
+    ON hog_namespace (catalog_id, lower(name COLLATE "C"));
 -- V33: one live contained namespace per (catalog, field, value).
 CREATE UNIQUE INDEX hog_namespace_live_containment
     ON hog_namespace (catalog_id, contained_field, contained_value)

@@ -42,6 +42,7 @@ dependencies {
     implementation("io.ktor:ktor-serialization-jackson:$ktorVersion")
     implementation("io.ktor:ktor-server-status-pages:$ktorVersion")
     implementation("io.ktor:ktor-server-call-logging:$ktorVersion")
+    implementation("io.ktor:ktor-server-compression:$ktorVersion")
     implementation("com.fasterxml.jackson.module:jackson-module-kotlin:2.23.0")
     implementation("com.fasterxml.jackson.datatype:jackson-datatype-jsr310:2.23.0")
 

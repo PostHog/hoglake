@@ -130,12 +130,13 @@ class ReadScope private constructor(
             sourceFieldId: Long,
             mountValues: Collection<Long>,
             grant: PredicateGrant?,
+            knownObjectPrefixFieldId: Long? = null,
         ): ReadScope =
             compile(
                 catalogId,
                 tableId,
                 sourceFieldId,
-                LayoutRepo.layoutAt(h, catalogId, tableId, snapshot),
+                knownObjectPrefixFieldId ?: LayoutRepo.layoutAt(h, catalogId, tableId, snapshot),
                 SpecRepo.boundSpecs(h, catalogId, tableId),
                 mountValues,
                 grant,

@@ -251,6 +251,7 @@ class PostgresCatalogStore(
         splitOffsets: Boolean,
         validateFiles: ((List<ScanFile>) -> Unit)?,
         pageable: Boolean,
+        expectedTableUuid: UUID?,
     ): List<ScanFile> =
         scans.planScan(
             catalog,
@@ -262,6 +263,7 @@ class PostgresCatalogStore(
             splitOffsets,
             validateFiles,
             pageable,
+            expectedTableUuid,
         )
 
     override fun planScanPage(
