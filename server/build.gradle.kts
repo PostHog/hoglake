@@ -1,5 +1,5 @@
 plugins {
-    kotlin("jvm") version "2.4.21"
+    kotlin("jvm") version "2.5.0"
     application
     id("org.jlleitschuh.gradle.ktlint") version "12.1.2"
 }
@@ -28,7 +28,7 @@ val jdbiVersion = "3.55.0"
 val flywayVersion = "13.13.0"
 // >= 1.21.1: older versions pin Docker API 1.32, which OrbStack's Docker 29 rejects.
 val testcontainersVersion = "1.21.4"
-val awsSdkVersion = "2.59.11"
+val awsSdkVersion = "2.60.0"
 
 dependencies {
     // Background loops (BackgroundLoops.kt): explicit pin of the
@@ -100,7 +100,7 @@ dependencies {
     // Compaction applies DVs at rewrite time (PuffinDeletionVector.kt), and
     // the Java RoaringBitmap serialize/deserialize format IS the portable
     // interoperable format the spec requires.
-    implementation("org.roaringbitmap:RoaringBitmap:1.6.30")
+    implementation("org.roaringbitmap:RoaringBitmap:1.6.31")
 
     // Logging + observability
     implementation("ch.qos.logback:logback-classic:1.6.8")
