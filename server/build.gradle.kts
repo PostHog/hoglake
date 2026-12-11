@@ -1,7 +1,7 @@
 plugins {
     kotlin("jvm") version "2.4.21"
     application
-    id("org.jlleitschuh.gradle.ktlint") version "12.1.2"
+    id("org.jlleitschuh.gradle.ktlint") version "15.0.0"
 }
 
 group = "com.posthog.hoglake"
