@@ -164,6 +164,7 @@ class CommitLockCallSitesTest {
                 "CatalogService.dropTable" to "DROP",
                 "ViewService.create" to "DDL",
                 "ViewService.drop" to "DROP",
+                "ViewService.rename" to "DDL",
             )
     }
 }

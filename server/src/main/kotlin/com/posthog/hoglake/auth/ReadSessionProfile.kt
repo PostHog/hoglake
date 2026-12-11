@@ -225,6 +225,11 @@ internal class ReadSessionProfile(
         internal const val TABLE_PATTERN = "/v1/catalogs/{catalog}/namespaces/{namespace}/tables/{table}"
         internal const val SCAN_PATTERN = "/v1/catalogs/{catalog}/namespaces/{namespace}/tables/{table}/scan"
         internal const val COMMIT_PATTERN = "/v1/catalogs/{catalog}/namespaces/{namespace}/tables/{table}/commit"
+        internal const val ALTER_PATTERN = "/v1/catalogs/{catalog}/namespaces/{namespace}/tables/{table}/alter"
+        internal const val TRUNCATE_PATTERN = "/v1/catalogs/{catalog}/namespaces/{namespace}/tables/{table}/truncate"
+        internal const val VIEWS_PATTERN = "/v1/catalogs/{catalog}/namespaces/{namespace}/views"
+        internal const val VIEW_PATTERN = "/v1/catalogs/{catalog}/namespaces/{namespace}/views/{view}"
+        internal const val VIEW_RENAME_PATTERN = "/v1/catalogs/{catalog}/namespaces/{namespace}/views/{view}/rename"
         val LOCAL_ONLY_PATTERNS =
             setOf(
                 NAMESPACES_PATTERN,
@@ -233,6 +238,11 @@ internal class ReadSessionProfile(
                 TABLE_PATTERN,
                 SCAN_PATTERN,
                 COMMIT_PATTERN,
+                ALTER_PATTERN,
+                TRUNCATE_PATTERN,
+                VIEWS_PATTERN,
+                VIEW_PATTERN,
+                VIEW_RENAME_PATTERN,
             )
         val LOCAL_ONLY_ALLOWED_METHODS: Map<String, Set<HttpMethod>> =
             mapOf(
@@ -242,6 +252,11 @@ internal class ReadSessionProfile(
                 TABLE_PATTERN to setOf(HttpMethod.Get, HttpMethod.Delete),
                 SCAN_PATTERN to setOf(HttpMethod.Get),
                 COMMIT_PATTERN to setOf(HttpMethod.Post),
+                ALTER_PATTERN to setOf(HttpMethod.Post),
+                TRUNCATE_PATTERN to setOf(HttpMethod.Post),
+                VIEWS_PATTERN to setOf(HttpMethod.Get, HttpMethod.Post),
+                VIEW_PATTERN to setOf(HttpMethod.Get, HttpMethod.Delete),
+                VIEW_RENAME_PATTERN to setOf(HttpMethod.Post),
             )
 
         /**
@@ -312,12 +327,17 @@ internal class ReadSessionProfile(
             return when (parts.size) {
                 5 -> LocalOnlyPathMatch(NAMESPACES_PATTERN, catalog, null, null)
                 6 -> LocalOnlyPathMatch(NAMESPACE_PATTERN, catalog, parts[5], null)
-                7 -> if (parts[6] == "tables") LocalOnlyPathMatch(TABLES_PATTERN, catalog, parts[5], null) else null
+                7 ->
+                    when (parts[6]) {
+                        "tables" -> LocalOnlyPathMatch(TABLES_PATTERN, catalog, parts[5], null)
+                        "views" -> LocalOnlyPathMatch(VIEWS_PATTERN, catalog, parts[5], null)
+                        else -> null
+                    }
                 8 ->
-                    if (parts[6] == "tables") {
-                        LocalOnlyPathMatch(TABLE_PATTERN, catalog, parts[5], parts[7])
-                    } else {
-                        null
+                    when (parts[6]) {
+                        "tables" -> LocalOnlyPathMatch(TABLE_PATTERN, catalog, parts[5], parts[7])
+                        "views" -> LocalOnlyPathMatch(VIEW_PATTERN, catalog, parts[5], parts[7])
+                        else -> null
                     }
                 9 ->
                     when {
@@ -325,6 +345,12 @@ internal class ReadSessionProfile(
                             LocalOnlyPathMatch(SCAN_PATTERN, catalog, parts[5], parts[7])
                         parts[6] == "tables" && parts[8] == "commit" ->
                             LocalOnlyPathMatch(COMMIT_PATTERN, catalog, parts[5], parts[7])
+                        parts[6] == "tables" && parts[8] == "alter" ->
+                            LocalOnlyPathMatch(ALTER_PATTERN, catalog, parts[5], parts[7])
+                        parts[6] == "tables" && parts[8] == "truncate" ->
+                            LocalOnlyPathMatch(TRUNCATE_PATTERN, catalog, parts[5], parts[7])
+                        parts[6] == "views" && parts[8] == "rename" ->
+                            LocalOnlyPathMatch(VIEW_RENAME_PATTERN, catalog, parts[5], parts[7])
                         else -> null
                     }
                 else -> null

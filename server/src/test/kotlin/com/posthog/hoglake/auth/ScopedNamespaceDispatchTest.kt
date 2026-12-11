@@ -359,7 +359,7 @@ class ScopedNamespaceDispatchTest {
             val jwt = readVector["token"].asText()
             for (target in listOf(
                 "$readTablePath?",
-                "$readTablePath?totals=true",
+                "$readTablePath?totals=TRUE",
                 "$readTablePath?totals=FALSE",
                 "$readTablePath?totals=false&totals=false",
                 "$readTablePath?snapshot=5",
@@ -1429,7 +1429,7 @@ class ScopedNamespaceDispatchTest {
 
             for (target in listOf(
                 localOnly("$readPath?snapshot=5"),
-                localOnly("$readTablePath?totals=true"),
+                localOnly("$readTablePath?totals=TRUE"),
                 localOnly("$readTablePath?totals=false&totals=false"),
                 localOnly("$readTablePath/scan"),
                 localOnly("$readTablePath/scan?snapshot=5"),
@@ -1777,6 +1777,162 @@ class ScopedNamespaceDispatchTest {
                 "GET $teamScanPath&include=column_stats&include=split_offsets&stats_fields=1&stats_fields=2",
             )
             assertThat(requests).isEmpty()
+            assertThat(legacy).isEmpty()
+        }
+
+    @Test
+    fun `local-only routes forward alter, truncate, views, ctas add_files, and totals with grant checks`() =
+        testApplication {
+            val cfg = config(withReadSession = true)
+            application { harness(cfg, readFixture = true) }
+            val readOnlyJwt = readVector["token"].asText()
+            val writeJwt =
+                vectors["vectors"]
+                    .first { it["name"].asText() == "complete writable session" }["token"]
+                    .asText()
+
+            val localBase = "$LOCAL_ONLY_PREFIX/catalogs/example-catalog/namespaces/reports"
+            val tableItem = "$localBase/tables/metrics"
+
+            // Table totals opt-in forwards ?totals=true on local-only table GET and preserves count fields.
+            body =
+                tableSuccess.replace(
+                    "\"read_snapshot_id\": 5,",
+                    "\"read_snapshot_id\": 5, \"record_count\": 120, \"file_count\": 2, " +
+                        "\"file_size_bytes\": 4096, \"delete_count\": 5,",
+                )
+            val totalsResp =
+                client.get("$tableItem?totals=true") {
+                    header(HttpHeaders.Authorization, "Bearer $readOnlyJwt")
+                }
+            assertThat(totalsResp.status).isEqualTo(HttpStatusCode.OK)
+            assertThat(totalsResp.headers[LOCAL_ONLY_MARKER]).isEqualTo("true")
+            val totalsJson = mapper.readTree(totalsResp.bodyAsText())
+            assertThat(totalsJson["record_count"].asLong()).isEqualTo(120L)
+            assertThat(totalsJson["file_count"].asLong()).isEqualTo(2L)
+            assertThat(totalsJson["file_size_bytes"].asLong()).isEqualTo(4096L)
+            assertThat(totalsJson["delete_count"].asLong()).isEqualTo(5L)
+
+            // Read-only session is refused on alter, truncate, view mutations, and CTAS.
+            for (denied in listOf(
+                "$tableItem/alter" to """{"table_uuid":"$tableUuid","op":"rename_table","new_name":"metrics2"}""",
+                "$tableItem/truncate" to """{"table_uuid":"$tableUuid"}""",
+                "$localBase/views" to """{"name":"v1","dialect":"trino","sql":"{}"}""",
+                "$localBase/views/v1/rename" to """{"new_name":"v2"}""",
+            )) {
+                val resp =
+                    client.post(denied.first) {
+                        header(HttpHeaders.Authorization, "Bearer $readOnlyJwt")
+                        header(HttpHeaders.ContentType, "application/json")
+                        setBody(denied.second)
+                    }
+                assertThat(resp.status).describedAs(denied.first).isEqualTo(HttpStatusCode.Forbidden)
+            }
+            assertThat(
+                client.delete("$localBase/views/v1") {
+                    header(HttpHeaders.Authorization, "Bearer $readOnlyJwt")
+                }.status,
+            ).isEqualTo(HttpStatusCode.Forbidden)
+
+            // CTAS add_files outside primary write grant is rejected before forwarding.
+            val badGrantCtas =
+                client.post("$localBase/tables") {
+                    header(HttpHeaders.Authorization, "Bearer $writeJwt")
+                    header(HttpHeaders.ContentType, "application/json")
+                    setBody(
+                        """
+                        {
+                          "name": "ctas_bad",
+                          "columns": [{"name": "id", "type": "long", "nullable": true}],
+                          "add_files": [{"path": "s3://other-bucket/evil.parquet", "record_count": 1, "file_size_bytes": 10}]
+                        }
+                        """.trimIndent(),
+                    )
+                }
+            assertThat(badGrantCtas.status).isEqualTo(HttpStatusCode.Forbidden)
+
+            // Writable session forwards in-grant CTAS, alter, truncate, and view CRUD/rename.
+            body = tableSuccess
+            assertThat(
+                client.post("$localBase/tables") {
+                    header(HttpHeaders.Authorization, "Bearer $writeJwt")
+                    header(HttpHeaders.ContentType, "application/json")
+                    setBody(
+                        """
+                        {
+                          "name": "ctas_ok",
+                          "columns": [{"name": "id", "type": "long", "nullable": true}],
+                          "add_files": [{"path": "s3://example-customer/data/team_42/part-1.parquet", "record_count": 3, "file_size_bytes": 1024}]
+                        }
+                        """.trimIndent(),
+                    )
+                }.status,
+            ).isEqualTo(HttpStatusCode.OK)
+            assertThat(
+                client.post("$tableItem/alter") {
+                    header(HttpHeaders.Authorization, "Bearer $writeJwt")
+                    header(HttpHeaders.ContentType, "application/json")
+                    setBody(
+                        """{"table_uuid":"$tableUuid","base_snapshot_id":5,""" +
+                            """"op":"rename_table","new_name":"metrics2"}""",
+                    )
+                }.status,
+            ).isEqualTo(HttpStatusCode.OK)
+            body = """{"snapshot_id":6,"table_uuid":"$tableUuid"}"""
+            assertThat(
+                client.post("$tableItem/truncate") {
+                    header(HttpHeaders.Authorization, "Bearer $writeJwt")
+                    header(HttpHeaders.ContentType, "application/json")
+                    setBody("""{"table_uuid":"$tableUuid"}""")
+                }.status,
+            ).isEqualTo(HttpStatusCode.OK)
+            body = """{"views":[]}"""
+            assertThat(
+                client.get("$localBase/views?after=v0") {
+                    header(HttpHeaders.Authorization, "Bearer $readOnlyJwt")
+                }.status,
+            ).isEqualTo(HttpStatusCode.OK)
+            body =
+                """{"namespace":"reports","name":"v1","view_uuid":"$tableUuid",""" +
+                """"dialect":"trino","sql":"{}","created_snapshot":7}"""
+            assertThat(
+                client.post("$localBase/views") {
+                    header(HttpHeaders.Authorization, "Bearer $writeJwt")
+                    header(HttpHeaders.ContentType, "application/json")
+                    setBody("""{"name":"v1","dialect":"trino","sql":"{}","replace":true}""")
+                }.status,
+            ).isEqualTo(HttpStatusCode.OK)
+            assertThat(
+                client.get("$localBase/views/v1") {
+                    header(HttpHeaders.Authorization, "Bearer $readOnlyJwt")
+                }.status,
+            ).isEqualTo(HttpStatusCode.OK)
+            assertThat(
+                client.post("$localBase/views/v1/rename") {
+                    header(HttpHeaders.Authorization, "Bearer $writeJwt")
+                    header(HttpHeaders.ContentType, "application/json")
+                    setBody("""{"new_name":"v2"}""")
+                }.status,
+            ).isEqualTo(HttpStatusCode.OK)
+            body = """{"view_uuid":"$tableUuid","dropped_snapshot":8}"""
+            assertThat(
+                client.delete("$localBase/views/v2?view_uuid=$tableUuid") {
+                    header(HttpHeaders.Authorization, "Bearer $writeJwt")
+                }.status,
+            ).isEqualTo(HttpStatusCode.OK)
+
+            val metaPrefix = "/v1/t/fixture_3/metadata/v1/catalogs/example-catalog/namespaces/reports"
+            assertThat(requests.map { it.first }).containsExactly(
+                "GET $metaPrefix/tables/metrics?totals=true",
+                "POST $metaPrefix/tables",
+                "POST $metaPrefix/tables/metrics/alter",
+                "POST $metaPrefix/tables/metrics/truncate",
+                "GET $metaPrefix/views?after=v0",
+                "POST $metaPrefix/views",
+                "GET $metaPrefix/views/v1",
+                "POST $metaPrefix/views/v1/rename",
+                "DELETE $metaPrefix/views/v2?view_uuid=$tableUuid",
+            )
             assertThat(legacy).isEmpty()
         }
 }

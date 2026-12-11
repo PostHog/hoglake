@@ -2,6 +2,7 @@ package com.posthog.hoglake.service
 
 import com.posthog.hoglake.model.CommitResult
 import com.posthog.hoglake.model.ViewInfo
+import java.util.UUID
 
 /**
  * The views seam. The Postgres implementation is [ViewService]; the
@@ -16,6 +17,9 @@ interface ViewBackend {
         dialect: String = "trino",
         author: String? = null,
         message: String? = null,
+        replace: Boolean = false,
+        expectedViewUuid: UUID? = null,
+        expectedDialect: String? = null,
     ): ViewInfo
 
     fun get(
@@ -36,4 +40,13 @@ interface ViewBackend {
         author: String? = null,
         message: String? = null,
     ): CommitResult
+
+    fun rename(
+        catalog: String,
+        namespace: String,
+        name: String,
+        newName: String,
+        author: String? = null,
+        message: String? = null,
+    ): ViewInfo
 }

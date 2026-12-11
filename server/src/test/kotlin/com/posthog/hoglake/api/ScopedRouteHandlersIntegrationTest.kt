@@ -250,7 +250,8 @@ class ScopedRouteHandlersIntegrationTest {
         send("POST", "$table/truncate", truncate, """{"message":"t"}""")
         send("DELETE", table, "/namespaces/$ns/tables/made?message=drop")
         send("POST", views, "/namespaces/$ns/views", """{"name":"v2","sql":"SELECT 1"}""")
-        send("DELETE", "$views/{view}", "/namespaces/$ns/views/v2?message=drop")
+        send("POST", "$views/{view}/rename", "/namespaces/$ns/views/v2/rename", """{"new_name":"v2r"}""")
+        send("DELETE", "$views/{view}", "/namespaces/$ns/views/v2r?message=drop")
 
         // The body-named writes. An upload is claimed for the commit whose key owns it.
         val uuid = tableUuid("t")

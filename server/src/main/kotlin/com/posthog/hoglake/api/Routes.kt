@@ -149,6 +149,27 @@ fun Application.installApiRoutes(
                 isCommit = true,
             )
         }
+        post(LOCAL_ONLY_ALTER_ROUTE) {
+            handleLocalOnlyForward(call, selector, HttpMethod.Post, ReadSessionProfile.ALTER_PATTERN)
+        }
+        post(LOCAL_ONLY_TRUNCATE_ROUTE) {
+            handleLocalOnlyForward(call, selector, HttpMethod.Post, ReadSessionProfile.TRUNCATE_PATTERN)
+        }
+        get(LOCAL_ONLY_VIEWS_ROUTE) {
+            handleLocalOnlyForward(call, selector, HttpMethod.Get, ReadSessionProfile.VIEWS_PATTERN)
+        }
+        post(LOCAL_ONLY_VIEWS_ROUTE) {
+            handleLocalOnlyForward(call, selector, HttpMethod.Post, ReadSessionProfile.VIEWS_PATTERN)
+        }
+        get(LOCAL_ONLY_VIEW_ROUTE) {
+            handleLocalOnlyForward(call, selector, HttpMethod.Get, ReadSessionProfile.VIEW_PATTERN)
+        }
+        delete(LOCAL_ONLY_VIEW_ROUTE) {
+            handleLocalOnlyForward(call, selector, HttpMethod.Delete, ReadSessionProfile.VIEW_PATTERN)
+        }
+        post(LOCAL_ONLY_VIEW_RENAME_ROUTE) {
+            handleLocalOnlyForward(call, selector, HttpMethod.Post, ReadSessionProfile.VIEW_RENAME_PATTERN)
+        }
         get("/v1/info") {
             // Totals come from the metrics sampler's last pass — never
             // computed here (a live-manifest sum per request would tax
@@ -482,15 +503,73 @@ fun Application.installApiRoutes(
                                     // read_snapshot_id is the holding catalog's.
                                     is CatalogBinding.Served -> {
                                         val readSession = call.isReadSession
-                                        if (readSession) requireReadSessionTableQuery(call)
-                                        val served =
+                                        val includeTotals =
+                                            if (readSession) {
+                                                requireReadSessionTableQuery(call)
+                                            } else {
+                                                true
+                                            }
+                                        val base =
                                             binding.reader.table(
                                                 call.table(),
                                                 call.longQuery("snapshot"),
                                                 call.instantQuery("at_timestamp"),
-                                                totals = !readSession,
-                                            ).toDto().copy(remote = true)
-                                        call.respond(if (readSession) served.withoutTotals() else served)
+                                                totals = !readSession && includeTotals,
+                                            )
+                                        var served = base.toDto().copy(remote = true)
+                                        if (readSession) {
+                                            served = served.withoutTotals()
+                                            if (includeTotals) {
+                                                val missing =
+                                                    HoglakeException.NotFound(
+                                                        "table '${call.namespace()}.${call.table()}' " +
+                                                            "in catalog '${call.catalog()}'",
+                                                    )
+                                                val grants =
+                                                    call.verifiedBackendAuthority?.storageGrants ?: throw missing
+                                                val checkGrants: (List<com.posthog.hoglake.model.ScanFile>) -> Unit =
+                                                    { files ->
+                                                        for (file in files) {
+                                                            val vector = file.deleteFile
+                                                            if (!grants.allowsRemoteTargetObject(file.dataFile.path) ||
+                                                                (
+                                                                    vector != null &&
+                                                                        !grants.allowsRemoteTargetObject(vector.path)
+                                                                )
+                                                            ) {
+                                                                throw HoglakeException.Forbidden("access denied")
+                                                            }
+                                                        }
+                                                    }
+                                                val files =
+                                                    binding.reader.scan(
+                                                        call.table(),
+                                                        base.readSnapshotId,
+                                                        null,
+                                                        columnStats = null,
+                                                        splitOffsets = false,
+                                                        validateFiles = checkGrants,
+                                                        pageable = false,
+                                                        expectedTableUuid = base.tableUuid,
+                                                    )
+                                                var recordCount = 0L
+                                                var fileSizeBytes = 0L
+                                                var deleteCount = 0L
+                                                for (file in files) {
+                                                    recordCount += file.dataFile.recordCount
+                                                    fileSizeBytes += file.dataFile.fileSizeBytes
+                                                    deleteCount += file.deleteFile?.deleteCount ?: 0L
+                                                }
+                                                served =
+                                                    served.copy(
+                                                        recordCount = recordCount,
+                                                        fileCount = files.size.toLong(),
+                                                        fileSizeBytes = fileSizeBytes,
+                                                        deleteCount = deleteCount,
+                                                    )
+                                            }
+                                        }
+                                        call.respond(served)
                                     }
                                     is CatalogBinding.Local -> {
                                         val reqSnapshot = call.longQuery("snapshot")
@@ -1582,6 +1661,7 @@ private fun parseLocalOnlyForwardQuery(
     return when (method to pattern) {
         HttpMethod.Get to ReadSessionProfile.NAMESPACES_PATTERN,
         HttpMethod.Get to ReadSessionProfile.TABLES_PATTERN,
+        HttpMethod.Get to ReadSessionProfile.VIEWS_PATTERN,
         -> {
             if (key != "after" || !LOCAL_ONLY_AFTER_CURSOR.matches(value)) {
                 throw BadRequestException("invalid scoped metadata request")
@@ -1600,6 +1680,13 @@ private fun parseLocalOnlyForwardQuery(
                 runCatching { UUID.fromString(value) }.getOrNull()?.takeIf { it.toString() == value }
                     ?: throw BadRequestException("invalid scoped metadata request")
             "table_uuid=$uuid"
+        }
+        HttpMethod.Delete to ReadSessionProfile.VIEW_PATTERN -> {
+            if (key != "view_uuid") throw BadRequestException("invalid scoped metadata request")
+            val uuid =
+                runCatching { UUID.fromString(value) }.getOrNull()?.takeIf { it.toString() == value }
+                    ?: throw BadRequestException("invalid scoped metadata request")
+            "view_uuid=$uuid"
         }
         else -> throw BadRequestException("invalid scoped metadata request")
     }
@@ -1629,6 +1716,11 @@ private const val LOCAL_ONLY_NAMESPACE_ROUTE =
 private const val LOCAL_ONLY_TABLES_ROUTE = "$LOCAL_ONLY_NAMESPACE_ROUTE/tables"
 private const val LOCAL_ONLY_TABLE_ROUTE = "$LOCAL_ONLY_TABLES_ROUTE/{table}"
 private const val LOCAL_ONLY_COMMIT_ROUTE = "$LOCAL_ONLY_TABLE_ROUTE/commit"
+private const val LOCAL_ONLY_ALTER_ROUTE = "$LOCAL_ONLY_TABLE_ROUTE/alter"
+private const val LOCAL_ONLY_TRUNCATE_ROUTE = "$LOCAL_ONLY_TABLE_ROUTE/truncate"
+private const val LOCAL_ONLY_VIEWS_ROUTE = "$LOCAL_ONLY_NAMESPACE_ROUTE/views"
+private const val LOCAL_ONLY_VIEW_ROUTE = "$LOCAL_ONLY_VIEWS_ROUTE/{view}"
+private const val LOCAL_ONLY_VIEW_RENAME_ROUTE = "$LOCAL_ONLY_VIEW_ROUTE/rename"
 private const val MAX_LOCAL_ONLY_BODY_BYTES = 256 * 1024
 
 private suspend fun handleLocalOnlyForward(
@@ -1648,6 +1740,11 @@ private suspend fun handleLocalOnlyForward(
             ReadSessionProfile.TABLES_PATTERN -> "/namespaces/${target.namespace}/tables"
             ReadSessionProfile.TABLE_PATTERN -> "/namespaces/${target.namespace}/tables/${target.table}"
             ReadSessionProfile.COMMIT_PATTERN -> "/namespaces/${target.namespace}/tables/${target.table}/commit"
+            ReadSessionProfile.ALTER_PATTERN -> "/namespaces/${target.namespace}/tables/${target.table}/alter"
+            ReadSessionProfile.TRUNCATE_PATTERN -> "/namespaces/${target.namespace}/tables/${target.table}/truncate"
+            ReadSessionProfile.VIEWS_PATTERN -> "/namespaces/${target.namespace}/views"
+            ReadSessionProfile.VIEW_PATTERN -> "/namespaces/${target.namespace}/views/${target.table}"
+            ReadSessionProfile.VIEW_RENAME_PATTERN -> "/namespaces/${target.namespace}/views/${target.table}/rename"
             else -> throw HoglakeException.NotFound("namespace")
         }
     val expectedPath = "${ReadSessionProfile.LOCAL_ONLY_PREFIX}/catalogs/${target.catalog}$subpath"
@@ -1679,6 +1776,7 @@ private suspend fun handleLocalOnlyForward(
                 requestBody = requestBody,
                 isCommit = isCommit,
                 isCreateNamespace = isCreateNamespace,
+                pattern = pattern,
             )
         }
     if (forwarded.statusCode >= 400) {
@@ -1772,13 +1870,14 @@ private suspend fun handleScopedTableGet(
     val queryIndex = uri.indexOf('?')
     val rawPath = if (queryIndex == -1) uri else uri.substring(0, queryIndex)
     val rawQuery = if (queryIndex == -1) null else uri.substring(queryIndex + 1)
-    if (rawPath != expectedPath || (rawQuery != null && rawQuery != "totals=false")) {
+    if (rawPath != expectedPath || (rawQuery != null && rawQuery != "totals=false" && rawQuery != "totals=true")) {
         throw BadRequestException("invalid scoped table request")
     }
     requireEmptyScopedBody(call, "invalid scoped table request")
+    val includeTotals = rawQuery == "totals=true"
     val table =
         try {
-            runInterruptible { selector.readScopedTable(call, target) }
+            runInterruptible { selector.readScopedTable(call, target, includeTotals) }
         } catch (failure: HoglakeException) {
             if (failure is HoglakeException.NotFound || failure is HoglakeException.Forbidden) {
                 recordScopedRefusal(call, failure)
@@ -1844,15 +1943,25 @@ private fun com.posthog.hoglake.model.TableSummaryInfo.toReadSessionDto() =
     )
 
 private fun TableDto.withoutTotals() =
-    copy(recordCount = null, fileCount = null, fileSizeBytes = null, totalsSnapshotId = null, totalsAsOf = null)
+    copy(
+        recordCount = null,
+        fileCount = null,
+        fileSizeBytes = null,
+        deleteCount = null,
+        totalsSnapshotId = null,
+        totalsAsOf = null,
+    )
 
-/** A read session's table `GET` on a served namespace: no query, or exactly `totals=false`. */
-private fun requireReadSessionTableQuery(call: ApplicationCall) {
+/** A read session's table `GET` on a served namespace: no query, `totals=false`, or `totals=true`. */
+private fun requireReadSessionTableQuery(call: ApplicationCall): Boolean {
     call.response.headers.append(HttpHeaders.CacheControl, "no-store")
     val uri = call.request.uri
     val queryIndex = uri.indexOf('?')
-    if (queryIndex != -1 && uri.substring(queryIndex + 1) != "totals=false") {
-        throw BadRequestException("invalid scoped table request")
+    if (queryIndex == -1) return false
+    return when (uri.substring(queryIndex + 1)) {
+        "totals=false" -> false
+        "totals=true" -> true
+        else -> throw BadRequestException("invalid scoped table request")
     }
 }
 

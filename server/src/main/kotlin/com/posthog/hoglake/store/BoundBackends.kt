@@ -166,9 +166,23 @@ internal class BoundViews(
         dialect: String,
         author: String?,
         message: String?,
+        replace: Boolean,
+        expectedViewUuid: UUID?,
+        expectedDialect: String?,
     ): ViewInfo {
         val stored = grant.write(catalog, namespace)
-        return inner.create(catalog, stored, name, sql, dialect, author, message)
+        return inner.create(
+            catalog,
+            stored,
+            name,
+            sql,
+            dialect,
+            author,
+            message,
+            replace,
+            expectedViewUuid,
+            expectedDialect,
+        )
     }
 
     override fun get(
@@ -197,6 +211,18 @@ internal class BoundViews(
     ): CommitResult {
         val stored = grant.write(catalog, namespace)
         return inner.drop(catalog, stored, name, author, message)
+    }
+
+    override fun rename(
+        catalog: String,
+        namespace: String,
+        name: String,
+        newName: String,
+        author: String?,
+        message: String?,
+    ): ViewInfo {
+        val stored = grant.write(catalog, namespace)
+        return inner.rename(catalog, stored, name, newName, author, message)
     }
 }
 

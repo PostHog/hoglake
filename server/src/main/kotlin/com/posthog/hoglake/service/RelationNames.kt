@@ -35,16 +35,18 @@ internal object RelationNames {
         creating: CollidingNames.Kind,
         colliding: CollidingNames,
         selfTableId: Long? = null,
+        selfViewId: Long? = null,
     ) {
         require(
             creating == CollidingNames.Kind.TABLE || creating == CollidingNames.Kind.VIEW,
         ) { "not a relation: $creating" }
         val site = colliding.at(catalogName, ns.namespaceId)
         // Up to two fold-equal rows each, exact spelling first. The self
-        // filter runs after the LIMIT, which is enough: [selfTableId] is at
-        // most one of the two, so any other sibling is still read.
+        // filter runs after the LIMIT, which is enough: [selfTableId] or
+        // [selfViewId] is at most one of the two, so any other sibling is still read.
         val tables = TableRepo.liveFoldEqual(h, catalogId, ns.namespaceId, name).filter { it.tableId != selfTableId }
-        val views = ViewRepo.liveFoldEqual(h, catalogId, ns.namespaceId, ns.name, name)
+        val views =
+            ViewRepo.liveFoldEqual(h, catalogId, ns.namespaceId, ns.name, name).filter { it.viewId != selfViewId }
         if (creating == CollidingNames.Kind.TABLE) {
             tables.firstOrNull { it.name == name }?.let { throw CollidingNames.tableExists(it.name, ns.name) }
             tables.firstOrNull()?.let { t ->

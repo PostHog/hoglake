@@ -176,7 +176,7 @@ class BoundStoreTest {
             assertThat(type.declaredMemberFunctions.map { it.name }).describedAs(type.simpleName)
                 .containsExactlyInAnyOrderElementsOf(byName.keys)
         }
-        assertThat(ops).hasSize(58)
+        assertThat(ops).hasSize(59)
         // Every sub-backend interface the selector hands out per catalog is one of them.
         val handedOut =
             CatalogStoreSelector::class.java.methods

@@ -177,7 +177,13 @@ internal object BoundStoreCalls {
                 ),
             AlterBackend::class to mapOf("alterTable" to Rule.WRITE),
             ViewBackend::class to
-                mapOf("create" to Rule.WRITE, "get" to Rule.READ, "list" to Rule.READ, "drop" to Rule.WRITE),
+                mapOf(
+                    "create" to Rule.WRITE,
+                    "get" to Rule.READ,
+                    "list" to Rule.READ,
+                    "drop" to Rule.WRITE,
+                    "rename" to Rule.WRITE,
+                ),
             PartitionStatsBackend::class to mapOf("partitionStats" to Rule.READ_OR_CLOSED),
             PartitionListingBackend::class to mapOf("listPartitions" to Rule.READ),
             PartitionLookupBackend::class to mapOf("lookup" to Rule.READ),

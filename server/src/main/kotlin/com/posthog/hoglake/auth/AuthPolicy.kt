@@ -271,6 +271,11 @@ object AuthPolicy {
                 "/v1/catalogs/$CATALOG/namespaces/{namespace}/views/{view}",
                 Requirement.WRITE,
             ),
+            Entry(
+                HttpMethod.Post,
+                "/v1/catalogs/$CATALOG/namespaces/{namespace}/views/{view}/rename",
+                Requirement.WRITE,
+            ),
             // ---- table creation -------------------------------------------
             Entry(HttpMethod.Put, "/v1/catalogs/$CATALOG/table-creations/{operation}", Requirement.WRITE),
             Entry(HttpMethod.Get, "/v1/catalogs/$CATALOG/table-creations/{operation}", Requirement.READ),
@@ -607,6 +612,7 @@ object AuthPolicy {
             HttpMethod.Post to "/v1/catalogs/$CATALOG/namespaces/{namespace}/tables/{table}/alter",
             HttpMethod.Post to "/v1/catalogs/$CATALOG/namespaces/{namespace}/views",
             HttpMethod.Delete to "/v1/catalogs/$CATALOG/namespaces/{namespace}/views/{view}",
+            HttpMethod.Post to "/v1/catalogs/$CATALOG/namespaces/{namespace}/views/{view}/rename",
             HttpMethod.Post to "/v1/catalogs/$CATALOG/uploads/renew",
             HttpMethod.Post to "/v1/catalogs/$CATALOG/uploads/abandon",
         )
