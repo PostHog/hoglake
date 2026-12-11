@@ -16,6 +16,7 @@ interface ViewBackend {
         dialect: String = "trino",
         author: String? = null,
         message: String? = null,
+        replace: Boolean = false,
     ): ViewInfo
 
     fun get(
@@ -36,4 +37,13 @@ interface ViewBackend {
         author: String? = null,
         message: String? = null,
     ): CommitResult
+
+    fun rename(
+        catalog: String,
+        namespace: String,
+        name: String,
+        newName: String,
+        author: String? = null,
+        message: String? = null,
+    ): ViewInfo
 }

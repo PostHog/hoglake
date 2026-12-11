@@ -68,6 +68,18 @@ internal object HogliteScopedNamespaceRead {
     private val tableJson = mapper(maxNestingDepth = 64)
     private val scanJson = mapper(maxNestingDepth = 16)
 
+    private val tableRequired =
+        setOf(
+            "namespace_id",
+            "namespace",
+            "containment",
+            "table_id",
+            "table_uuid",
+            "name",
+            "read_snapshot_id",
+            "columns",
+        )
+    private val tableOptional = setOf("record_count", "file_count", "file_size_bytes", "delete_count")
     private val columnRequired = setOf("field_id", "ordinal", "name", "type", "nullable")
     private val columnOptional = setOf("type_params", "children", "comment")
     private val dataFileRequired =
@@ -174,6 +186,7 @@ internal object HogliteScopedNamespaceRead {
         namespace: String,
         table: String,
         timeoutMs: Long,
+        includeTotals: Boolean = false,
         onUnauthorized: (backendClockSeconds: Long?) -> HoglakeException,
     ): ScopedReadOutcome<ScopedTableResult> =
         execute(
@@ -184,14 +197,14 @@ internal object HogliteScopedNamespaceRead {
                 "/v1/t/${segment(tenant, ::tableUnavailable)}/metadata/v1/catalogs/" +
                     "${segment(catalog, ::tableUnavailable)}/namespaces/" +
                     "${segment(namespace, ::tableUnavailable)}/tables/${segment(table, ::tableUnavailable)}",
-            query = null,
+            query = if (includeTotals) "totals=true" else null,
             timeoutMs = timeoutMs,
             maxResponseBytes = MAX_TABLE_RESPONSE_BYTES,
             acceptedStatuses = setOf(200, 401, 403, 404),
             onUnavailable = ::tableUnavailable,
             onUnauthorized = onUnauthorized,
         ) { status, body ->
-            decodeTable(status, body, namespace, table)
+            decodeTable(status, body, namespace, table, includeTotals)
         }
 
     fun readScan(
@@ -437,6 +450,7 @@ internal object HogliteScopedNamespaceRead {
         body: Body,
         namespace: String,
         table: String,
+        includeTotals: Boolean = false,
     ): ScopedReadOutcome<ScopedTableResult> {
         val root = decodeUtf8(body, tableJson)
         if (status == 404) {
@@ -447,18 +461,22 @@ internal object HogliteScopedNamespaceRead {
             if (!root.hasCode("forbidden")) throw tableUnavailable()
             return ScopedReadOutcome.Forbidden
         }
-        if (status != 200 ||
-            !root.hasExactly(
-                "namespace_id",
-                "namespace",
-                "containment",
-                "table_id",
-                "table_uuid",
-                "name",
-                "read_snapshot_id",
-                "columns",
-            )
-        ) {
+        val keysOk =
+            if (includeTotals) {
+                root.hasKeys(tableRequired, tableOptional)
+            } else {
+                root.hasExactly(
+                    "namespace_id",
+                    "namespace",
+                    "containment",
+                    "table_id",
+                    "table_uuid",
+                    "name",
+                    "read_snapshot_id",
+                    "columns",
+                )
+            }
+        if (status != 200 || !keysOk) {
             throw tableUnavailable()
         }
         val namespaceId = root["namespace_id"].positiveLong(::tableUnavailable)
@@ -487,6 +505,30 @@ internal object HogliteScopedNamespaceRead {
         val columnsNode = root["columns"]
         if (!columnsNode.isArray || columnsNode.size() == 0) throw tableUnavailable()
         val columns = columnsNode.map { decodeColumn(it) }
+        val recordCount =
+            if (includeTotals) {
+                root.get("record_count")?.takeIf { !it.isNull }?.nonNegativeLong(::tableUnavailable)
+            } else {
+                null
+            }
+        val fileCount =
+            if (includeTotals) {
+                root.get("file_count")?.takeIf { !it.isNull }?.nonNegativeLong(::tableUnavailable)
+            } else {
+                null
+            }
+        val fileSizeBytes =
+            if (includeTotals) {
+                root.get("file_size_bytes")?.takeIf { !it.isNull }?.nonNegativeLong(::tableUnavailable)
+            } else {
+                null
+            }
+        val deleteCount =
+            if (includeTotals) {
+                root.get("delete_count")?.takeIf { !it.isNull }?.nonNegativeLong(::tableUnavailable)
+            } else {
+                null
+            }
         return ScopedReadOutcome.Found(
             ScopedTableResult(
                 namespaceId = namespaceId,
@@ -500,9 +542,10 @@ internal object HogliteScopedNamespaceRead {
                         tableUuid = tableUuid,
                         columns = columns,
                         readSnapshotId = readSnapshotId,
-                        recordCount = null,
-                        fileCount = null,
-                        fileSizeBytes = null,
+                        recordCount = recordCount,
+                        fileCount = fileCount,
+                        fileSizeBytes = fileSizeBytes,
+                        deleteCount = deleteCount,
                         remote = false,
                     ),
             ),

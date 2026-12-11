@@ -45,9 +45,10 @@ class ViewService(
         dialect: String,
         author: String?,
         message: String?,
+        replace: Boolean,
     ): ViewInfo =
         Audit.audited(
-            "view_create",
+            if (replace) "view_replace" else "view_create",
             catalog,
             "$namespace.$name",
             detail = { "dialect=$dialect" },
@@ -61,18 +62,36 @@ class ViewService(
                 val cat = requireCatalog(h, catalog)
                 Locks.acquireCatalogCommitLock(h, cat.catalogId, cat.name, CommitLockPath.DDL)
                 val ns = requireNamespace(h, cat.catalogId, catalog, namespace)
-                // Against live views AND live tables: one name scope.
-                RelationNames.requireFree(
-                    h,
-                    cat.catalogId,
-                    cat.name,
-                    ns,
-                    name,
-                    CollidingNames.Kind.VIEW,
-                    collidingNames,
-                )
+                val existing =
+                    if (replace) {
+                        ViewRepo.findLiveByName(h, cat.catalogId, ns.namespaceId, ns.name, name)
+                    } else {
+                        null
+                    }
+                if (existing == null) {
+                    // Against live views AND live tables: one name scope.
+                    RelationNames.requireFree(
+                        h,
+                        cat.catalogId,
+                        cat.name,
+                        ns,
+                        name,
+                        CollidingNames.Kind.VIEW,
+                        collidingNames,
+                    )
+                }
                 val alloc = CatalogRepo.allocateSnapshot(h, cat.catalogId)
                 SnapshotRepo.insert(h, cat.catalogId, alloc.snapshotId, alloc.schemaVersion, author, message)
+                if (existing != null) {
+                    SnapshotRepo.insertChange(
+                        h,
+                        cat.catalogId,
+                        alloc.snapshotId,
+                        ChangeKind.VIEW_DROPPED,
+                        existing.viewId,
+                    )
+                    ViewRepo.endLive(h, cat.catalogId, existing.viewId, alloc.snapshotId)
+                }
                 val viewId = ViewRepo.allocateViewId(h, cat.catalogId)
                 SnapshotRepo.insertChange(
                     h,
@@ -164,6 +183,84 @@ class ViewService(
                 )
                 ViewRepo.endLive(h, cat.catalogId, view.viewId, alloc.snapshotId)
                 CommitResult(snapshotId = alloc.snapshotId, schemaVersion = alloc.schemaVersion)
+            }
+        }
+
+    override fun rename(
+        catalog: String,
+        namespace: String,
+        name: String,
+        newName: String,
+        author: String?,
+        message: String?,
+    ): ViewInfo =
+        Audit.audited(
+            "view_rename",
+            catalog,
+            "$namespace.$name",
+            detail = { "new_name=$newName" },
+            actor = { author },
+            message = { message },
+        ) {
+            Identifiers.validate("view", newName)
+            jdbi.inTransactionUnchecked { h ->
+                val cat = requireCatalog(h, catalog)
+                Locks.acquireCatalogCommitLock(h, cat.catalogId, cat.name, CommitLockPath.DDL)
+                val ns = requireNamespace(h, cat.catalogId, catalog, namespace)
+                val view =
+                    ViewRepo.findLiveByName(h, cat.catalogId, ns.namespaceId, ns.name, name)
+                        ?: throw HoglakeException.NotFound(
+                            "view '$namespace.$name' in catalog '$catalog'",
+                        )
+                if (view.name == newName) {
+                    return@inTransactionUnchecked view
+                }
+                RelationNames.requireFree(
+                    h,
+                    cat.catalogId,
+                    cat.name,
+                    ns,
+                    newName,
+                    CollidingNames.Kind.VIEW,
+                    collidingNames,
+                )
+                val alloc = CatalogRepo.allocateSnapshot(h, cat.catalogId)
+                SnapshotRepo.insert(h, cat.catalogId, alloc.snapshotId, alloc.schemaVersion, author, message)
+                SnapshotRepo.insertChange(
+                    h,
+                    cat.catalogId,
+                    alloc.snapshotId,
+                    ChangeKind.VIEW_DROPPED,
+                    view.viewId,
+                )
+                ViewRepo.endLive(h, cat.catalogId, view.viewId, alloc.snapshotId)
+                val newViewId = ViewRepo.allocateViewId(h, cat.catalogId)
+                SnapshotRepo.insertChange(
+                    h,
+                    cat.catalogId,
+                    alloc.snapshotId,
+                    ChangeKind.VIEW_CREATED,
+                    newViewId,
+                )
+                val newViewUuid =
+                    ViewRepo.insert(
+                        h,
+                        cat.catalogId,
+                        newViewId,
+                        ns.namespaceId,
+                        newName,
+                        view.dialect,
+                        view.sql,
+                        alloc.snapshotId,
+                    )
+                ViewInfo(
+                    viewId = newViewId,
+                    viewUuid = newViewUuid,
+                    namespace = ns.name,
+                    name = newName,
+                    dialect = view.dialect,
+                    sql = view.sql,
+                )
             }
         }
 

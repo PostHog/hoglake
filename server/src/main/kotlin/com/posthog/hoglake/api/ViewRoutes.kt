@@ -49,6 +49,7 @@ fun Application.installViewRoutes(
                         req.dialect,
                         call.actorOrRefuse(req.author),
                         req.message,
+                        req.replace,
                     ).toDto(),
                 )
             }
@@ -68,6 +69,20 @@ fun Application.installViewRoutes(
                             call.view(),
                             call.actorOrRefuse(call.request.queryParameters["author"]),
                             call.request.queryParameters["message"],
+                        ).toDto(),
+                    )
+                }
+                post("/rename") {
+                    val views = selector?.views(call, call.catalog(), views) ?: views()
+                    val req = call.receive<RenameViewRequestDto>()
+                    call.respond(
+                        views.rename(
+                            call.catalog(),
+                            call.namespace(),
+                            call.view(),
+                            req.newName,
+                            call.actorOrRefuse(req.author),
+                            req.message,
                         ).toDto(),
                     )
                 }

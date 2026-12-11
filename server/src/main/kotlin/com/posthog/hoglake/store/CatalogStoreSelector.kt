@@ -175,6 +175,7 @@ class CatalogStoreSelector(
     internal fun readScopedTable(
         call: ApplicationCall,
         target: ReadSessionTarget,
+        includeTotals: Boolean = false,
     ): TableDto {
         val table = target.table ?: throw HoglakeException.NotFound("table")
         val namespace = target.namespace ?: throw HoglakeException.NotFound("table")
@@ -185,7 +186,7 @@ class CatalogStoreSelector(
         val tenant = checkNotNull(routing.tenant)
         val outcome =
             client(routing.backendId).forRequest(authority.token)
-                .readScopedTable(tenant, target.catalog, namespace, table)
+                .readScopedTable(tenant, target.catalog, namespace, table, includeTotals)
         return when (outcome) {
             ScopedReadOutcome.NotFound -> throw HoglakeException.NotFound("table")
             ScopedReadOutcome.Forbidden -> throw HoglakeException.Forbidden("access denied")
@@ -281,6 +282,7 @@ class CatalogStoreSelector(
         requestBody: ByteArray?,
         isCommit: Boolean = false,
         isCreateNamespace: Boolean = false,
+        pattern: String? = null,
     ): ScopedForwardResult {
         val currentCfg = cfg ?: throw HoglakeException.NotFound("namespace")
         val namespace = target.namespace
@@ -301,7 +303,12 @@ class CatalogStoreSelector(
             when {
                 isCreateNamespace -> validateAndCanonicalizeCreateNamespace(requestBody, currentCfg)
                 isCommit -> validateAndCanonicalizeCommit(requestBody, target.catalog, grants)
-                method == "POST" -> validateAndCanonicalizeCreateTable(requestBody)
+                pattern == ReadSessionProfile.ALTER_PATTERN -> validateAndCanonicalizeAlterTable(requestBody)
+                pattern == ReadSessionProfile.TRUNCATE_PATTERN -> validateAndCanonicalizeTruncateTable(requestBody)
+                pattern == ReadSessionProfile.VIEWS_PATTERN && method == "POST" ->
+                    validateAndCanonicalizeCreateView(requestBody)
+                pattern == ReadSessionProfile.VIEW_RENAME_PATTERN -> validateAndCanonicalizeRenameView(requestBody)
+                method == "POST" -> validateAndCanonicalizeCreateTable(requestBody, target.catalog, grants)
                 else -> null
             }
         val result =
@@ -367,8 +374,17 @@ class CatalogStoreSelector(
         return scopedJson.writeValueAsBytes(node)
     }
 
-    private fun validateAndCanonicalizeCreateTable(requestBody: ByteArray?): ByteArray {
-        val node = parseStrictObject(requestBody, setOf("name", "columns", "comment"), "invalid create table body")
+    private fun validateAndCanonicalizeCreateTable(
+        requestBody: ByteArray?,
+        catalog: String,
+        grants: com.posthog.hoglake.auth.ReadSessionStorageGrants,
+    ): ByteArray {
+        val node =
+            parseStrictObject(
+                requestBody,
+                setOf("name", "columns", "comment", "replace", "expected_table_uuid", "add_files"),
+                "invalid create table body",
+            )
         val columns =
             node.get("columns") as? ArrayNode
                 ?: throw HoglakeException.Validation("invalid create table body")
@@ -383,6 +399,77 @@ class CatalogStoreSelector(
                 throw HoglakeException.Validation("column name '$colName' uses reserved prefix '_hog'")
             }
         }
+        node.get("add_files")?.let { arr ->
+            if (!arr.isArray) throw HoglakeException.Validation("invalid create table body")
+            val allowedFileKeys = setOf("path", "record_count", "file_size_bytes", "footer_size")
+            for (item in arr) {
+                val obj = item as? ObjectNode ?: throw HoglakeException.Validation("invalid create table body")
+                if (obj.fieldNames().asSequence().any { it !in allowedFileKeys }) {
+                    throw HoglakeException.Validation("invalid create table body")
+                }
+                val path = obj.get("path")?.textValue() ?: throw HoglakeException.Validation("missing file path")
+                if (!grants.allowsPrimaryCatalogWrite(catalog, path)) {
+                    throw HoglakeException.Forbidden("access denied")
+                }
+            }
+        }
+        return scopedJson.writeValueAsBytes(node)
+    }
+
+    private fun validateAndCanonicalizeAlterTable(requestBody: ByteArray?): ByteArray {
+        val node =
+            parseStrictObject(
+                requestBody,
+                setOf(
+                    "table_uuid",
+                    "base_snapshot_id",
+                    "op",
+                    "new_name",
+                    "column",
+                    "from",
+                    "to",
+                    "name",
+                    "type",
+                    "type_params",
+                ),
+                "invalid alter table body",
+            )
+        node.get("column")?.let { col ->
+            val colObj = col as? ObjectNode ?: throw HoglakeException.Validation("invalid alter table body")
+            val allowedColKeys = setOf("name", "type", "type_params", "nullable", "comment")
+            if (colObj.fieldNames().asSequence().any { it !in allowedColKeys }) {
+                throw HoglakeException.Validation("invalid alter table body")
+            }
+            val colName = colObj.get("name")?.textValue() ?: throw HoglakeException.Validation("invalid column name")
+            if (colName.startsWith("_hog")) {
+                throw HoglakeException.Validation("column name '$colName' uses reserved prefix '_hog'")
+            }
+        }
+        node.get("to")?.textValue()?.let { toName ->
+            if (toName.startsWith("_hog")) {
+                throw HoglakeException.Validation("column name '$toName' uses reserved prefix '_hog'")
+            }
+        }
+        return scopedJson.writeValueAsBytes(node)
+    }
+
+    private fun validateAndCanonicalizeTruncateTable(requestBody: ByteArray?): ByteArray {
+        val node = parseStrictObject(requestBody, setOf("table_uuid"), "invalid truncate table body")
+        return scopedJson.writeValueAsBytes(node)
+    }
+
+    private fun validateAndCanonicalizeCreateView(requestBody: ByteArray?): ByteArray {
+        val node =
+            parseStrictObject(
+                requestBody,
+                setOf("name", "dialect", "sql", "replace"),
+                "invalid create view body",
+            )
+        return scopedJson.writeValueAsBytes(node)
+    }
+
+    private fun validateAndCanonicalizeRenameView(requestBody: ByteArray?): ByteArray {
+        val node = parseStrictObject(requestBody, setOf("new_name"), "invalid rename view body")
         return scopedJson.writeValueAsBytes(node)
     }
 

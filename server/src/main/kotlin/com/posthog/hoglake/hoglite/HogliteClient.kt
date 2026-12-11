@@ -770,6 +770,7 @@ class HogliteClient(
         catalog: String,
         namespace: String,
         table: String,
+        includeTotals: Boolean = false,
     ): ScopedReadOutcome<ScopedTableResult> {
         val token = bearerToken
         if (shared == null || token == null) throw HogliteScopedNamespaceRead.tableUnavailable()
@@ -789,6 +790,7 @@ class HogliteClient(
                 namespace,
                 table,
                 budgetMs,
+                includeTotals,
             ) { backendClock -> authorityRefusal(backendClock) }
         }
     }

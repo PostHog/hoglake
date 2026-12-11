@@ -371,6 +371,7 @@ data class TableDto(
     val recordCount: Long? = null,
     val fileCount: Long? = null,
     val fileSizeBytes: Long? = null,
+    val deleteCount: Long? = null,
     /**
      * The snapshot the three totals above are exact as of, present
      * exactly when they are a sample.
@@ -963,6 +964,15 @@ data class CreateViewRequestDto(
     /** Stored verbatim — the server never parses view SQL. */
     val sql: String,
     val dialect: String = "trino",
+    val replace: Boolean = false,
+    @JsonDeserialize(using = OperationTextDeserializer::class)
+    val author: String? = null,
+    @JsonDeserialize(using = OperationTextDeserializer::class)
+    val message: String? = null,
+)
+
+data class RenameViewRequestDto(
+    val newName: String,
     @JsonDeserialize(using = OperationTextDeserializer::class)
     val author: String? = null,
     @JsonDeserialize(using = OperationTextDeserializer::class)
