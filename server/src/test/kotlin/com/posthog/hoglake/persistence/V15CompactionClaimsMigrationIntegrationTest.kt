@@ -136,6 +136,14 @@ class V15CompactionClaimsMigrationIntegrationTest {
                 .describedAs("bucket-claim read plan:%n%s", bucketPlan)
                 .doesNotContain("Seq Scan on hog_compaction_claim")
 
+            val tableClaimsPlan = explain(db, CompactionClaimRepo.LIVE_TABLE_CLAIMS_SQL, catalogId, tableId = 7)
+            assertThat(tableClaimsPlan)
+                .describedAs("combined table-claims read plan:%n%s", tableClaimsPlan)
+                .contains("hog_compaction_claim_pkey")
+            assertThat(tableClaimsPlan)
+                .describedAs("combined table-claims read plan:%n%s", tableClaimsPlan)
+                .doesNotContain("Seq Scan on hog_compaction_claim")
+
             // The refresh takes its row locks in a subquery, in group_key
             // order (the claim refresh deadlock: `CompactionClaimRepo.refresh`).
             // Pinned: the lock order is the ORDERED pkey scan's under a
