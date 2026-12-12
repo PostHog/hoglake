@@ -40,7 +40,9 @@ import java.util.concurrent.CompletionException
 import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
+import java.util.zip.DataFormatException
 import java.util.zip.GZIPInputStream
+import java.util.zip.Inflater
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
@@ -73,7 +75,9 @@ import kotlin.coroutines.resumeWithException
  * - **Bounds.** One cap over the host's requests in flight (non-blocking:
  *   503 `mount_proxy_busy`), a connect timeout, one deadline per request
  *   covering the wait for the Host and its whole body, and a byte cap on a
- *   body (the host's `max_concurrent`, `timeout_ms`, `max_response_bytes`). The
+ *   body (the host's `max_concurrent`, `timeout_ms`, `max_response_bytes`).
+ *   The cap bounds the JSON the caller receives; a gzip body forwarded
+ *   unchanged is also capped on the size it inflates to. The
  *   handler suspends while the Host works, so no request-dispatcher thread
  *   is held; a body is streamed, never held whole, and so is one rewritten.
  * - **What comes back.** A 200 JSON body, byte for byte, except one
@@ -223,6 +227,10 @@ class MountHostClient(
         exchange(call, subject, URI.create(base + path + query(call)), gzipRequested) { body, deadline, isGzip ->
             val head = read(body, prebufferBytes, mounts, deadline)
             if (head.size > maxResponseBytes) throw tooLarge(mounts)
+            // Gzip is forwarded as-is, so the same cap applies to the size it inflates to.
+            val inflated = if (isGzip) GzipInflated(maxResponseBytes) else null
+            inflated?.feed(head)
+            if (inflated != null && inflated.over) throw tooLarge(mounts).also { inflated.close() }
             if (isGzip) {
                 call.response.headers.append(HttpHeaders.ContentEncoding, "gzip")
                 call.response.headers.append(HttpHeaders.Vary, HttpHeaders.AcceptEncoding)
@@ -230,6 +238,7 @@ class MountHostClient(
             if (head.size <= prebufferBytes) {
                 // The whole body is in hand: answered complete, or not at all.
                 val whole = if (rewrite == null) head else withContext(io) { rewrite.feed(head) + rewrite.end() }
+                inflated?.close()
                 call.respondBytes(whole, ContentType.Application.Json, HttpStatusCode.OK)
             } else {
                 // Refused in the head, a rewrite still gets its status.
@@ -255,6 +264,8 @@ class MountHostClient(
                                 if (n < 0) break
                                 total += n
                                 if (total > maxResponseBytes) throw tooLarge(mounts)
+                                inflated?.feed(buffer.copyOf(n))
+                                if (inflated?.over == true) throw tooLarge(mounts)
                                 val chunk = rewrite?.feed(buffer, 0, n)
                                 if (chunk == null) out.writeFully(buffer, 0, n) else out.writeFully(chunk)
                                 out.flush()
@@ -270,6 +281,8 @@ class MountHostClient(
                         dropConnection(call)
                         out.cancel(cause)
                         throw cause
+                    } finally {
+                        inflated?.close()
                     }
                 }
             }
@@ -554,6 +567,71 @@ class MountHostClient(
             log.warn { "mount host ${host.id}: a failed body could not be cut at the connection (not a Netty call)" }
         } else {
             netty.context.close()
+        }
+    }
+
+    /** Inflated gzip size, one byte past [cap]. The header is read from the first chunk only. */
+    private class GzipInflated(private val cap: Long) : AutoCloseable {
+        private val inflater = Inflater(true)
+        private val discard = ByteArray(8 * 1024)
+        private var total = 0L
+        private var header = -1
+
+        val over: Boolean get() = total > cap
+
+        fun feed(chunk: ByteArray) {
+            // The Host produces a single member.
+            if (over || header == SKIP || inflater.finished()) return
+            var from = 0
+            try {
+                if (header < 0) {
+                    header = deflateAt(chunk)
+                    if (header < 0) return
+                    from = header
+                }
+                if (from >= chunk.size) return
+                inflater.setInput(chunk, from, chunk.size - from)
+                while (!inflater.finished() && total <= cap) {
+                    val room = if (cap - total >= discard.size) discard.size else (cap - total + 1).toInt()
+                    val got = inflater.inflate(discard, 0, room)
+                    if (got == 0) {
+                        if (!inflater.needsInput() && !inflater.finished()) header = SKIP
+                        return
+                    }
+                    total += got
+                }
+            } catch (_: DataFormatException) {
+                header = SKIP
+            }
+        }
+
+        override fun close() = inflater.close()
+
+        private companion object {
+            const val SKIP = -2
+
+            /** Where deflate starts, or [SKIP] if the header is missing, invalid, or does not fit in [b]. */
+            fun deflateAt(b: ByteArray): Int {
+                fun skipNul(from: Int): Int {
+                    var i = from
+                    while (i < b.size && b[i] != 0.toByte()) i++
+                    return if (i < b.size) i + 1 else SKIP
+                }
+                val end = b.size
+                if (end < 10 || b[0] != 0x1f.toByte() || b[1] != 0x8b.toByte() || b[2] != 8.toByte()) return SKIP
+                val flags = b[3].toInt() and 0xff
+                if ((flags and 0xe0) != 0) return SKIP
+                var p = 10
+                if ((flags and 4) != 0) {
+                    if (p + 2 > end) return SKIP
+                    p += 2 + ((b[p].toInt() and 0xff) or ((b[p + 1].toInt() and 0xff) shl 8))
+                    if (p > end) return SKIP
+                }
+                if ((flags and 8) != 0) p = skipNul(p)
+                if (p >= 0 && (flags and 16) != 0) p = skipNul(p)
+                if (p >= 0 && (flags and 2) != 0) p += 2
+                return if (p < 0 || p > end) SKIP else p
+            }
         }
     }
 

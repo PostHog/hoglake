@@ -886,7 +886,10 @@ class MountHostClientTest {
                     exchange.responseHeaders.add("Content-Type", "application/json")
                     exchange.responseHeaders.add("Content-Encoding", "gzip")
                     exchange.sendResponseHeaders(200, largeGz.size.toLong())
-                    exchange.responseBody.write(largeGz, 0, 4_096)
+                    // Under the inflated cap (20_000). A longer prefix is already
+                    // too large, and the relay refuses it for that before the
+                    // cut connection can be seen.
+                    exchange.responseBody.write(largeGz, 0, 2_000)
                     exchange.responseBody.flush()
                 },
             )
@@ -909,6 +912,103 @@ class MountHostClientTest {
                 Metrics.clear()
             }
         }
+    }
+
+    /**
+     * The cap bounds the JSON the caller inflates, not only the gzip the Host
+     * sent. A body whose compressed form fits, and whose inflated form does
+     * not, is refused the same way as an identity body over the cap: whole,
+     * when it fits in the prebuffer, and by cutting the connection once the
+     * response has started.
+     */
+    @Test
+    fun `a gzip body whose inflated size exceeds the cap is refused like identity`() {
+        val json = ("[" + "1,".repeat(2_000) + "1]").toByteArray()
+        val gz = gzipBytes(json)
+        assertThat(gz.size).isLessThanOrEqualTo(1_000)
+        assertThat(gz.size).isLessThanOrEqualTo(MountHostClient.PREBUFFER_BYTES)
+        assertThat(json.size).isGreaterThan(1_000)
+        StubHost().use { host ->
+            host.answer = { exchange ->
+                exchange.responseHeaders.add("Content-Type", "application/json")
+                exchange.responseHeaders.add("Content-Encoding", "gzip")
+                exchange.sendResponseHeaders(200, gz.size.toLong())
+                exchange.responseBody.use { it.write(gz) }
+            }
+            client(host, client = hostClient(host.origin, maxResponseBytes = 1_000)) {
+                val response =
+                    client.get(scan) {
+                        header(HttpHeaders.Authorization, "Bearer ${scoped()}")
+                        header(HttpHeaders.AcceptEncoding, "gzip")
+                    }
+                assertThat(response.status).isEqualTo(HttpStatusCode.BadGateway)
+                // The error JSON is small, but its length is not known when the
+                // compression plugin decides, so Accept-Encoding: gzip wraps it.
+                val raw = response.bodyAsBytes()
+                val text =
+                    if (response.headers[HttpHeaders.ContentEncoding] == "gzip") {
+                        gunzipBytes(raw).toString(Charsets.UTF_8)
+                    } else {
+                        raw.toString(Charsets.UTF_8)
+                    }
+                assertThat(error(text)).isEqualTo("mount_host_invalid_response")
+            }
+        }
+
+        // Past the prebuffer, so the refusal happens after the response started.
+        // The first prebuffered slice stays under the cap; the rest of the
+        // inflated JSON does not. The compressed body itself stays under it.
+        val prebufferBytes = 1_024
+        val maxResponseBytes = 20_000L
+        val streamed =
+            ("[" + (1..2_000).joinToString(",") { """{"data_file_id":$it,"path":"s3://b/k/$it.parquet"}""" } + "]")
+                .toByteArray()
+        val streamedGz = gzipBytes(streamed)
+        assertThat(streamedGz.size).isGreaterThan(prebufferBytes)
+        assertThat(streamedGz.size.toLong()).isLessThanOrEqualTo(maxResponseBytes)
+        assertThat(streamed.size.toLong()).isGreaterThan(maxResponseBytes)
+        assertThat(inflatedPrefix(streamedGz, prebufferBytes + 1).toLong()).isLessThanOrEqualTo(maxResponseBytes)
+        StubHost().use { host ->
+            val registry = SimpleMeterRegistry().also { Metrics.bind(it) }
+            host.answer = { exchange ->
+                exchange.responseHeaders.add("Content-Type", "application/json")
+                exchange.responseHeaders.add("Content-Encoding", "gzip")
+                exchange.sendResponseHeaders(200, 0)
+                exchange.responseBody.use { it.write(streamedGz) }
+            }
+            val proxy =
+                hostClient(host.origin, maxResponseBytes = maxResponseBytes, prebufferBytes = prebufferBytes)
+            onNetty(proxy) { port ->
+                assertThatThrownBy { fetch(port, scan, scoped(), acceptEncoding = "gzip") }
+                    .isInstanceOf(java.io.IOException::class.java)
+            }
+            val errors = registry.find("hoglake_mount_proxy_upstream_errors_total").counters()
+            assertThat(errors.map { it.id.getTag("reason") }).containsExactly("response_too_large")
+            assertThat(errors.single().count()).isGreaterThanOrEqualTo(1.0)
+            Metrics.clear()
+        }
+    }
+
+    /** Bytes [gzip] yields before it runs out, for a prefix that is not a whole member. */
+    private fun inflatedPrefix(
+        gzip: ByteArray,
+        prefix: Int,
+    ): Int {
+        val slice = gzip.copyOf(minOf(prefix, gzip.size))
+        var total = 0
+        try {
+            GZIPInputStream(slice.inputStream()).use { input ->
+                val buf = ByteArray(4096)
+                while (true) {
+                    val n = input.read(buf)
+                    if (n < 0) break
+                    total += n
+                }
+            }
+        } catch (e: java.io.IOException) {
+            if (total == 0) throw e
+        }
+        return total
     }
 
     @Test
