@@ -196,7 +196,7 @@ internal class CompactionExecutor(
         claimant: UUID,
     ): PlannedWork =
         storage.withPlanningSession { source ->
-            val planned = planSnapshot(source, catalog, namespace, table, cfg)
+            val planned = planSnapshot(source, catalog, namespace, table, cfg, maxGroups = room)
             val (ctx, plan) = planned
             if (!cfg.claimsEnabled) {
                 return@withPlanningSession PlannedWork(plan, plan.groups.take(room).map { WorkItem(ctx, it) })
@@ -335,11 +335,12 @@ internal class CompactionExecutor(
         namespace: String,
         table: String,
         cfg: CompactionConfig,
+        maxGroups: Int = cfg.maxGroupsPerRun,
     ): PlanWithContext {
         val startedAt = System.nanoTime()
         // (a) One short read transaction: the table's identity, its
         // shape, and its candidate rows, all on one MVCC snapshot.
-        val fetched = source.fetch(catalog, namespace, table, cfg)
+        val fetched = source.fetch(catalog, namespace, table, cfg, maxGroups)
         // (b) Packing outside a transaction. The hook is the test seam that
         // makes this phase slower than the session's idle bound; see
         // [beforePacking].

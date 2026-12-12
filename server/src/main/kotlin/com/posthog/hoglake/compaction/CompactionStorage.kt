@@ -24,6 +24,15 @@ internal interface CompactionStorage {
             cfg: CompactionConfig,
         ): CandidateFetch
 
+        /** Fetch candidates sized to the run's remaining [maxGroups] room. */
+        fun fetch(
+            catalog: String,
+            namespace: String,
+            table: String,
+            cfg: CompactionConfig,
+            maxGroups: Int,
+        ): CandidateFetch = fetch(catalog, namespace, table, cfg)
+
         /** Read sibling claims after packing. */
         fun liveClaimedFileIds(ctx: TableContext): Set<Long>
 

@@ -147,6 +147,50 @@ internal object CompactionClaimRepo {
             .mapTo(String::class.java)
             .set()
 
+    /** Both halves of a table's live claims, read in one primary-key prefix scan. */
+    internal data class LiveClaims(
+        val bucketKeys: Set<String> = emptySet(),
+        val fileIds: Set<Long> = emptySet(),
+    )
+
+    internal const val LIVE_TABLE_CLAIMS_SQL: String =
+        """
+        SELECT group_key, input_file_ids
+        FROM hog_compaction_claim
+        WHERE catalog_id = :catalogId AND table_id = :tableId
+          AND expires_at > now()
+        """
+
+    /**
+     * Every live bucket claim key and live claimed file id on this table, in one
+     * primary-key prefix scan, so the planner's bucket loop can skip fully claimed
+     * buckets before probing and discount already-claimed groups when deciding
+     * whether it has fetched enough free work for the sweep.
+     */
+    fun liveTableClaims(
+        h: Handle,
+        catalogId: Long,
+        tableId: Long,
+    ): LiveClaims {
+        val buckets = HashSet<String>()
+        val files = HashSet<Long>()
+        h.createQuery(LIVE_TABLE_CLAIMS_SQL)
+            .bind("catalogId", catalogId)
+            .bind("tableId", tableId)
+            .map { rs, _ ->
+                val key = rs.getString("group_key")
+                if (key.startsWith(BUCKET_KEY_PREFIX)) {
+                    buckets += key
+                } else {
+                    for (id in rs.getArray("input_file_ids").array as Array<*>) {
+                        files += (id as Number).toLong()
+                    }
+                }
+            }
+            .list()
+        return LiveClaims(buckets, files)
+    }
+
     /**
      * The planner's read, as a named constant so the migration test can
      * EXPLAIN the statement this code ISSUES rather than a hand-written

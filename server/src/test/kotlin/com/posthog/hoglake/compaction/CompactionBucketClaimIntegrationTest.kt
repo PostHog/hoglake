@@ -835,4 +835,90 @@ class CompactionBucketClaimIntegrationTest {
             h.execute("DELETE FROM hog_compaction_claim WHERE catalog_id = ?", catalogId)
         }
     }
+
+    @Test
+    fun `bucket probing stops at the free-group budget so pods stay on disjoint rotated slices`() {
+        // Twelve buckets of three files each (36 total files, far below
+        // candidateBudget = 1 x 2 x 64 = 128). Without a group-budget stop,
+        // every pod probes all twelve buckets, discards its rotated slice,
+        // and converges on the same top groups. With the stop, each pod
+        // probes only `candidateHeadroom x maxGroupsPerRun = 2` buckets.
+        val days = (1..12).map { "2026-10-%02d".format(it) }
+        val cat = fixture(days = days, filesPerDay = 3)
+        val bounded =
+            cfg.copy(
+                maxGroupsPerRun = 2,
+                candidateHeadroom = 1,
+                maxInputFiles = 3,
+                maxFanIn = 64,
+                maxCandidates = 1_000,
+            )
+        val podA = CompactionService(db.jdbi, store, bounded, plannerIdentity = "maintenance-a")
+        val podB = CompactionService(db.jdbi, store, bounded, plannerIdentity = "maintenance-b")
+
+        val (first, second) =
+            whileHeld(podA, cat, bounded) {
+                podB.runOnce(cat, bounded)
+            }
+
+        assertThat(first.bucketsConsidered)
+            .describedAs("pod A stops once its rotated slice fills the free-group budget")
+            .isEqualTo(2)
+        assertThat(first.candidatesTruncated).isEqualTo(1)
+        assertThat(first.groupsCompacted).isEqualTo(2)
+
+        assertThat(second.bucketsConsidered)
+            .describedAs("pod B stops at the same free-group budget instead of probing the whole table")
+            .isEqualTo(2)
+        assertThat(second.candidatesTruncated).isEqualTo(1)
+        assertThat(second.claimedElsewhere).isZero()
+        assertThat(second.groupsCompacted).isEqualTo(2)
+    }
+
+    @Test
+    fun `already-claimed groups do not exhaust the free-group budget`() {
+        // Two buckets of one group each; bucket 0 has a live GROUP claim
+        // (no bucket claim, simulating a partially claimed multi-group
+        // bucket or a live group claim without a bucket marker). With
+        // groupBudget = 1, probing bucket 0 yields 0 FREE groups, so the
+        // planner must continue to bucket 1 instead of stopping early.
+        val days = listOf("2026-10-01", "2026-10-02")
+        val cat = fixture(days = days, filesPerDay = 3)
+        val bounded =
+            cfg.copy(
+                maxGroupsPerRun = 1,
+                candidateHeadroom = 1,
+                maxInputFiles = 3,
+                maxFanIn = 64,
+                maxCandidates = 1_000,
+            )
+        val (catalogId, tableId) = ids(cat)
+        val probe = CompactionService(db.jdbi, store, bounded)
+        val initial = probe.planTable(cat, "ns", "t", bounded)
+        assertThat(initial.groups).hasSize(1)
+        val firstGroup = initial.groups.first()
+        db.jdbi.useHandleUnchecked { h ->
+            assertThat(
+                CompactionClaimRepo.acquire(
+                    h,
+                    catalogId,
+                    tableId,
+                    CompactionClaimRepo.groupKey(firstGroup),
+                    firstGroup.files.map { it.dataFileId },
+                    UUID.randomUUID(),
+                    3600,
+                ),
+            ).isTrue()
+        }
+
+        val sibling = CompactionService(db.jdbi, store, bounded)
+        val plan = sibling.planTable(cat, "ns", "t", bounded)
+        assertThat(plan.bucketsConsidered)
+            .describedAs("probed past the claimed bucket to find a free group")
+            .isEqualTo(2)
+        assertThat(plan.claimedGroups).isEqualTo(1)
+        assertThat(plan.groups)
+            .describedAs("still found the second bucket's free group")
+            .hasSize(1)
+    }
 }
