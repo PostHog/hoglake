@@ -65,7 +65,7 @@ internal class HogliteViews(
                 }
                 val ns = store.liveNamespace(catalog, namespace)
                 namespaceFence?.check(ns)
-                val existing = if (replace) viewRow(catalog, ns, name) else null
+                val existing = if (replace) viewMetadataRow(catalog, ns, name) else null
                 if (expectedViewUuid != null && existing?.viewUuid != expectedViewUuid) {
                     throw HoglakeException.CommitConflict(
                         "view '$namespace.$name' expected_view_uuid mismatch",
@@ -660,7 +660,9 @@ internal class HogliteViews(
                 }
                 val view =
                     if (maxResponseBytes != null) {
-                        val budget = (maxResponseBytes - 256).coerceAtLeast(1).toLong()
+                        val budget =
+                            (maxResponseBytes.toLong() - ViewResponseBudget.MIN_VIEW_JSON_OVERHEAD)
+                                .coerceAtLeast(1L)
                         val rows =
                             store.queryCatalog(
                                 catalog,
@@ -800,6 +802,43 @@ internal class HogliteViews(
                 )
             }
         }
+
+    private data class ViewMetadata(
+        val viewId: Long,
+        val viewUuid: UUID,
+        val name: String,
+        val dialect: String,
+    )
+
+    /**
+     * Metadata-only projection for view replacement so multi-megabyte SQL text is never fetched
+     * just to check `expected_view_uuid` / `expected_dialect` and resolve case-insensitive names.
+     */
+    private fun viewMetadataRow(
+        catalog: String,
+        ns: NamespaceInfo,
+        name: String,
+    ): ViewMetadata? {
+        val rows =
+            store.queryCatalog(
+                catalog,
+                "SELECT id, view_uuid, dialect, name FROM views " +
+                    "WHERE namespace = ? AND name = ? COLLATE NOCASE AND dropped_snapshot IS NULL " +
+                    "ORDER BY name = ? DESC, name LIMIT ${NameResolution.CANDIDATE_LIMIT}",
+                ns.name,
+                name,
+                name,
+            ).rows
+        val row =
+            NameResolution.resolve("view", name, rows, NameResolution.inNamespace(ns.name)) { it[3].asString() }
+                ?: return null
+        return ViewMetadata(
+            viewId = row[0].asLong(),
+            viewUuid = UUID.fromString(row[1].asString()),
+            name = row[3].asString(),
+            dialect = row[2].asString(),
+        )
+    }
 
     /** Identity-only projection for view drops so multi-megabyte SQL text is never fetched just to drop a view. */
     private fun viewIdentityRow(

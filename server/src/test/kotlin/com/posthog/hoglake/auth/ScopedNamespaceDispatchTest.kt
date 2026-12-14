@@ -1694,7 +1694,14 @@ class ScopedNamespaceDispatchTest {
             assertThat(nearLimitList.status).isEqualTo(HttpStatusCode.OK)
             assertThat(mapper.readTree(nearLimitList.bodyAsText())["views"].map { it["name"].asText() })
                 .containsExactly("v_near")
-            fake.views.remove("reports" to "v_near")
+            val nearLimitRename =
+                client.post("$base/namespaces/reports/views/v_near/rename") {
+                    header(HttpHeaders.Authorization, "Bearer $rwTok")
+                    setBody("""{"new_name":"v_new"}""")
+                }
+            assertThat(nearLimitRename.status).isEqualTo(HttpStatusCode.OK)
+            assertThat(nearLimitRename.bodyAsText().toByteArray().size).isLessThanOrEqualTo(256 * 1024)
+            fake.views.remove("reports" to "v_new")
 
             // Local-only createTable rejects a request whose body fits 256 KiB but whose response (with generated
             // field_id/nullable/ordinal metadata) exceeds 256 KiB, BEFORE committing.

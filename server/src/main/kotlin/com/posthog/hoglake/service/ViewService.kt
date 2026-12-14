@@ -438,7 +438,9 @@ class ViewService(
                 namespaceFence?.check(ns)
                 val view =
                     if (maxResponseBytes != null) {
-                        val budget = (maxResponseBytes - 256).coerceAtLeast(1).toLong()
+                        val budget =
+                            (maxResponseBytes.toLong() - ViewResponseBudget.MIN_VIEW_JSON_OVERHEAD)
+                                .coerceAtLeast(1L)
                         val candidates =
                             h.createQuery(
                                 """

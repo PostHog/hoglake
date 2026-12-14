@@ -472,8 +472,26 @@ class HogliteJwtIntegrationTest {
                     assertThat(nearList.status).isEqualTo(HttpStatusCode.OK)
                     assertThat(json.readTree(nearList.bodyAsText())["views"].map { it["name"].asText() })
                         .containsExactly("v_near")
+                    val nearRename =
+                        client.post("$base/namespaces/team_work/views/v_near/rename") {
+                            header(HttpHeaders.Authorization, "Bearer $rwSession")
+                            setBody("""{"new_name":"v_new"}""")
+                        }
+                    assertThat(nearRename.status).isEqualTo(HttpStatusCode.OK)
+                    val renamedNearUuid = json.readTree(nearRename.bodyAsText())["view_uuid"].asText()
+                    val nearReplace =
+                        client.post("$base/namespaces/team_work/views") {
+                            header(HttpHeaders.Authorization, "Bearer $rwSession")
+                            setBody(
+                                """{"name":"v_new","dialect":"trino","sql":"SELECT 42",""" +
+                                    """"replace":true,"expected_view_uuid":"$renamedNearUuid",""" +
+                                    """"expected_dialect":"trino"}""",
+                            )
+                        }
+                    assertThat(nearReplace.status).isEqualTo(HttpStatusCode.Created)
+                    val replacedNearUuid = json.readTree(nearReplace.bodyAsText())["view_uuid"].asText()
                     assertThat(
-                        client.delete("$base/namespaces/team_work/views/v_near?view_uuid=$nearUuid") {
+                        client.delete("$base/namespaces/team_work/views/v_new?view_uuid=$replacedNearUuid") {
                             header(HttpHeaders.Authorization, "Bearer $rwSession")
                         }.status,
                     ).isEqualTo(HttpStatusCode.OK)
