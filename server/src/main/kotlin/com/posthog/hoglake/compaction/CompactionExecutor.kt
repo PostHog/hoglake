@@ -617,6 +617,26 @@ internal class CompactionExecutor(
             }
         }
 
+        // TIME LOCALITY (PostHog/hogtower#533): with
+        // `HOGLAKE_COMPACTION_TIME_BUCKET_HOURS > 0`, pack each time bucket
+        // first so one output does not span distant days. Off (0), this is
+        // exactly the size-only [CompactionGrouping.groups].
+        private fun packFiles(
+            files: List<CompactionCandidate>,
+            fanIn: Int,
+        ): List<List<CompactionCandidate>> =
+            if (cfg.timeBucketHours > 0) {
+                grouping.groupsByTimeBucket(
+                    files,
+                    cfg.minInputFiles,
+                    fanIn,
+                    size = { it.fileSizeBytes },
+                    timeBucket = { it.timeBucket },
+                )
+            } else {
+                grouping.groups(files, cfg.minInputFiles, fanIn) { it.fileSizeBytes }
+            }
+
         fun packBucket(
             bucket: Bucket,
             candidates: List<CompactionCandidate>,
@@ -648,7 +668,7 @@ internal class CompactionExecutor(
             // still gets a handful.
             val fanIn = cfg.effectiveMaxInputFiles(candidates.map { it.fileSizeBytes })
             if (declaredFingerprint == null) {
-                val packed = grouping.groups(candidates, cfg.minInputFiles, fanIn) { it.fileSizeBytes }
+                val packed = packFiles(candidates, fanIn)
                 for (take in packed) out += CompactionGroup(rowIdOrder(take), bucket.specId, bucket.values)
             } else {
                 val divided = variantLayouts.populations(ctx.catalogId, declaredFingerprint, candidates)
@@ -680,12 +700,12 @@ internal class CompactionExecutor(
                         spill == null || leaves == null || budgetRefusal(ctx, spill, leaves, group) == null
                     },
                 ) { it.fileSizeBytes }
-                for (take in grouping.groups(divided.main, cfg.minInputFiles, fanIn) { it.fileSizeBytes }) {
+                for (take in packFiles(divided.main, fanIn)) {
                     out += CompactionGroup(rowIdOrder(take), bucket.specId, bucket.values)
                 }
                 for (other in divided.others) {
                     val shapes = variantLayouts.shapeOf(other.deviations)
-                    for (take in grouping.groups(other.files, cfg.minInputFiles, fanIn) { it.fileSizeBytes }) {
+                    for (take in packFiles(other.files, fanIn)) {
                         val group = CompactionGroup(rowIdOrder(take), bucket.specId, bucket.values)
                         if (shapes == null || admitKnown(group, shapes)) out += group
                     }

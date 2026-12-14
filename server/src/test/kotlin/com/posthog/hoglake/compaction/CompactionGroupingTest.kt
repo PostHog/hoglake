@@ -1,8 +1,19 @@
 package com.posthog.hoglake.compaction
 
+import com.posthog.hoglake.model.ColType
+import com.posthog.hoglake.model.Column
+import com.posthog.hoglake.model.ColumnDef
+import com.posthog.hoglake.model.NullOrder
+import com.posthog.hoglake.model.PartitionFieldDef
+import com.posthog.hoglake.model.SortDirection
+import com.posthog.hoglake.model.SortFieldDef
+import com.posthog.hoglake.model.Transform
 import org.assertj.core.api.Assertions.assertThat
 import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.junit.jupiter.api.Test
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.time.Instant
 import kotlin.random.Random
 
 /**
@@ -366,5 +377,220 @@ class CompactionGroupingTest {
         assertThat(group(List(16) { 64 * mib }, min = 2).map { it.size }).containsExactly(8, 8)
         // And the fan-in still bounds a bucket of tiny dense files.
         assertThat(group(List(128) { 1L }, min = 2, max = 64).map { it.size }).containsExactly(64, 64)
+    }
+
+    // ---- time-bucketed grouping (PostHog/hogtower#533) ---------------------
+
+    private data class TimedFile(
+        val id: Int,
+        val sizeBytes: Long,
+        val day: Long?,
+    )
+
+    private fun groupByTime(
+        files: List<TimedFile>,
+        min: Int = CompactionGrouping.DEFAULT_MIN_INPUT_FILES,
+        max: Int = CompactionGrouping.DEFAULT_MAX_INPUT_FILES,
+        targetBytes: Long = 512 * mib,
+    ) = grouping(targetBytes).groupsByTimeBucket(
+        files = files,
+        minInputFiles = min,
+        maxInputFiles = max,
+        size = { it.sizeBytes },
+        timeBucket = { it.day },
+    )
+
+    @Test
+    fun `same-size files from distant days are packed into separate groups`() {
+        // Interleave 6 files from Day 1 and 6 files from Day 14, all 10 MiB.
+        // Without time bucketing these all merge into one 12-file group whose
+        // [min(timestamp), max(timestamp)] spans 14 days.
+        val files =
+            (0 until 6).flatMap { i ->
+                listOf(
+                    TimedFile(id = i * 2, sizeBytes = 10 * mib, day = 1L),
+                    TimedFile(id = i * 2 + 1, sizeBytes = 10 * mib, day = 14L),
+                )
+            }
+        val groups = groupByTime(files)
+        assertThat(groups).hasSize(2)
+        assertThat(groups[0].map { it.day }.toSet()).containsExactly(1L)
+        assertThat(groups[0]).hasSize(6)
+        assertThat(groups[1].map { it.day }.toSet()).containsExactly(14L)
+        assertThat(groups[1]).hasSize(6)
+        // Caller order is preserved within each group.
+        for (g in groups) {
+            assertThat(g.map { files.indexOf(it) }).isSorted()
+        }
+    }
+
+    @Test
+    fun `non-stranding invariant is preserved within each time bucket`() {
+        // Day 1 has a large prior compaction output (300 MiB) arriving first
+        // in caller order followed by 8 small (10 MiB) arrivals; Day 14 has
+        // 5 small (10 MiB) arrivals. Day 1's smalls must still drain without
+        // absorbing the 300 MiB output, and must not mix with Day 14.
+        val files =
+            listOf(TimedFile(id = 0, sizeBytes = 300 * mib, day = 1L)) +
+                (1..8).map { TimedFile(id = it, sizeBytes = 10 * mib, day = 1L) } +
+                (9..13).map { TimedFile(id = it, sizeBytes = 10 * mib, day = 14L) }
+
+        val groups = groupByTime(files)
+        assertThat(groups).hasSize(2)
+        assertThat(groups[0].map { it.day }.toSet()).containsExactly(1L)
+        assertThat(groups[0]).hasSize(8)
+        assertThat(groups.flatten().map { it.id }).doesNotContain(0)
+        assertThat(groups[1].map { it.day }.toSet()).containsExactly(14L)
+        assertThat(groups[1]).hasSize(5)
+    }
+
+    @Test
+    fun `adjacent-day fallback merges Day 1 and Day 2 rather than Day 1 and Day 14`() {
+        // Each day has 3 x 10 MiB files (< minInputFiles = 5), so none can
+        // form a group on its own. Day 14 even has SMALLER files (1 MiB) so
+        // pure size-ascending packing would pick Day 14 + Day 1; chronological
+        // tail grouping must merge Day 1 + Day 2 instead and leave Day 14 alone.
+        val files =
+            listOf(
+                TimedFile(1, 10 * mib, 1L),
+                TimedFile(2, 10 * mib, 1L),
+                TimedFile(3, 10 * mib, 1L),
+                TimedFile(4, 10 * mib, 2L),
+                TimedFile(5, 10 * mib, 2L),
+                TimedFile(6, 10 * mib, 2L),
+                TimedFile(7, 1 * mib, 14L),
+                TimedFile(8, 1 * mib, 14L),
+            )
+        val groups = groupByTime(files)
+        assertThat(groups).hasSize(1)
+        assertThat(groups.single().map { it.day }.toSet()).containsExactlyInAnyOrder(1L, 2L)
+        assertThat(groups.single()).hasSize(6)
+    }
+
+    @Test
+    fun `null timeBucket preserves exact existing size-only behavior`() {
+        val rng = Random(20261214)
+        repeat(50) {
+            val sizes = List(rng.nextInt(0, 60)) { rng.nextLong(0, 200 * mib) }
+            val files = sizes.mapIndexed { idx, sz -> TimedFile(idx, sz, day = null) }
+            val expected = grouping().groups(files) { it.sizeBytes }
+            val actual = groupByTime(files)
+            assertThat(actual).isEqualTo(expected)
+        }
+    }
+
+    @Test
+    fun `mixed null and non-null timeBuckets keep unbucketed files separate`() {
+        val files =
+            (1..5).map { TimedFile(it, 10 * mib, day = 1L) } +
+                (6..10).map { TimedFile(it, 10 * mib, day = null) }
+        val groups = groupByTime(files)
+        assertThat(groups).hasSize(2)
+        assertThat(groups[0].map { it.day }.toSet()).containsExactly(1L)
+        assertThat(groups[1].map { it.day }.toSet()).containsExactly(null)
+    }
+
+    @Test
+    fun `randomized time-bucketed inputs preserve identity, ordering and bounds`() {
+        val rng = Random(20261214)
+        val target = 512 * mib
+        repeat(200) {
+            val files =
+                List(rng.nextInt(0, 80)) { idx ->
+                    val bucket = if (rng.nextInt(10) == 0) null else rng.nextLong(1, 31)
+                    TimedFile(idx, rng.nextLong(0, 200 * mib), bucket)
+                }
+            val min = rng.nextInt(2, 6)
+            val max = rng.nextInt(min, min + 40)
+            val groups = groupByTime(files, min = min, max = max, targetBytes = target)
+
+            val flat = groups.flatten()
+            assertThat(flat.map { it.id }).doesNotHaveDuplicates()
+            assertThat(flat).isSubsetOf(files)
+            for (g in groups) {
+                assertThat(g.map { files.indexOf(it) }).describedAs("caller order").isSorted()
+                val sizes = g.map { it.sizeBytes }
+                val largest = sizes.max()
+                val need =
+                    maxOf(2L, minOf(min.toLong(), if (largest <= 0) min.toLong() else target / largest))
+                assertThat(g.size.toLong()).describedAs("scaled minimum").isGreaterThanOrEqualTo(need)
+                assertThat(g.size).describedAs("fan-in").isLessThanOrEqualTo(max)
+                val rest = sizes.sum() - largest
+                assertThat(largest).isLessThanOrEqualTo(CompactionGrouping.DOMINANCE_FACTOR * rest)
+            }
+        }
+    }
+
+    @Test
+    fun `resolveTimeColumn prefers timestamp partition column, falls back to sort column, else null`() {
+        val teamCol = Column(1, 0, ColumnDef("team_id", ColType.LONG))
+        val tsCol = Column(2, 1, ColumnDef("timestamp", ColType.TIMESTAMPTZ))
+        val createdCol = Column(3, 2, ColumnDef("created_at", ColType.TIMESTAMP))
+        val cols = listOf(teamCol, tsCol, createdCol)
+
+        // Partitioned by (team_id, month(timestamp)) -> picks timestamp.
+        val fromPartition =
+            CompactionService.resolveTimeColumn(
+                columns = cols,
+                partitionFields =
+                    listOf(
+                        PartitionFieldDef(1, Transform.IDENTITY, null),
+                        PartitionFieldDef(2, Transform.MONTH, null),
+                    ),
+                sortFields = listOf(SortFieldDef(3, SortDirection.ASC, NullOrder.NULLS_LAST)),
+            )
+        assertThat(fromPartition?.fieldId).isEqualTo(2L)
+
+        // Partitioned only by team_id, sorted by created_at -> falls back to sort column.
+        val fromSort =
+            CompactionService.resolveTimeColumn(
+                columns = cols,
+                partitionFields = listOf(PartitionFieldDef(1, Transform.IDENTITY, null)),
+                sortFields = listOf(SortFieldDef(3, SortDirection.ASC, NullOrder.NULLS_LAST)),
+            )
+        assertThat(fromSort?.fieldId).isEqualTo(3L)
+
+        // Neither partition nor sort uses a time column -> null.
+        val none =
+            CompactionService.resolveTimeColumn(
+                columns = cols,
+                partitionFields = listOf(PartitionFieldDef(1, Transform.IDENTITY, null)),
+                sortFields = listOf(SortFieldDef(1, SortDirection.ASC, NullOrder.NULLS_LAST)),
+            )
+        assertThat(none).isNull()
+    }
+
+    @Test
+    fun `decodeTimeBucket decodes timestamp, timestamp_ns, date bounds and rejects malformed`() {
+        fun leLong(v: Long): ByteArray = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putLong(v).array()
+
+        fun leInt(v: Int): ByteArray = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(v).array()
+
+        val dec1 = Instant.parse("2026-12-01T15:30:00Z")
+        val dec14 = Instant.parse("2026-12-14T08:00:00Z")
+
+        val b1 = CompactionService.decodeTimeBucket(ColType.TIMESTAMPTZ, leLong(dec1.epochSecond * 1_000_000L), 24)
+        val b14 = CompactionService.decodeTimeBucket(ColType.TIMESTAMPTZ, leLong(dec14.epochSecond * 1_000_000L), 24)
+        assertThat(b1).isNotNull()
+        assertThat(b14!! - b1!!).isEqualTo(13L)
+
+        // TIMESTAMP_NS (nanos) yields the same daily bucket.
+        val b1Ns =
+            CompactionService.decodeTimeBucket(ColType.TIMESTAMP_NS, leLong(dec1.epochSecond * 1_000_000_000L), 24)
+        assertThat(b1Ns).isEqualTo(b1)
+
+        // DATE (days since epoch) matches daily bucket.
+        val days = Math.floorDiv(dec1.epochSecond, 86_400L).toInt()
+        val b1Date = CompactionService.decodeTimeBucket(ColType.DATE, leInt(days), 24)
+        assertThat(b1Date).isEqualTo(b1)
+
+        // Snapshot epoch-seconds helper agrees with bound decoding.
+        assertThat(CompactionService.epochSecondsToTimeBucket(dec1.epochSecond, 24)).isEqualTo(b1)
+
+        // Malformed lengths or non-time types return null instead of throwing.
+        assertThat(CompactionService.decodeTimeBucket(ColType.TIMESTAMPTZ, byteArrayOf(1, 2, 3), 24)).isNull()
+        assertThat(CompactionService.decodeTimeBucket(ColType.DATE, byteArrayOf(1, 2), 24)).isNull()
+        assertThat(CompactionService.decodeTimeBucket(ColType.LONG, leLong(123L), 24)).isNull()
+        assertThat(CompactionService.decodeTimeBucket(ColType.TIMESTAMPTZ, leLong(0L), 0)).isNull()
     }
 }

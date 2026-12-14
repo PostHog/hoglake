@@ -144,12 +144,104 @@ class CompactionGrouping private constructor(
         // Left in, `targetBytes / largest` floors to 0 and `need` falls to
         // its floor of 2 — an oversized file would make a group EASIER to
         // accept, which is backwards.
-        val candidates = files.filter { size(it) < targetBytes }
+        val candidates = files.withIndex().filter { size(it.value) < targetBytes }
+        val (formed, _) = packIndexed(candidates, minInputFiles, maxInputFiles, size)
+        return formed.map { group -> group.sortedBy { it.index }.map { it.value } }
+    }
+
+    /**
+     * Time-bucketed bin-packing: preserve time locality when merging small
+     * files within a coarse partition (e.g., `(team_id, month(timestamp))`)
+     * so compaction does not widen `[min(timestamp), max(timestamp)]` across
+     * distant days (PostHog/hogtower#533).
+     *
+     * Two passes:
+     *  1. **Per-bucket pass**: partition candidates by [timeBucket] and run
+     *     the standard size-ascending bin-packing independently inside each
+     *     bucket, preserving the non-stranding and dominance-split invariants.
+     *  2. **Adjacent-tail pass**: for low-volume tail buckets that could not
+     *     form a group on their own, accumulate adjacent buckets in
+     *     chronological order (e.g., Day 1 + Day 2 rather than Day 1 + Day 14)
+     *     and emit as soon as the window can form a valid group.
+     *
+     * Candidates whose [timeBucket] is null pack independently (or fall back
+     * directly to [groups] when all candidates are null), preserving exact
+     * existing behavior when time-bucketing has no stats to work from.
+     */
+    fun <T> groupsByTimeBucket(
+        files: List<T>,
+        minInputFiles: Int = DEFAULT_MIN_INPUT_FILES,
+        maxInputFiles: Int = DEFAULT_MAX_INPUT_FILES,
+        size: (T) -> Long,
+        timeBucket: (T) -> Long?,
+    ): List<List<T>> {
+        require(minInputFiles >= 2) { "a group of one file is a copy, not a compaction" }
+        require(maxInputFiles >= minInputFiles) {
+            "maxInputFiles $maxInputFiles is below minInputFiles $minInputFiles: no group could form"
+        }
+        val indexedCandidates = files.withIndex().filter { size(it.value) < targetBytes }
+        if (indexedCandidates.isEmpty()) return emptyList()
+
+        val byBucket = java.util.TreeMap<Long, MutableList<IndexedValue<T>>>()
+        val unbucketed = mutableListOf<IndexedValue<T>>()
+        for (item in indexedCandidates) {
+            val bucket = timeBucket(item.value)
+            if (bucket == null) {
+                unbucketed += item
+            } else {
+                byBucket.getOrPut(bucket) { mutableListOf() } += item
+            }
+        }
+        if (byBucket.isEmpty()) {
+            val (formed, _) = packIndexed(unbucketed, minInputFiles, maxInputFiles, size)
+            return formed.map { group -> group.sortedBy { it.index }.map { it.value } }
+        }
+
+        val result = mutableListOf<List<T>>()
+        val tailBuckets = mutableListOf<List<IndexedValue<T>>>()
+
+        for ((_, bucketFiles) in byBucket) {
+            val (formed, _) = packIndexed(bucketFiles, minInputFiles, maxInputFiles, size)
+            if (formed.isNotEmpty()) {
+                for (group in formed) result += group.sortedBy { it.index }.map { it.value }
+            } else {
+                tailBuckets += bucketFiles
+            }
+        }
+
+        if (tailBuckets.size >= 2) {
+            val window = mutableListOf<IndexedValue<T>>()
+            for (bucketFiles in tailBuckets) {
+                window.addAll(bucketFiles)
+                val (formed, remaining) = packIndexed(window, minInputFiles, maxInputFiles, size)
+                if (formed.isNotEmpty()) {
+                    for (group in formed) result += group.sortedBy { it.index }.map { it.value }
+                    window.clear()
+                    window.addAll(remaining)
+                }
+            }
+        }
+
+        if (unbucketed.isNotEmpty()) {
+            val (formed, _) = packIndexed(unbucketed, minInputFiles, maxInputFiles, size)
+            for (group in formed) result += group.sortedBy { it.index }.map { it.value }
+        }
+
+        return result
+    }
+
+    private fun <T> packIndexed(
+        candidates: List<IndexedValue<T>>,
+        minInputFiles: Int,
+        maxInputFiles: Int,
+        size: (T) -> Long,
+    ): Pair<List<List<IndexedValue<T>>>, List<IndexedValue<T>>> {
         // Smallest first, ties by input position so the packing is
         // deterministic for equal-sized files. The index rides along so
         // each group can be handed back in the caller's own order.
-        val packed = candidates.withIndex().sortedWith(compareBy({ size(it.value) }, { it.index }))
-        val result = mutableListOf<List<T>>()
+        val packed = candidates.sortedWith(compareBy({ size(it.value) }, { it.index }))
+        val formed = mutableListOf<List<IndexedValue<T>>>()
+        val leftovers = mutableListOf<IndexedValue<T>>()
         var start = 0
 
         fun close(endExclusive: Int) {
@@ -161,7 +253,11 @@ class CompactionGrouping private constructor(
             val largest = size(group.last().value)
             val fit = if (largest <= 0) minInputFiles.toLong() else targetBytes / largest
             val need = max(2L, min(minInputFiles.toLong(), fit)).toInt()
-            if (group.size >= need) result += group.sortedBy { it.index }.map { it.value }
+            if (group.size >= need) {
+                formed += group.toList()
+            } else {
+                leftovers += group
+            }
             start = endExclusive
         }
 
@@ -222,7 +318,7 @@ class CompactionGrouping private constructor(
         // is the ordinary "waiting for more appends" case: more files
         // arriving is exactly what fills it.
         if (start < packed.size) close(packed.size)
-        return result
+        return formed to leftovers
     }
 
     companion object {

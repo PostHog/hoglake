@@ -1180,4 +1180,22 @@ class CompactionConfigTest {
         assertThat(cfg.spillChunkRows(variant(list)))
             .isEqualTo(chunkOf(cfg.sortedHeapBytesPerGroup, 8) / cfg.nestedSortExpansion)
     }
+
+    @Test
+    fun `timeBucketHours defaults to 0 on both sides, App wires it, and negative is refused`() {
+        assertThat(defaulted().timeBucketHours).isEqualTo(CompactionConfig.DEFAULT_TIME_BUCKET_HOURS)
+        assertThat(CompactionConfig.DEFAULT_TIME_BUCKET_HOURS).isZero()
+        assertThat(Config().compactionTimeBucketHours).isEqualTo(CompactionConfig.DEFAULT_TIME_BUCKET_HOURS)
+        assertThat(Files.readString(Path.of("src/main/kotlin/com/posthog/hoglake/App.kt")))
+            .containsPattern("""timeBucketHours\s*=\s*cfg\.compactionTimeBucketHours""")
+        // Positive values are legal (e.g., 24h daily buckets).
+        assertThat(CompactionConfig(targetBytes = target, maxGroupsPerRun = 1, timeBucketHours = 24).timeBucketHours)
+            .isEqualTo(24)
+        assertThatThrownBy { CompactionConfig(targetBytes = target, maxGroupsPerRun = 1, timeBucketHours = -1) }
+            .isInstanceOf(IllegalArgumentException::class.java)
+            .hasMessageContaining("HOGLAKE_COMPACTION_TIME_BUCKET_HOURS")
+        assertThatThrownBy { Config(compactionTimeBucketHours = -1) }
+            .isInstanceOf(IllegalArgumentException::class.java)
+            .hasMessageContaining("HOGLAKE_COMPACTION_TIME_BUCKET_HOURS")
+    }
 }

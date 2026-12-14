@@ -349,6 +349,7 @@ class App private constructor(
                 codec = ParquetRewriter.OutputCodec.parse(cfg.compactionCodec, cfg.compactionZstdLevel),
                 variantCompaction = cfg.compactionVariant,
                 variantCompactionCatalogs = cfg.compactionVariantCatalogs,
+                timeBucketHours = cfg.compactionTimeBucketHours,
             ),
             // The pod's identity spreads N pods' bucket cursors (and seeds
             // the compaction loop's jitter below). Passed HERE because the
