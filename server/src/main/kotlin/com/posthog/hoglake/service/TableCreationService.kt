@@ -5,15 +5,11 @@ import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
 import com.posthog.hoglake.commit.CommitService
 import com.posthog.hoglake.model.Column
 import com.posthog.hoglake.model.ColumnDef
-import com.posthog.hoglake.model.Containment
 import com.posthog.hoglake.model.FileRegistration
 import com.posthog.hoglake.model.HoglakeException
 import com.posthog.hoglake.model.PartitionFieldDef
 import com.posthog.hoglake.model.SortFieldDef
 import com.posthog.hoglake.model.initialColumns
-import com.posthog.hoglake.model.validateFooterSize
-import com.posthog.hoglake.observability.Audit
-import com.posthog.hoglake.observability.Metrics
 import com.posthog.hoglake.persistence.CatalogRepo
 import com.posthog.hoglake.persistence.CommitLockPath
 import com.posthog.hoglake.persistence.LayoutRepo
@@ -82,7 +78,13 @@ class TableCreationService(
         namespaceFence: NamespaceFence?,
     ): TableCreation {
         var replay = false
-        return observed("prepare", catalog, operationId, { if (replay) "replayed" else it.state }, { definition }) {
+        return TableCreationProtocol.observed(
+            "prepare",
+            catalog,
+            operationId,
+            { if (replay) "replayed" else it.state },
+            { definition },
+        ) {
             operationTransaction { h ->
                 val cat = CatalogRepo.require(h, catalog)
                 val encoded = TableCreationDefinitionCodec.encode(definition)
@@ -91,24 +93,7 @@ class TableCreationService(
                     requireSame(h, cat.catalogId, operationId, "definition", encoded)
                     return@operationTransaction load(h, cat.catalogId, operationId)
                 }
-                // The node cap lives in ColumnTrees.validate, which
-                // this reaches through validateTableDefinition — so
-                // prepare, plain createTable and add_column all enforce
-                // the same one. It used to live here alone, which capped
-                // the ONE path that had it and left the others building
-                // the forest prepare refused.
-                TableMetadata.validateComment(definition.comment)
-                TableMetadata.validateProperties(definition.properties)
-                catalogs.validateTableDefinition(definition.name, definition.columns)
-                AlterService(
-                    jdbi,
-                    catalogs.collidingNames,
-                ).validatePartitionFields(initialColumns(definition.columns), definition.partitionFields)
-                AlterService(jdbi, catalogs.collidingNames).validateSortFields(
-                    initialColumns(definition.columns),
-                    definition.sortFields,
-                )
-                Identifiers.validate("namespace", definition.namespace)
+                TableCreationProtocol.validateDefinition(definition)
                 val ns =
                     NamespaceRepo.findLiveByName(h, cat.catalogId, definition.namespace)
                         ?: throw HoglakeException.NotFound("namespace '${definition.namespace}'")
@@ -122,25 +107,21 @@ class TableCreationService(
                     colliding = catalogs.collidingNames.at(cat.name, ns.namespaceId),
                 )
                 definition.replacement?.let {
-                    if (it.expectedTableUuid != null) requireOperationMetadata(definition.author, definition.message)
-                    if (it.readSnapshot < cat.earliestSnapshotId || it.readSnapshot > cat.headSnapshotId) {
-                        throw HoglakeException.CommitConflict("replacement read snapshot is not retained")
-                    }
+                    TableCreationProtocol.validateReplacementSnapshot(
+                        it,
+                        cat.earliestSnapshotId,
+                        cat.headSnapshotId,
+                        definition.author,
+                        definition.message,
+                    )
                     val target = TableRepo.findAt(h, cat.catalogId, ns.namespaceId, definition.name, it.readSnapshot)
-                    if (target?.tableUuid != it.expectedTableUuid) {
-                        throw HoglakeException.CommitConflict("replacement target does not match read snapshot")
-                    }
-                    // Here, so no receipt is ever prepared for a replacement
-                    // that no definition could publish. Live at head is sound
-                    // because the option has no unset; a set after the read
-                    // snapshot is `target_changed` at publish, and
-                    // CatalogService.createTable is the backstop.
-                    if (target != null && LayoutRepo.live(h, cat.catalogId, listOf(target.tableId)).isNotEmpty()) {
-                        throw HoglakeException.Validation(
-                            "cannot replace table '${ns.name}.${target.name}': it has the " +
-                                "object-prefix layout (object_prefix_field), which a replacement would not carry " +
-                                "over; drop the table and create it instead",
-                        )
+                    TableCreationProtocol.validateReplacementTarget(
+                        ns.name,
+                        target?.name ?: definition.name,
+                        it,
+                        target?.tableUuid,
+                    ) {
+                        target != null && LayoutRepo.live(h, cat.catalogId, listOf(target.tableId)).isNotEmpty()
                     }
                 }
                 // Prefix includes a server-generated identity: even a future catalog recreation
@@ -155,32 +136,13 @@ class TableCreationService(
                 """,
                     ).bind("catalog", cat.catalogId).bind("operation", operationId)
                         .bind("namespace", ns.namespaceId).bind("definition", encoded).bind("uuid", uuid)
-                        .bind("path", writePath(cat.dataPath, ns, uuid)).execute()
+                        .bind("path", TableCreationProtocol.writePath(cat.dataPath, ns, uuid)).execute()
                 replay = inserted == 0
                 requireSame(h, cat.catalogId, operationId, "definition", encoded)
                 load(h, cat.catalogId, operationId)
             }
         }
     }
-
-    /**
-     * Where a creation's files go: `<data_path>/data/<uuid>/`, or, in a
-     * contained namespace (V33), `<uuid>/` under the namespace's prefix
-     * ([Containment.namespaceRoot]), the only place its files may be
-     * registered. A namespace marked
-     * after prepare fails the publish with `containment_violation`, and
-     * the writer re-prepares.
-     */
-    private fun writePath(
-        dataPath: String,
-        ns: com.posthog.hoglake.model.NamespaceInfo,
-        uuid: UUID,
-    ): String =
-        if (ns.containment != null) {
-            Containment.namespaceRoot(dataPath, ns.name, ns.containment) + "$uuid/"
-        } else {
-            dataPath.trimEnd('/') + "/data/$uuid/"
-        }
 
     override fun status(
         catalog: String,
@@ -197,7 +159,13 @@ class TableCreationService(
     ): TableCreation {
         var replay = false
         var attempted: TableCreationDefinition? = null
-        return observed("abort", catalog, operationId, { if (replay) "replayed" else it.state }, { attempted }) {
+        return TableCreationProtocol.observed(
+            "abort",
+            catalog,
+            operationId,
+            { if (replay) "replayed" else it.state },
+            { attempted },
+        ) {
             operationTransaction { h ->
                 val cat = CatalogRepo.require(h, catalog)
                 val operation = load(h, cat.catalogId, operationId)
@@ -217,7 +185,13 @@ class TableCreationService(
     ): TableCreation {
         var replay = false
         var attempted: TableCreationDefinition? = null
-        return observed("publish", catalog, operationId, { if (replay) "replayed" else it.state }, { attempted }) {
+        return TableCreationProtocol.observed(
+            "publish",
+            catalog,
+            operationId,
+            { if (replay) "replayed" else it.state },
+            { attempted },
+        ) {
             operationTransaction { h ->
                 val catalogId = CatalogRepo.require(h, catalog).catalogId
                 Locks.acquireCatalogCommitLock(h, catalogId, catalog, CommitLockPath.DDL, lockTimeoutMs)
@@ -231,21 +205,10 @@ class TableCreationService(
                     return@operationTransaction operation
                 }
                 if (operation.state == "aborted") return@operationTransaction operation
-                if (files.size > 10000) throw HoglakeException.Validation("too many files")
-                if (files.map { it.path }.toSet().size != files.size) {
-                    throw HoglakeException.Validation(
-                        "duplicate file paths",
-                    )
-                }
-                files.forEach {
-                    if (!it.path.startsWith(
-                            operation.writePath,
-                        )
-                    ) {
-                        throw HoglakeException.Validation("file outside operation write_path")
-                    }
-                    it.validateFooterSize(required = true)
-                }
+                // Check startsWith here and re-check normalized pathStaysUnder below after receipt-state
+                // checks so stale/changed/invalid targets still record a durable `rejected` receipt while
+                // live publishes refuse `..` traversal outside operation.writePath with 422.
+                TableCreationProtocol.validatePublishFiles(files, operation.writePath, checkPathStaysUnder = false)
                 h.createUpdate(
                     """
                 UPDATE hog_table_creation SET files = CAST(:files AS jsonb) WHERE catalog_id = :catalog AND
@@ -396,6 +359,11 @@ class TableCreationService(
                             return@operationTransaction load(h, cat.catalogId, operationId)
                         }
                     check(table.columns == operation.columns)
+                    for (file in files) {
+                        if (!com.posthog.hoglake.model.pathStaysUnder(file.path, operation.writePath)) {
+                            throw HoglakeException.Validation("file path must stay under ${operation.writePath}")
+                        }
+                    }
                     val published = CatalogRepo.require(h, catalog)
                     commits.registerInitialFiles(
                         h,
@@ -423,37 +391,6 @@ class TableCreationService(
             }
         }
     }
-
-    private fun observed(
-        action: String,
-        catalog: String,
-        operation: UUID,
-        outcome: (TableCreation) -> String,
-        attemptedDefinition: () -> TableCreationDefinition? = { null },
-        block: () -> TableCreation,
-    ): TableCreation =
-        Audit.audited(
-            "table_creation_$action",
-            catalog,
-            operation.toString(),
-            successOutcome = outcome,
-            actor = { (it?.definition ?: attemptedDefinition())?.author },
-            message = { (it?.definition ?: attemptedDefinition())?.message },
-            detail = { "operation=$operation state=${it.state} snapshot=${it.snapshotId}" },
-        ) {
-            // The block returns only after its database transaction commits or rolls back.
-            val result =
-                try {
-                    block()
-                } catch (e: Throwable) {
-                    Metrics.tableCreationRecorded(catalog, action, Audit.failureOutcome(e))
-                    throw e
-                }
-            val status = outcome(result)
-            Metrics.tableCreationRecorded(catalog, action, status)
-            if (action == "publish" && status == "committed") Metrics.commitRecorded(catalog, "committed")
-            result
-        }
 
     private fun <T> operationTransaction(block: (Handle) -> T): T =
         try {

@@ -3,7 +3,6 @@ package com.posthog.hoglake.service
 import com.posthog.hoglake.model.HoglakeException
 import com.posthog.hoglake.model.NamespaceContainment
 import com.posthog.hoglake.model.NamespaceInfo
-import com.posthog.hoglake.model.pathStaysUnder
 import com.posthog.hoglake.persistence.CatalogRepo
 import com.posthog.hoglake.persistence.Pg
 import com.posthog.hoglake.store.NamespaceFence
@@ -75,8 +74,7 @@ class UploadService(
         namespaceFence: NamespaceFence?,
     ): UploadClaim =
         inCatalog(catalog, "upload_claim") { h, catalogId ->
-            if (kind !in setOf("data", "delete")) throw HoglakeException.Validation("invalid upload file_kind")
-            val normalized = prefix.trimEnd('/')
+            UploadProtocol.validateKind(kind)
             val cat = CatalogRepo.require(h, catalog)
             if (namespaceFence != null) {
                 val fencedNs =
@@ -112,11 +110,7 @@ class UploadService(
                         .orElseThrow { HoglakeException.Forbidden("access denied") }
                 namespaceFence.check(fencedNs)
             }
-            val path = "$normalized/trino-upload/${UUID.randomUUID()}.${if (kind == "data") "parquet" else "puffin"}"
-            val root = cat.dataPath.trimEnd('/') + "/"
-            if (!pathStaysUnder(path, root)) {
-                throw HoglakeException.Validation("upload prefix must stay under the catalog data_path")
-            }
+            val (normalized, path) = UploadProtocol.buildUploadTarget(prefix, kind, cat.dataPath)
             // The path is a fresh random UUID, so this INSERT races nothing;
             // ON CONFLICT DO NOTHING makes a retry of the SAME upload_id
             // idempotent, and the identity check below rejects a reuse that
@@ -130,9 +124,7 @@ class UploadService(
             ).bind("catalog", catalogId).bind("id", id).bind("owner", owner)
                 .bind("prefix", normalized).bind("path", path).bind("kind", kind).execute()
             val claim = load(h, catalogId, id)
-            if (claim.owner != owner || claim.prefix != normalized || claim.fileKind != kind) {
-                throw HoglakeException.CommitConflict("upload identity was reused with a different definition")
-            }
+            UploadProtocol.verifyClaimIdentity(claim, owner, normalized, kind)
             claim
         }
 
@@ -148,7 +140,7 @@ class UploadService(
         paths: List<String>,
     ): Int =
         inCatalog(catalog, "upload_abandon") { h, catalogId ->
-            if (paths.size > 10000) throw HoglakeException.Validation("too many upload paths")
+            UploadProtocol.validateAbandonPaths(paths)
             // Registered claims are immutable: abort cannot retract a publication with an unknown response.
             // The state predicate is what enforces that without the commit lock (see [renewClaims]).
             val ids =
@@ -163,8 +155,8 @@ class UploadService(
         catalog: String,
         limit: Int,
     ): Int =
-        com.posthog.hoglake.observability.Audit.audited("upload_schedule_expired", catalog, null) {
-            if (limit !in 1..10000) throw HoglakeException.Validation("limit must be between 1 and 10000")
+        UploadProtocol.audited("upload_schedule_expired", catalog) {
+            UploadProtocol.validateScheduleLimit(limit)
             val catalogId =
                 jdbi.withHandleUnchecked { h -> CatalogRepo.require(h, catalog).catalogId }
             // Candidates: expired active claims, plus abandoned tombstones
@@ -253,7 +245,7 @@ class UploadService(
         action: String,
         block: (Handle, Long) -> T,
     ): T =
-        com.posthog.hoglake.observability.Audit.audited(action, catalog, null) {
+        UploadProtocol.audited(action, catalog) {
             try {
                 jdbi.inTransactionUnchecked { h ->
                     val catalogId = CatalogRepo.require(h, catalog).catalogId

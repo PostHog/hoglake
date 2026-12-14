@@ -5,7 +5,6 @@ import com.posthog.hoglake.model.CommitResult
 import com.posthog.hoglake.model.HoglakeException
 import com.posthog.hoglake.model.NamespaceInfo
 import com.posthog.hoglake.model.ViewInfo
-import com.posthog.hoglake.observability.Audit
 import com.posthog.hoglake.persistence.CatalogRepo
 import com.posthog.hoglake.persistence.CommitLockPath
 import com.posthog.hoglake.persistence.Locks
@@ -53,24 +52,8 @@ class ViewService(
         expectedDialect: String?,
         namespaceFence: NamespaceFence?,
     ): ViewInfo =
-        Audit.audited(
-            if (replace) "view_replace" else "view_create",
-            catalog,
-            "$namespace.$name",
-            detail = { "dialect=$dialect" },
-            actor = { author },
-            message = { message },
-        ) {
-            Identifiers.validate("view", name)
-            if (sql.isBlank()) throw HoglakeException.Validation("view sql must not be blank")
-            if (dialect.isBlank()) throw HoglakeException.Validation("view dialect must not be blank")
-            if (expectedViewUuid != null && !replace) {
-                throw HoglakeException.Validation("expected_view_uuid requires replace=true")
-            }
-            if (expectedDialect != null) {
-                if (!replace) throw HoglakeException.Validation("expected_dialect requires replace=true")
-                if (expectedDialect.isBlank()) throw HoglakeException.Validation("expected_dialect must not be blank")
-            }
+        ViewProtocol.auditedCreate(catalog, namespace, name, dialect, author, message, replace) {
+            ViewProtocol.validateCreate(name, sql, dialect, replace, expectedViewUuid, expectedDialect)
             jdbi.inTransactionUnchecked { h ->
                 val cat = requireCatalog(h, catalog)
                 Locks.acquireCatalogCommitLock(h, cat.catalogId, cat.name, CommitLockPath.DDL)
@@ -82,19 +65,14 @@ class ViewService(
                     } else {
                         null
                     }
-                if (expectedViewUuid != null && existing?.viewUuid != expectedViewUuid) {
-                    throw HoglakeException.CommitConflict(
-                        "view '$namespace.$name' expected_view_uuid mismatch",
-                    )
-                }
-                if (expectedDialect != null &&
-                    existing != null &&
-                    !existing.dialect.equals(expectedDialect, ignoreCase = true)
-                ) {
-                    throw HoglakeException.CommitConflict(
-                        "view '$namespace.$name' has dialect '${existing.dialect}', not '$expectedDialect'",
-                    )
-                }
+                ViewProtocol.checkReplaceExpectations(
+                    namespace,
+                    name,
+                    existing?.viewUuid,
+                    existing?.dialect,
+                    expectedViewUuid,
+                    expectedDialect,
+                )
                 // Check against live views AND live tables (excluding only the view being replaced).
                 RelationNames.requireFree(
                     h,
@@ -352,14 +330,7 @@ class ViewService(
         expectedViewUuid: UUID?,
         namespaceFence: NamespaceFence?,
     ): CommitResult =
-        Audit.audited(
-            "view_drop",
-            catalog,
-            "$namespace.$name",
-            detail = { "snapshot=${it.snapshotId}" },
-            actor = { author },
-            message = { message },
-        ) {
+        ViewProtocol.auditedDrop(catalog, namespace, name, author, message) {
             requireOperationMetadata(author, message)
             jdbi.inTransactionUnchecked { h ->
                 val cat = requireCatalog(h, catalog)
@@ -394,9 +365,7 @@ class ViewService(
                         ?: throw HoglakeException.NotFound(
                             "view '$namespace.$name' in catalog '$catalog'",
                         )
-                if (expectedViewUuid != null && view.second != expectedViewUuid) {
-                    throw HoglakeException.CommitConflict("view '$namespace.$name' expected_view_uuid mismatch")
-                }
+                ViewProtocol.checkDropExpectedUuid(namespace, name, view.second, expectedViewUuid)
                 val alloc = CatalogRepo.allocateSnapshot(h, cat.catalogId)
                 SnapshotRepo.insert(h, cat.catalogId, alloc.snapshotId, alloc.schemaVersion, author, message)
                 SnapshotRepo.insertChange(
@@ -422,14 +391,7 @@ class ViewService(
         namespaceFence: NamespaceFence?,
         maxResponseBytes: Int?,
     ): ViewInfo =
-        Audit.audited(
-            "view_rename",
-            catalog,
-            "$namespace.$name",
-            detail = { "new_name=$newName" },
-            actor = { author },
-            message = { message },
-        ) {
+        ViewProtocol.auditedRename(catalog, namespace, name, newName, author, message) {
             Identifiers.validate("view", newName)
             jdbi.inTransactionUnchecked { h ->
                 val cat = requireCatalog(h, catalog)
