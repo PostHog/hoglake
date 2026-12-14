@@ -32,12 +32,10 @@ jobs:
             ~/.gradle/caches
             ~/.gradle/wrapper
           key: gradle-${{ runner.os }}-${{ runner.arch }}-${{ github.workflow }}-${{ github.job }}-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties', '**/gradle/libs.versions.toml') }}
-          # Then any job's entry (a new or renamed job starts warm), then the
-          # old shared setup-java entry until it expires (#820 rollout).
+          # Then any job's entry, so a new or renamed job starts warm.
           restore-keys: |
             gradle-${{ runner.os }}-${{ runner.arch }}-${{ github.workflow }}-${{ github.job }}-
             gradle-${{ runner.os }}-${{ runner.arch }}-
-            setup-java-${{ runner.os }}-
 
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
 
@@ -93,12 +91,10 @@ jobs:
             ~/.gradle/caches
             ~/.gradle/wrapper
           key: gradle-${{ runner.os }}-${{ runner.arch }}-${{ github.workflow }}-${{ github.job }}-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties', '**/gradle/libs.versions.toml') }}
-          # Then any job's entry (a new or renamed job starts warm), then the
-          # old shared setup-java entry until it expires (#820 rollout).
+          # Then any job's entry, so a new or renamed job starts warm.
           restore-keys: |
             gradle-${{ runner.os }}-${{ runner.arch }}-${{ github.workflow }}-${{ github.job }}-
             gradle-${{ runner.os }}-${{ runner.arch }}-
-            setup-java-${{ runner.os }}-
 
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
 

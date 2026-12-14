@@ -69,12 +69,10 @@ jobs:
             ~/.gradle/caches
             ~/.gradle/wrapper
           key: gradle-${{ runner.os }}-${{ runner.arch }}-${{ github.workflow }}-${{ github.job }}-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties', '**/gradle/libs.versions.toml') }}
-          # Then any job's entry (a new or renamed job starts warm), then the
-          # old shared setup-java entry until it expires (#820 rollout).
+          # Then any job's entry, so a new or renamed job starts warm.
           restore-keys: |
             gradle-${{ runner.os }}-${{ runner.arch }}-${{ github.workflow }}-${{ github.job }}-
             gradle-${{ runner.os }}-${{ runner.arch }}-
-            setup-java-${{ runner.os }}-
 
       # Cumulative generated corpus: restore the newest previous night,
       # save under a fresh key (immutable cache entries) so the next

@@ -117,12 +117,10 @@ jobs:
             ~/.gradle/caches
             ~/.gradle/wrapper
           key: gradle-${{ runner.os }}-${{ runner.arch }}-${{ github.workflow }}-${{ github.job }}-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties', '**/gradle/libs.versions.toml') }}
-          # Then any job's entry (a new or renamed job starts warm), then the
-          # old shared setup-java entry until it expires (#820 rollout).
+          # Then any job's entry, so a new or renamed job starts warm.
           restore-keys: |
             gradle-${{ runner.os }}-${{ runner.arch }}-${{ github.workflow }}-${{ github.job }}-
             gradle-${{ runner.os }}-${{ runner.arch }}-
-            setup-java-${{ runner.os }}-
 
       # Docker required (Testcontainers: postgres:18 + pgsty/silo, the
       # MinIO build — both unauthenticated Docker Hub pulls, the usual
@@ -174,12 +172,10 @@ jobs:
             ~/.gradle/caches
             ~/.gradle/wrapper
           key: gradle-${{ runner.os }}-${{ runner.arch }}-${{ github.workflow }}-${{ github.job }}-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties', '**/gradle/libs.versions.toml') }}
-          # Then any job's entry (a new or renamed job starts warm), then the
-          # old shared setup-java entry until it expires (#820 rollout).
+          # Then any job's entry, so a new or renamed job starts warm.
           restore-keys: |
             gradle-${{ runner.os }}-${{ runner.arch }}-${{ github.workflow }}-${{ github.job }}-
             gradle-${{ runner.os }}-${{ runner.arch }}-
-            setup-java-${{ runner.os }}-
 
       - name: Fetch the newest hoglited build
         env:
@@ -244,12 +240,10 @@ jobs:
             ~/.gradle/caches
             ~/.gradle/wrapper
           key: gradle-${{ runner.os }}-${{ runner.arch }}-${{ github.workflow }}-${{ github.job }}-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties', '**/gradle/libs.versions.toml') }}
-          # Then any job's entry (a new or renamed job starts warm), then the
-          # old shared setup-java entry until it expires (#820 rollout).
+          # Then any job's entry, so a new or renamed job starts warm.
           restore-keys: |
             gradle-${{ runner.os }}-${{ runner.arch }}-${{ github.workflow }}-${{ github.job }}-
             gradle-${{ runner.os }}-${{ runner.arch }}-
-            setup-java-${{ runner.os }}-
 
       # The HOGLAKE_TRINO_IMAGE repository variable overrides the default.
       # Otherwise, select the greatest release tag from the public GHCR mirror.
