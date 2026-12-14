@@ -3,10 +3,14 @@ package com.posthog.hoglake
 /** Process roles, including the two samplers which have no maintenance ledger task. */
 enum class MaintenanceService(
     internal val interval: (Config) -> Long,
+    internal val bind: (App.() -> () -> Unit)? = null,
 ) {
     MAINTENANCE_SUMMARY(Config::maintenanceSummaryIntervalMs),
     HYDRATOR(Config::hydratorIntervalMs),
-    EXPIRY(Config::expiryIntervalMs),
+    EXPIRY(Config::expiryIntervalMs, {
+        val service = expiryService
+        { service.runOnceAllCatalogs(cfg.expiryBatchSize) }
+    }),
     CLEANUP(Config::cleanupIntervalMs),
     COMPACTION(Config::compactionIntervalMs),
     RETIREMENT(Config::retirementIntervalMs),
@@ -15,6 +19,19 @@ enum class MaintenanceService(
     ;
 
     internal val loopName = name.lowercase()
+
+    internal fun register(
+        app: App,
+        loops: BackgroundLoops,
+    ) {
+        val factory = bind ?: return
+        val ms = interval(app.cfg)
+        if (ms <= 0) return
+        // In lazy PostgreSQL mode the initialization callback holds the runtime monitor.
+        // Resolve services on the coroutine, never inside that callback.
+        val tick by lazy { app.dedicatedTick ?: factory(app) }
+        loops.register(loopName, ms) { tick() }
+    }
 
     // Mask inherited intervals before Config prices the pool and checks loop-specific bounds.
     internal fun configuredInterval(

@@ -211,7 +211,7 @@ class App private constructor(
         OptionsService(jdbi)
     }
 
-    private val expiryService by lazy {
+    internal val expiryService by lazy {
         ExpiryService(jdbi, cfg)
     }
 
@@ -412,13 +412,15 @@ class App private constructor(
         )
     }
 
+    internal val dedicatedTick = cfg.maintenanceService?.bind?.invoke(this)
+
     init {
         // Validate the selected service synchronously. A constructor failure inside a
         // loop would otherwise leave a permanently idle worker answering /healthz.
         when (cfg.maintenanceService) {
             null -> if (postgresReady()) initializePostgresServices()
             MaintenanceService.COMPACTION -> compactionService
-            MaintenanceService.EXPIRY -> expiryService
+            MaintenanceService.EXPIRY -> Unit
             MaintenanceService.CLEANUP -> cleanupService
             MaintenanceService.HYDRATOR -> hydrator
             MaintenanceService.RETIREMENT -> retirementService
@@ -792,9 +794,7 @@ class App private constructor(
             maintenanceSummarySampler.tick(cfg.maintenanceSummaryBatch)
         }
         loops.register("hydrator", cfg.hydratorIntervalMs) { hydrator.runOnce() }
-        loops.register("expiry", cfg.expiryIntervalMs) {
-            expiryService.runOnceAllCatalogs(cfg.expiryBatchSize)
-        }
+        MaintenanceService.entries.forEach { it.register(this, loops) }
         loops.register("cleanup", cfg.cleanupIntervalMs) {
             cleanupService.runOnceAllCatalogs(cfg.cleanupBatchSize)
         }
