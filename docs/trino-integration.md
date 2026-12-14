@@ -208,7 +208,9 @@ path. Scans read one more column from rows they already fetch.
   scans `false`; a pending compaction output whose hydration fails
   scans `false`; an understated `file_size_bytes` that lands on a
   parseable earlier footer scans `false`; row groups whose counts
-  overflow to `record_count` scan `false`; in both of those cases a
+  overflow to `record_count` scan `false`; a negative row-group count
+  that cancels part of a positive one, so the sum matches
+  `record_count` without overflowing, scans `false`; in both of those cases a
   hydration that otherwise succeeds scans `provided` with the flag
   `false`; a compaction whose appended row-group counts overflow to the
   survivor count does not mark its output `true`.
@@ -234,9 +236,14 @@ path. Scans read one more column from rows they already fetch.
   deletion vector on the files that supply the extremum.
 - Should a `failed` file that `/maintenance/rehydrate` requeues keep
   `false` until its next successful read? This proposal says yes.
-- Should the server record the object version or ETag it verified and
-  return it with the flag, so a reader on mutable storage can pin the
-  read to the verified object instead of falling back?
+- Should the server record the object version ID it verified and
+  return it with the flag, so a reader on versioned storage can pin the
+  read to the verified object instead of falling back? A version ID
+  selects that object even after the key is replaced. An ETag cannot:
+  it only lets a conditional request detect that the key's current
+  object differs, so a reader that answers from metadata without any
+  storage request cannot use a returned ETag to meet the object
+  identity rule.
 
 ## 1. Reads: everything rides the Iceberg connector
 
