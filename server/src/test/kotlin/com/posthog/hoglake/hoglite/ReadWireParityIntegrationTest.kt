@@ -21,6 +21,7 @@ import com.posthog.hoglake.service.ScanService
 import com.posthog.hoglake.store.CatalogStore
 import com.posthog.hoglake.store.CatalogStoreSelector
 import com.posthog.hoglake.store.PostgresCatalogStore
+import com.posthog.hoglake.testing.OpenApiResponseAssertions.bodyMatchingSpec
 import com.posthog.hoglake.testing.PgTestSupport
 import com.posthog.hoglake.wireObjectMapper
 import io.ktor.client.HttpClient
@@ -148,10 +149,10 @@ class ReadWireParityIntegrationTest {
                     """{"ops":[{"op":"add_column","column":{"name":"label","type":"string","nullable":true}}]}""",
                 )["snapshot_id"].asLong()
 
-            val scan = client.get("$table/scan").jsonBody()
-            val historical = client.get("$table/scan?snapshot=$partial").jsonBody()
-            val withStats = client.get("$table/scan?include=column_stats").jsonBody()
-            val withOffsets = client.get("$table/scan?include=split_offsets").jsonBody()
+            val scan = client.get("$table/scan").jsonBody("planScan")
+            val historical = client.get("$table/scan?snapshot=$partial").jsonBody("planScan")
+            val withStats = client.get("$table/scan?include=column_stats").jsonBody("planScan")
+            val withOffsets = client.get("$table/scan?include=split_offsets").jsonBody("planScan")
             bodies["scan"] = scan
             bodies["scan at the partial DV snapshot"] = historical
             bodies["scan with column stats"] = withStats
@@ -168,14 +169,14 @@ class ReadWireParityIntegrationTest {
 
             val pages = json.createArrayNode()
             val pageUrl = "$table/scan/pages"
-            val first = client.get(pageUrl) { parameter("page_size", 1) }.jsonBody()
+            val first = client.get(pageUrl) { parameter("page_size", 1) }.jsonBody("planScanPages")
             val token = first["next_page_token"].textValue()
             assertThat(token).isNotBlank()
             val last =
                 client.get(pageUrl) {
                     parameter("page_size", 1)
                     parameter("page_token", token)
-                }.jsonBody()
+                }.jsonBody("planScanPages")
             assertThat(last["next_page_token"].isNull).isTrue()
             for (page in listOf(first, last)) {
                 assertThat(page["table_uuid"].asText()).isEqualTo(tableUuid)
@@ -197,7 +198,7 @@ class ReadWireParityIntegrationTest {
                     client.get("$table/changes") {
                         parameter("from_snapshot", from)
                         if (to != null) parameter("to_snapshot", to)
-                    }.jsonBody()
+                    }.jsonBody("getChanges")
                 assertThat(body["files"]).hasSize(files)
                 assertThat(body["delete_files"].map { it["path"].asText() }).containsExactly(*dvs)
                 assertThat(body["delete_files"].map { it["file_format"].asText() }).isEqualTo(dvs.map { "puffin-dv" })
@@ -211,7 +212,7 @@ class ReadWireParityIntegrationTest {
             changes("DVs only", secondAppend, superseding, 0, partialPath, supersedingPath)
             changes("empty", head, null, 0)
             changes("historical", 0, partial, 2, partialPath)
-            val currentTable = client.get("$table?totals=false").jsonBody()
+            val currentTable = client.get("$table?totals=false").jsonBody("getTable")
             assertThat(currentTable["columns"].map { it["name"].asText() }).containsExactly("id", "value", "label")
             bodies["table GET with totals off"] = currentTable.withFixtureTableUuid(tableUuid)
         }
@@ -311,7 +312,7 @@ class ReadWireParityIntegrationTest {
                         )
                     val uuid = created["table_uuid"].asText()
                     val base = created["read_snapshot_id"].asLong()
-                    val before = client.get("/v1$table/scan?snapshot=$base") { bearerAuth(tenant) }.jsonBody()
+                    val before = client.get("/v1$table/scan?snapshot=$base") { bearerAuth(tenant) }.jsonBody("planScan")
                     val fileId = before.single()["data_file"]["data_file_id"].asLong()
                     val commit =
                         client.postJson(
@@ -331,8 +332,8 @@ class ReadWireParityIntegrationTest {
                     assertThat(ordinaryResponse.headers[LOCAL_ONLY_MARKER]).isNull()
                     val localResponse = client.get("$LOCAL_ONLY_PREFIX$scan&table_uuid=$uuid") { bearerAuth(session) }
                     assertThat(localResponse.headers[LOCAL_ONLY_MARKER]).isEqualTo("true")
-                    val localBody = localResponse.jsonBody()
-                    assertThat(localBody).isEqualTo(ordinaryResponse.jsonBody())
+                    val localBody = localResponse.jsonBody("planLocalOnlyScan")
+                    assertThat(localBody).isEqualTo(ordinaryResponse.jsonBody("planScan"))
                     assertDv(localBody.single()["delete_file"], dv, 1)
                 }
             }
@@ -355,8 +356,11 @@ class ReadWireParityIntegrationTest {
         assertThat(dv["delete_count"].asInt()).isEqualTo(count)
     }
 
-    private suspend fun HttpResponse.jsonBody(status: HttpStatusCode = HttpStatusCode.OK): JsonNode {
-        val body = bodyAsText()
+    private suspend fun HttpResponse.jsonBody(
+        operationId: String? = null,
+        status: HttpStatusCode = HttpStatusCode.OK,
+    ): JsonNode {
+        val body = if (operationId != null) bodyMatchingSpec(operationId) else bodyAsText()
         assertThat(this.status).describedAs("%s: %s", call.request.url, body).isEqualTo(status)
         return json.readTree(body)
     }
@@ -371,5 +375,5 @@ class ReadWireParityIntegrationTest {
             contentType(ContentType.Application.Json)
             if (token != null) bearerAuth(token)
             setBody(body)
-        }.jsonBody(status)
+        }.jsonBody(status = status)
 }
