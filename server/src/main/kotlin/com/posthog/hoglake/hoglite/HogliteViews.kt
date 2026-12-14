@@ -10,7 +10,10 @@ import com.posthog.hoglake.service.CollidingNames
 import com.posthog.hoglake.service.Identifiers
 import com.posthog.hoglake.service.NameResolution
 import com.posthog.hoglake.service.ViewBackend
+import com.posthog.hoglake.service.ViewPage
+import com.posthog.hoglake.service.ViewResponseBudget
 import com.posthog.hoglake.service.requireOperationMetadata
+import com.posthog.hoglake.store.NamespaceFence
 import java.util.UUID
 
 /**
@@ -37,6 +40,7 @@ internal class HogliteViews(
         replace: Boolean,
         expectedViewUuid: UUID?,
         expectedDialect: String?,
+        namespaceFence: NamespaceFence?,
     ): ViewInfo =
         Audit.audited(
             if (replace) "view_replace" else "view_create",
@@ -59,8 +63,48 @@ internal class HogliteViews(
                         throw HoglakeException.Validation("expected_dialect must not be blank")
                     }
                 }
-                val ns = store.liveNamespace(catalog, namespace)
-                val existing = if (replace) viewRow(catalog, ns, name) else null
+                val (ns, existing) =
+                    if (replace && namespaceFence != null) {
+                        val (liveNs, rows) =
+                            fencedViewQuery(
+                                catalog = catalog,
+                                namespace = namespace,
+                                namespaceFence = namespaceFence,
+                                viewStmt =
+                                    viewLookupStmt(
+                                        selectSql = "id, view_uuid, dialect, name",
+                                        selectArgs = emptyList(),
+                                        catalog = catalog,
+                                        namespace = namespace,
+                                        namespaceId = namespaceFence.expectedNamespaceId,
+                                        name = name,
+                                        namespaceFence = namespaceFence,
+                                    ),
+                                onMissingCatalog = { HoglakeException.NotFound("catalog '$catalog'") },
+                                onFenceMismatch = { live ->
+                                    if (live != null) namespaceFence.check(live)
+                                    HoglakeException.Forbidden("access denied")
+                                },
+                            )
+                        val row =
+                            NameResolution.resolve("view", name, rows, NameResolution.inNamespace(liveNs.name)) {
+                                it[3].asString()
+                            }
+                        val meta =
+                            row?.let {
+                                ViewMetadata(
+                                    viewId = it[0].asLong(),
+                                    viewUuid = UUID.fromString(it[1].asString()),
+                                    name = it[3].asString(),
+                                    dialect = it[2].asString(),
+                                )
+                            }
+                        liveNs to meta
+                    } else {
+                        val liveNs = store.liveNamespace(catalog, namespace)
+                        namespaceFence?.check(liveNs)
+                        liveNs to (if (replace) viewMetadataRow(catalog, liveNs, name) else null)
+                    }
                 if (expectedViewUuid != null && existing?.viewUuid != expectedViewUuid) {
                     throw HoglakeException.CommitConflict(
                         "view '$namespace.$name' expected_view_uuid mismatch",
@@ -76,16 +120,20 @@ internal class HogliteViews(
                 }
 
                 val tx = HogliteTx()
-                // The namespace read above is a preflight: a dropNamespace that
-                // passed its no-live-views check and committed since would
-                // leave this insert pointing at a dropped id, acknowledged but
-                // unreachable by get/list/drop (even after a recreate, which
-                // mints a new id). Re-assert liveness of THAT id in-tx, as
-                // createTable does.
-                tx.expectOne(
-                    "SELECT COUNT(*) FROM namespaces WHERE id = ? AND dropped_snapshot IS NULL",
-                    ns.namespaceId,
-                ) { HoglakeException.NotFound("namespace '$namespace' in catalog '$catalog'") }
+                if (namespaceFence != null) {
+                    store.addNamespaceFence(tx, namespaceFence)
+                } else {
+                    // The namespace read above is a preflight: a dropNamespace that
+                    // passed its no-live-views check and committed since would
+                    // leave this insert pointing at a dropped id, acknowledged but
+                    // unreachable by get/list/drop (even after a recreate, which
+                    // mints a new id). Re-assert liveness of THAT id in-tx, as
+                    // createTable does.
+                    tx.expectOne(
+                        "SELECT COUNT(*) FROM namespaces WHERE id = ? AND dropped_snapshot IS NULL",
+                        ns.namespaceId,
+                    ) { HoglakeException.NotFound("namespace '$namespace' in catalog '$catalog'") }
+                }
                 if (!replace) {
                     tx.expectZero(
                         "SELECT COUNT(*) FROM views WHERE namespace_id = ? " +
@@ -216,7 +264,9 @@ internal class HogliteViews(
                     )
                 views(results)
                 tables(results)
-                val viewId = results[readback].firstRow()!![1].asLong()
+                val readbackRow = results[readback].firstRow()!!
+                val createdSnap = readbackRow[0].asLong()
+                val viewId = readbackRow[1].asLong()
                 return@catalogOperation ViewInfo(
                     viewId = viewId,
                     viewUuid = viewUuid,
@@ -224,7 +274,7 @@ internal class HogliteViews(
                     name = name,
                     dialect = dialect,
                     sql = sql,
-                )
+                ).withCreatedSnapshotId(createdSnap)
             }
         }
 
@@ -232,8 +282,32 @@ internal class HogliteViews(
         catalog: String,
         namespace: String,
         name: String,
+        namespaceFence: NamespaceFence?,
+        maxResponseBytes: Int?,
     ): ViewInfo =
         store.catalogOperation(catalog) {
+            if (namespaceFence != null) {
+                val (selectSql, selectArgs) = boundedViewSelect(maxResponseBytes, nameExpr = "name", nameArg = null)
+                val (liveNs, rows) =
+                    fencedViewQuery(
+                        catalog = catalog,
+                        namespace = namespace,
+                        namespaceFence = namespaceFence,
+                        viewStmt =
+                            viewLookupStmt(
+                                selectSql = selectSql,
+                                selectArgs = selectArgs,
+                                catalog = catalog,
+                                namespace = namespace,
+                                namespaceId = namespaceFence.expectedNamespaceId,
+                                name = name,
+                                namespaceFence = namespaceFence,
+                            ),
+                        onMissingCatalog = { HoglakeException.NotFound("view") },
+                        onFenceMismatch = { HoglakeException.NotFound("view") },
+                    )
+                return@catalogOperation decodeBoundedView(catalog, namespace, liveNs, name, rows, maxResponseBytes)
+            }
             // liveNamespace reads the meta row too: the catalog 404 first, as on the Postgres path.
             val ns = store.liveNamespace(catalog, namespace)
             return viewRow(catalog, ns, name)
@@ -243,9 +317,18 @@ internal class HogliteViews(
     override fun list(
         catalog: String,
         namespace: String,
+        namespaceFence: NamespaceFence?,
     ): List<ViewInfo> =
         store.catalogOperation(catalog) {
-            val ns = store.liveNamespace(catalog, namespace)
+            val missing = { HoglakeException.NotFound("namespace '$namespace' in catalog '$catalog'") }
+            val ns =
+                if (namespaceFence != null) {
+                    val nsRow = store.liveNamespace(catalog, namespace)
+                    namespaceFence.checkRead(nsRow, missing)
+                    nsRow
+                } else {
+                    store.liveNamespace(catalog, namespace)
+                }
             // Keyset pages under hoglited's row and byte caps (#686), on
             // the name, which views_live keeps unique among live views:
             // each page seeks views_live, never scans every view. A page
@@ -259,18 +342,32 @@ internal class HogliteViews(
             // the next page, rather than hold a namespace's SQL at once.
             var held = 0L
             return store.narrowingPages(VIEW_PAGE_SIZE) { last, size ->
+                val pageSql =
+                    "SELECT id, view_uuid, name, dialect, sql_text FROM views INDEXED BY views_live " +
+                        "WHERE namespace = ? AND namespace_id = ? AND dropped_snapshot IS NULL" +
+                        (if (last == null) "" else " AND name > ?") +
+                        " ORDER BY name LIMIT $size"
+                val pageArgs =
+                    buildList<Any?> {
+                        add(ns.name)
+                        add(ns.namespaceId)
+                        if (last != null) add(last[2])
+                    }
                 val rows =
-                    store.queryCatalog(
-                        catalog,
-                        "SELECT id, view_uuid, name, dialect, sql_text FROM views INDEXED BY views_live " +
-                            "WHERE namespace = ? AND namespace_id = ? AND dropped_snapshot IS NULL" +
-                            (if (last == null) "" else " AND name > ?") +
-                            " ORDER BY name LIMIT $size",
-                        // views_live leads with the STORED namespace name.
-                        ns.name,
-                        ns.namespaceId,
-                        *(last?.let { arrayOf(it[2]) } ?: emptyArray()),
-                    ).rows
+                    if (namespaceFence != null) {
+                        val res =
+                            store.readCatalog(
+                                catalog,
+                                listOf(
+                                    store.readFencedNamespaceStmt(namespaceFence),
+                                    HogliteStatement(pageSql, pageArgs),
+                                ),
+                            )
+                        store.checkFencedNamespaceRow(res[0].firstRow(), ns.name, namespaceFence, missing)
+                        res[1].rows
+                    } else {
+                        store.queryCatalog(catalog, pageSql, *pageArgs.toTypedArray()).rows
+                    }
                 held += rows.sumOf { it[4].asString().length.toLong() }
                 if (held > listSqlChars) {
                     throw HoglakeException.Validation(
@@ -292,12 +389,183 @@ internal class HogliteViews(
             }
         }
 
+    override fun listPage(
+        catalog: String,
+        namespace: String,
+        after: String?,
+        limit: Int,
+        namespaceFence: NamespaceFence?,
+        maxResponseBytes: Int?,
+    ): ViewPage =
+        store.catalogOperation(catalog) {
+            var pageSize = limit.coerceIn(1, VIEW_PAGE_SIZE)
+            if (namespaceFence != null) {
+                if (namespaceFence.expectedContainment?.org != null) {
+                    throw HoglakeException.Validation("org-marked containment needs the Postgres backend")
+                }
+                val (fenceSql, fenceArgs) = fenceExistsClause(catalog, namespace, namespaceFence)
+                val filterArgs =
+                    buildList {
+                        add(namespace)
+                        add(namespaceFence.expectedNamespaceId)
+                        if (after != null) add(after)
+                        addAll(fenceArgs)
+                    }
+                val whereClause =
+                    "WHERE namespace = ? AND namespace_id = ? AND dropped_snapshot IS NULL" +
+                        (if (after == null) "" else " AND name > ?") +
+                        fenceSql
+                while (true) {
+                    try {
+                        val pageStmt =
+                            if (maxResponseBytes != null) {
+                                val budget = maxResponseBytes.toLong()
+                                HogliteStatement(
+                                    "SELECT s.id, v.view_uuid, s.name, v.dialect, " +
+                                        "CASE WHEN s.rn = 1 AND s.cum_bytes > ? THEN NULL ELSE v.sql_text END " +
+                                        "FROM (" +
+                                        "SELECT id, name, " +
+                                        "ROW_NUMBER() OVER (ORDER BY name) AS rn, " +
+                                        "SUM(row_bytes) OVER (" +
+                                        "ORDER BY name ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW" +
+                                        ") AS cum_bytes " +
+                                        "FROM (" +
+                                        "SELECT id, name, " +
+                                        "length(CAST(name AS BLOB)) + length(CAST(dialect AS BLOB)) + " +
+                                        "length(CAST(sql_text AS BLOB)) + " +
+                                        "${ViewResponseBudget.MIN_VIEW_JSON_OVERHEAD} AS row_bytes " +
+                                        "FROM views INDEXED BY views_live $whereClause ORDER BY name LIMIT $pageSize" +
+                                        ")" +
+                                        ") s " +
+                                        "JOIN views v ON v.id = s.id " +
+                                        "WHERE s.cum_bytes <= ? OR s.rn = 1 ORDER BY s.rn",
+                                    buildList {
+                                        add(budget)
+                                        addAll(filterArgs)
+                                        add(budget)
+                                    },
+                                )
+                            } else {
+                                HogliteStatement(
+                                    "SELECT id, view_uuid, name, dialect, sql_text FROM views " +
+                                        "INDEXED BY views_live $whereClause ORDER BY name LIMIT $pageSize",
+                                    filterArgs,
+                                )
+                            }
+                        val countStmt =
+                            HogliteStatement(
+                                "SELECT COUNT(*) FROM (SELECT 1 FROM views INDEXED BY views_live " +
+                                    "$whereClause ORDER BY name LIMIT ${pageSize + 1})",
+                                filterArgs,
+                            )
+                        val results =
+                            store.readCatalog(
+                                catalog,
+                                listOf(
+                                    HogliteStatement(
+                                        "SELECT COUNT(*) FROM meta WHERE id = 1 AND name = ? AND dropping = 0",
+                                        listOf(catalog),
+                                    ),
+                                    HogliteStatement(
+                                        "SELECT id, name, contained_field, contained_value FROM namespaces " +
+                                            "WHERE id = ? AND dropped_snapshot IS NULL",
+                                        listOf(namespaceFence.expectedNamespaceId),
+                                    ),
+                                    pageStmt,
+                                    countStmt,
+                                ),
+                            )
+                        if ((results[0].firstRow()?.get(0)?.asLong() ?: 0L) != 1L) {
+                            throw HoglakeException.NotFound("namespace")
+                        }
+                        val nsRow = results[1].firstRow() ?: throw HoglakeException.NotFound("namespace")
+                        val liveNs = store.namespaceInfo(nsRow)
+                        if (liveNs.name != namespace || liveNs.containment != namespaceFence.expectedContainment) {
+                            throw HoglakeException.NotFound("namespace")
+                        }
+                        val rawRows = results[2].rows
+                        val totalCount = results[3].firstRow()?.get(0)?.asLong() ?: 0L
+                        if (rawRows.size == 1 && rawRows[0][4] == null) {
+                            val skippedName = rawRows[0][2].asString()
+                            val hasMore = totalCount > 1L
+                            return ViewPage(emptyList(), hasMore, if (hasMore) skippedName else null)
+                        }
+                        val page =
+                            rawRows.map { row ->
+                                ViewInfo(
+                                    viewId = row[0].asLong(),
+                                    viewUuid = UUID.fromString(row[1].asString()),
+                                    namespace = liveNs.name,
+                                    name = row[2].asString(),
+                                    dialect = row[3].asString(),
+                                    sql = row[4].asString(),
+                                )
+                            }
+                        val hasMore = totalCount > page.size.toLong()
+                        return ViewPage(page, hasMore, if (hasMore) page.lastOrNull()?.name else null)
+                    } catch (e: HoglakeException.BackendResultTooLarge) {
+                        if (maxResponseBytes != null || pageSize <= 1) throw e
+                        pageSize = maxOf(1, pageSize / 2)
+                    }
+                }
+            }
+            val ns = store.liveNamespace(catalog, namespace)
+            while (true) {
+                try {
+                    val filterArgs =
+                        buildList {
+                            add(ns.name)
+                            add(ns.namespaceId)
+                            if (after != null) add(after)
+                        }
+                    val whereClause =
+                        "WHERE namespace = ? AND namespace_id = ? AND dropped_snapshot IS NULL" +
+                            (if (after == null) "" else " AND name > ?")
+                    val results =
+                        store.readCatalog(
+                            catalog,
+                            listOf(
+                                HogliteStatement(
+                                    "SELECT id, view_uuid, name, dialect, sql_text FROM views " +
+                                        "INDEXED BY views_live $whereClause ORDER BY name LIMIT $pageSize",
+                                    filterArgs,
+                                ),
+                                HogliteStatement(
+                                    "SELECT EXISTS(SELECT 1 FROM views INDEXED BY views_live " +
+                                        "$whereClause ORDER BY name LIMIT 1 OFFSET $pageSize)",
+                                    filterArgs,
+                                ),
+                            ),
+                        )
+                    val page =
+                        results[0].rows.map { row ->
+                            ViewInfo(
+                                viewId = row[0].asLong(),
+                                viewUuid = UUID.fromString(row[1].asString()),
+                                namespace = ns.name,
+                                name = row[2].asString(),
+                                dialect = row[3].asString(),
+                                sql = row[4].asString(),
+                            )
+                        }
+                    val hasMore = (results[1].firstRow()?.get(0)?.asLong() ?: 0L) != 0L
+                    return ViewPage(page, hasMore, if (hasMore) page.lastOrNull()?.name else null)
+                } catch (e: HoglakeException.BackendResultTooLarge) {
+                    if (pageSize <= 1) throw e
+                    pageSize = maxOf(1, pageSize / 2)
+                }
+            }
+            error("unreachable")
+        }
+
     override fun drop(
         catalog: String,
         namespace: String,
         name: String,
         author: String?,
         message: String?,
+        expectedViewUuid: UUID?,
+        namespaceFence: NamespaceFence?,
     ): CommitResult =
         Audit.audited(
             "view_drop",
@@ -309,24 +577,69 @@ internal class HogliteViews(
         ) {
             store.catalogOperation(catalog) {
                 requireOperationMetadata(author, message)
-                val ns = store.liveNamespace(catalog, namespace)
-                val view =
-                    viewRow(catalog, ns, name)
-                        ?: throw HoglakeException.NotFound("view '$namespace.$name' in catalog '$catalog'")
+                val (ns, view) =
+                    if (namespaceFence != null) {
+                        val (liveNs, rows) =
+                            fencedViewQuery(
+                                catalog = catalog,
+                                namespace = namespace,
+                                namespaceFence = namespaceFence,
+                                viewStmt =
+                                    viewLookupStmt(
+                                        selectSql = "id, view_uuid, name",
+                                        selectArgs = emptyList(),
+                                        catalog = catalog,
+                                        namespace = namespace,
+                                        namespaceId = namespaceFence.expectedNamespaceId,
+                                        name = name,
+                                        namespaceFence = namespaceFence,
+                                    ),
+                                onMissingCatalog = { HoglakeException.NotFound("catalog '$catalog'") },
+                                onFenceMismatch = { live ->
+                                    if (live != null) namespaceFence.check(live)
+                                    HoglakeException.Forbidden("access denied")
+                                },
+                            )
+                        val row =
+                            NameResolution.resolve("view", name, rows, NameResolution.inNamespace(liveNs.name)) {
+                                it[2].asString()
+                            }
+                                ?: throw HoglakeException.NotFound("view '$namespace.$name' in catalog '$catalog'")
+                        liveNs to (row[0].asLong() to UUID.fromString(row[1].asString()))
+                    } else {
+                        val liveNs = store.liveNamespace(catalog, namespace)
+                        val found =
+                            viewIdentityRow(catalog, liveNs, name)
+                                ?: throw HoglakeException.NotFound("view '$namespace.$name' in catalog '$catalog'")
+                        liveNs to found
+                    }
+                if (expectedViewUuid != null && view.second != expectedViewUuid) {
+                    throw HoglakeException.CommitConflict("view '$namespace.$name' expected_view_uuid mismatch")
+                }
 
                 val tx = HogliteTx()
+                if (namespaceFence != null) store.addNamespaceFence(tx, namespaceFence)
                 tx.allocateDdlSnapshot()
                 tx.insertSnapshotRow(author, message)
                 tx.add(
                     "INSERT INTO changes(snapshot_id, kind, object_id) " +
                         "VALUES (${HogliteSchema.HEAD_SQL}, 'view_dropped', ?)",
-                    view.viewId,
+                    view.first,
                 )
-                tx.affectOne(
-                    "UPDATE views SET dropped_snapshot = ${HogliteSchema.HEAD_SQL} " +
-                        "WHERE id = ? AND dropped_snapshot IS NULL",
-                    view.viewId,
-                ) { HoglakeException.NotFound("view '$namespace.$name' in catalog '$catalog'") }
+                if (expectedViewUuid != null) {
+                    tx.affectOne(
+                        "UPDATE views SET dropped_snapshot = ${HogliteSchema.HEAD_SQL} " +
+                            "WHERE id = ? AND dropped_snapshot IS NULL AND view_uuid = ?",
+                        view.first,
+                        expectedViewUuid.toString(),
+                    ) { HoglakeException.CommitConflict("view '$namespace.$name' expected_view_uuid mismatch") }
+                } else {
+                    tx.affectOne(
+                        "UPDATE views SET dropped_snapshot = ${HogliteSchema.HEAD_SQL} " +
+                            "WHERE id = ? AND dropped_snapshot IS NULL",
+                        view.first,
+                    ) { HoglakeException.NotFound("view '$namespace.$name' in catalog '$catalog'") }
+                }
                 val readback = tx.add(HogliteSql.READBACK_DDL)
                 val results =
                     store.runTx(
@@ -338,6 +651,7 @@ internal class HogliteViews(
                     )
                 val row = results[readback].firstRow()!!
                 return@catalogOperation CommitResult(snapshotId = row[0].asLong(), schemaVersion = row[1].asLong())
+                    .withDroppedObjectUuid(view.second)
             }
         }
 
@@ -348,6 +662,8 @@ internal class HogliteViews(
         newName: String,
         author: String?,
         message: String?,
+        namespaceFence: NamespaceFence?,
+        maxResponseBytes: Int?,
     ): ViewInfo =
         Audit.audited(
             "view_rename",
@@ -359,14 +675,52 @@ internal class HogliteViews(
         ) {
             store.catalogOperation(catalog) {
                 Identifiers.validate("view", newName)
-                val ns = store.liveNamespace(catalog, namespace)
-                val view =
-                    viewRow(catalog, ns, name)
-                        ?: throw HoglakeException.NotFound("view '$namespace.$name' in catalog '$catalog'")
+                val (selectSql, selectArgs) = boundedViewSelect(maxResponseBytes, nameExpr = "?", nameArg = newName)
+                val (ns, rows) =
+                    if (namespaceFence != null) {
+                        fencedViewQuery(
+                            catalog = catalog,
+                            namespace = namespace,
+                            namespaceFence = namespaceFence,
+                            viewStmt =
+                                viewLookupStmt(
+                                    selectSql = selectSql,
+                                    selectArgs = selectArgs,
+                                    catalog = catalog,
+                                    namespace = namespace,
+                                    namespaceId = namespaceFence.expectedNamespaceId,
+                                    name = name,
+                                    namespaceFence = namespaceFence,
+                                ),
+                            onMissingCatalog = { HoglakeException.NotFound("catalog '$catalog'") },
+                            onFenceMismatch = { live ->
+                                if (live != null) namespaceFence.check(live)
+                                HoglakeException.Forbidden("access denied")
+                            },
+                        )
+                    } else {
+                        val liveNs = store.liveNamespace(catalog, namespace)
+                        val stmt =
+                            viewLookupStmt(
+                                selectSql = selectSql,
+                                selectArgs = selectArgs,
+                                catalog = catalog,
+                                namespace = liveNs.name,
+                                namespaceId = liveNs.namespaceId,
+                                name = name,
+                                namespaceFence = null,
+                            )
+                        liveNs to store.queryCatalog(catalog, stmt.sql, *stmt.args.toTypedArray()).rows
+                    }
+                val view = decodeBoundedView(catalog, namespace, ns, name, rows, maxResponseBytes)
+                if (maxResponseBytes != null) {
+                    ViewResponseBudget.checkRenamed(maxResponseBytes, view, newName)
+                }
                 if (view.name == newName) {
                     return@catalogOperation view
                 }
                 val tx = HogliteTx()
+                if (namespaceFence != null) store.addNamespaceFence(tx, namespaceFence)
                 tx.expectOne(
                     "SELECT COUNT(*) FROM views WHERE id = ? AND dropped_snapshot IS NULL",
                     view.viewId,
@@ -456,6 +810,227 @@ internal class HogliteViews(
                 )
             }
         }
+
+    /**
+     * Inline SQL `EXISTS` predicate enforcing catalog identity and [namespaceFence] inside a
+     * view `SELECT` so a failed fence returns zero view rows (and never transfers another
+     * team's SQL or triggers a backend result-size error before the 403/404 check runs).
+     */
+    private fun fenceExistsClause(
+        catalog: String,
+        namespace: String,
+        namespaceFence: NamespaceFence,
+    ): Pair<String, List<Any?>> {
+        val c = namespaceFence.expectedContainment
+        val containmentSql =
+            if (c == null) {
+                "n.contained_field IS NULL AND n.contained_value IS NULL"
+            } else {
+                "n.contained_field = ? AND n.contained_value = ?"
+            }
+        val sql =
+            " AND EXISTS (SELECT 1 FROM meta m WHERE m.id = 1 AND m.name = ? AND m.dropping = 0)" +
+                " AND EXISTS (SELECT 1 FROM namespaces n WHERE n.id = ? AND n.name = ? " +
+                "AND n.dropped_snapshot IS NULL AND $containmentSql)"
+        val args =
+            buildList<Any?> {
+                add(catalog)
+                add(namespaceFence.expectedNamespaceId)
+                add(namespace)
+                if (c != null) {
+                    add(c.field)
+                    add(c.value)
+                }
+            }
+        return sql to args
+    }
+
+    private fun boundedViewSelect(
+        maxResponseBytes: Int?,
+        nameExpr: String,
+        nameArg: String?,
+    ): Pair<String, List<Any?>> {
+        if (maxResponseBytes == null) {
+            return "id, view_uuid, dialect, sql_text, name" to emptyList()
+        }
+        val budget = (maxResponseBytes.toLong() - ViewResponseBudget.MIN_VIEW_JSON_OVERHEAD).coerceAtLeast(1L)
+        val sql =
+            "id, view_uuid, dialect, " +
+                "CASE WHEN length(CAST($nameExpr AS BLOB)) + length(CAST(dialect AS BLOB)) + " +
+                "length(CAST(sql_text AS BLOB)) > ? THEN NULL ELSE sql_text END, name"
+        val args =
+            buildList<Any?> {
+                if (nameArg != null) add(nameArg)
+                add(budget)
+            }
+        return sql to args
+    }
+
+    private fun viewLookupStmt(
+        selectSql: String,
+        selectArgs: List<Any?>,
+        catalog: String,
+        namespace: String,
+        namespaceId: Long,
+        name: String,
+        namespaceFence: NamespaceFence?,
+    ): HogliteStatement {
+        val (fenceSql, fenceArgs) =
+            if (namespaceFence != null) {
+                fenceExistsClause(catalog, namespace, namespaceFence)
+            } else {
+                "" to emptyList()
+            }
+        val sql =
+            "SELECT $selectSql FROM views " +
+                "WHERE namespace = ? AND namespace_id = ? AND name = ? COLLATE NOCASE " +
+                "AND dropped_snapshot IS NULL$fenceSql " +
+                "ORDER BY name = ? DESC, name LIMIT ${NameResolution.CANDIDATE_LIMIT}"
+        val args =
+            buildList<Any?> {
+                addAll(selectArgs)
+                add(namespace)
+                add(namespaceId)
+                add(name)
+                addAll(fenceArgs)
+                add(name)
+            }
+        return HogliteStatement(sql, args)
+    }
+
+    private fun decodeBoundedView(
+        catalog: String,
+        namespace: String,
+        liveNs: NamespaceInfo,
+        name: String,
+        rows: List<List<Any?>>,
+        maxResponseBytes: Int?,
+    ): ViewInfo {
+        val row =
+            NameResolution.resolve("view", name, rows, NameResolution.inNamespace(liveNs.name)) {
+                it[4].asString()
+            }
+                ?: throw HoglakeException.NotFound("view '$namespace.$name' in catalog '$catalog'")
+        val sqlText =
+            row[3]?.asString()
+                ?: throw HoglakeException.BackendResultTooLarge(
+                    "view metadata exceeds the dedicated read budget ($maxResponseBytes bytes)",
+                )
+        return ViewInfo(
+            viewId = row[0].asLong(),
+            viewUuid = UUID.fromString(row[1].asString()),
+            namespace = liveNs.name,
+            name = row[4].asString(),
+            dialect = row[2].asString(),
+            sql = sqlText,
+        )
+    }
+
+    /**
+     * Reads [viewStmt] inside the same SQLite snapshot that validates catalog identity,
+     * namespace liveness/id, and [namespaceFence] containment so preflight lookups cannot
+     * disclose or act on views created in a reassigned or recreated namespace.
+     */
+    private fun fencedViewQuery(
+        catalog: String,
+        namespace: String,
+        namespaceFence: NamespaceFence,
+        viewStmt: HogliteStatement,
+        onMissingCatalog: () -> HoglakeException,
+        onFenceMismatch: (NamespaceInfo?) -> HoglakeException,
+    ): Pair<NamespaceInfo, List<List<Any?>>> {
+        if (namespaceFence.expectedContainment?.org != null) {
+            throw HoglakeException.Validation("org-marked containment needs the Postgres backend")
+        }
+        val results =
+            store.readCatalog(
+                catalog,
+                listOf(
+                    HogliteStatement(
+                        "SELECT COUNT(*) FROM meta WHERE id = 1 AND name = ? AND dropping = 0",
+                        listOf(catalog),
+                    ),
+                    HogliteStatement(
+                        "SELECT id, name, contained_field, contained_value FROM namespaces " +
+                            "WHERE id = ? AND dropped_snapshot IS NULL",
+                        listOf(namespaceFence.expectedNamespaceId),
+                    ),
+                    viewStmt,
+                ),
+            )
+        if ((results[0].firstRow()?.get(0)?.asLong() ?: 0L) != 1L) {
+            throw onMissingCatalog()
+        }
+        val nsRow = results[1].firstRow() ?: throw onFenceMismatch(null)
+        val liveNs = store.namespaceInfo(nsRow)
+        if (liveNs.name != namespace || liveNs.containment != namespaceFence.expectedContainment) {
+            throw onFenceMismatch(liveNs)
+        }
+        return liveNs to results[2].rows
+    }
+
+    private data class ViewMetadata(
+        val viewId: Long,
+        val viewUuid: UUID,
+        val name: String,
+        val dialect: String,
+    )
+
+    /**
+     * Metadata-only projection for view replacement so multi-megabyte SQL text is never fetched
+     * just to check `expected_view_uuid` / `expected_dialect` and resolve case-insensitive names.
+     */
+    private fun viewMetadataRow(
+        catalog: String,
+        ns: NamespaceInfo,
+        name: String,
+    ): ViewMetadata? {
+        val rows =
+            store.queryCatalog(
+                catalog,
+                "SELECT id, view_uuid, dialect, name FROM views " +
+                    "WHERE namespace = ? AND namespace_id = ? AND name = ? COLLATE NOCASE " +
+                    "AND dropped_snapshot IS NULL " +
+                    "ORDER BY name = ? DESC, name LIMIT ${NameResolution.CANDIDATE_LIMIT}",
+                ns.name,
+                ns.namespaceId,
+                name,
+                name,
+            ).rows
+        val row =
+            NameResolution.resolve("view", name, rows, NameResolution.inNamespace(ns.name)) { it[3].asString() }
+                ?: return null
+        return ViewMetadata(
+            viewId = row[0].asLong(),
+            viewUuid = UUID.fromString(row[1].asString()),
+            name = row[3].asString(),
+            dialect = row[2].asString(),
+        )
+    }
+
+    /** Identity-only projection for view drops so multi-megabyte SQL text is never fetched just to drop a view. */
+    private fun viewIdentityRow(
+        catalog: String,
+        ns: NamespaceInfo,
+        name: String,
+    ): Pair<Long, UUID>? {
+        val rows =
+            store.queryCatalog(
+                catalog,
+                "SELECT id, view_uuid, name FROM views " +
+                    "WHERE namespace = ? AND namespace_id = ? AND name = ? COLLATE NOCASE " +
+                    "AND dropped_snapshot IS NULL " +
+                    "ORDER BY name = ? DESC, name LIMIT ${NameResolution.CANDIDATE_LIMIT}",
+                ns.name,
+                ns.namespaceId,
+                name,
+                name,
+            ).rows
+        val row =
+            NameResolution.resolve("view", name, rows, NameResolution.inNamespace(ns.name)) { it[2].asString() }
+                ?: return null
+        return row[0].asLong() to UUID.fromString(row[1].asString())
+    }
 
     /** The live view [name] of [ns], resolved by fold ([NameResolution]); the answer carries stored names. */
     private fun viewRow(

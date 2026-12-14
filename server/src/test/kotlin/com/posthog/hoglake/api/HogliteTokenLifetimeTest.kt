@@ -52,10 +52,11 @@ import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * hoglite verifies the forwarded token on every call, so a long-running
- * route refuses, before any backend call, a token with too little lifetime
- * left at hoglite for the operation (#680). PostgreSQL and the other routes
- * are unaffected.
+ * Under `auth = "caller_jwt"`, hoglite verifies the forwarded caller token on
+ * every call, so a long-running route refuses, before any backend call, a
+ * token with too little lifetime left at hoglite for the operation (#680).
+ * Under `auth = "token"` or `auth = "none"`, hoglite does not check the caller
+ * token, so the preflight check is skipped — just like PostgreSQL.
  */
 class HogliteTokenLifetimeTest {
     @TempDir
@@ -107,12 +108,21 @@ class HogliteTokenLifetimeTest {
     private fun app(
         minimum: Long = 300,
         mode: AuthMode = AuthMode.ENFORCE,
+        backendAuth: String = "caller_jwt",
+        backendToken: String? = null,
         body: suspend ApplicationTestBuilder.() -> Unit,
     ) = testApplication {
         val file = dir.resolve("backends.json")
+        val tokenField =
+            backendToken?.let {
+                val tokenFile = dir.resolve("hoglite-token")
+                Files.writeString(tokenFile, it)
+                ""","bearer_token_file":"${tokenFile.toString().replace("\\", "\\\\")}""""
+            } ?: ""
         Files.writeString(
             file,
-            """{"backends":[{"id":"$id","kind":"hoglite","url":"http://127.0.0.1:${engine.address.port}"}]}""",
+            """{"backends":[{"id":"$id","kind":"hoglite",""" +
+                """"url":"http://127.0.0.1:${engine.address.port}","auth":"$backendAuth"$tokenField}]}""",
         )
         val cfg =
             Config(
@@ -171,8 +181,8 @@ class HogliteTokenLifetimeTest {
         }
 
     @Test
-    fun `a long-running hoglite route refuses a token under the minimum before any backend call`() =
-        app {
+    fun `a long-running hoglite route under caller_jwt refuses a token under the minimum before any backend call`() =
+        app(backendAuth = "caller_jwt") {
             val registry = PrometheusMeterRegistry(PrometheusConfig.DEFAULT)
             Metrics.bind(registry)
             for (route in longRunning) {
@@ -184,14 +194,13 @@ class HogliteTokenLifetimeTest {
                 assertThat(response.bodyAsText()).contains("\"token_expired\"").contains("nothing ran")
             }
             assertThat(engineCalls.get()).isZero()
-            // Counted as the refusal it is, though the plugin let the request through.
             val refused = registry.find("hoglake_auth_requests_total").tag("outcome", "invalid").counter()
             assertThat(refused?.count()).isEqualTo(longRunning.size.toDouble())
         }
 
     @Test
     fun `warn counts a token under the minimum and lets it through, as it does every refusal`() =
-        app(mode = AuthMode.WARN) {
+        app(mode = AuthMode.WARN, backendAuth = "caller_jwt") {
             val registry = PrometheusMeterRegistry(PrometheusConfig.DEFAULT)
             Metrics.bind(registry)
             for (route in longRunning) {
@@ -206,7 +215,7 @@ class HogliteTokenLifetimeTest {
 
     @Test
     fun `a token with exactly the minimum left at hoglite reaches the backend`() =
-        app {
+        app(backendAuth = "caller_jwt") {
             for (route in longRunning) {
                 val before = engineCalls.get()
                 val response = send(route, routed(left = 300))
@@ -217,7 +226,7 @@ class HogliteTokenLifetimeTest {
 
     @Test
     fun `a short-lived token still reaches the backend on a route that runs one transaction`() =
-        app {
+        app(backendAuth = "caller_jwt") {
             val response =
                 client.request("/v1/catalogs/lake/uploads/renew") {
                     method = HttpMethod.Post
@@ -227,7 +236,6 @@ class HogliteTokenLifetimeTest {
                 }
             assertThat(response.status).isEqualTo(HttpStatusCode.UnprocessableEntity)
             assertThat(engineCalls.get()).isEqualTo(1)
-            // The drop's pattern under another method: the route key is both.
             val read = send(HttpMethod.Get to "/v1/catalogs/lake", routed(left = 1))
             assertThat(read.status).isNotEqualTo(HttpStatusCode.Unauthorized)
             assertThat(engineCalls.get()).isEqualTo(2)
@@ -235,7 +243,7 @@ class HogliteTokenLifetimeTest {
 
     @Test
     fun `a minimum of 0 disables the check`() =
-        app(minimum = 0) {
+        app(minimum = 0, backendAuth = "caller_jwt") {
             for (route in longRunning) {
                 val before = engineCalls.get()
                 val response = send(route, routed(left = 1))
@@ -245,9 +253,28 @@ class HogliteTokenLifetimeTest {
         }
 
     @Test
+    fun `static token and none hoglite auth skip the caller token lifetime preflight`() {
+        app(backendAuth = "token", backendToken = "static-db-secret") {
+            for (route in longRunning) {
+                val before = engineCalls.get()
+                val response = send(route, routed(left = 1))
+                assertThat(response.status).describedAs(route.second).isNotEqualTo(HttpStatusCode.Unauthorized)
+                assertThat(engineCalls.get()).describedAs(route.second).isGreaterThan(before)
+            }
+        }
+        app(backendAuth = "none") {
+            for (route in longRunning) {
+                val before = engineCalls.get()
+                val response = send(route, routed(left = 1))
+                assertThat(response.status).describedAs(route.second).isNotEqualTo(HttpStatusCode.Unauthorized)
+                assertThat(engineCalls.get()).describedAs(route.second).isGreaterThan(before)
+            }
+        }
+    }
+
+    @Test
     fun `PostgreSQL checks the token once and is unaffected`() =
-        app {
-            // No `rtg`: the default PostgreSQL backend serves the catalog.
+        app(backendAuth = "caller_jwt") {
             val legacy = TestTokens.mint(pair, TestTokens.operatorClaims(exp = NOW + 1))
             for (route in longRunning) {
                 val response = send(route, legacy)

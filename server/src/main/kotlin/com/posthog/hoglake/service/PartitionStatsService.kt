@@ -9,6 +9,7 @@ import com.posthog.hoglake.persistence.CatalogRepo
 import com.posthog.hoglake.persistence.NamespaceRepo
 import com.posthog.hoglake.persistence.TableRepo
 import com.posthog.hoglake.persistence.TierTotalsRepo
+import com.posthog.hoglake.store.NamespaceFence
 import org.jdbi.v3.core.Handle
 import org.jdbi.v3.core.Jdbi
 import org.jdbi.v3.core.kotlin.inTransactionUnchecked
@@ -77,6 +78,7 @@ class PartitionStatsService(
         namespace: String?,
         table: String?,
         limit: Int,
+        namespaceFence: NamespaceFence?,
     ): PartitionStatsReport {
         if (table != null && namespace == null) {
             throw HoglakeException.Validation("'table' filter requires 'namespace'")
@@ -99,6 +101,11 @@ class PartitionStatsService(
                             "namespace '$namespace' in catalog '$catalog'",
                         )
                 }
+            if (ns != null && namespaceFence != null) {
+                namespaceFence.checkRead(ns) {
+                    HoglakeException.NotFound("namespace '$namespace' in catalog '$catalog'")
+                }
+            }
             val t =
                 if (ns != null && table != null) {
                     TableRepo.findLive(h, cat.catalogId, ns.namespaceId, table)

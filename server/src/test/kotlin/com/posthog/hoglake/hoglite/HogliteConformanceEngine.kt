@@ -74,7 +74,7 @@ internal class HogliteConformanceEngine(private val authArgs: List<String> = emp
         process = builder.start()
         awaitStarted(log)
         client = HogliteClient(standardUrl = url(), sleeper = {})
-        store = HogliteCatalogStore(client, TENANTS)
+        store = HogliteCatalogStore(client, TENANTS, dataPathTemplate = DATA_PATH_TEMPLATE)
     }
 
     /** Abrupt owner loss and a fresh local directory: recovery must read durable S3 state. */
@@ -88,7 +88,7 @@ internal class HogliteConformanceEngine(private val authArgs: List<String> = emp
         builder.command(args).redirectOutput(log)
         process = builder.start()
         awaitStarted(log)
-        store = HogliteCatalogStore(client, TENANTS)
+        store = HogliteCatalogStore(client, TENANTS, dataPathTemplate = DATA_PATH_TEMPLATE)
     }
 
     private fun awaitStarted(log: File) {
@@ -145,6 +145,7 @@ internal class HogliteConformanceEngine(private val authArgs: List<String> = emp
     companion object {
         const val ENGINE_BUCKET = "hoglite-it"
         const val DATA_BUCKET = "hoglake-it"
+        const val DATA_PATH_TEMPLATE = "s3://$DATA_BUCKET/{catalog}"
 
         /** One tenant per catalog name. The live tests use unique names. */
         val TENANTS = HogliteTenantResolver { catalog -> "it-$catalog" }

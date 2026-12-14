@@ -4,6 +4,7 @@ import com.posthog.hoglake.model.HoglakeException
 import com.posthog.hoglake.model.NamespaceContainment
 import com.posthog.hoglake.model.NamespaceInfo
 import com.posthog.hoglake.store.CatalogStore
+import com.posthog.hoglake.store.NamespaceFence
 import io.ktor.server.application.ApplicationCall
 import java.time.Instant
 import java.util.Optional
@@ -55,6 +56,8 @@ internal class StoreGrant private constructor(
     /** The store itself, for the lookups only. */
     private val store: CatalogStore,
     private val caller: Caller?,
+    /** Static-credential backends never forward the caller JWT, so store refusals enforce even in `warn`. */
+    private val alwaysEnforce: Boolean = false,
 ) {
     private val scoped = caller?.takeIf { it.kind == Caller.Kind.SCOPED }
     private val readOnlyOperator = caller?.kind == Caller.Kind.OPERATOR_READ_ONLY
@@ -80,7 +83,13 @@ internal class StoreGrant private constructor(
     fun read(
         name: String,
         namespace: String,
-    ): String = mustHold(name, namespace, Scope.READ)
+    ): String = mustHoldInfo(name, namespace, Scope.READ).first
+
+    /** [read] together with the authorized [NamespaceFence] (null for non-scoped callers), in one lookup. */
+    fun readWithFence(
+        name: String,
+        namespace: String,
+    ): Pair<String, NamespaceFence?> = mustHoldInfo(name, namespace, Scope.READ)
 
     /**
      * [read] for a read pinned at [snapshot] or [atTimestamp] (neither is a
@@ -95,10 +104,18 @@ internal class StoreGrant private constructor(
         namespace: String,
         snapshot: Long?,
         atTimestamp: Instant?,
-    ): String {
-        val stored = read(name, namespace)
-        if (scoped == null || (snapshot == null && atTimestamp == null)) return stored
-        val authorized = held(name, namespace)?.namespaceId
+    ): String = readAtWithFence(name, namespace, snapshot, atTimestamp).first
+
+    /** [readAt] together with the authorized [NamespaceFence] (null for non-scoped callers), in one lookup. */
+    fun readAtWithFence(
+        name: String,
+        namespace: String,
+        snapshot: Long?,
+        atTimestamp: Instant?,
+    ): Pair<String, NamespaceFence?> {
+        val (stored, fence) = mustHoldInfo(name, namespace, Scope.READ)
+        if (scoped == null || (snapshot == null && atTimestamp == null)) return stored to fence
+        val authorized = fence?.expectedNamespaceId
         val pinned = scopedLookup { store.namespaceIdAt(name, stored, snapshot, atTimestamp) }
         // The answer of a namespace missing at the pin, whether the pin resolves to none or to another. Not
         // counted as a refusal: the gate already counted this request's one auth outcome, and authorized it.
@@ -106,14 +123,20 @@ internal class StoreGrant private constructor(
         if (pinned == null || pinned != authorized) {
             throw HoglakeException.NotFound("namespace '$namespace' in catalog '$name'")
         }
-        return stored
+        return stored to fence
     }
 
     /** An operation that changes [namespace] of [name]; it returns the name to use, as [read] does. */
     fun write(
         name: String,
         namespace: String,
-    ): String = mustHold(name, namespace, Scope.WRITE)
+    ): String = mustHoldInfo(name, namespace, Scope.WRITE).first
+
+    /** [write] together with the authorized [NamespaceFence] (null for non-scoped callers), in one lookup. */
+    fun writeWithFence(
+        name: String,
+        namespace: String,
+    ): Pair<String, NamespaceFence?> = mustHoldInfo(name, namespace, Scope.WRITE)
 
     /** A write that leaves the scoped caller rule unchanged. */
     fun mutation(
@@ -243,10 +266,10 @@ internal class StoreGrant private constructor(
     fun claim(
         name: String,
         prefix: String,
-    ) {
+    ): NamespaceFence? {
         open(name)
         refuseReadOnlyMutation(name)
-        if (scoped == null) return
+        if (scoped == null) return null
         val path = dataPath ?: store.getCatalog(name).dataPath.also { dataPath = it }
         val namespace =
             scopedClaimNamespace(
@@ -255,10 +278,11 @@ internal class StoreGrant private constructor(
                 named = { containedNamespace(name, it) },
                 owner = { field, value -> store.liveContainedFor(name, field, value) },
             )
-        if (namespace == null) {
+        return if (namespace == null) {
             refuse(HoglakeException.Forbidden(scopedClaimRefusal(path)), name)
+            null
         } else {
-            mustHold(name, namespace, Scope.WRITE)
+            mustHoldInfo(name, namespace, Scope.WRITE).second
         }
     }
 
@@ -283,10 +307,19 @@ internal class StoreGrant private constructor(
         id: UUID,
         find: () -> String,
     ) {
+        writeWithFence(name, id, find)
+    }
+
+    /** [write] by table-creation [id] together with the authorized [NamespaceFence] (null for non-scoped callers). */
+    fun writeWithFence(
+        name: String,
+        id: UUID,
+        find: () -> String,
+    ): NamespaceFence? {
         open(name)
         refuseReadOnlyMutation(name)
-        if (scoped == null) return
-        mustHold(name, idNamespaces.computeIfAbsent(id) { find() }, Scope.WRITE, id)
+        if (scoped == null) return null
+        return mustHoldInfo(name, idNamespaces.computeIfAbsent(id) { find() }, Scope.WRITE, id).second
     }
 
     /** Table creation [id] is in [namespace], as the handler's own check read it: kept for [write]. */
@@ -309,10 +342,17 @@ internal class StoreGrant private constructor(
         namespace: String,
         scope: Scope,
         creation: UUID? = null,
-    ): String {
+    ): String = mustHoldInfo(name, namespace, scope, creation).first
+
+    private fun mustHoldInfo(
+        name: String,
+        namespace: String,
+        scope: Scope,
+        creation: UUID? = null,
+    ): Pair<String, NamespaceFence?> {
         open(name)
         if (scope != Scope.READ) refuseReadOnlyMutation(name)
-        val caller = scoped ?: return namespace
+        val caller = scoped ?: return namespace to null
         val held = held(name, namespace)
         val mark = held?.containment
         if (mark == null || !caller.mayUseContained(name, mark.field, mark.value, mark.org, scope)) {
@@ -321,7 +361,8 @@ internal class StoreGrant private constructor(
             refuse(refusal, name, missing ?: refusal)
         }
         // A scoped caller is always enforced, so a refusal above threw.
-        return held?.name ?: namespace
+        val info = held ?: return namespace to null
+        return info.name to NamespaceFence(info.namespaceId, info.containment)
     }
 
     /**
@@ -355,7 +396,7 @@ internal class StoreGrant private constructor(
         answer: HoglakeException = refusal,
     ) {
         val service = call.application.attributes[AuthServiceKey]
-        val enforced = service.mode.isEnforcing || caller?.requiresEnforcement() == true
+        val enforced = alwaysEnforce || service.mode.isEnforcing || caller?.requiresEnforcement() == true
         if (!call.attributes.contains(RefusalCountedKey)) {
             call.attributes.put(RefusalCountedKey, Unit)
             val match = call.attributes.getOrNull(RouteMatchKey)
@@ -370,9 +411,14 @@ internal class StoreGrant private constructor(
             call: ApplicationCall,
             catalog: String?,
             store: CatalogStore,
+            alwaysEnforce: Boolean = false,
         ): StoreGrant? {
             val auth = call.hoglakeAuth
-            return if (auth is AuthState.Off) null else StoreGrant(call, catalog, store, auth.callerOrNull)
+            return if (auth is AuthState.Off) {
+                null
+            } else {
+                StoreGrant(call, catalog, store, auth.callerOrNull, alwaysEnforce = alwaysEnforce)
+            }
         }
     }
 }

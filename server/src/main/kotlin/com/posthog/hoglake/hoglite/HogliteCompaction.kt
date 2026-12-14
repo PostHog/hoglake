@@ -160,7 +160,10 @@ internal class HogliteCompaction(
         // TRUSTED one hoglite served beside this row, never the row's, and
         // under a template also the catalog's placement (#668).
         val validatedDataPath =
-            validateDataPath(catalog, store.trustedDataPath(catalog, row[2].asString(), read.dataPath))
+            validateDataPath(
+                catalog,
+                store.trustedDataPath(catalog, row[2].asString(), read.dataPath, dataPathTemplate),
+            )
         val state = PlanningState(row[0].asLong(), row[1].asLong(), validatedDataPath)
         val columns = store.columnsAt(catalog, tableId, state.head)
         val sort = store.sortSpecAt(catalog, tableId, state.head)
@@ -423,6 +426,11 @@ internal class HogliteCompaction(
         override fun <T> withPlanningSession(body: (CompactionStorage.PlanningSession) -> T): T =
             body(
                 object : CompactionStorage.PlanningSession {
+                    // Hoglite pages SQLite's `files_compaction_bucket` index via
+                    // a single per-tenant cursor bounded by `candidateBudget`
+                    // (no published bucket sample and no multi-pod bucket
+                    // rotation), so it inherits `PlanningSession.fetch`'s
+                    // default `maxGroups` delegation to this method.
                     override fun fetch(
                         catalog: String,
                         namespace: String,
@@ -492,7 +500,7 @@ internal class HogliteCompaction(
             // Before any plan: a tenant with no trusted data_path, or one
             // whose trusted path is not its template placement, gets no
             // rewrite, no staging ticket and no claim (#668).
-            validateDataPath(catalog, store.trustedDataPath(catalog, store.meta(catalog)))
+            validateDataPath(catalog, store.trustedDataPath(catalog, store.meta(catalog), dataPathTemplate))
             indexes[catalog] =
                 store.queryCatalog(
                     catalog,

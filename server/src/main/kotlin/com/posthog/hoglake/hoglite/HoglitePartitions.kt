@@ -16,6 +16,7 @@ import com.posthog.hoglake.service.PartitionListingBackend
 import com.posthog.hoglake.service.PartitionListingService
 import com.posthog.hoglake.service.PartitionStatsBackend
 import com.posthog.hoglake.service.PartitionStatsService
+import com.posthog.hoglake.store.NamespaceFence
 
 /**
  * The partition surfaces on hoglite (PartitionStatsService and
@@ -333,6 +334,7 @@ internal class HoglitePartitions(
         namespace: String?,
         table: String?,
         limit: Int,
+        namespaceFence: NamespaceFence?,
     ): PartitionStatsReport =
         store.catalogOperation(catalog) {
             if (table != null && namespace == null) {
@@ -344,14 +346,20 @@ internal class HoglitePartitions(
             val cappedLimit = limit.coerceAtMost(PartitionStatsService.MAX_LIMIT)
             // The 404 before the read, as on the Postgres path.
             if (namespace != null) {
-                store.liveNamespace(catalog, namespace)
+                val preNs = store.liveNamespace(catalog, namespace)
+                namespaceFence?.checkRead(preNs) {
+                    HoglakeException.NotFound("namespace '$namespace' in catalog '$catalog'")
+                }
                 if (table != null) store.liveTable(catalog, namespace, table)
             }
             val groups =
                 atHead(catalog) { head ->
                     // The namespace and table this head sees, resolved by
                     // fold and then by id, so the walk reads only theirs.
-                    val ns = namespace?.let { store.namespaceAt(catalog, it, head) }
+                    val ns =
+                        namespace?.let {
+                            store.namespaceForRead(catalog, it, head, headRead = false, namespaceFence = namespaceFence)
+                        }
                     val t = table?.let { store.tableAt(catalog, ns!!.namespaceId, namespace!!, it, head, ns.name) }
                     groupsAt(
                         catalog,
@@ -431,6 +439,7 @@ internal class HoglitePartitions(
         offset: Int,
         filters: List<PartitionListingService.Filter>,
         allowedTableUuids: Set<String>?,
+        namespaceFence: NamespaceFence?,
     ): PartitionListing =
         store.catalogOperation(catalog) {
             if (limit <= 0) throw HoglakeException.Validation("limit must be positive (got $limit)")
@@ -439,6 +448,12 @@ internal class HoglitePartitions(
             val descending = desc ?: sort.descendingByDefault
 
             // The 404 before the read, as on the Postgres path.
+            if (namespaceFence != null) {
+                val preNs = store.liveNamespace(catalog, namespace)
+                namespaceFence.checkRead(preNs) {
+                    HoglakeException.NotFound("namespace '$namespace' in catalog '$catalog'")
+                }
+            }
             val live = store.liveTable(catalog, namespace, table)
             if (allowedTableUuids != null && live.tableUuid.toString() !in allowedTableUuids) {
                 throw HoglakeException.NotFound(
@@ -449,7 +464,14 @@ internal class HoglitePartitions(
             val (t, headSpec, groups) =
                 atHead(catalog) { head ->
                     // Both resolved at this head, as the manifest is.
-                    val ns = store.namespaceAt(catalog, namespace, head)
+                    val ns =
+                        store.namespaceForRead(
+                            catalog,
+                            namespace,
+                            head,
+                            headRead = false,
+                            namespaceFence = namespaceFence,
+                        )
                     val t = store.tableAt(catalog, ns.namespaceId, namespace, table, head, ns.name)
                     if (allowedTableUuids != null && t.tableUuid.toString() !in allowedTableUuids) {
                         throw HoglakeException.NotFound(

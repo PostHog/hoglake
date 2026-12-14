@@ -157,6 +157,7 @@ class CommitLockCallSitesTest {
                 "TableCreationService.publish" to "DDL",
                 "CatalogService.createNamespace" to "DDL",
                 "CatalogService.createTable" to "DDL",
+                "CatalogService.createOrReplaceTable" to "DDL",
                 "CatalogService.truncateTable" to "DDL",
                 "CatalogService.setNamespaceContainment" to "DDL",
                 "CatalogService.dropCatalog" to "DROP",

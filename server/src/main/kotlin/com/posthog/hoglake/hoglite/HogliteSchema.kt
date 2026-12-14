@@ -349,10 +349,12 @@ internal object HogliteSchema {
             )""",
             """CREATE UNIQUE INDEX IF NOT EXISTS namespaces_live
                 ON namespaces(name) WHERE dropped_snapshot IS NULL""",
-            // At most one live namespace per containment (V33's
-            // hog_namespace_live_containment). A query uses it only when
-            // its WHERE repeats both terms of the index's WHERE.
-            """CREATE UNIQUE INDEX IF NOT EXISTS namespaces_live_containment
+            // Non-unique so a single team containment key can own multiple live
+            // local schemas (up to the per-team cap); setNamespaceContainment
+            // keeps its own explicit uniqueness guard for operator-marked
+            // namespaces. A query uses this index only when its WHERE repeats
+            // both terms of the index's WHERE.
+            """CREATE INDEX IF NOT EXISTS namespaces_live_containment
                 ON namespaces(contained_field, contained_value)
                 WHERE dropped_snapshot IS NULL AND contained_field IS NOT NULL""",
             /*

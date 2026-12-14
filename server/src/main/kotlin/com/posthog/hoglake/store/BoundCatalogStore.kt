@@ -87,9 +87,10 @@ internal class BoundCatalogStore(
         author: String?,
         message: String?,
         containment: NamespaceContainment?,
+        maxLiveForContainment: Int?,
     ): NamespaceInfo {
         grant.mutation(catalog)
-        return inner.createNamespace(catalog, name, author, message, containment)
+        return inner.createNamespace(catalog, name, author, message, containment, maxLiveForContainment)
     }
 
     override fun listNamespaces(
@@ -101,12 +102,25 @@ internal class BoundCatalogStore(
         return grant.readable(catalog, inner.listNamespaces(catalog, snapshot, atTimestamp)) { it.containment }
     }
 
+    override fun listNamespacesPage(
+        catalog: String,
+        after: String?,
+        limit: Int,
+        containmentFilter: NamespaceContainmentFilter?,
+    ): Pair<List<NamespaceInfo>, Boolean> {
+        grant.open(catalog)
+        val (page, more) = inner.listNamespacesPage(catalog, after, limit, containmentFilter)
+        return grant.readable(catalog, page) { it.containment } to more
+    }
+
     override fun getNamespace(
         catalog: String,
         namespace: String,
+        namespaceFence: NamespaceFence?,
     ): NamespaceInfo {
-        val stored = grant.read(catalog, namespace)
-        return inner.getNamespace(catalog, stored)
+        val (stored, grantFence) = grant.readWithFence(catalog, namespace)
+        val fence = namespaceFence ?: grantFence
+        return inner.getNamespace(catalog, stored, fence)
     }
 
     override fun dropNamespace(
@@ -116,9 +130,18 @@ internal class BoundCatalogStore(
         author: String?,
         message: String?,
         mayDropContained: Boolean,
+        namespaceFence: NamespaceFence?,
     ): CommitResult {
         grant.mutation(catalog)
-        return inner.dropNamespace(catalog, namespace, expectedNamespaceId, author, message, mayDropContained)
+        return inner.dropNamespace(
+            catalog,
+            namespace,
+            expectedNamespaceId,
+            author,
+            message,
+            mayDropContained,
+            namespaceFence,
+        )
     }
 
     override fun setNamespaceContainment(
@@ -167,9 +190,41 @@ internal class BoundCatalogStore(
         columns: List<ColumnDef>,
         author: String?,
         message: String?,
+        namespaceFence: NamespaceFence?,
     ): TableInfo {
-        val stored = grant.write(catalog, namespace)
-        return inner.createTable(catalog, stored, name, columns, author, message)
+        val (stored, grantFence) = grant.writeWithFence(catalog, namespace)
+        val fence = namespaceFence ?: grantFence
+        return inner.createTable(catalog, stored, name, columns, author, message, fence)
+    }
+
+    override fun createOrReplaceTable(
+        catalog: String,
+        namespace: String,
+        name: String,
+        columns: List<ColumnDef>,
+        comment: String?,
+        replace: Boolean,
+        expectedTableUuid: UUID?,
+        initialFiles: List<com.posthog.hoglake.model.FileRegistration>,
+        author: String?,
+        message: String?,
+        namespaceFence: NamespaceFence?,
+    ): TableInfo {
+        val (stored, grantFence) = grant.writeWithFence(catalog, namespace)
+        val fence = namespaceFence ?: grantFence
+        return inner.createOrReplaceTable(
+            catalog,
+            stored,
+            name,
+            columns,
+            comment,
+            replace,
+            expectedTableUuid,
+            initialFiles,
+            author,
+            message,
+            fence,
+        )
     }
 
     override fun getTable(
@@ -179,9 +234,12 @@ internal class BoundCatalogStore(
         snapshot: Long?,
         atTimestamp: Instant?,
         totals: Boolean,
+        namespaceFence: NamespaceFence?,
+        maxMetadataBytes: Int?,
     ): TableInfo {
-        val stored = grant.readAt(catalog, namespace, snapshot, atTimestamp)
-        return inner.getTable(catalog, stored, table, snapshot, atTimestamp, totals)
+        val (stored, grantFence) = grant.readAtWithFence(catalog, namespace, snapshot, atTimestamp)
+        val fence = namespaceFence ?: grantFence
+        return inner.getTable(catalog, stored, table, snapshot, atTimestamp, totals, fence, maxMetadataBytes)
     }
 
     override fun listTables(
@@ -189,9 +247,23 @@ internal class BoundCatalogStore(
         namespace: String,
         snapshot: Long?,
         atTimestamp: Instant?,
+        namespaceFence: NamespaceFence?,
     ): List<TableSummaryInfo> {
-        val stored = grant.readAt(catalog, namespace, snapshot, atTimestamp)
-        return inner.listTables(catalog, stored, snapshot, atTimestamp)
+        val (stored, grantFence) = grant.readAtWithFence(catalog, namespace, snapshot, atTimestamp)
+        val fence = namespaceFence ?: grantFence
+        return inner.listTables(catalog, stored, snapshot, atTimestamp, fence)
+    }
+
+    override fun listTablesPage(
+        catalog: String,
+        namespace: String,
+        after: String?,
+        limit: Int,
+        namespaceFence: NamespaceFence?,
+    ): Pair<List<TableSummaryInfo>, Boolean> {
+        val (stored, grantFence) = grant.readWithFence(catalog, namespace)
+        val fence = namespaceFence ?: grantFence
+        return inner.listTablesPage(catalog, stored, after, limit, fence)
     }
 
     override fun dropTable(
@@ -201,9 +273,11 @@ internal class BoundCatalogStore(
         expectedTableUuid: UUID?,
         author: String?,
         message: String?,
+        namespaceFence: NamespaceFence?,
     ): CommitResult {
-        val stored = grant.write(catalog, namespace)
-        return inner.dropTable(catalog, stored, table, expectedTableUuid, author, message)
+        val (stored, grantFence) = grant.writeWithFence(catalog, namespace)
+        val fence = namespaceFence ?: grantFence
+        return inner.dropTable(catalog, stored, table, expectedTableUuid, author, message, fence)
     }
 
     override fun truncateTable(
@@ -213,9 +287,11 @@ internal class BoundCatalogStore(
         expectedTableUuid: UUID,
         author: String?,
         message: String?,
+        namespaceFence: NamespaceFence?,
     ): CommitResult {
-        val stored = grant.write(catalog, namespace)
-        return inner.truncateTable(catalog, stored, table, expectedTableUuid, author, message)
+        val (stored, grantFence) = grant.writeWithFence(catalog, namespace)
+        val fence = namespaceFence ?: grantFence
+        return inner.truncateTable(catalog, stored, table, expectedTableUuid, author, message, fence)
     }
 
     // ---- files and changefeed --------------------------------------------
@@ -231,10 +307,12 @@ internal class BoundCatalogStore(
         limit: Int?,
         offset: Int,
         partitionFilter: Map<Int, String>,
+        namespaceFence: NamespaceFence?,
     ): List<DataFile> {
-        val stored = grant.readAt(catalog, namespace, snapshot, atTimestamp)
+        val (stored, grantFence) = grant.readAtWithFence(catalog, namespace, snapshot, atTimestamp)
+        val fence = namespaceFence ?: grantFence
         return inner.listFiles(
-            catalog, stored, table, snapshot, atTimestamp, sort, desc, limit, offset, partitionFilter,
+            catalog, stored, table, snapshot, atTimestamp, sort, desc, limit, offset, partitionFilter, fence,
         )
     }
 
@@ -244,9 +322,11 @@ internal class BoundCatalogStore(
         table: String,
         snapshot: Long?,
         atTimestamp: Instant?,
+        namespaceFence: NamespaceFence?,
     ): PartitionValues {
-        val stored = grant.readAt(catalog, namespace, snapshot, atTimestamp)
-        return inner.partitionValues(catalog, stored, table, snapshot, atTimestamp)
+        val (stored, grantFence) = grant.readAtWithFence(catalog, namespace, snapshot, atTimestamp)
+        val fence = namespaceFence ?: grantFence
+        return inner.partitionValues(catalog, stored, table, snapshot, atTimestamp, fence)
     }
 
     override fun fileStats(
@@ -256,9 +336,11 @@ internal class BoundCatalogStore(
         fileId: Long,
         snapshot: Long?,
         atTimestamp: Instant?,
+        namespaceFence: NamespaceFence?,
     ): FileStats {
-        val stored = grant.readAt(catalog, namespace, snapshot, atTimestamp)
-        return inner.fileStats(catalog, stored, table, fileId, snapshot, atTimestamp)
+        val (stored, grantFence) = grant.readAtWithFence(catalog, namespace, snapshot, atTimestamp)
+        val fence = namespaceFence ?: grantFence
+        return inner.fileStats(catalog, stored, table, fileId, snapshot, atTimestamp, fence)
     }
 
     override fun changes(
@@ -267,9 +349,11 @@ internal class BoundCatalogStore(
         table: String,
         fromSnapshot: Long,
         toSnapshot: Long?,
+        namespaceFence: NamespaceFence?,
     ): ChangesPlan {
-        val stored = grant.readAt(catalog, namespace, toSnapshot, null)
-        return inner.changes(catalog, stored, table, fromSnapshot, toSnapshot)
+        val (stored, grantFence) = grant.readAtWithFence(catalog, namespace, toSnapshot, null)
+        val fence = namespaceFence ?: grantFence
+        return inner.changes(catalog, stored, table, fromSnapshot, toSnapshot, fence)
     }
 
     // ---- snapshots -------------------------------------------------------
@@ -300,12 +384,26 @@ internal class BoundCatalogStore(
         request: CommitRequest,
         userAgent: String?,
         allowedAppendTableUuids: Set<String>?,
+        namespaceFence: NamespaceFence?,
+        namespaceFences: Map<String, NamespaceFence>,
     ): CommitResult {
         grant.mutation(catalog, scopedAllowed = true)
-        for (append in request.appends) grant.write(catalog, append.namespace)
-        for (delete in request.deletes) grant.write(catalog, delete.namespace)
-        for (ends in request.fileEnds.orEmpty()) grant.write(catalog, ends.namespace)
-        return inner.commit(catalog, request, userAgent, allowedAppendTableUuids)
+        val grantedFences = LinkedHashMap<String, NamespaceFence>()
+        for (append in request.appends) {
+            val (stored, fence) = grant.writeWithFence(catalog, append.namespace)
+            if (fence != null) grantedFences[stored] = fence
+        }
+        for (delete in request.deletes) {
+            val (stored, fence) = grant.writeWithFence(catalog, delete.namespace)
+            if (fence != null) grantedFences[stored] = fence
+        }
+        for (ends in request.fileEnds.orEmpty()) {
+            val (stored, fence) = grant.writeWithFence(catalog, ends.namespace)
+            if (fence != null) grantedFences[stored] = fence
+        }
+        val effectiveFences = if (namespaceFences.isNotEmpty()) namespaceFences else grantedFences
+        val effectiveFence = namespaceFence ?: grantedFences.values.singleOrNull()
+        return inner.commit(catalog, request, userAgent, allowedAppendTableUuids, effectiveFence, effectiveFences)
     }
 
     /** A receipt names an operation and no namespace. */
@@ -330,8 +428,13 @@ internal class BoundCatalogStore(
         validateFiles: ((List<ScanFile>) -> Unit)?,
         pageable: Boolean,
         expectedTableUuid: UUID?,
+        maxFiles: Int?,
+        maxBytes: Long?,
+        failOnOffPrefix: Boolean,
+        namespaceFence: NamespaceFence?,
     ): List<ScanFile> {
-        val stored = grant.readAt(catalog, namespace, snapshot, atTimestamp)
+        val (stored, grantFence) = grant.readAtWithFence(catalog, namespace, snapshot, atTimestamp)
+        val fence = namespaceFence ?: grantFence
         return inner.planScan(
             catalog,
             stored,
@@ -343,6 +446,10 @@ internal class BoundCatalogStore(
             validateFiles,
             pageable,
             expectedTableUuid,
+            maxFiles,
+            maxBytes,
+            failOnOffPrefix,
+            fence,
         )
     }
 
@@ -356,10 +463,22 @@ internal class BoundCatalogStore(
         columnStats: ScanService.ColumnStatsRequest?,
         splitOffsets: Boolean,
         paging: ScanPaging,
+        namespaceFence: NamespaceFence?,
     ): ScanPage {
         // The grant resolves the snapshot first: a token past head is refused as the store refuses it.
-        val stored = paging.resolving { grant.readAt(catalog, namespace, snapshot, atTimestamp) }
-        return inner.planScanPage(catalog, stored, table, snapshot, atTimestamp, columnStats, splitOffsets, paging)
+        val (stored, grantFence) = paging.resolving { grant.readAtWithFence(catalog, namespace, snapshot, atTimestamp) }
+        val fence = namespaceFence ?: grantFence
+        return inner.planScanPage(
+            catalog,
+            stored,
+            table,
+            snapshot,
+            atTimestamp,
+            columnStats,
+            splitOffsets,
+            paging,
+            fence,
+        )
     }
 
     // ---- consumer offsets ------------------------------------------------

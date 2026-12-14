@@ -12,6 +12,7 @@ import com.posthog.hoglake.model.StatsState
 import com.posthog.hoglake.model.validatePartitionLookupValues
 import com.posthog.hoglake.service.PartitionLookupBackend
 import com.posthog.hoglake.service.PartitionLookupCursor
+import com.posthog.hoglake.store.NamespaceFence
 import java.nio.ByteBuffer
 import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
@@ -70,6 +71,7 @@ internal class HoglitePartitionLookup(
         limit: Int?,
         cursor: String?,
         allowedTableUuids: Set<String>?,
+        namespaceFence: NamespaceFence?,
     ): PartitionLookup {
         val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs.toLong())
         if (specId <= 0) throw PartitionLookupInvalidRequest("spec_id must be positive")
@@ -106,6 +108,7 @@ internal class HoglitePartitionLookup(
                     effectiveLimit,
                     deadline,
                     allowedTableUuids,
+                    namespaceFence,
                 )
             } finally {
                 admission.release(tenant)
@@ -124,6 +127,7 @@ internal class HoglitePartitionLookup(
         effectiveLimit: Int,
         deadline: Long,
         allowedTableUuids: Set<String>?,
+        namespaceFence: NamespaceFence?,
     ): PartitionLookup {
         remainingMillis(deadline)
         val m = store.meta(catalog)
@@ -136,7 +140,13 @@ internal class HoglitePartitionLookup(
         // namespace to its incarnation alive at `at`.
         val ns =
             try {
-                store.namespaceAt(catalog, namespace, at)
+                store.namespaceForRead(
+                    catalog,
+                    namespace,
+                    at,
+                    headRead = false,
+                    namespaceFence = namespaceFence,
+                )
             } catch (_: HoglakeException.NotFound) {
                 throw HoglakeException.NotFound("namespace '$namespace' at snapshot $at")
             }

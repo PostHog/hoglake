@@ -233,7 +233,11 @@ class HogliteChangesProjectionIntegrationTest {
             val db = if (backend == Backend.POSTGRES) pg ?: PgTestSupport.freshDatabase().also { pg = it } else null
             val store =
                 if (capture != null) {
-                    HogliteCatalogStore(capture.client, HogliteConformanceEngine.TENANTS)
+                    HogliteCatalogStore(
+                        capture.client,
+                        HogliteConformanceEngine.TENANTS,
+                        dataPathTemplate = HogliteConformanceEngine.DATA_PATH_TEMPLATE,
+                    )
                 } else {
                     PostgresCatalogStore(CatalogService(db!!.jdbi), CommitService(db.jdbi), ScanService(db.jdbi))
                 }

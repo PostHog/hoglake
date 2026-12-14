@@ -15,9 +15,12 @@ import com.posthog.hoglake.persistence.TableRepo
 import com.posthog.hoglake.persistence.TableRow
 import com.posthog.hoglake.persistence.TimeTravelRepo
 import com.posthog.hoglake.persistence.getBigintListOrNull
+import com.posthog.hoglake.store.NamespaceFence
 import org.jdbi.v3.core.Handle
 import org.jdbi.v3.core.Jdbi
+import org.jdbi.v3.core.kotlin.inTransactionUnchecked
 import org.jdbi.v3.core.kotlin.withHandleUnchecked
+import org.jdbi.v3.core.transaction.TransactionIsolationLevel
 import java.sql.ResultSet
 import java.time.Instant
 import java.util.UUID
@@ -271,15 +274,20 @@ class ScanService(
         validateFiles: ((List<ScanFile>) -> Unit)? = null,
         pageable: Boolean = true,
         expectedTableUuid: UUID? = null,
+        maxFiles: Int? = null,
+        maxBytes: Long? = null,
+        namespaceFence: NamespaceFence? = null,
     ): List<ScanFile> =
         jdbi.withHandleUnchecked { h ->
-            val target = resolve(h, catalog, namespace, table, snapshot, atTimestamp)
+            val target = resolve(h, catalog, namespace, table, snapshot, atTimestamp, namespaceFence)
             val cat = target.cat
             val at = target.at
             val t = target.t
             if (expectedTableUuid != null && t.tableUuid != expectedTableUuid) {
                 throw HoglakeException.NotFound("table '$namespace.$table' in catalog '$catalog'")
             }
+            val effectiveMaxFiles =
+                listOfNotNull(unpagedMaxFiles.takeIf { it > 0 }, maxFiles?.toLong()).minOrNull() ?: 0L
             h.createQuery(
                 """
             SELECT df.data_file_id, df.table_id, df.path, df.file_format,
@@ -306,10 +314,10 @@ class ScanService(
              WHERE df.catalog_id = :catalogId AND df.table_id = :tableId
                AND ${FileRepo.visibleAt("df")}
              ORDER BY df.row_id_start, df.data_file_id
-            ${if (unpagedMaxFiles > 0) "LIMIT :maxFiles" else ""}
+            ${if (effectiveMaxFiles > 0) "LIMIT :maxFiles" else ""}
             """,
             )
-                .also { if (unpagedMaxFiles > 0) it.bind("maxFiles", unpagedMaxFiles + 1) }
+                .also { if (effectiveMaxFiles > 0) it.bind("maxFiles", effectiveMaxFiles + 1) }
                 .bind("catalogId", cat.catalogId)
                 .bind("tableId", t.tableId)
                 .bind("snapshot", at)
@@ -320,12 +328,22 @@ class ScanService(
                     // Authorize or validate the bare plan before any count-bearing cap or stats read.
                     validateFiles?.invoke(files)
                     // Read one past the cap, so a plan past it is refused without reading the rest.
-                    if (unpagedMaxFiles > 0 && files.size > unpagedMaxFiles) {
+                    if (effectiveMaxFiles > 0 && files.size > effectiveMaxFiles) {
                         throw HoglakeException.Validation(
-                            "scan plan exceeds maximum $unpagedMaxFiles files for an unpaged scan " +
+                            "scan plan exceeds maximum $effectiveMaxFiles files for an unpaged scan " +
                                 "(HOGLAKE_SCAN_UNPAGED_MAX_FILES); plan it page by page with GET .../scan/pages, " +
                                 "or, for a caller that cannot page (a read session), raise the cap",
                         )
+                    }
+                    if (maxBytes != null) {
+                        var estimated = 0L
+                        for (sf in files) {
+                            estimated += sf.dataFile.path.length.toLong() +
+                                (sf.deleteFile?.path?.length?.toLong() ?: 0L) + 256L
+                            if (estimated > maxBytes) {
+                                throw HoglakeException.Validation("scan plan exceeds maximum $maxBytes bytes")
+                            }
+                        }
                     }
                     if (columnStats == null) {
                         files
@@ -400,15 +418,16 @@ class ScanService(
         columnStats: ColumnStatsRequest?,
         splitOffsets: Boolean,
         paging: ScanPaging,
-    ): ScanPage =
-        jdbi.withHandleUnchecked { h ->
+        namespaceFence: NamespaceFence? = null,
+    ): ScanPage {
+        fun run(h: Handle): ScanPage {
             val (cat, at) = paging.resolving { resolveAt(h, catalog, snapshot, atTimestamp) }
             // The floor is read last whatever the page ends in: a table resolved at
             // a snapshot expiry has since passed can be missing (its version row
             // purged), and that is the 410, not a 404.
             try {
-                val t = resolveTable(h, catalog, cat, namespace, table, at, snapshot, atTimestamp)
-                page(h, cat, at, t, columnStats, splitOffsets, paging)
+                val t = resolveTable(h, catalog, cat, namespace, table, at, snapshot, atTimestamp, namespaceFence)
+                return page(h, cat, at, t, columnStats, splitOffsets, paging)
             } finally {
                 val floor = TimeTravelRepo.expiryFloor(h, cat.catalogId)
                 if (at < floor.earliestSnapshotId) {
@@ -420,6 +439,12 @@ class ScanService(
                 }
             }
         }
+        return if (namespaceFence != null) {
+            jdbi.inTransactionUnchecked(TransactionIsolationLevel.REPEATABLE_READ, ::run)
+        } else {
+            jdbi.withHandleUnchecked(::run)
+        }
+    }
 
     /** [planScanPage]'s page of [t] at [at], before the floor is read. */
     private fun page(
@@ -691,9 +716,14 @@ class ScanService(
         table: String,
         snapshot: Long?,
         atTimestamp: Instant?,
+        namespaceFence: NamespaceFence? = null,
     ): ScanTarget {
         val (cat, at) = resolveAt(h, catalog, snapshot, atTimestamp)
-        return ScanTarget(cat, at, resolveTable(h, catalog, cat, namespace, table, at, snapshot, atTimestamp))
+        return ScanTarget(
+            cat,
+            at,
+            resolveTable(h, catalog, cat, namespace, table, at, snapshot, atTimestamp, namespaceFence),
+        )
     }
 
     /**
@@ -753,11 +783,22 @@ class ScanService(
         at: Long,
         snapshot: Long?,
         atTimestamp: Instant?,
+        namespaceFence: NamespaceFence? = null,
     ): TableRow {
         // A pinned plan resolves the namespace incarnation alive at the
         // pin, as CatalogService's pinned reads do.
         val pinned = snapshot != null || atTimestamp != null
         val ns = NamespaceRepo.requireForRead(h, cat, namespace, at, pinned)
+        if (namespaceFence != null &&
+            (
+                ns.namespaceId != namespaceFence.expectedNamespaceId ||
+                    ns.containment != namespaceFence.expectedContainment
+            )
+        ) {
+            throw HoglakeException.NotFound(
+                "table '$namespace.$table' in catalog '$catalog' at snapshot $at",
+            )
+        }
         return TableRepo.findAt(h, cat.catalogId, ns.namespaceId, table, at)
             ?: throw HoglakeException.NotFound(
                 "table '$namespace.$table' in catalog '$catalog' at snapshot $at",

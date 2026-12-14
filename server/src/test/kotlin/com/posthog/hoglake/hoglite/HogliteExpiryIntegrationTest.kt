@@ -314,7 +314,11 @@ class HogliteExpiryIntegrationTest {
                 }) {
                     store.dropCatalog(c, "test", "replace")
                     tenant = "replacement-${UUID.randomUUID()}"
-                    HogliteCatalogStore(engine.client, HogliteTenantResolver { tenant })
+                    HogliteCatalogStore(
+                        engine.client,
+                        HogliteTenantResolver { tenant },
+                        dataPathTemplate = HogliteConformanceEngine.DATA_PATH_TEMPLATE,
+                    )
                         .createCatalog(c, "s3://hoglake-it/$c")
                 }
             assertThatThrownBy { HogliteExpiry(routed, 100, 10_000).runOnce(c, 100) }
