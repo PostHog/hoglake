@@ -111,11 +111,12 @@ jobs:
         working-directory: server
         run: ./gradlew --no-daemon :test :ktlintCheck :checkOpenapiVersion
 
-  # The hoglite adapter's live tests, against the newest tested hoglited
-  # build (ci/fetch-hoglited.sh): no pin, so an engine change that breaks
-  # the adapter turns this job red on the next run. HOGLITE_REQUIRED=1
-  # makes a missing engine a failure, never a skip. server-test runs the
-  # same classes without an engine, so there they skip.
+  # The hoglite adapter's live tests, against the pinned tested hoglited
+  # build (ci/hoglite-version via ci/fetch-hoglited.sh) so upstream
+  # hoglite changes cannot break unrelated hoglake PRs. Bump
+  # ci/hoglite-version explicitly to adopt a newer hoglite commit.
+  # HOGLITE_REQUIRED=1 makes a missing engine a failure, never a skip.
+  # server-test runs the same classes without an engine, so there they skip.
   hoglite-live:
     needs: changes
     if: needs.changes.outputs.server == 'true'
@@ -135,7 +136,7 @@ jobs:
           java-version: "25"
           cache: gradle
 
-      - name: Fetch the newest hoglited build
+      - name: Fetch pinned hoglited build
         env:
           GH_TOKEN: ${{ github.token }}
         run: ci/fetch-hoglited.sh "$RUNNER_TEMP/hoglite"
