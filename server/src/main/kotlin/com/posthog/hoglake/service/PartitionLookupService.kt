@@ -10,6 +10,7 @@ import com.posthog.hoglake.persistence.NamespaceRepo
 import com.posthog.hoglake.persistence.PartitionLookupRepo
 import com.posthog.hoglake.persistence.Pg
 import com.posthog.hoglake.persistence.TableRepo
+import com.posthog.hoglake.store.NamespaceFence
 import org.jdbi.v3.core.Jdbi
 import org.jdbi.v3.core.kotlin.withHandleUnchecked
 import org.jdbi.v3.core.statement.SqlLogger
@@ -46,6 +47,7 @@ class PartitionLookupService(
         limit: Int?,
         cursor: String?,
         allowedTableUuids: Set<String>?,
+        namespaceFence: NamespaceFence?,
     ): PartitionLookup {
         val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(statementTimeoutMs.toLong())
         if (specId <= 0) throw PartitionLookupInvalidRequest("spec_id must be positive")
@@ -114,6 +116,9 @@ class PartitionLookupService(
                         val ns =
                             NamespaceRepo.findAt(h, cat.catalogId, namespace, at)
                                 ?: throw HoglakeException.NotFound("namespace '$namespace' at snapshot $at")
+                        namespaceFence?.checkRead(ns) {
+                            HoglakeException.NotFound("namespace '$namespace' at snapshot $at")
+                        }
                         val resolved =
                             TableRepo.findAt(h, cat.catalogId, ns.namespaceId, table, at)
                                 ?: throw HoglakeException.NotFound("table '$namespace.$table' at snapshot $at")

@@ -32,6 +32,7 @@ import com.posthog.hoglake.persistence.SpecRepo
 import com.posthog.hoglake.persistence.TableRepo
 import com.posthog.hoglake.persistence.TableRow
 import com.posthog.hoglake.stats.IcebergSingleValue
+import com.posthog.hoglake.store.NamespaceFence
 import org.jdbi.v3.core.Handle
 import org.jdbi.v3.core.Jdbi
 import org.jdbi.v3.core.kotlin.inTransactionUnchecked
@@ -74,6 +75,8 @@ class AlterService(
         readSnapshot: Long?,
         author: String?,
         message: String?,
+        namespaceFence: NamespaceFence?,
+        maxResponseBytes: Int?,
     ): TableInfo =
         Audit.audited(
             "table_alter",
@@ -94,6 +97,7 @@ class AlterService(
                 val ns =
                     NamespaceRepo.findLiveByName(h, cat.catalogId, namespace)
                         ?: throw HoglakeException.NotFound("namespace '$namespace' in catalog '$catalog'")
+                namespaceFence?.check(ns)
                 val t =
                     TableRepo.findLive(h, cat.catalogId, ns.namespaceId, table)
                         ?: throw HoglakeException.NotFound("table '$namespace.$table' in catalog '$catalog'")
@@ -165,7 +169,19 @@ class AlterService(
                 // Each op is still resolved and validated, so a bad one is
                 // the same 422 it would be in a request that commits.
                 if (ops.all { it is AlterOp.SetVariantShredding && unchangedVariantShredding(state, it) }) {
-                    return@inTransactionUnchecked receipt(h, cat.catalogId, t, ns.name, state, head, exact = false)
+                    val noop = receipt(h, cat.catalogId, t, ns.name, state, head, exact = false)
+                    if (maxResponseBytes != null) {
+                        TableResponseBudget.checkLocalTable(
+                            maxResponseBytes,
+                            ns,
+                            noop.name,
+                            noop.columns,
+                            tableId = noop.tableId,
+                            tableUuid = noop.tableUuid,
+                            readSnapshotId = noop.readSnapshotId,
+                        )
+                    }
+                    return@inTransactionUnchecked noop
                 }
 
                 val alloc = CatalogRepo.allocateSnapshot(h, cat.catalogId)
@@ -181,7 +197,19 @@ class AlterService(
                 for (op in ops) {
                     applyOp(h, cat.catalogId, t.tableId, ns.namespaceId, alloc.snapshotId, state, op)
                 }
-                receipt(h, cat.catalogId, t, ns.name, state, alloc.snapshotId, exact = true)
+                val result = receipt(h, cat.catalogId, t, ns.name, state, alloc.snapshotId, exact = true)
+                if (maxResponseBytes != null) {
+                    TableResponseBudget.checkLocalTable(
+                        maxResponseBytes,
+                        ns,
+                        result.name,
+                        result.columns,
+                        tableId = result.tableId,
+                        tableUuid = result.tableUuid,
+                        readSnapshotId = result.readSnapshotId,
+                    )
+                }
+                result
             }
         }
 

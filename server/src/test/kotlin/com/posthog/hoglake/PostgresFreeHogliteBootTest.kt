@@ -120,7 +120,8 @@ class PostgresFreeHogliteBootTest {
                                 header(HttpHeaders.Authorization, "Bearer $token")
                             }
                         assertThat(listed.status).isEqualTo(HttpStatusCode.OK)
-                        assertThat(forwardedAuthority.get() == "Bearer $token").isTrue()
+                        // Dumb-DB mode: caller JWT is verified by Hoglake and never forwarded to Hoglite.
+                        assertThat(forwardedAuthority.get()).isNull()
                         assertThat(listed.bodyAsText()).contains("s3://bucket/lake")
                         assertThat(
                             client.get("/v1/maintenance/status") {

@@ -425,7 +425,8 @@ class HogliteRefusalMappingTest {
             server.start()
             try {
                 HogliteClient("http://127.0.0.1:${server.address.port}").use { client ->
-                    val selected = HogliteCatalogStore(client, { "opaque_1" })
+                    val selected =
+                        HogliteCatalogStore(client, { "opaque_1" }, dataPathTemplate = "s3://bucket/{catalog}")
                     val expected =
                         if (status == 401) {
                             HoglakeException.BackendRefusedAuthority::class.java
@@ -464,7 +465,8 @@ class HogliteRefusalMappingTest {
             server.start()
             try {
                 HogliteClient("http://127.0.0.1:${server.address.port}").use { client ->
-                    val selected = HogliteCatalogStore(client, { "opaque_$it" })
+                    val selected =
+                        HogliteCatalogStore(client, { "opaque_$it" }, dataPathTemplate = "s3://bucket/{catalog}")
                     val failure =
                         catchThrowable {
                             if (mode == "create") {

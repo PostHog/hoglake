@@ -160,7 +160,10 @@ internal class HogliteCompaction(
         // TRUSTED one hoglite served beside this row, never the row's, and
         // under a template also the catalog's placement (#668).
         val validatedDataPath =
-            validateDataPath(catalog, store.trustedDataPath(catalog, row[2].asString(), read.dataPath))
+            validateDataPath(
+                catalog,
+                store.trustedDataPath(catalog, row[2].asString(), read.dataPath, dataPathTemplate),
+            )
         val state = PlanningState(row[0].asLong(), row[1].asLong(), validatedDataPath)
         val columns = store.columnsAt(catalog, tableId, state.head)
         val sort = store.sortSpecAt(catalog, tableId, state.head)
@@ -497,7 +500,7 @@ internal class HogliteCompaction(
             // Before any plan: a tenant with no trusted data_path, or one
             // whose trusted path is not its template placement, gets no
             // rewrite, no staging ticket and no claim (#668).
-            validateDataPath(catalog, store.trustedDataPath(catalog, store.meta(catalog)))
+            validateDataPath(catalog, store.trustedDataPath(catalog, store.meta(catalog), dataPathTemplate))
             indexes[catalog] =
                 store.queryCatalog(
                     catalog,

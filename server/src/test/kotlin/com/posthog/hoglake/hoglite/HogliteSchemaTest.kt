@@ -86,7 +86,7 @@ class HogliteSchemaTest {
 
         val index = HogliteSchema.DDL.map(::normalized).filter { it.contains("namespaces_live_containment") }
         assertThat(index).containsExactly(
-            "CREATE UNIQUE INDEX IF NOT EXISTS namespaces_live_containment ON namespaces(contained_field, " +
+            "CREATE INDEX IF NOT EXISTS namespaces_live_containment ON namespaces(contained_field, " +
                 "contained_value) WHERE dropped_snapshot IS NULL AND contained_field IS NOT NULL",
         )
     }

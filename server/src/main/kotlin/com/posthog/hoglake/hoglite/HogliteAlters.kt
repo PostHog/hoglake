@@ -23,8 +23,10 @@ import com.posthog.hoglake.service.ColumnTrees
 import com.posthog.hoglake.service.Identifiers
 import com.posthog.hoglake.service.NameResolution
 import com.posthog.hoglake.service.TableMetadata
+import com.posthog.hoglake.service.TableResponseBudget
 import com.posthog.hoglake.service.VariantShredding
 import com.posthog.hoglake.stats.IcebergSingleValue
+import com.posthog.hoglake.store.NamespaceFence
 import java.util.Base64
 import java.util.UUID
 
@@ -61,6 +63,8 @@ internal class HogliteAlters(
         readSnapshot: Long?,
         author: String?,
         message: String?,
+        namespaceFence: NamespaceFence?,
+        maxResponseBytes: Int?,
     ): TableInfo =
         Audit.audited(
             "table_alter",
@@ -89,7 +93,8 @@ internal class HogliteAlters(
                     // landing between a live-row read and the head read made
                     // the no-op receipt report the old name with the new
                     // head's columns.
-                    val (meta, ns, t) = store.headTableRow(catalog, namespace, table)
+                    val (meta, ns, t) =
+                        store.headTableRow(catalog, namespace, table, namespaceFence = namespaceFence)
                     val target = Triple(ns.namespaceId, t.tableId, t.tableUuid)
                     val first = original
                     if (first == null) {
@@ -180,6 +185,18 @@ internal class HogliteAlters(
                     // snapshot (see its setVariantShredding). Validated op by
                     // op first, so a bad one is the same 422 either way.
                     if (ops.all { it is AlterOp.SetVariantShredding && unchangedVariantShredding(state, it) }) {
+                        val sortedCols = state.cols.sortedBy { it.ordinal }
+                        if (maxResponseBytes != null) {
+                            TableResponseBudget.checkLocalTable(
+                                maxResponseBytes,
+                                ns,
+                                state.name,
+                                sortedCols,
+                                tableId = t.tableId,
+                                tableUuid = t.tableUuid,
+                                readSnapshotId = meta.head,
+                            )
+                        }
                         val agg =
                             store.queryCatalog(
                                 catalog,
@@ -197,7 +214,7 @@ internal class HogliteAlters(
                             name = state.name,
                             comment = state.comment,
                             properties = state.properties,
-                            columns = state.cols.sortedBy { it.ordinal },
+                            columns = sortedCols,
                             readSnapshotId = meta.head,
                             recordCount = agg[0].asLong(),
                             fileCount = agg[1].asLong(),
@@ -213,6 +230,7 @@ internal class HogliteAlters(
                     }
 
                     val tx = HogliteTx()
+                    if (namespaceFence != null) store.addNamespaceFence(tx, namespaceFence)
                     tx.expectOne(
                         "SELECT COUNT(*) FROM tables WHERE id = ? AND dropped_snapshot IS NULL AND table_uuid = ?",
                         t.tableId,
@@ -288,6 +306,16 @@ internal class HogliteAlters(
                     for (op in ops) applyOp(catalog, tx, t, ns.namespaceId, ns.name, state, op, plannedNextFieldId)
                     // After every promotion has patched the shared plan.
                     patchWidenedBounds(tx, state)
+                    if (maxResponseBytes != null) {
+                        TableResponseBudget.checkLocalTable(
+                            maxResponseBytes,
+                            ns,
+                            state.name,
+                            state.cols.sortedBy { it.ordinal },
+                            tableId = t.tableId,
+                            tableUuid = t.tableUuid,
+                        )
+                    }
 
                     val readback = tx.add(HogliteSql.READBACK_DDL)
                     // STAYS EXACT, like the Postgres path (#232): table_totals is

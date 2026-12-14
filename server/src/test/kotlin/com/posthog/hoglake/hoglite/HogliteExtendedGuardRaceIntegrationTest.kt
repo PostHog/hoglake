@@ -77,7 +77,12 @@ class HogliteExtendedGuardRaceIntegrationTest {
         // HOGLAKE_REFUSE_COLLIDING_NAMES off ([CollidingNames.ACCEPT]): the
         // fixture store seeds fold-equal twins, inside hooks and as legacy pairs.
         store =
-            HogliteCatalogStore(engine.client, HogliteConformanceEngine.TENANTS, collidingNames = CollidingNames.ACCEPT)
+            HogliteCatalogStore(
+                engine.client,
+                HogliteConformanceEngine.TENANTS,
+                collidingNames = CollidingNames.ACCEPT,
+                dataPathTemplate = HogliteConformanceEngine.DATA_PATH_TEMPLATE,
+            )
         forward = HttpClient.newHttpClient()
         proxy = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
         proxy.executor = Executors.newCachedThreadPool()
@@ -294,7 +299,12 @@ class HogliteExtendedGuardRaceIntegrationTest {
     }
 
     /** Raw fixture SQL still enters an explicit scope; never exempt production work. */
-    private fun checkedStore(client: HogliteClient) = HogliteCatalogStore(client, HogliteConformanceEngine.TENANTS)
+    private fun checkedStore(client: HogliteClient) =
+        HogliteCatalogStore(
+            client,
+            HogliteConformanceEngine.TENANTS,
+            dataPathTemplate = HogliteConformanceEngine.DATA_PATH_TEMPLATE,
+        )
 
     private fun boundTx(
         c: String,
@@ -2443,6 +2453,7 @@ class HogliteExtendedGuardRaceIntegrationTest {
             proxyClient,
             HogliteConformanceEngine.TENANTS,
             collidingNames = CollidingNames(refuse = true),
+            dataPathTemplate = HogliteConformanceEngine.DATA_PATH_TEMPLATE,
         )
 
     /** The write transaction that inserts [name] into [table]. */

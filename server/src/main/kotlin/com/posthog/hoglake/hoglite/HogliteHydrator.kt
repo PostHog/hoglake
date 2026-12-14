@@ -211,7 +211,7 @@ internal class HogliteHydrator(
         // #668): a legacy tenant has none, and its sweep is skipped (its requeue still ran).
         val trusted =
             try {
-                store.trustedDataPath(catalog, m)
+                store.trustedDataPath(catalog, m, dataPathTemplate)
             } catch (e: HoglakeException.DataPathUnverified) {
                 throw SweepSkipped("hydration skipped: ${e.message}")
             }

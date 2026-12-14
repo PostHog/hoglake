@@ -54,9 +54,19 @@ class HogliteIdentifierCaseIntegrationTest {
     fun start() {
         engine = HogliteConformanceEngine()
         accepting =
-            HogliteCatalogStore(engine.client, HogliteConformanceEngine.TENANTS, collidingNames = CollidingNames.ACCEPT)
+            HogliteCatalogStore(
+                engine.client,
+                HogliteConformanceEngine.TENANTS,
+                collidingNames = CollidingNames.ACCEPT,
+                dataPathTemplate = HogliteConformanceEngine.DATA_PATH_TEMPLATE,
+            )
         refusing =
-            HogliteCatalogStore(engine.client, HogliteConformanceEngine.TENANTS, collidingNames = CollidingNames(true))
+            HogliteCatalogStore(
+                engine.client,
+                HogliteConformanceEngine.TENANTS,
+                collidingNames = CollidingNames(true),
+                dataPathTemplate = HogliteConformanceEngine.DATA_PATH_TEMPLATE,
+            )
     }
 
     @AfterAll

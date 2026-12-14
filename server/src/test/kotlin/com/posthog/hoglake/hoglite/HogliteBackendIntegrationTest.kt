@@ -534,7 +534,8 @@ class HogliteBackendIntegrationTest {
         // a same-name create is the 409, whatever the data_path.
         assertThatThrownBy { store.createCatalog(catalog, "s3://hoglake-it/$catalog") }
             .isInstanceOf(HoglakeException.AlreadyExists::class.java)
-        assertThatThrownBy { store.createCatalog(catalog, "s3://hoglake-it/other-$catalog") }
+        val untemplated = HogliteCatalogStore(engine.client, HogliteConformanceEngine.TENANTS)
+        assertThatThrownBy { untemplated.createCatalog(catalog, "s3://hoglake-it/other-$catalog") }
             .isInstanceOf(HoglakeException.AlreadyExists::class.java)
 
         assertThat(store.getCatalog(catalog).headSnapshotId).isEqualTo(0)

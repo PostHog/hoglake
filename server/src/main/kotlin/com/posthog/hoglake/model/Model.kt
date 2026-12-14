@@ -1414,7 +1414,14 @@ data class CommitResult(
     val schemaVersion: Long,
     /** Data files ended by a replacement; null on every other commit, and on a receipt written before it was stored. */
     val endedFiles: Long? = null,
-)
+) {
+    /** Identity of a dropped table or view when returned by a drop operation; excluded from wire JSON and equality. */
+    @get:com.fasterxml.jackson.annotation.JsonIgnore
+    var droppedObjectUuid: UUID? = null
+        internal set
+
+    internal fun withDroppedObjectUuid(uuid: UUID): CommitResult = apply { droppedObjectUuid = uuid }
+}
 
 data class ConsumerOffset(
     val consumerId: String,
@@ -1430,7 +1437,18 @@ data class ViewInfo(
     val name: String,
     val dialect: String,
     val sql: String,
-)
+) {
+    /**
+     * Snapshot that created or replaced this view (populated by [com.posthog.hoglake.service.ViewBackend.create]).
+     * Kept out of the primary constructor and ignored by Jackson so `/v1/...` wire payloads and `data class`
+     * equality stay unchanged while local-only view creation can surface `created_snapshot`.
+     */
+    @get:com.fasterxml.jackson.annotation.JsonIgnore
+    var createdSnapshotId: Long? = null
+        private set
+
+    internal fun withCreatedSnapshotId(snapshotId: Long): ViewInfo = apply { createdSnapshotId = snapshotId }
+}
 
 /** Catalog retention/behavior options (the options API surface). */
 data class CatalogOptions(

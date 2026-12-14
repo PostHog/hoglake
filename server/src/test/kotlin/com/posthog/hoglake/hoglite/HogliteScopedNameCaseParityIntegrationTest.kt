@@ -154,6 +154,7 @@ class HogliteScopedNameCaseParityIntegrationTest {
                             engine.client,
                             HogliteConformanceEngine.TENANTS,
                             collidingNames = CollidingNames.ACCEPT,
+                            dataPathTemplate = HogliteConformanceEngine.DATA_PATH_TEMPLATE,
                         )
                     // The selector hands out the Hoglite store's own uploads.
                     uploads = { error("a Hoglite catalog's uploads are its store's") }
