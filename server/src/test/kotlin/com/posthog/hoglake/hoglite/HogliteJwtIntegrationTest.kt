@@ -274,6 +274,26 @@ class HogliteJwtIntegrationTest {
                     assertThat(localNsCreate.status).isEqualTo(HttpStatusCode.Created)
                     val nsId = json.readTree(localNsCreate.bodyAsText())["namespace_id"].asLong()
 
+                    // The same team can create a second distinct local schema (multi-containment index).
+                    val secondNsCreate =
+                        client.post("$base/namespaces") {
+                            header(HttpHeaders.Authorization, "Bearer $rwSession")
+                            setBody("""{"name":"team_work_2"}""")
+                        }
+                    assertThat(secondNsCreate.status).isEqualTo(HttpStatusCode.Created)
+                    val secondNsId = json.readTree(secondNsCreate.bodyAsText())["namespace_id"].asLong()
+                    assertThat(
+                        client.post("$base/namespaces") {
+                            header(HttpHeaders.Authorization, "Bearer $rwSession")
+                            setBody("""{"name":"team_work"}""")
+                        }.status,
+                    ).isEqualTo(HttpStatusCode.Conflict)
+                    assertThat(
+                        client.delete("$base/namespaces/team_work_2?namespace_id=$secondNsId") {
+                            header(HttpHeaders.Authorization, "Bearer $rwSession")
+                        }.status,
+                    ).isEqualTo(HttpStatusCode.OK)
+
                     // Another team in the same catalog cannot see team 42's newly created schema.
                     val otherTeamSession = readSessionToken("opaque_1", writable = true, teamId = "99")
                     assertThat(
@@ -297,13 +317,25 @@ class HogliteJwtIntegrationTest {
                             setBody(
                                 """{"name":"t1","columns":[{"name":"id","type":"int"}],""" +
                                     """"add_files":[""" +
-                                    """{"path":"s3://example-customer/lake/data/dup.parquet",""" +
+                                    """{"path":"s3://example-customer/lake/data/team_work/dup.parquet",""" +
                                     """"record_count":1,"file_size_bytes":100},""" +
-                                    """{"path":"s3://example-customer/lake/data/dup.parquet",""" +
+                                    """{"path":"s3://example-customer/lake/data/team_work/dup.parquet",""" +
                                     """"record_count":1,"file_size_bytes":100}]}""",
                             )
                         }
                     assertThat(failedCtas.status).isEqualTo(HttpStatusCode.BadRequest)
+
+                    // Off-namespace CTAS file is refused by namespace containment (403).
+                    val offNamespaceCtas =
+                        client.post("$base/namespaces/team_work/tables") {
+                            header(HttpHeaders.Authorization, "Bearer $rwSession")
+                            setBody(
+                                """{"name":"t1","columns":[{"name":"id","type":"int"}],""" +
+                                    """"add_files":[{"path":"s3://example-customer/lake/data/outside.parquet",""" +
+                                    """"record_count":1,"file_size_bytes":100}]}""",
+                            )
+                        }
+                    assertThat(offNamespaceCtas.status).isEqualTo(HttpStatusCode.Forbidden)
 
                     // Create table with CTAS add_files -> failed replace leaves original intact -> scan -> alter.
                     val tblResp =
@@ -311,7 +343,7 @@ class HogliteJwtIntegrationTest {
                             header(HttpHeaders.Authorization, "Bearer $rwSession")
                             setBody(
                                 """{"name":"t1","columns":[{"name":"id","type":"int"}],""" +
-                                    """"add_files":[{"path":"s3://example-customer/lake/data/f1.parquet",""" +
+                                    """"add_files":[{"path":"s3://example-customer/lake/data/team_work/f1.parquet",""" +
                                     """"record_count":3,"file_size_bytes":256}]}""",
                             )
                         }
@@ -356,7 +388,7 @@ class HogliteJwtIntegrationTest {
                     assertThat(json.readTree(alterResp.bodyAsText())["columns"].map { it["name"].asText() })
                         .containsExactly("id", "label")
 
-                    // Views CRUD.
+                    // Views CRUD (including fenced list and get).
                     val viewResp =
                         client.post("$base/namespaces/team_work/views") {
                             header(HttpHeaders.Authorization, "Bearer $rwSession")
@@ -364,6 +396,21 @@ class HogliteJwtIntegrationTest {
                         }
                     assertThat(viewResp.status).isEqualTo(HttpStatusCode.Created)
                     val viewUuid = json.readTree(viewResp.bodyAsText())["view_uuid"].asText()
+                    assertThat(
+                        client.get("$base/namespaces/team_work/views") {
+                            header(HttpHeaders.Authorization, "Bearer $rwSession")
+                        }.status,
+                    ).isEqualTo(HttpStatusCode.OK)
+                    assertThat(
+                        client.get("$base/namespaces/team_work/views/v1") {
+                            header(HttpHeaders.Authorization, "Bearer $rwSession")
+                        }.status,
+                    ).isEqualTo(HttpStatusCode.OK)
+                    assertThat(
+                        client.get("$base/namespaces/team_work/views/v1") {
+                            header(HttpHeaders.Authorization, "Bearer $otherTeamSession")
+                        }.status,
+                    ).isEqualTo(HttpStatusCode.NotFound)
                     assertThat(
                         client.delete("$base/namespaces/team_work/views/v1?view_uuid=$viewUuid") {
                             header(HttpHeaders.Authorization, "Bearer $rwSession")
@@ -422,6 +469,7 @@ class HogliteJwtIntegrationTest {
                     defaultBackend = "none",
                     backendsFile = backends.toString(),
                     authMode = "enforce",
+                    hogliteDataPathTemplate = "s3://example-customer/{catalog}",
                     jdbcUrl = "jdbc:no-driver:must-not-open",
                     dbUser = "",
                     dbPassword = "",

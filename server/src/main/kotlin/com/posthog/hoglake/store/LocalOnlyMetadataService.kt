@@ -374,6 +374,8 @@ internal object LocalOnlyMetadataService {
             LocalOnlyResult(404, """{"code":"not_found"}""")
         } catch (e: HoglakeException.Forbidden) {
             LocalOnlyResult(403, """{"code":"forbidden"}""")
+        } catch (e: HoglakeException.ContainmentViolation) {
+            LocalOnlyResult(403, """{"code":"forbidden"}""")
         } catch (e: HoglakeException.AlreadyExists) {
             LocalOnlyResult(409, """{"code":"conflict"}""")
         } catch (e: HoglakeException.CommitConflict) {
@@ -527,7 +529,8 @@ internal object LocalOnlyMetadataService {
         cfg: Config,
     ): LocalOnlyResult {
         val ns = requireVisibleNamespace(store, catalog, namespace, caller, allowedFields, cfg, "namespace")
-        val (page, hasMore) = store.listTablesPage(catalog, ns.name, after, LIST_PAGE_LIMIT)
+        val fence = NamespaceFence(ns.namespaceId, ns.containment)
+        val (page, hasMore) = store.listTablesPage(catalog, ns.name, after, LIST_PAGE_LIMIT, namespaceFence = fence)
         val resp =
             LocalTablesResp(
                 namespaceId = ns.namespaceId,
@@ -812,7 +815,8 @@ internal object LocalOnlyMetadataService {
         cfg: Config,
     ): LocalOnlyResult {
         val ns = requireVisibleNamespace(store, catalog, namespace, caller, allowedFields, cfg, "namespace")
-        val (page, hasMore) = views.listPage(catalog, ns.name, after, LIST_PAGE_LIMIT)
+        val fence = NamespaceFence(ns.namespaceId, ns.containment)
+        val (page, hasMore) = views.listPage(catalog, ns.name, after, LIST_PAGE_LIMIT, namespaceFence = fence)
         val resp =
             LocalViewsResp(
                 namespaceId = ns.namespaceId,
@@ -834,7 +838,8 @@ internal object LocalOnlyMetadataService {
         cfg: Config,
     ): LocalOnlyResult {
         val ns = requireVisibleNamespace(store, catalog, namespace, caller, allowedFields, cfg, "view")
-        val info = views.get(catalog, ns.name, view)
+        val fence = NamespaceFence(ns.namespaceId, ns.containment)
+        val info = views.get(catalog, ns.name, view, namespaceFence = fence)
         return LocalOnlyResult(200, wireJson.writeValueAsString(info.toLocalViewResp()))
     }
 
@@ -900,7 +905,7 @@ internal object LocalOnlyMetadataService {
     ): LocalOnlyResult {
         val ns = requireVisibleNamespace(store, catalog, namespace, caller, allowedFields, cfg, "view")
         val fence = NamespaceFence(ns.namespaceId, ns.containment)
-        val existing = views.get(catalog, ns.name, view)
+        val existing = views.get(catalog, ns.name, view, namespaceFence = fence)
         if (expectedViewUuid != null && existing.viewUuid != expectedViewUuid) {
             throw HoglakeException.CommitConflict("view_uuid mismatch")
         }

@@ -202,7 +202,11 @@ class HogliteOptionsIntegrationTest {
                         store.dropCatalog(c, "test", "ledger race")
                         if (drop == "replace") {
                             tenant = "replacement-${UUID.randomUUID()}"
-                            HogliteCatalogStore(engine.client, HogliteTenantResolver { tenant })
+                            HogliteCatalogStore(
+                                engine.client,
+                                HogliteTenantResolver { tenant },
+                                dataPathTemplate = HogliteConformanceEngine.DATA_PATH_TEMPLATE,
+                            )
                                 .createCatalog(c, "s3://hoglake-it/$c")
                         }
                     }
@@ -259,7 +263,11 @@ class HogliteOptionsIntegrationTest {
                 }) {
                     store.dropCatalog(c, "test", "replace")
                     tenant = "replacement-${UUID.randomUUID()}"
-                    HogliteCatalogStore(engine.client, HogliteTenantResolver { tenant })
+                    HogliteCatalogStore(
+                        engine.client,
+                        HogliteTenantResolver { tenant },
+                        dataPathTemplate = HogliteConformanceEngine.DATA_PATH_TEMPLATE,
+                    )
                         .createCatalog(c, "s3://hoglake-it/$c")
                 }
             assertThatThrownBy {
@@ -283,7 +291,11 @@ class HogliteOptionsIntegrationTest {
                 assertThat(runCatching { routed.queryCatalog(c, "SELECT 1") }.exceptionOrNull())
                     .isInstanceOf(HoglakeException.NotFound::class.java)
                 tenant = "replacement-${UUID.randomUUID()}"
-                HogliteCatalogStore(engine.client, HogliteTenantResolver { tenant })
+                HogliteCatalogStore(
+                    engine.client,
+                    HogliteTenantResolver { tenant },
+                    dataPathTemplate = HogliteConformanceEngine.DATA_PATH_TEMPLATE,
+                )
                     .createCatalog(c, "s3://hoglake-it/$c")
                 42
             }

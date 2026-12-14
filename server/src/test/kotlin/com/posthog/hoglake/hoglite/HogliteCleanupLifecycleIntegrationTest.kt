@@ -116,6 +116,7 @@ class HogliteCleanupLifecycleIntegrationTest {
             HogliteCatalogStore(
                 if (requestBound) client.forRequest("synthetic-lapsing") else client,
                 HogliteConformanceEngine.TENANTS,
+                dataPathTemplate = HogliteConformanceEngine.DATA_PATH_TEMPLATE,
             )
         val meters = SimpleMeterRegistry()
         Metrics.bind(meters)
@@ -1062,7 +1063,12 @@ class HogliteCleanupLifecycleIntegrationTest {
             replace = {
                 engine.store.dropCatalog(cat, "test", "replace during hygiene")
                 replacementTenant = "replacement-$cat"
-                val replacement = HogliteCatalogStore(engine.client, HogliteTenantResolver { replacementTenant })
+                val replacement =
+                    HogliteCatalogStore(
+                        engine.client,
+                        HogliteTenantResolver { replacementTenant },
+                        dataPathTemplate = HogliteConformanceEngine.DATA_PATH_TEMPLATE,
+                    )
                 replacement.createCatalog(cat, "s3://hoglake-it/$cat")
                 write(
                     replacement, cat,

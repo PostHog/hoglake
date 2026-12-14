@@ -17,6 +17,7 @@ import org.jdbi.v3.core.Handle
 import org.jdbi.v3.core.Jdbi
 import org.jdbi.v3.core.kotlin.inTransactionUnchecked
 import org.jdbi.v3.core.kotlin.withHandleUnchecked
+import org.jdbi.v3.core.transaction.TransactionIsolationLevel
 import java.util.UUID
 
 /**
@@ -151,10 +152,19 @@ class ViewService(
         catalog: String,
         namespace: String,
         name: String,
+        namespaceFence: NamespaceFence?,
     ): ViewInfo =
-        jdbi.withHandleUnchecked { h ->
+        jdbi.inTransactionUnchecked(TransactionIsolationLevel.REPEATABLE_READ) { h ->
             val cat = requireCatalog(h, catalog)
             val ns = requireNamespace(h, cat.catalogId, catalog, namespace)
+            if (namespaceFence != null &&
+                (
+                    ns.namespaceId != namespaceFence.expectedNamespaceId ||
+                        ns.containment != namespaceFence.expectedContainment
+                )
+            ) {
+                throw HoglakeException.NotFound("view '$namespace.$name' in catalog '$catalog'")
+            }
             ViewRepo.findLiveByName(h, cat.catalogId, ns.namespaceId, ns.name, name)
                 ?: throw HoglakeException.NotFound(
                     "view '$namespace.$name' in catalog '$catalog'",
@@ -177,10 +187,19 @@ class ViewService(
         namespace: String,
         after: String?,
         limit: Int,
+        namespaceFence: NamespaceFence?,
     ): Pair<List<ViewInfo>, Boolean> =
-        jdbi.withHandleUnchecked { h ->
+        jdbi.inTransactionUnchecked(TransactionIsolationLevel.REPEATABLE_READ) { h ->
             val cat = requireCatalog(h, catalog)
             val ns = requireNamespace(h, cat.catalogId, catalog, namespace)
+            if (namespaceFence != null &&
+                (
+                    ns.namespaceId != namespaceFence.expectedNamespaceId ||
+                        ns.containment != namespaceFence.expectedContainment
+                )
+            ) {
+                throw HoglakeException.NotFound("namespace '$namespace' in catalog '$catalog'")
+            }
             val bounded = limit.coerceIn(1, 1000)
             val rows =
                 h.createQuery(

@@ -277,6 +277,7 @@ interface CatalogStore {
         namespace: String,
         after: String? = null,
         limit: Int = 100,
+        namespaceFence: NamespaceFence? = null,
     ): Pair<List<TableSummaryInfo>, Boolean> {
         val filtered =
             listTables(catalog, namespace)

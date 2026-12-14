@@ -52,6 +52,7 @@ import org.jdbi.v3.core.Jdbi
 import org.jdbi.v3.core.kotlin.inTransactionUnchecked
 import org.jdbi.v3.core.kotlin.withHandleUnchecked
 import org.jdbi.v3.core.statement.UnableToExecuteStatementException
+import org.jdbi.v3.core.transaction.TransactionIsolationLevel
 import java.time.Instant
 import java.util.UUID
 
@@ -1698,10 +1699,19 @@ class CatalogService(
         namespace: String,
         after: String? = null,
         limit: Int = 100,
+        namespaceFence: NamespaceFence? = null,
     ): Pair<List<TableSummaryInfo>, Boolean> =
-        jdbi.withHandleUnchecked { h ->
+        jdbi.inTransactionUnchecked(TransactionIsolationLevel.REPEATABLE_READ) { h ->
             val cat = requireCatalog(h, catalog)
             val ns = requireNamespace(h, cat, namespace)
+            if (namespaceFence != null &&
+                (
+                    ns.namespaceId != namespaceFence.expectedNamespaceId ||
+                        ns.containment != namespaceFence.expectedContainment
+                )
+            ) {
+                throw HoglakeException.NotFound("namespace '$namespace' in catalog '$catalog'")
+            }
             val bounded = limit.coerceIn(1, 1000)
             val rows =
                 h.createQuery(

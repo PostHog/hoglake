@@ -212,7 +212,8 @@ class PostgresCatalogStore(
         namespace: String,
         after: String?,
         limit: Int,
-    ): Pair<List<TableSummaryInfo>, Boolean> = catalogs.listTablesPage(catalog, namespace, after, limit)
+        namespaceFence: NamespaceFence?,
+    ): Pair<List<TableSummaryInfo>, Boolean> = catalogs.listTablesPage(catalog, namespace, after, limit, namespaceFence)
 
     override fun dropTable(
         catalog: String,

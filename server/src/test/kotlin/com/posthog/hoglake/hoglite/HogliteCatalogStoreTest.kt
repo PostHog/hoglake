@@ -153,10 +153,14 @@ class HogliteCatalogStoreTest {
 
     /** Incarnation-style ids: the store must use exactly what the resolver names. */
     private val store =
-        HogliteCatalogStore(client, { catalog ->
-            resolved.incrementAndGet()
-            "t-$catalog-1"
-        })
+        HogliteCatalogStore(
+            client,
+            { catalog ->
+                resolved.incrementAndGet()
+                "t-$catalog-1"
+            },
+            dataPathTemplate = "s3://bucket/{catalog}",
+        )
 
     /** The executors of [concurrentServer]s: shut down after each test, with their servers stopped. */
     private val executors = mutableListOf<ExecutorService>()
@@ -550,9 +554,10 @@ class HogliteCatalogStoreTest {
 
     @Test
     fun `a create on a tenant that already holds a catalog is AlreadyExists and changes nothing`() {
+        val untemplated = HogliteCatalogStore(client, { "t-$it-1" })
         seed("t-wh-1", "wh", "s3://bucket/old")
 
-        val failure = catchThrowable { store.createCatalog("wh", "s3://bucket/new", null, null) }
+        val failure = catchThrowable { untemplated.createCatalog("wh", "s3://bucket/new", null, null) }
 
         assertThat(failure)
             .isInstanceOf(HoglakeException.AlreadyExists::class.java)
@@ -564,7 +569,7 @@ class HogliteCatalogStoreTest {
 
         // The same path is the plain duplicate.
         requests.clear()
-        assertThatThrownBy { store.createCatalog("wh", "s3://bucket/old", null, null) }
+        assertThatThrownBy { untemplated.createCatalog("wh", "s3://bucket/old", null, null) }
             .isInstanceOf(HoglakeException.AlreadyExists::class.java)
             .hasMessage("catalog 'wh' already exists")
         assertThat(requests).containsExactly("POST /v1/t/t-wh-1/query", "POST /v1/t/t-wh-1/query")
@@ -708,7 +713,8 @@ class HogliteCatalogStoreTest {
             .hasMessageContaining("an operator deletes that row")
 
         // Without a placement template (unverified data_path), the message explains cleanup refuses it.
-        val unverified = catchThrowable { store.dropCatalog("ok", null, null) }
+        val untemplated = HogliteCatalogStore(client, { "t-$it-1" })
+        val unverified = catchThrowable { untemplated.dropCatalog("ok", null, null) }
         assertThat(unverified).isInstanceOf(HoglakeException.CatalogNotEmpty::class.java)
         assertThat(unverified).hasMessageContaining("predates the trusted data_path")
     }
@@ -794,8 +800,15 @@ class HogliteCatalogStoreTest {
         assertThat(tenants).isEmpty()
 
         // The string-prefix sibling stays legal.
-        assertThat(checked.createCatalog("wh", "s3://bucket/pg2", null, null).dataPath).isEqualTo("s3://bucket/pg2")
-        assertThat(tenants.keys).containsExactly("t-wh-1")
+        val placed =
+            HogliteCatalogStore(
+                client,
+                { "t-$it-1" },
+                peerCatalogs = { peers },
+                dataPathTemplate = "s3://bucket/{catalog}",
+            )
+        assertThat(placed.createCatalog("pg2", "s3://bucket/pg2", null, null).dataPath).isEqualTo("s3://bucket/pg2")
+        assertThat(tenants.keys).containsExactly("t-pg2-1")
     }
 
     @Test
@@ -831,7 +844,7 @@ class HogliteCatalogStoreTest {
     fun `create accepts a numeric-leading name as Postgres does since V13`() {
         val name = "0e9b1c52-7f3a-4d6e-9a41-2b8c5d7e1f60"
 
-        assertThat(store.createCatalog(name, "s3://bucket/u", null, null).name).isEqualTo(name)
+        assertThat(store.createCatalog(name, "s3://bucket/$name", null, null).name).isEqualTo(name)
     }
 
     @Test
@@ -1276,6 +1289,7 @@ class HogliteCatalogStoreTest {
                         rival = underRequest(admission()) { catchThrowable { checked.getCatalog("rival") } }
                         listOf(CatalogInfo(7, "pg", "s3://bucket/pg", 0, 0))
                     },
+                    dataPathTemplate = "s3://bucket/{catalog}",
                 )
 
             val created = underRequest { checked.createCatalog("wh", "s3://bucket/wh", null, null) }
@@ -1441,7 +1455,7 @@ class HogliteCatalogStoreTest {
                 maxConcurrentCalls = 1,
                 sleeper = {},
             )
-        return gated to HogliteCatalogStore(gated, { "t-$it-1" })
+        return gated to HogliteCatalogStore(gated, { "t-$it-1" }, dataPathTemplate = "s3://bucket/{catalog}")
     }
 
     /** An admission that queued [queuedMs] of a 30 s bound and was admitted now. */

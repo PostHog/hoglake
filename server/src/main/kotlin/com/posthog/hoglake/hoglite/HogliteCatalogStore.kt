@@ -391,6 +391,12 @@ class HogliteCatalogStore(
                 }
                 val before = probeTenant(name, tenantId)
                 if (before is TenantProbe.Bootstrapped) throw alreadyExists(name, dataPath, before.dataPath)
+                if (dataPathTemplate == null) {
+                    throw HoglakeException.BackendUnavailable(
+                        "cannot create Hoglite catalog '$name' without HOGLAKE_HOGLITE_DATA_PATH_TEMPLATE: " +
+                            "new catalogs require a configured placement template as their data_path trust anchor",
+                    )
+                }
                 try {
                     backendCall(name) { client.createTenant(tenantId) }
                 } catch (r: HogliteRejected) {
@@ -1268,6 +1274,9 @@ class HogliteCatalogStore(
                 }
             }
             meta(catalog) // 404 first, as on the Postgres path
+            if (containment != null) {
+                ensureMultiContainmentIndex(catalog)
+            }
             val tx = HogliteTx()
             // The exact duplicate is refused whatever the flag says; another
             // spelling of a live namespace is the staged refusal.
@@ -1300,13 +1309,12 @@ class HogliteCatalogStore(
                 "UPDATE meta SET next_namespace_id = next_namespace_id + 1 WHERE id = 1",
             ) { HoglakeException.NotFound("catalog '$catalog'") }
             tx.add(
-                "INSERT INTO namespaces(id, name, created_snapshot, contained_field, contained_value, contained_org) " +
+                "INSERT INTO namespaces(id, name, created_snapshot, contained_field, contained_value) " +
                     "VALUES ((SELECT next_namespace_id - 1 FROM meta WHERE id = 1), ?, ${HogliteSchema.HEAD_SQL}, " +
-                    "?, ?, ?)",
+                    "?, ?)",
                 name,
                 containment?.field,
                 containment?.value,
-                containment?.org,
             )
             tx.add(
                 "INSERT INTO changes(snapshot_id, kind, object_id) " +
@@ -1319,6 +1327,29 @@ class HogliteCatalogStore(
             val row = results[readback].firstRow()!!
             return NamespaceInfo(namespaceId = row[3].asLong(), name = name, containment = containment)
         }
+
+    /**
+     * Upgrade a legacy tenant whose `namespaces_live_containment` index was
+     * created `UNIQUE` so multiple live team-contained local schemas can
+     * coexist under the same `(contained_field, contained_value)` key.
+     */
+    private fun ensureMultiContainmentIndex(catalog: String) {
+        val uniqueCount =
+            queryCatalog(
+                catalog,
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'namespaces_live_containment' " +
+                    "AND sql LIKE 'CREATE UNIQUE%'",
+            ).firstRow()?.get(0)?.asLong() ?: 0L
+        if (uniqueCount == 0L) return
+        val migrate = HogliteTx()
+        migrate.add("DROP INDEX IF EXISTS namespaces_live_containment")
+        migrate.add(
+            "CREATE INDEX IF NOT EXISTS namespaces_live_containment " +
+                "ON namespaces(contained_field, contained_value) " +
+                "WHERE dropped_snapshot IS NULL AND contained_field IS NOT NULL",
+        )
+        runTx(catalog, freshTxid("migrate-containment-idx"), null, migrate, replay = WriteReplay.DDL)
+    }
 
     override fun listNamespaces(
         catalog: String,
@@ -2053,6 +2084,42 @@ class HogliteCatalogStore(
                     emptyList()
                 }
 
+            val initialPaths = sanitizedFiles.map { it.first.path }
+            val containmentNames =
+                if (initialPaths.isNotEmpty()) {
+                    (listOf(ns.name) + initialPaths.flatMap { Containment.segments(m.dataPath, it) }).distinct()
+                } else {
+                    emptyList()
+                }
+            val containedNamespaces =
+                if (containmentNames.isNotEmpty()) {
+                    val namesJson = json.writeValueAsString(containmentNames)
+                    val liveContained =
+                        queryCatalog(
+                            catalog,
+                            "SELECT name FROM namespaces WHERE dropped_snapshot IS NULL " +
+                                "AND contained_field IS NOT NULL AND name IN (SELECT value FROM json_each(?))",
+                            namesJson,
+                        ).rows.map { it[0].asString() }.toSet()
+                    if (ns.containment != null) liveContained + ns.name else liveContained
+                } else {
+                    emptySet()
+                }
+            if (initialPaths.isNotEmpty() && containedNamespaces.isNotEmpty()) {
+                val refused =
+                    initialPaths.mapNotNull { p ->
+                        Containment.violation(m.dataPath, ns.name, p, containedNamespaces)?.let { p to it }
+                    }
+                if (refused.isNotEmpty()) {
+                    val (first, why) = refused.first()
+                    throw HoglakeException.ContainmentViolation(
+                        "$why; refused ${ns.name}.$name path '$first'" +
+                            (if (refused.size > 1) " (+${refused.size - 1} more)" else ""),
+                        "${ns.name}.$name",
+                    )
+                }
+            }
+
             val existing =
                 if (replace) {
                     runCatching { liveTable(catalog, ns.name, name) }.getOrNull()
@@ -2094,11 +2161,51 @@ class HogliteCatalogStore(
             val retired = existing?.tableId
             val staged = stageTableName(catalog, tx, ns.namespaceId, ns.name, name, selfId = retired)
             if (sanitizedFiles.isNotEmpty()) {
-                val paths = sanitizedFiles.map { it.first.path }.toTypedArray()
-                val placeholders = paths.joinToString(",") { "?" }
+                val uncontained = containmentNames.filter { it !in containedNamespaces }
+                if (uncontained.isNotEmpty()) {
+                    tx.expectZero(
+                        "SELECT COUNT(*) FROM namespaces WHERE dropped_snapshot IS NULL " +
+                            "AND contained_field IS NOT NULL AND name IN (SELECT value FROM json_each(?))",
+                        json.writeValueAsString(uncontained),
+                    ) {
+                        val nowContained =
+                            queryCatalog(
+                                catalog,
+                                "SELECT name FROM namespaces WHERE dropped_snapshot IS NULL " +
+                                    "AND contained_field IS NOT NULL AND name IN (SELECT value FROM json_each(?))",
+                                json.writeValueAsString(containmentNames),
+                            ).rows.map { it[0].asString() }.toSet()
+                        val refused =
+                            initialPaths.mapNotNull { p ->
+                                Containment.violation(m.dataPath, ns.name, p, nowContained)?.let { p to it }
+                            }
+                        if (refused.isNotEmpty()) {
+                            val (first, why) = refused.first()
+                            HoglakeException.ContainmentViolation(
+                                "$why; refused ${ns.name}.$name path '$first'" +
+                                    (if (refused.size > 1) " (+${refused.size - 1} more)" else ""),
+                                "${ns.name}.$name",
+                            )
+                        } else {
+                            HoglakeException.CommitConflict(
+                                "a namespace this create names changed containment during the commit; retry",
+                            )
+                        }
+                    }
+                }
+                val pathsJson = json.writeValueAsString(initialPaths)
                 tx.expectZero(
-                    "SELECT COUNT(*) FROM removals WHERE drained_at IS NULL AND path IN ($placeholders)",
-                    *paths,
+                    "SELECT COUNT(*) FROM uploads WHERE path IN (SELECT value FROM json_each(?))",
+                    pathsJson,
+                ) {
+                    HoglakeException.CommitConflict(
+                        "upload is fenced, already registered, or belongs to another operation",
+                    )
+                }
+                tx.expectZero(
+                    "SELECT COUNT(*) FROM removals WHERE drained_at IS NULL " +
+                        "AND path IN (SELECT value FROM json_each(?))",
+                    pathsJson,
                 ) {
                     HoglakeException.CommitConflict(
                         "path(s) scheduled for deletion by the cleanup queue; use fresh paths, " +
@@ -2106,12 +2213,12 @@ class HogliteCatalogStore(
                     )
                 }
                 tx.expectZero(
-                    "SELECT COUNT(*) FROM files WHERE path IN ($placeholders)",
-                    *paths,
+                    "SELECT COUNT(*) FROM files WHERE path IN (SELECT value FROM json_each(?))",
+                    pathsJson,
                 ) { HoglakeException.CommitConflict("file path already exists in catalog '$catalog'") }
                 tx.expectZero(
-                    "SELECT COUNT(*) FROM dvs WHERE path IN ($placeholders)",
-                    *paths,
+                    "SELECT COUNT(*) FROM dvs WHERE path IN (SELECT value FROM json_each(?))",
+                    pathsJson,
                 ) { HoglakeException.CommitConflict("file path already exists as a delete file in catalog '$catalog'") }
             }
             tx.allocateDdlSnapshot()
@@ -2923,21 +3030,61 @@ class HogliteCatalogStore(
         namespace: String,
         after: String?,
         limit: Int,
+        namespaceFence: NamespaceFence?,
     ): Pair<List<TableSummaryInfo>, Boolean> =
         catalogOperation(catalog) {
             val bounded = limit.coerceIn(1, TABLE_PAGE_SIZE)
-            val ns = liveNamespace(catalog, namespace)
             val rows =
-                queryCatalog(
-                    catalog,
-                    "SELECT id, table_uuid, name FROM tables INDEXED BY tables_live " +
-                        "WHERE namespace = ? AND namespace_id = ? AND dropped_snapshot IS NULL" +
-                        (if (after == null) "" else " AND name > ?") +
-                        " ORDER BY name LIMIT ${bounded + 1}",
-                    ns.name,
-                    ns.namespaceId,
-                    *(if (after == null) emptyArray() else arrayOf(after)),
-                ).rows
+                if (namespaceFence != null) {
+                    if (namespaceFence.expectedContainment?.org != null) {
+                        throw HoglakeException.Validation("org-marked containment needs the Postgres backend")
+                    }
+                    val stmts =
+                        listOf(
+                            HogliteStatement(
+                                "SELECT COUNT(*) FROM meta WHERE id = 1 AND name = ? AND dropping = 0",
+                                listOf(catalog),
+                            ),
+                            HogliteStatement(
+                                "SELECT id, name, contained_field, contained_value FROM namespaces " +
+                                    "WHERE id = ? AND dropped_snapshot IS NULL",
+                                listOf(namespaceFence.expectedNamespaceId),
+                            ),
+                            HogliteStatement(
+                                "SELECT id, table_uuid, name FROM tables INDEXED BY tables_live " +
+                                    "WHERE namespace = ? AND namespace_id = ? AND dropped_snapshot IS NULL" +
+                                    (if (after == null) "" else " AND name > ?") +
+                                    " ORDER BY name LIMIT ${bounded + 1}",
+                                buildList {
+                                    add(namespace)
+                                    add(namespaceFence.expectedNamespaceId)
+                                    if (after != null) add(after)
+                                },
+                            ),
+                        )
+                    val results = readCatalog(catalog, stmts)
+                    if ((results[0].firstRow()?.get(0)?.asLong() ?: 0L) != 1L) {
+                        throw missingCatalog(catalog)
+                    }
+                    val nsRow = results[1].firstRow() ?: throw HoglakeException.NotFound("namespace")
+                    val liveNs = namespaceInfo(nsRow)
+                    if (liveNs.name != namespace || liveNs.containment != namespaceFence.expectedContainment) {
+                        throw HoglakeException.NotFound("namespace")
+                    }
+                    results[2].rows
+                } else {
+                    val ns = liveNamespace(catalog, namespace)
+                    queryCatalog(
+                        catalog,
+                        "SELECT id, table_uuid, name FROM tables INDEXED BY tables_live " +
+                            "WHERE namespace = ? AND namespace_id = ? AND dropped_snapshot IS NULL" +
+                            (if (after == null) "" else " AND name > ?") +
+                            " ORDER BY name LIMIT ${bounded + 1}",
+                        ns.name,
+                        ns.namespaceId,
+                        *(if (after == null) emptyArray() else arrayOf(after)),
+                    ).rows
+                }
             val hasMore = rows.size > bounded
             val page =
                 rows.take(bounded).map { r ->
@@ -4470,17 +4617,19 @@ class HogliteCatalogStore(
         if (c == null) {
             tx.expectOne(
                 "SELECT COUNT(*) FROM namespaces WHERE id = ? AND dropped_snapshot IS NULL " +
-                    "AND contained_field IS NULL AND contained_value IS NULL AND contained_org IS NULL",
+                    "AND contained_field IS NULL AND contained_value IS NULL",
                 fence.expectedNamespaceId,
             ) { HoglakeException.Forbidden("access denied") }
         } else {
+            if (c.org != null) {
+                throw HoglakeException.Validation("org-marked containment needs the Postgres backend")
+            }
             tx.expectOne(
                 "SELECT COUNT(*) FROM namespaces WHERE id = ? AND dropped_snapshot IS NULL " +
-                    "AND contained_field = ? AND contained_value = ? AND contained_org IS ?",
+                    "AND contained_field = ? AND contained_value = ?",
                 fence.expectedNamespaceId,
                 c.field,
                 c.value,
-                c.org,
             ) { HoglakeException.Forbidden("access denied") }
         }
     }
@@ -4806,7 +4955,7 @@ class HogliteCatalogStore(
     ): NamespaceInfo = if (headRead) liveNamespace(catalog, namespace) else namespaceAt(catalog, namespace, at)
 
     /** A namespace row read with [NAMESPACE_COLUMNS]. */
-    private fun namespaceInfo(row: List<Any?>): NamespaceInfo =
+    internal fun namespaceInfo(row: List<Any?>): NamespaceInfo =
         NamespaceInfo(
             row[0].asLong(),
             row[1].asString(),

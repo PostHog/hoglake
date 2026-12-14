@@ -179,6 +179,13 @@ class CatalogStoreSelector(
         routing: Routing,
     ): Triple<CatalogStore, AlterBackend, ViewBackend> {
         readSessionBackendOverride?.let { return it(call, routing) }
+        val backend = cfg?.hogliteBackends?.get(routing.backendId)
+        if (backend?.authMode == "caller_jwt") {
+            throw HoglakeException.BackendUnavailable(
+                "dedicated read sessions require Hoglite backend '${routing.backendId}' to use auth='token' " +
+                    "or auth='none', not 'caller_jwt'",
+            )
+        }
         val store =
             call.attributes.computeIfAbsent(requestStore) {
                 hogliteStore(

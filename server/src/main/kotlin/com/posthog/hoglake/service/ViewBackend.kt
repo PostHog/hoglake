@@ -28,6 +28,7 @@ interface ViewBackend {
         catalog: String,
         namespace: String,
         name: String,
+        namespaceFence: NamespaceFence? = null,
     ): ViewInfo
 
     fun list(
@@ -41,6 +42,7 @@ interface ViewBackend {
         namespace: String,
         after: String? = null,
         limit: Int = 100,
+        namespaceFence: NamespaceFence? = null,
     ): Pair<List<ViewInfo>, Boolean> {
         val filtered =
             list(catalog, namespace)

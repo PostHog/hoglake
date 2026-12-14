@@ -248,8 +248,52 @@ internal class HogliteViews(
         catalog: String,
         namespace: String,
         name: String,
+        namespaceFence: NamespaceFence?,
     ): ViewInfo =
         store.catalogOperation(catalog) {
+            if (namespaceFence != null) {
+                if (namespaceFence.expectedContainment?.org != null) {
+                    throw HoglakeException.Validation("org-marked containment needs the Postgres backend")
+                }
+                val results =
+                    store.readCatalog(
+                        catalog,
+                        listOf(
+                            HogliteStatement(
+                                "SELECT COUNT(*) FROM meta WHERE id = 1 AND name = ? AND dropping = 0",
+                                listOf(catalog),
+                            ),
+                            HogliteStatement(
+                                "SELECT id, name, contained_field, contained_value FROM namespaces " +
+                                    "WHERE id = ? AND dropped_snapshot IS NULL",
+                                listOf(namespaceFence.expectedNamespaceId),
+                            ),
+                            HogliteStatement(
+                                "SELECT id, view_uuid, name, dialect, sql_text FROM views " +
+                                    "WHERE namespace = ? AND namespace_id = ? AND name = ? COLLATE NOCASE " +
+                                    "AND dropped_snapshot IS NULL ORDER BY name = ? DESC, name LIMIT 1",
+                                listOf(namespace, namespaceFence.expectedNamespaceId, name, name),
+                            ),
+                        ),
+                    )
+                if ((results[0].firstRow()?.get(0)?.asLong() ?: 0L) != 1L) {
+                    throw HoglakeException.NotFound("view")
+                }
+                val nsRow = results[1].firstRow() ?: throw HoglakeException.NotFound("view")
+                val liveNs = store.namespaceInfo(nsRow)
+                if (liveNs.name != namespace || liveNs.containment != namespaceFence.expectedContainment) {
+                    throw HoglakeException.NotFound("view")
+                }
+                val row = results[2].firstRow() ?: throw HoglakeException.NotFound("view")
+                return@catalogOperation ViewInfo(
+                    viewId = row[0].asLong(),
+                    viewUuid = UUID.fromString(row[1].asString()),
+                    namespace = liveNs.name,
+                    name = row[2].asString(),
+                    dialect = row[3].asString(),
+                    sql = row[4].asString(),
+                )
+            }
             // liveNamespace reads the meta row too: the catalog 404 first, as on the Postgres path.
             val ns = store.liveNamespace(catalog, namespace)
             return viewRow(catalog, ns, name)
@@ -313,34 +357,124 @@ internal class HogliteViews(
         namespace: String,
         after: String?,
         limit: Int,
+        namespaceFence: NamespaceFence?,
     ): Pair<List<ViewInfo>, Boolean> =
         store.catalogOperation(catalog) {
-            val bounded = limit.coerceIn(1, VIEW_PAGE_SIZE)
-            val ns = store.liveNamespace(catalog, namespace)
-            val rows =
-                store.queryCatalog(
-                    catalog,
-                    "SELECT id, view_uuid, name, dialect, sql_text FROM views INDEXED BY views_live " +
-                        "WHERE namespace = ? AND namespace_id = ? AND dropped_snapshot IS NULL" +
-                        (if (after == null) "" else " AND name > ?") +
-                        " ORDER BY name LIMIT ${bounded + 1}",
-                    ns.name,
-                    ns.namespaceId,
-                    *(if (after == null) emptyArray() else arrayOf(after)),
-                ).rows
-            val hasMore = rows.size > bounded
-            val page =
-                rows.take(bounded).map { row ->
-                    ViewInfo(
-                        viewId = row[0].asLong(),
-                        viewUuid = UUID.fromString(row[1].asString()),
-                        namespace = ns.name,
-                        name = row[2].asString(),
-                        dialect = row[3].asString(),
-                        sql = row[4].asString(),
-                    )
+            var pageSize = limit.coerceIn(1, VIEW_PAGE_SIZE)
+            if (namespaceFence != null) {
+                if (namespaceFence.expectedContainment?.org != null) {
+                    throw HoglakeException.Validation("org-marked containment needs the Postgres backend")
                 }
-            return@catalogOperation page to hasMore
+                while (true) {
+                    try {
+                        val filterArgs =
+                            buildList {
+                                add(namespace)
+                                add(namespaceFence.expectedNamespaceId)
+                                if (after != null) add(after)
+                            }
+                        val whereClause =
+                            "WHERE namespace = ? AND namespace_id = ? AND dropped_snapshot IS NULL" +
+                                (if (after == null) "" else " AND name > ?")
+                        val results =
+                            store.readCatalog(
+                                catalog,
+                                listOf(
+                                    HogliteStatement(
+                                        "SELECT COUNT(*) FROM meta WHERE id = 1 AND name = ? AND dropping = 0",
+                                        listOf(catalog),
+                                    ),
+                                    HogliteStatement(
+                                        "SELECT id, name, contained_field, contained_value FROM namespaces " +
+                                            "WHERE id = ? AND dropped_snapshot IS NULL",
+                                        listOf(namespaceFence.expectedNamespaceId),
+                                    ),
+                                    HogliteStatement(
+                                        "SELECT id, view_uuid, name, dialect, sql_text FROM views " +
+                                            "INDEXED BY views_live $whereClause ORDER BY name LIMIT $pageSize",
+                                        filterArgs,
+                                    ),
+                                    HogliteStatement(
+                                        "SELECT EXISTS(SELECT 1 FROM views INDEXED BY views_live " +
+                                            "$whereClause ORDER BY name LIMIT 1 OFFSET $pageSize)",
+                                        filterArgs,
+                                    ),
+                                ),
+                            )
+                        if ((results[0].firstRow()?.get(0)?.asLong() ?: 0L) != 1L) {
+                            throw HoglakeException.NotFound("namespace")
+                        }
+                        val nsRow = results[1].firstRow() ?: throw HoglakeException.NotFound("namespace")
+                        val liveNs = store.namespaceInfo(nsRow)
+                        if (liveNs.name != namespace || liveNs.containment != namespaceFence.expectedContainment) {
+                            throw HoglakeException.NotFound("namespace")
+                        }
+                        val page =
+                            results[2].rows.map { row ->
+                                ViewInfo(
+                                    viewId = row[0].asLong(),
+                                    viewUuid = UUID.fromString(row[1].asString()),
+                                    namespace = liveNs.name,
+                                    name = row[2].asString(),
+                                    dialect = row[3].asString(),
+                                    sql = row[4].asString(),
+                                )
+                            }
+                        val hasMore = (results[3].firstRow()?.get(0)?.asLong() ?: 0L) != 0L
+                        return page to hasMore
+                    } catch (e: HoglakeException.BackendResultTooLarge) {
+                        if (pageSize <= 1) throw e
+                        pageSize = maxOf(1, pageSize / 2)
+                    }
+                }
+            }
+            val ns = store.liveNamespace(catalog, namespace)
+            while (true) {
+                try {
+                    val filterArgs =
+                        buildList {
+                            add(ns.name)
+                            add(ns.namespaceId)
+                            if (after != null) add(after)
+                        }
+                    val whereClause =
+                        "WHERE namespace = ? AND namespace_id = ? AND dropped_snapshot IS NULL" +
+                            (if (after == null) "" else " AND name > ?")
+                    val results =
+                        store.readCatalog(
+                            catalog,
+                            listOf(
+                                HogliteStatement(
+                                    "SELECT id, view_uuid, name, dialect, sql_text FROM views " +
+                                        "INDEXED BY views_live $whereClause ORDER BY name LIMIT $pageSize",
+                                    filterArgs,
+                                ),
+                                HogliteStatement(
+                                    "SELECT EXISTS(SELECT 1 FROM views INDEXED BY views_live " +
+                                        "$whereClause ORDER BY name LIMIT 1 OFFSET $pageSize)",
+                                    filterArgs,
+                                ),
+                            ),
+                        )
+                    val page =
+                        results[0].rows.map { row ->
+                            ViewInfo(
+                                viewId = row[0].asLong(),
+                                viewUuid = UUID.fromString(row[1].asString()),
+                                namespace = ns.name,
+                                name = row[2].asString(),
+                                dialect = row[3].asString(),
+                                sql = row[4].asString(),
+                            )
+                        }
+                    val hasMore = (results[1].firstRow()?.get(0)?.asLong() ?: 0L) != 0L
+                    return page to hasMore
+                } catch (e: HoglakeException.BackendResultTooLarge) {
+                    if (pageSize <= 1) throw e
+                    pageSize = maxOf(1, pageSize / 2)
+                }
+            }
+            error("unreachable")
         }
 
     override fun drop(

@@ -638,10 +638,19 @@ class ScopedNamespaceDispatchTest {
                     catalog: String,
                     namespace: String,
                     name: String,
+                    namespaceFence: NamespaceFence?,
                 ): ViewInfo {
                     callCount++
-                    val ns = findNs(namespace).name
-                    return views[ns to name] ?: throw HoglakeException.NotFound("view '$name'")
+                    val nsInfo = findNs(namespace)
+                    if (namespaceFence != null &&
+                        (
+                            nsInfo.namespaceId != namespaceFence.expectedNamespaceId ||
+                                nsInfo.containment != namespaceFence.expectedContainment
+                        )
+                    ) {
+                        throw HoglakeException.NotFound("view '$name'")
+                    }
+                    return views[nsInfo.name to name] ?: throw HoglakeException.NotFound("view '$name'")
                 }
 
                 override fun list(
@@ -658,12 +667,21 @@ class ScopedNamespaceDispatchTest {
                     namespace: String,
                     after: String?,
                     limit: Int,
+                    namespaceFence: NamespaceFence?,
                 ): Pair<List<ViewInfo>, Boolean> {
                     callCount++
                     usedKeysetListing = true
-                    val ns = findNs(namespace).name
+                    val nsInfo = findNs(namespace)
+                    if (namespaceFence != null &&
+                        (
+                            nsInfo.namespaceId != namespaceFence.expectedNamespaceId ||
+                                nsInfo.containment != namespaceFence.expectedContainment
+                        )
+                    ) {
+                        throw HoglakeException.NotFound("namespace '$namespace'")
+                    }
                     val filtered =
-                        views.values.filter { it.namespace == ns }.sortedBy { it.name }
+                        views.values.filter { it.namespace == nsInfo.name }.sortedBy { it.name }
                             .let { l -> if (after != null) l.filter { it.name > after } else l }
                     return filtered.take(limit) to (filtered.size > limit)
                 }

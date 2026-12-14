@@ -1817,6 +1817,13 @@ data class Config(
             require(fields == setOf("team_id")) {
                 "HOGLAKE_READ_SESSION_PROFILE requires only the team_id predicate field"
             }
+            for ((backendId, backend) in hogliteBackends) {
+                require(backend.authMode != "caller_jwt") {
+                    "HOGLAKE_READ_SESSION_PROFILE cannot use Hoglite backend '$backendId' with auth='caller_jwt': " +
+                        "dedicated read sessions execute generic SQL and require auth='token' (static database " +
+                        "credential) or auth='none'"
+                }
+            }
             // A local read needs a hoglite backend. A server that serves namespaces reads its
             // own store for a read session instead (docs/auth.md, "Read sessions on a remote schema").
             require(backendKinds.values.any { kind -> kind == BackendKind.HOGLITE } || servedFamilies.isNotEmpty()) {

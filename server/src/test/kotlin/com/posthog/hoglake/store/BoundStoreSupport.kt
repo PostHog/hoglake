@@ -134,6 +134,7 @@ internal object BoundStoreCalls {
                     "storageUsage" to Rule.CLOSED,
                     "createNamespace" to Rule.CLOSED,
                     "listNamespaces" to Rule.FILTER,
+                    "listNamespacesPage" to Rule.FILTER,
                     "getNamespace" to Rule.READ,
                     "dropNamespace" to Rule.CLOSED,
                     "setNamespaceContainment" to Rule.CLOSED,
@@ -142,8 +143,10 @@ internal object BoundStoreCalls {
                     "namespaceIdAt" to Rule.READ,
                     "liveContainedFor" to Rule.LOOKUP,
                     "createTable" to Rule.WRITE,
+                    "createOrReplaceTable" to Rule.WRITE,
                     "getTable" to Rule.READ,
                     "listTables" to Rule.READ,
+                    "listTablesPage" to Rule.READ,
                     "dropTable" to Rule.WRITE,
                     "truncateTable" to Rule.WRITE,
                     "listFiles" to Rule.READ,
@@ -181,6 +184,7 @@ internal object BoundStoreCalls {
                     "create" to Rule.WRITE,
                     "get" to Rule.READ,
                     "list" to Rule.READ,
+                    "listPage" to Rule.READ,
                     "drop" to Rule.WRITE,
                     "rename" to Rule.WRITE,
                 ),
@@ -392,6 +396,8 @@ internal class RecordingStores(
                 method.name == "getCatalog" -> CatalogInfo(1, given[0] as String, BoundStoreCalls.DATA_PATH, 0, 0)
                 method.name == "listNamespaces" ->
                     namespaces.mapIndexed { i, name -> NamespaceInfo(i.toLong(), name, contained[name]) }
+                method.name == "listNamespacesPage" ->
+                    namespaces.mapIndexed { i, name -> NamespaceInfo(i.toLong(), name, contained[name]) } to false
                 method.name == "prepare" -> creation(given[1] as UUID, given[2] as TableCreationDefinition)
                 method.returnType == TableCreation::class.java -> creation(given[1] as UUID)
                 method.returnType == ScanPage::class.java -> ScanPage(0, UUID(0, 0), emptyList(), null)

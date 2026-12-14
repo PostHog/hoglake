@@ -102,6 +102,16 @@ internal class BoundCatalogStore(
         return grant.readable(catalog, inner.listNamespaces(catalog, snapshot, atTimestamp)) { it.containment }
     }
 
+    override fun listNamespacesPage(
+        catalog: String,
+        after: String?,
+        limit: Int,
+    ): Pair<List<NamespaceInfo>, Boolean> {
+        grant.open(catalog)
+        val (page, more) = inner.listNamespacesPage(catalog, after, limit)
+        return grant.readable(catalog, page) { it.containment } to more
+    }
+
     override fun getNamespace(
         catalog: String,
         namespace: String,
@@ -232,6 +242,17 @@ internal class BoundCatalogStore(
     ): List<TableSummaryInfo> {
         val stored = grant.readAt(catalog, namespace, snapshot, atTimestamp)
         return inner.listTables(catalog, stored, snapshot, atTimestamp)
+    }
+
+    override fun listTablesPage(
+        catalog: String,
+        namespace: String,
+        after: String?,
+        limit: Int,
+        namespaceFence: NamespaceFence?,
+    ): Pair<List<TableSummaryInfo>, Boolean> {
+        val stored = grant.read(catalog, namespace)
+        return inner.listTablesPage(catalog, stored, after, limit, namespaceFence)
     }
 
     override fun dropTable(

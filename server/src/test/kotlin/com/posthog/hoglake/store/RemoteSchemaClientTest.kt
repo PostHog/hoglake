@@ -242,7 +242,8 @@ class RemoteSchemaClientTest {
         val file = dir.resolve("backends.json")
         // The default engine refuses every connection, so one attempt is all it gets; a stub engine answers.
         val budget = if (engine.endsWith(":9")) 1 else 5_000
-        val backend = """"id":"$hogliteId","kind":"hoglite","url":"$engine","retry_budget_ms":$budget"""
+        val auth = if (engine.endsWith(":9")) "" else ""","auth":"caller_jwt""""
+        val backend = """"id":"$hogliteId","kind":"hoglite","url":"$engine","retry_budget_ms":$budget$auth"""
         Files.writeString(file, """{"backends":[{$backend}]}""")
         return Config(
             backendsFile = file.toString(),
