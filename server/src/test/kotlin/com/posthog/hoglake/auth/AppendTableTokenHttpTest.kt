@@ -239,7 +239,7 @@ class AppendTableTokenHttpTest {
                                         "table '${append.namespace}.${append.table}' was recreated; " +
                                             "expected ${append.expectedTableUuid} is no longer live",
                                         table = "${append.namespace}.${append.table}",
-                                        expectedTableUuid = append.expectedTableUuid,
+                                        expectedTableUuid = recreatedUuid,
                                         currentTableUuid = live.tableUuid,
                                     )
                                 }
