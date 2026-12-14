@@ -68,10 +68,11 @@ class ReadParityApiTest {
         response: HttpResponse,
         status: HttpStatusCode,
         code: String,
+        operationId: String? = null,
     ): JsonNode {
         assertThat(response.status).isEqualTo(status)
         assertThat(response.contentType()?.contentSubtype).isEqualTo("json")
-        val node = body(response)
+        val node = operationId?.let { json.readTree(response.bodyMatchingSpec(it)) } ?: body(response)
         assertThat(node["error"].asText()).isEqualTo(code)
         return node
     }
@@ -211,6 +212,7 @@ class ReadParityApiTest {
                     client.get("/v1/catalogs/ex/namespaces/ns/tables/t/changes?from_snapshot=0"),
                     HttpStatusCode.Gone,
                     "expired",
+                    "getChanges",
                 )
             assertThat(gone["detail"].asText()).contains("earliest retained snapshot is 2")
 
@@ -228,6 +230,7 @@ class ReadParityApiTest {
                 client.get("/v1/catalogs/ex/namespaces/ns/tables/t/scan?snapshot=1"),
                 HttpStatusCode.Gone,
                 "expired",
+                "planScan",
             )
             // Head reads and retained snapshots still serve.
             assertThat(client.get("/v1/catalogs/ex/namespaces/ns/tables/t").status)

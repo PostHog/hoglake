@@ -70,9 +70,10 @@ class ScanAndDeleteApiTest {
         response: HttpResponse,
         status: HttpStatusCode,
         code: String,
+        operationId: String? = null,
     ): JsonNode {
         assertThat(response.status).isEqualTo(status)
-        val node = body(response)
+        val node = operationId?.let { json.readTree(response.bodyMatchingSpec(it)) } ?: body(response)
         assertThat(node["error"].asText()).isEqualTo(code)
         return node
     }
@@ -259,16 +260,19 @@ class ScanAndDeleteApiTest {
                 client.get("/v1/catalogs/nope/namespaces/ns/tables/t/scan"),
                 HttpStatusCode.NotFound,
                 "not_found",
+                "planScan",
             )
             assertApiError(
                 client.get("/v1/catalogs/se/namespaces/ns/tables/t/scan"),
                 HttpStatusCode.NotFound,
                 "not_found",
+                "planScan",
             )
             assertApiError(
                 client.get("/v1/catalogs/se/namespaces/ns/tables/t/scan?snapshot=abc"),
                 HttpStatusCode.BadRequest,
                 "bad_request",
+                "planScan",
             )
         }
 
