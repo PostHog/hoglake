@@ -258,7 +258,9 @@ path. Scans read one more column from rows they already fetch.
   scan answers from
   metadata; an all-`true` scan with a valid, nonempty deletion vector
   returns the survivor count, reads the vector, and opens no Parquet
-  file; an all-`true` scan over replaceable, unversioned paths
+  file; an all-`true` scan with an in-range deletion vector whose
+  cardinality differs from its declared `delete_count` makes `count(*)`
+  fail with a cardinality mismatch; an all-`true` scan over replaceable, unversioned paths
   reads the files; an all-`true` scan where storage may move referenced
   objects to an archive class that needs a restore reads the files; an
   all-`true` scan with one object the caller cannot open fails with an
