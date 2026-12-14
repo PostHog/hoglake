@@ -1,13 +1,13 @@
 package com.posthog.hoglake.testing
 
 import com.fasterxml.jackson.core.JacksonException
+import com.fasterxml.jackson.databind.DeserializationFeature
 import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.databind.ObjectMapper
 import com.fasterxml.jackson.databind.node.ArrayNode
 import com.fasterxml.jackson.databind.node.ObjectNode
 import com.fasterxml.jackson.dataformat.yaml.YAMLMapper
 import com.networknt.schema.ExecutionContext
-import com.networknt.schema.InputFormat
 import com.networknt.schema.Schema
 import com.networknt.schema.SchemaContext
 import com.networknt.schema.SchemaLocation
@@ -136,7 +136,9 @@ object OpenApiResponseAssertions {
  * closing them would invent a contract: an explicit `additionalProperties`
  * (`true`, or a value schema: a map), an object schema with no `properties`
  * (a bare `type: object`), an array schema with no `items`, and a schema
- * with no `type` and no composition (any JSON value). [openLocations] lists every such place a response
+ * with no `type` and no composition (any JSON value). A `type` array counts
+ * each of its names: `[object, "null"]` with no `properties` is a bare object.
+ * [openLocations] lists every such place a response
  * reaches, and the self-tests pin that list for the operations they cover, so
  * a new open place reachable from them is a decision, not a silent pass.
  *
@@ -158,9 +160,11 @@ object OpenApiResponseAssertions {
  *   one's at every level, which holds when the two have the same shape
  *   through `items` and end in the same component, or in a composite whose
  *   `allOf` includes the earlier component. Any other overlap is an
- *   [IllegalStateException] rather than a guess, as is an `allOf` member that
- *   is itself a `oneOf`/`anyOf`, or a redeclaration of a property a member
- *   declares through its own nested `allOf`.
+ *   [IllegalStateException] rather than a guess, as is `additionalProperties`
+ *   on the composite or on any member (an open member has no exact closed
+ *   union), an `allOf` member that is itself a `oneOf`/`anyOf`, or a
+ *   redeclaration of a property a member declares through its own nested
+ *   `allOf`.
  */
 internal class OpenApiResponseValidator(
     private val document: JsonNode,
@@ -210,7 +214,8 @@ internal class OpenApiResponseValidator(
          */
         private val KNOWN_KEYWORDS: Set<String> = dialect.keywords.keys + setOf("exclusiveMinimum", "exclusiveMaximum")
 
-        private val mapper = ObjectMapper()
+        // Trailing tokens fail: a body followed by more JSON is not one JSON document.
+        private val mapper = ObjectMapper().enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
         private val documents = AtomicInteger()
 
         fun fromClasspath(resource: String): OpenApiResponseValidator {
@@ -255,6 +260,17 @@ internal class OpenApiResponseValidator(
             }
         }
 
+        private val JSON_TYPES = setOf("string", "number", "integer", "boolean", "object", "array", "null")
+
+        /**
+         * The names in [node]'s `type`: one, or several in the array form
+         * (`[string, "null"]`, JSON Schema's, which the spec uses beside 3.0's
+         * `nullable`). The library validates the array form as a union.
+         */
+        private fun typesOf(node: JsonNode): Set<String> =
+            node.get("type")?.let { type -> if (type.isArray) type.map { it.asText() } else listOf(type.asText()) }
+                .orEmpty().toSet()
+
         /** Why [node] admits keys or values the spec does not spell out, or null when it does not. */
         private fun openKind(node: JsonNode): String? {
             if (node.has("\$ref")) return null
@@ -272,12 +288,12 @@ internal class OpenApiResponseValidator(
             ) {
                 return null
             }
-            return when (node.get("type")?.asText()) {
-                null -> "any value"
-                "object" -> "bare object"
-                "array" -> "array of any value"
-                else -> null
-            }
+            val types = typesOf(node)
+            if (types.isEmpty()) return "any value"
+            return listOfNotNull(
+                "bare object".takeIf { "object" in types },
+                "array of any value".takeIf { "array" in types },
+            ).joinToString(" or ").ifEmpty { null }
         }
     }
 
@@ -358,14 +374,15 @@ internal class OpenApiResponseValidator(
         schema: Schema,
         body: String,
     ): List<String> {
-        // Parse first, so a body that is not JSON is a named failure rather
-        // than whatever the validator makes of it.
-        try {
-            mapper.readTree(body)
-        } catch (e: JacksonException) {
-            return listOf("body is not JSON: ${e.originalMessage}")
-        }
-        return schema.validate(body, InputFormat.JSON).map { "${it.instanceLocation} [${it.keyword}] ${it.message}" }
+        // Parsed once, strictly, and that tree is what is validated.
+        val tree =
+            try {
+                mapper.readTree(body)
+            } catch (e: JacksonException) {
+                return listOf("body is not JSON: ${e.originalMessage}")
+            }
+        if (tree == null || tree.isMissingNode) return listOf("body is not JSON: empty")
+        return schema.validate(tree).map { "${it.instanceLocation} [${it.keyword}] ${it.message}" }
     }
 
     private fun response(key: Key): Prepared =
@@ -440,6 +457,12 @@ internal class OpenApiResponseValidator(
                     }
                 }
             }
+            for ((name, schema) in reached) {
+                walk(
+                    schema,
+                    if (name == ROOT) "<response>" else name,
+                ) { location, node -> checkComposite(location, node) }
+            }
             for ((name, schema) in reached) schemas.set<JsonNode>(name, schema.deepCopy())
             for (name in reached.keys) close(schemas.get(name), closeSelf = true)
             checkVocabulary()
@@ -452,6 +475,34 @@ internal class OpenApiResponseValidator(
             return Prepared(registry.getSchema(SchemaLocation.of(iri)), reached)
         }
 
+        /**
+         * An `allOf` the closing rule merges (see "COMPOSITION") must not carry
+         * `additionalProperties` on itself or on any member, nested members
+         * included: an open member has no exact closed union.
+         */
+        private fun checkComposite(
+            location: String,
+            node: JsonNode,
+        ) {
+            val allOf = node.get("allOf") ?: return
+            if (allOf.size() < 2 && !node.has("properties")) return
+
+            fun refuse(
+                at: String,
+                schema: JsonNode,
+            ) {
+                val ref = schema.get("\$ref")?.asText()
+                val where = ref?.let { componentName(it) } ?: at
+                val target = ref?.let { original(componentName(it)) } ?: schema
+                check(!target.has("additionalProperties")) {
+                    "$where sets additionalProperties inside the allOf at $location; " +
+                        "the closing rule does not support it"
+                }
+                target.get("allOf")?.forEachIndexed { i, nested -> refuse("$where/allOf/$i", nested) }
+            }
+            refuse(location, node)
+        }
+
         private fun checkVocabulary() {
             schemas.properties().forEach { (name, schema) ->
                 walk(schema, name) { location, node ->
@@ -459,6 +510,12 @@ internal class OpenApiResponseValidator(
                         check(keyword in KNOWN_KEYWORDS || keyword.startsWith("x-")) {
                             "keyword '$keyword' at $location is not one this validator checks, so it would be " +
                                 "ignored: register it in the dialect"
+                        }
+                    }
+                    node.get("type")?.let { type ->
+                        val names = if (type.isArray) type.toList() else listOf(type)
+                        check(names.isNotEmpty() && names.all { it.isTextual && it.asText() in JSON_TYPES }) {
+                            "type $type at $location is not a JSON type name or an array of them"
                         }
                     }
                     val format = node.get("format")?.takeIf { it.isTextual }?.asText() ?: return@walk
@@ -511,8 +568,8 @@ internal class OpenApiResponseValidator(
             val declared = written.map { declaredProperties(it) }
             val own = propertiesOf(schema)
             for ((index, member) in written.withIndex()) {
-                val later = own.keys + declared.drop(index + 1).filterNotNull().flatMap { it.keys }
-                val nested = nestedNames(member).orEmpty().filter { it in later }
+                val later = own.keys + declared.drop(index + 1).flatMap { it.keys }
+                val nested = nestedNames(member).filter { it in later }
                 check(nested.isEmpty()) {
                     "an allOf member declares $nested through a nested allOf and a later member redeclares " +
                         "them; the closing rule does not support it"
@@ -523,10 +580,10 @@ internal class OpenApiResponseValidator(
                 val ref = member.get("\$ref")?.asText()
                 val copy = (if (ref != null) written[index].deepCopy() else member) as ObjectNode
                 close(copy, closeSelf = false)
-                for ((name, earlier) in declared[index].orEmpty()) {
+                for ((name, earlier) in declared[index]) {
                     val governing =
                         own[name]
-                            ?: declared.drop(index + 1).lastOrNull { it?.containsKey(name) == true }?.get(name)
+                            ?: declared.drop(index + 1).lastOrNull { it.containsKey(name) }?.get(name)
                             ?: continue
                     check(mergesExactly(earlier, governing)) {
                         "allOf members both declare '$name' and the closing rule cannot merge them exactly: " +
@@ -540,10 +597,9 @@ internal class OpenApiResponseValidator(
                     allOf.set(index, refTo(name))
                 }
             }
-            val open = schema.has("additionalProperties") || declared.any { it == null }
-            if (closeSelf && !open) {
+            if (closeSelf) {
                 val properties = (schema.get("properties") as ObjectNode?) ?: schema.putObject("properties")
-                for (name in declared.filterNotNull().flatMap { it.keys }) if (!properties.has(
+                for (name in declared.flatMap { it.keys }) if (!properties.has(
                         name,
                     )
                 ) {
@@ -553,30 +609,23 @@ internal class OpenApiResponseValidator(
             }
         }
 
-        /**
-         * A member's own `properties` plus those of its nested `allOf`, or null
-         * when the member admits undeclared keys (an explicit non-false
-         * `additionalProperties`, here or nested), which leaves the composite
-         * open.
-         */
-        private fun declaredProperties(member: JsonNode): Map<String, JsonNode>? {
+        /** A member's own `properties` plus those of its nested `allOf`. */
+        private fun declaredProperties(member: JsonNode): Map<String, JsonNode> {
             check(!member.has("oneOf") && !member.has("anyOf")) {
                 "an allOf member with oneOf/anyOf is not supported by the closing rule: $member"
             }
-            val additional = member.get("additionalProperties")
-            if (additional != null && !(additional.isBoolean && !additional.booleanValue())) return null
             val names = LinkedHashMap<String, JsonNode>()
             member.get("allOf")?.forEach { nested ->
                 val target = nested.get("\$ref")?.asText()?.let { original(componentName(it)) } ?: nested
-                names.putAll(declaredProperties(target) ?: return null)
+                names.putAll(declaredProperties(target))
             }
             names.putAll(propertiesOf(member))
             return names
         }
 
         /** The names [member] declares only through its own nested `allOf`. */
-        private fun nestedNames(member: JsonNode): Set<String>? =
-            declaredProperties(member)?.keys?.minus(propertiesOf(member).keys)
+        private fun nestedNames(member: JsonNode): Set<String> =
+            declaredProperties(member).keys - propertiesOf(member).keys
 
         /**
          * Whether validating [earlier] unclosed and [governing] closed is

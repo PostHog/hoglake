@@ -371,6 +371,70 @@ class OpenApiResponseAssertionsTest {
     }
 
     @Test
+    fun `a body followed by more JSON is not JSON`() {
+        val body = """[{"data_file": $dataFile}]"""
+        assertThat(violations("planScan", 200, body)).isEmpty()
+        for (trailing in listOf("$body $body", "$body {}", "$body x", "$body]")) {
+            assertThat(violations("planScan", 200, trailing)).singleElement().asString().contains("body is not JSON")
+        }
+        assertThat(violations("planScan", 200, "")).singleElement().asString().contains("body is not JSON")
+    }
+
+    @Test
+    fun `an allOf member with additionalProperties fails loudly`() {
+        // Column's shape, with its second member opened.
+        val spec =
+            synthetic(
+                """
+                Other:
+                  allOf:
+                    - @ref: "#/components/schemas/Base"
+                    - type: object
+                      additionalProperties: true
+                      properties:
+                        children:
+                          type: array
+                          items: { @ref: "#/components/schemas/Other" }
+                """,
+            )
+        assertThat(spec.violations("getDerived", 200, """{"name": "a"}""", OpenApiResponseAssertions.JSON)).isEmpty()
+        assertThatThrownBy { spec.violations("getOther", 200, """{"name": "a"}""", OpenApiResponseAssertions.JSON) }
+            .isInstanceOf(IllegalStateException::class.java)
+            .hasMessageContaining("Other/allOf/1 sets additionalProperties inside the allOf at Other")
+    }
+
+    @Test
+    fun `a type array is validated as a union and counted for open places`() {
+        val spec =
+            synthetic(
+                """
+                Other:
+                  type: object
+                  properties:
+                    note: { type: [string, "null"] }
+                    shredding: { type: [object, "null"] }
+                """,
+            )
+        assertThat(spec.openLocations("getOther", 200, OpenApiResponseAssertions.JSON))
+            .containsExactly("Other/properties/shredding: bare object")
+        val ok = """{"note": null, "shredding": {"any": 1}}"""
+        assertThat(spec.violations("getOther", 200, ok, OpenApiResponseAssertions.JSON)).isEmpty()
+        assertThat(
+            spec.violations("getOther", 200, """{"note": "n", "shredding": null}""", OpenApiResponseAssertions.JSON),
+        )
+            .isEmpty()
+        assertThat(spec.violations("getOther", 200, """{"note": 1}""", OpenApiResponseAssertions.JSON))
+            .singleElement().asString().contains("/note [type]")
+        assertThat(spec.violations("getOther", 200, """{"shredding": "s"}""", OpenApiResponseAssertions.JSON))
+            .singleElement().asString().contains("/shredding [type]")
+
+        val unknown = synthetic("Other: { type: [string, nothing] }")
+        assertThatThrownBy { unknown.violations("getOther", 200, "\"s\"", OpenApiResponseAssertions.JSON) }
+            .isInstanceOf(IllegalStateException::class.java)
+            .hasMessageContaining("at Other is not a JSON type name")
+    }
+
+    @Test
     fun `keywords outside the dialect fail closed, and propertyNames is enforced`() {
         val unknown =
             synthetic(
