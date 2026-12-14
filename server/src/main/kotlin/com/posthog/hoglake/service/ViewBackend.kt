@@ -1,9 +1,43 @@
 package com.posthog.hoglake.service
 
 import com.posthog.hoglake.model.CommitResult
+import com.posthog.hoglake.model.HoglakeException
 import com.posthog.hoglake.model.ViewInfo
 import com.posthog.hoglake.store.NamespaceFence
+import com.posthog.hoglake.wireObjectMapper
 import java.util.UUID
+
+/**
+ * Exact wire-JSON byte check for a single view response, used before committing
+ * a budgeted rename so SQL that fits raw-byte checks but expands past the cap
+ * after JSON escaping (quotes, backslashes, newlines, control chars) is refused
+ * without mutating the view.
+ */
+internal object ViewResponseBudget {
+    private val wireJson = wireObjectMapper()
+
+    fun checkRenamed(
+        maxResponseBytes: Int,
+        view: ViewInfo,
+        newName: String,
+    ) {
+        val candidateId = if (view.name == newName) view.viewId else Long.MAX_VALUE
+        val payload =
+            mapOf(
+                "view_id" to candidateId,
+                "view_uuid" to view.viewUuid,
+                "namespace" to view.namespace,
+                "name" to newName,
+                "dialect" to view.dialect,
+                "sql" to view.sql,
+            )
+        if (wireJson.writeValueAsBytes(payload).size > maxResponseBytes) {
+            throw HoglakeException.BackendResultTooLarge(
+                "view metadata exceeds the dedicated read budget ($maxResponseBytes bytes)",
+            )
+        }
+    }
+}
 
 /** One keyset page of live views plus its continuation cursor (which may advance past a skipped oversized entry). */
 data class ViewPage(

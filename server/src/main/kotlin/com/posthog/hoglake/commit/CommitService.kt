@@ -235,6 +235,7 @@ class CommitService(
         /** Non-null when the caller is an append-only table token (`tab`); holds granted lowercase UUIDs. */
         allowedAppendTableUuids: Set<String>? = null,
         namespaceFence: NamespaceFence? = null,
+        namespaceFences: Map<String, NamespaceFence> = emptyMap(),
     ): CommitResult {
         val files = request.appends.sumOf { it.files.size }
         val deletes = request.deletes.sumOf { it.files.size }
@@ -276,6 +277,7 @@ class CommitService(
                         userAgent,
                         allowedAppendTableUuids,
                         namespaceFence,
+                        namespaceFences,
                     )
                 }
             } catch (e: HoglakeException) {
@@ -550,6 +552,7 @@ class CommitService(
         userAgent: String? = null,
         allowedAppendTableUuids: Set<String>? = null,
         namespaceFence: NamespaceFence? = null,
+        namespaceFences: Map<String, NamespaceFence> = emptyMap(),
     ): CommitResult {
         // Resolve only the catalog before checking receipts. Replays must not
         // depend on current table, snapshot, or data-path validation.
@@ -627,7 +630,10 @@ class CommitService(
         val ordOf = tableKeys.withIndex().associate { (i, k) -> (k.namespace to k.table) to i + 1 }
 
         Locks.acquireCatalogCommitLock(h, catalogId, catalogName, CommitLockPath.COMMIT, commitLockTimeoutMs)
-        if (namespaceFence != null) {
+        val lockFences = LinkedHashSet<NamespaceFence>()
+        if (namespaceFence != null) lockFences += namespaceFence
+        lockFences += namespaceFences.values
+        for (fence in lockFences) {
             val fencedNs =
                 h.createQuery(
                     """
@@ -637,14 +643,14 @@ class CommitService(
                     """,
                 )
                     .bind("catalogId", catalogId)
-                    .bind("namespaceId", namespaceFence.expectedNamespaceId)
+                    .bind("namespaceId", fence.expectedNamespaceId)
                     .map { rs, _ ->
                         val field = rs.getString("contained_field")
                         val containment =
                             if (field == null) {
                                 null
                             } else {
-                                com.posthog.hoglake.model.NamespaceContainment(
+                                NamespaceContainment(
                                     field = field,
                                     value = rs.getLong("contained_value"),
                                     org = rs.getString("contained_org"),
@@ -658,7 +664,7 @@ class CommitService(
                     }
                     .findOne()
                     .orElseThrow { HoglakeException.Forbidden("access denied") }
-            namespaceFence.check(fencedNs)
+            fence.check(fencedNs)
         }
 
         // ONE statement reads everything the steps below decide on: the
@@ -784,6 +790,22 @@ class CommitService(
                             // says so too.
                             throw droppedTableRefusal(h, catalogId, null, namespace, table)
                         }
+                if (namespaceFence != null && ns.namespaceId != namespaceFence.expectedNamespaceId) {
+                    throw HoglakeException.CommitConflict(
+                        "namespace '${ns.name}' no longer has the expected identity",
+                    )
+                }
+                if (namespaceFences.isNotEmpty()) {
+                    val expected =
+                        namespaceFences[ns.name]
+                            ?: namespaceFences.entries.firstOrNull { Identifiers.foldEquals(it.key, ns.name) }?.value
+                            ?: throw HoglakeException.Forbidden("access denied")
+                    if (ns.namespaceId != expected.expectedNamespaceId) {
+                        throw HoglakeException.CommitConflict(
+                            "namespace '${ns.name}' no longer has the expected identity",
+                        )
+                    }
+                }
                 val candidates = read.tables[ord].orEmpty().filter { it.namespaceId == ns.namespaceId }
                 check(candidates.filter { it.name == table }.distinctBy { it.tableId }.size <= 1) {
                     "more than one live table resolves '${ns.name}.$table' in catalog_id=$catalogId"

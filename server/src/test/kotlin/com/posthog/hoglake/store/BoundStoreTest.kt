@@ -20,6 +20,7 @@ import com.posthog.hoglake.service.AlterBackend
 import com.posthog.hoglake.service.PartitionStatsBackend
 import com.posthog.hoglake.service.TableCreationBackend
 import com.posthog.hoglake.service.UploadBackend
+import com.posthog.hoglake.service.ViewBackend
 import com.posthog.hoglake.store.BoundStoreCalls.DATA_PATH
 import com.posthog.hoglake.store.BoundStoreCalls.arguments
 import com.posthog.hoglake.store.BoundStoreCalls.creationId
@@ -481,12 +482,22 @@ class BoundStoreTest {
                     val given = arguments(op, "alpha", namespace)
                     val refusal = BoundStoreCalls.call(views.getValue(op.type), op, given)
                     val expectedArgs =
-                        if (op.rule in setOf(Rule.WRITE, Rule.BODY)) {
-                            val fenceIdx =
-                                op.fn.parameters.drop(1).indexOfFirst { it.type.classifier == NamespaceFence::class }
+                        if (op.rule in setOf(Rule.READ, Rule.WRITE, Rule.BODY)) {
                             val expectedFence = stores.fenceOf(namespace)
-                            if (fenceIdx >= 0 && given[fenceIdx] == null && expectedFence != null) {
-                                given.toMutableList().apply { this[fenceIdx] = expectedFence }
+                            if (expectedFence != null) {
+                                val params = op.fn.parameters.drop(1)
+                                val updated = given.toMutableList()
+                                val fenceIdx = params.indexOfFirst { it.type.classifier == NamespaceFence::class }
+                                if (fenceIdx >= 0 && updated[fenceIdx] == null) {
+                                    updated[fenceIdx] = expectedFence
+                                }
+                                if (op.name == "CatalogStore.commit") {
+                                    val fencesIdx = params.indexOfFirst { it.name == "namespaceFences" }
+                                    if (fencesIdx >= 0 && (updated[fencesIdx] as? Map<*, *>)?.isEmpty() == true) {
+                                        updated[fencesIdx] = mapOf(namespace to expectedFence)
+                                    }
+                                }
+                                updated
                             } else {
                                 given
                             }
@@ -897,5 +908,59 @@ class BoundStoreTest {
         assertThat(status).isEqualTo(HttpStatusCode.OK)
         val dropCall = stores.calls.single { it.name == "CatalogStore.dropTable" }
         assertThat(dropCall.arguments.last()).isEqualTo(stores.fenceOf("mine"))
+    }
+
+    @Test
+    fun `ordinary scoped multi-namespace commit carries fences for every touched namespace`() {
+        val twoOwned = contained + ("mine_two" to NamespaceContainment("team_id", 42))
+        val stores = RecordingStores(twoOwned)
+        val req =
+            CommitRequest(
+                appends =
+                    listOf(
+                        TableAppend("mine", "t1", emptyList()),
+                        TableAppend("mine_two", "t2", emptyList()),
+                    ),
+            )
+        val (status, _) =
+            request(AuthMode.ENFORCE, scoped(), stores) { views ->
+                views.view<CatalogStore>().commit("alpha", req)
+            }
+        assertThat(status).isEqualTo(HttpStatusCode.OK)
+        val commitCall = stores.calls.single { it.name == "CatalogStore.commit" }
+        assertThat(commitCall.arguments[4]).isNull()
+        assertThat(commitCall.arguments[5]).isEqualTo(
+            mapOf(
+                "mine" to stores.fenceOf("mine"),
+                "mine_two" to stores.fenceOf("mine_two"),
+            ),
+        )
+    }
+
+    @Test
+    fun `ordinary scoped commit and reads carry the authorized fence on case-insensitive match in one lookup`() {
+        val stores = RecordingStores(contained, stored = mapOf("mine" to "Mine"))
+        val (status, _) =
+            request(AuthMode.ENFORCE, scoped(), stores) { views ->
+                val store = views.view<CatalogStore>()
+                val viewBackend = views.view<ViewBackend>()
+                store.getTable("alpha", "MINE", "events")
+                viewBackend.get("alpha", "MINE", "v1")
+                store.commit("alpha", CommitRequest(appends = listOf(TableAppend("MINE", "events", emptyList()))))
+            }
+        assertThat(status).isEqualTo(HttpStatusCode.OK)
+        val expectedFence = stores.fenceOf("mine")
+        val getTableCall = stores.calls.single { it.name == "CatalogStore.getTable" }
+        assertThat(getTableCall.arguments[1]).isEqualTo("Mine")
+        assertThat(getTableCall.arguments[6]).isEqualTo(expectedFence)
+        val getViewCall = stores.calls.single { it.name == "ViewBackend.get" }
+        assertThat(getViewCall.arguments[1]).isEqualTo("Mine")
+        assertThat(getViewCall.arguments[3]).isEqualTo(expectedFence)
+        val commitCall = stores.calls.single { it.name == "CatalogStore.commit" }
+        assertThat(commitCall.arguments[4]).isEqualTo(expectedFence)
+        assertThat(commitCall.arguments[5]).isEqualTo(mapOf("Mine" to expectedFence))
+        // Exactly one lookup on the request spelling ("MINE") — no second lookup on stored "Mine".
+        assertThat(stores.calls.filter { it.name == "CatalogStore.liveContainedNamespace" }.map { it.arguments })
+            .containsExactly(listOf("alpha", "MINE"))
     }
 }

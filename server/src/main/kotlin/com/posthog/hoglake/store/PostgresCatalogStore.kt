@@ -296,7 +296,9 @@ class PostgresCatalogStore(
         userAgent: String?,
         allowedAppendTableUuids: Set<String>?,
         namespaceFence: NamespaceFence?,
-    ): CommitResult = commits.commit(catalog, request, userAgent, allowedAppendTableUuids, namespaceFence)
+        namespaceFences: Map<String, NamespaceFence>,
+    ): CommitResult =
+        commits.commit(catalog, request, userAgent, allowedAppendTableUuids, namespaceFence, namespaceFences)
 
     override fun receipt(
         catalog: String,

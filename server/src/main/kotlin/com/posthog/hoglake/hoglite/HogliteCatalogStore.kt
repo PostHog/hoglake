@@ -4620,12 +4620,13 @@ class HogliteCatalogStore(
         userAgent: String?,
         allowedAppendTableUuids: Set<String>?,
         namespaceFence: NamespaceFence?,
+        namespaceFences: Map<String, NamespaceFence>,
     ): CommitResult {
         if (allowedAppendTableUuids != null) {
             throw HoglakeException.Forbidden("append-only table tokens are not supported on hoglite")
         }
         return catalogOperation(catalog) {
-            HogliteCommit.commit(this, catalog, request, namespaceFence)
+            HogliteCommit.commit(this, catalog, request, namespaceFence, namespaceFences)
         }
     }
 

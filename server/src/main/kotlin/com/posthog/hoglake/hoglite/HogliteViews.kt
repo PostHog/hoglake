@@ -11,6 +11,7 @@ import com.posthog.hoglake.service.Identifiers
 import com.posthog.hoglake.service.NameResolution
 import com.posthog.hoglake.service.ViewBackend
 import com.posthog.hoglake.service.ViewPage
+import com.posthog.hoglake.service.ViewResponseBudget
 import com.posthog.hoglake.service.requireOperationMetadata
 import com.posthog.hoglake.store.NamespaceFence
 import java.util.UUID
@@ -63,16 +64,7 @@ internal class HogliteViews(
                     }
                 }
                 val ns = store.liveNamespace(catalog, namespace)
-                if (namespaceFence != null) {
-                    if (ns.namespaceId != namespaceFence.expectedNamespaceId) {
-                        throw HoglakeException.CommitConflict(
-                            "namespace '${ns.name}' no longer has the expected identity",
-                        )
-                    }
-                    if (ns.containment != namespaceFence.expectedContainment) {
-                        throw HoglakeException.Forbidden("access denied")
-                    }
-                }
+                namespaceFence?.check(ns)
                 val existing = if (replace) viewRow(catalog, ns, name) else null
                 if (expectedViewUuid != null && existing?.viewUuid != expectedViewUuid) {
                     throw HoglakeException.CommitConflict(
@@ -310,7 +302,7 @@ internal class HogliteViews(
                         results[2].rows,
                         NameResolution.inNamespace(liveNs.name),
                     ) { it[4].asString() }
-                        ?: throw HoglakeException.NotFound("view")
+                        ?: throw HoglakeException.NotFound("view '$namespace.$name' in catalog '$catalog'")
                 val sqlText =
                     row[3]?.asString()
                         ?: throw HoglakeException.BackendResultTooLarge(
@@ -568,16 +560,7 @@ internal class HogliteViews(
             store.catalogOperation(catalog) {
                 requireOperationMetadata(author, message)
                 val ns = store.liveNamespace(catalog, namespace)
-                if (namespaceFence != null) {
-                    if (ns.namespaceId != namespaceFence.expectedNamespaceId) {
-                        throw HoglakeException.CommitConflict(
-                            "namespace '${ns.name}' no longer has the expected identity",
-                        )
-                    }
-                    if (ns.containment != namespaceFence.expectedContainment) {
-                        throw HoglakeException.Forbidden("access denied")
-                    }
-                }
+                namespaceFence?.check(ns)
                 val view =
                     viewRow(catalog, ns, name)
                         ?: throw HoglakeException.NotFound("view '$namespace.$name' in catalog '$catalog'")
@@ -691,6 +674,9 @@ internal class HogliteViews(
                         viewRow(catalog, ns, name)
                             ?: throw HoglakeException.NotFound("view '$namespace.$name' in catalog '$catalog'")
                     }
+                if (maxResponseBytes != null) {
+                    ViewResponseBudget.checkRenamed(maxResponseBytes, view, newName)
+                }
                 if (view.name == newName) {
                     return@catalogOperation view
                 }

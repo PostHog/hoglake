@@ -377,6 +377,7 @@ interface CatalogStore {
         userAgent: String? = null,
         allowedAppendTableUuids: Set<String>? = null,
         namespaceFence: NamespaceFence? = null,
+        namespaceFences: Map<String, NamespaceFence> = emptyMap(),
     ): CommitResult
 
     fun receipt(

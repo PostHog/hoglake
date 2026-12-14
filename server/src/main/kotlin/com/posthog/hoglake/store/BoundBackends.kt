@@ -151,8 +151,8 @@ internal class BoundAlters(
         message: String?,
         namespaceFence: NamespaceFence?,
     ): TableInfo {
-        val stored = grant.write(catalog, namespace)
-        val fence = namespaceFence ?: grant.fence(catalog, namespace)
+        val (stored, grantFence) = grant.writeWithFence(catalog, namespace)
+        val fence = namespaceFence ?: grantFence
         return inner.alterTable(
             catalog,
             stored,
@@ -184,8 +184,8 @@ internal class BoundViews(
         expectedDialect: String?,
         namespaceFence: NamespaceFence?,
     ): ViewInfo {
-        val stored = grant.write(catalog, namespace)
-        val fence = namespaceFence ?: grant.fence(catalog, namespace)
+        val (stored, grantFence) = grant.writeWithFence(catalog, namespace)
+        val fence = namespaceFence ?: grantFence
         return inner.create(
             catalog,
             stored,
@@ -208,8 +208,9 @@ internal class BoundViews(
         namespaceFence: NamespaceFence?,
         maxResponseBytes: Int?,
     ): ViewInfo {
-        val stored = grant.read(catalog, namespace)
-        return inner.get(catalog, stored, name, namespaceFence, maxResponseBytes)
+        val (stored, grantFence) = grant.readWithFence(catalog, namespace)
+        val fence = namespaceFence ?: grantFence
+        return inner.get(catalog, stored, name, fence, maxResponseBytes)
     }
 
     override fun list(
@@ -228,8 +229,9 @@ internal class BoundViews(
         namespaceFence: NamespaceFence?,
         maxResponseBytes: Int?,
     ): ViewPage {
-        val stored = grant.read(catalog, namespace)
-        return inner.listPage(catalog, stored, after, limit, namespaceFence, maxResponseBytes)
+        val (stored, grantFence) = grant.readWithFence(catalog, namespace)
+        val fence = namespaceFence ?: grantFence
+        return inner.listPage(catalog, stored, after, limit, fence, maxResponseBytes)
     }
 
     override fun drop(
@@ -241,8 +243,8 @@ internal class BoundViews(
         expectedViewUuid: UUID?,
         namespaceFence: NamespaceFence?,
     ): CommitResult {
-        val stored = grant.write(catalog, namespace)
-        val fence = namespaceFence ?: grant.fence(catalog, namespace)
+        val (stored, grantFence) = grant.writeWithFence(catalog, namespace)
+        val fence = namespaceFence ?: grantFence
         return inner.drop(catalog, stored, name, author, message, expectedViewUuid, fence)
     }
 
@@ -256,8 +258,8 @@ internal class BoundViews(
         namespaceFence: NamespaceFence?,
         maxResponseBytes: Int?,
     ): ViewInfo {
-        val stored = grant.write(catalog, namespace)
-        val fence = namespaceFence ?: grant.fence(catalog, namespace)
+        val (stored, grantFence) = grant.writeWithFence(catalog, namespace)
+        val fence = namespaceFence ?: grantFence
         return inner.rename(catalog, stored, name, newName, author, message, fence, maxResponseBytes)
     }
 }

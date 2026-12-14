@@ -461,6 +461,9 @@ class ViewService(
                                 "view '$namespace.$name' in catalog '$catalog'",
                             )
                     }
+                if (maxResponseBytes != null) {
+                    ViewResponseBudget.checkRenamed(maxResponseBytes, view, newName)
+                }
                 if (view.name == newName) {
                     return@inTransactionUnchecked view
                 }

@@ -1542,6 +1542,22 @@ class ScopedNamespaceDispatchTest {
             assertThat(fake.views).containsKey("reports" to "b_huge")
             assertThat(fake.views).doesNotContainKey("reports" to "b_huge_renamed")
 
+            // Escaped SQL that fits the raw byte cap (< 256 KiB) but exceeds 256 KiB after JSON escaping
+            // must be rejected BEFORE committing the rename, leaving the original view and UUID intact.
+            val escapedSql = "\"".repeat(200 * 1024)
+            val escapedUuid = UUID.randomUUID()
+            fake.views["reports" to "b_escaped"] =
+                ViewInfo(907L, escapedUuid, "reports", "b_escaped", "trino", escapedSql)
+            val escapedRename =
+                client.post("$base/namespaces/reports/views/b_escaped/rename") {
+                    header(HttpHeaders.Authorization, "Bearer $rwTok")
+                    setBody("""{"new_name":"b_escaped_renamed"}""")
+                }
+            assertThat(escapedRename.status).isEqualTo(HttpStatusCode.UnprocessableEntity)
+            assertThat(fake.views["reports" to "b_escaped"]?.viewUuid).isEqualTo(escapedUuid)
+            assertThat(fake.views).doesNotContainKey("reports" to "b_escaped_renamed")
+            fake.views.remove("reports" to "b_escaped")
+
             val list1 =
                 mapper.readTree(
                     client.get("$base/namespaces/reports/views") {

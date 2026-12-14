@@ -36,6 +36,7 @@ import com.posthog.hoglake.service.AlterBackend
 import com.posthog.hoglake.service.Identifiers
 import com.posthog.hoglake.service.TeamNamespaces
 import com.posthog.hoglake.service.ViewBackend
+import com.posthog.hoglake.service.ViewResponseBudget
 import com.posthog.hoglake.wireObjectMapper
 import java.util.UUID
 
@@ -1129,6 +1130,15 @@ internal object LocalOnlyMetadataService {
         val fence = NamespaceFence(ns.namespaceId, ns.containment)
         val newName = body.get("new_name")?.textValue() ?: throw HoglakeException.Validation("invalid new_name")
         Identifiers.validate("view", newName)
+        val existing =
+            views.get(
+                catalog = catalog,
+                namespace = ns.name,
+                name = view,
+                namespaceFence = fence,
+                maxResponseBytes = SCOPED_TABLE_MAX_BYTES,
+            )
+        ViewResponseBudget.checkRenamed(SCOPED_TABLE_MAX_BYTES, existing, newName)
         val renamed =
             views.rename(
                 catalog = catalog,

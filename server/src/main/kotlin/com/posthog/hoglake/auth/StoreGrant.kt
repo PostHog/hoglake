@@ -81,7 +81,13 @@ internal class StoreGrant private constructor(
     fun read(
         name: String,
         namespace: String,
-    ): String = mustHold(name, namespace, Scope.READ)
+    ): String = mustHoldInfo(name, namespace, Scope.READ).first
+
+    /** [read] together with the authorized [NamespaceFence] (null for non-scoped callers), in one lookup. */
+    fun readWithFence(
+        name: String,
+        namespace: String,
+    ): Pair<String, NamespaceFence?> = mustHoldInfo(name, namespace, Scope.READ)
 
     /**
      * [read] for a read pinned at [snapshot] or [atTimestamp] (neither is a
@@ -96,10 +102,18 @@ internal class StoreGrant private constructor(
         namespace: String,
         snapshot: Long?,
         atTimestamp: Instant?,
-    ): String {
-        val stored = read(name, namespace)
-        if (scoped == null || (snapshot == null && atTimestamp == null)) return stored
-        val authorized = held(name, namespace)?.namespaceId
+    ): String = readAtWithFence(name, namespace, snapshot, atTimestamp).first
+
+    /** [readAt] together with the authorized [NamespaceFence] (null for non-scoped callers), in one lookup. */
+    fun readAtWithFence(
+        name: String,
+        namespace: String,
+        snapshot: Long?,
+        atTimestamp: Instant?,
+    ): Pair<String, NamespaceFence?> {
+        val (stored, fence) = mustHoldInfo(name, namespace, Scope.READ)
+        if (scoped == null || (snapshot == null && atTimestamp == null)) return stored to fence
+        val authorized = fence?.expectedNamespaceId
         val pinned = scopedLookup { store.namespaceIdAt(name, stored, snapshot, atTimestamp) }
         // The answer of a namespace missing at the pin, whether the pin resolves to none or to another. Not
         // counted as a refusal: the gate already counted this request's one auth outcome, and authorized it.
@@ -107,28 +121,20 @@ internal class StoreGrant private constructor(
         if (pinned == null || pinned != authorized) {
             throw HoglakeException.NotFound("namespace '$namespace' in catalog '$name'")
         }
-        return stored
+        return stored to fence
     }
 
     /** An operation that changes [namespace] of [name]; it returns the name to use, as [read] does. */
     fun write(
         name: String,
         namespace: String,
-    ): String = mustHold(name, namespace, Scope.WRITE)
+    ): String = mustHoldInfo(name, namespace, Scope.WRITE).first
 
-    /**
-     * For a scoped caller, the [NamespaceFence] authorized for [namespace]
-     * (its live `namespaceId` and `containment` when the grant authorized it),
-     * or null for non-scoped callers.
-     */
-    fun fence(
+    /** [write] together with the authorized [NamespaceFence] (null for non-scoped callers), in one lookup. */
+    fun writeWithFence(
         name: String,
         namespace: String,
-    ): NamespaceFence? {
-        if (scoped == null) return null
-        val ns = held(name, namespace) ?: return null
-        return NamespaceFence(ns.namespaceId, ns.containment)
-    }
+    ): Pair<String, NamespaceFence?> = mustHoldInfo(name, namespace, Scope.WRITE)
 
     /** A write that leaves the scoped caller rule unchanged. */
     fun mutation(
@@ -324,10 +330,17 @@ internal class StoreGrant private constructor(
         namespace: String,
         scope: Scope,
         creation: UUID? = null,
-    ): String {
+    ): String = mustHoldInfo(name, namespace, scope, creation).first
+
+    private fun mustHoldInfo(
+        name: String,
+        namespace: String,
+        scope: Scope,
+        creation: UUID? = null,
+    ): Pair<String, NamespaceFence?> {
         open(name)
         if (scope != Scope.READ) refuseReadOnlyMutation(name)
-        val caller = scoped ?: return namespace
+        val caller = scoped ?: return namespace to null
         val held = held(name, namespace)
         val mark = held?.containment
         if (mark == null || !caller.mayUseContained(name, mark.field, mark.value, mark.org, scope)) {
@@ -336,7 +349,8 @@ internal class StoreGrant private constructor(
             refuse(refusal, name, missing ?: refusal)
         }
         // A scoped caller is always enforced, so a refusal above threw.
-        return held?.name ?: namespace
+        val info = held ?: return namespace to null
+        return info.name to NamespaceFence(info.namespaceId, info.containment)
     }
 
     /**
