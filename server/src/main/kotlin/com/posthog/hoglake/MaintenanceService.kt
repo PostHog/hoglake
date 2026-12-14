@@ -1,5 +1,7 @@
 package com.posthog.hoglake
 
+import com.posthog.hoglake.compaction.CompactionService
+
 /** Process roles, including the two samplers which have no maintenance ledger task. */
 enum class MaintenanceService(
     internal val interval: (Config) -> Long,
@@ -21,7 +23,17 @@ enum class MaintenanceService(
         val service = cleanupService
         { service.runOnceAllCatalogs(cfg.cleanupBatchSize) }
     }),
-    COMPACTION(Config::compactionIntervalMs),
+    COMPACTION(Config::compactionIntervalMs, {
+        val service = compactionService
+        { service.runOnceAllCatalogs() }
+    }) {
+        // Use the same pod identity that spreads the planners' bucket cursors.
+        override fun jitter(app: App) =
+            BackgroundLoops.Jitter(
+                BackgroundLoops.COMPACTION_JITTER_FRACTION,
+                CompactionService.identitySeed(app.plannerIdentity),
+            )
+    },
     RETIREMENT(Config::retirementIntervalMs, {
         val service = retirementService
         { service.runOnceAllCatalogs() }
@@ -31,6 +43,8 @@ enum class MaintenanceService(
     ;
 
     internal val loopName = name.lowercase()
+
+    internal open fun jitter(app: App): BackgroundLoops.Jitter? = null
 
     internal fun register(
         app: App,
@@ -42,7 +56,7 @@ enum class MaintenanceService(
         // In lazy PostgreSQL mode the initialization callback holds the runtime monitor.
         // Resolve services on the coroutine, never inside that callback.
         val tick by lazy { app.dedicatedTick ?: factory(app) }
-        loops.register(loopName, ms) { tick() }
+        loops.register(loopName, ms, jitter(app)) { tick() }
     }
 
     // Mask inherited intervals before Config prices the pool and checks loop-specific bounds.

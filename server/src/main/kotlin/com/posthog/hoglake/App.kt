@@ -315,11 +315,11 @@ class App private constructor(
     }
 
     /** This pod's name, for the compaction planner's cursor spread and loop jitter. */
-    private val plannerIdentity by lazy {
+    internal val plannerIdentity by lazy {
         CompactionService.defaultPlannerIdentity()
     }
 
-    private val compactionService by lazy {
+    internal val compactionService by lazy {
         CompactionService(
             jdbi,
             objectStore,
@@ -419,7 +419,7 @@ class App private constructor(
         // loop would otherwise leave a permanently idle worker answering /healthz.
         when (cfg.maintenanceService) {
             null -> if (postgresReady()) initializePostgresServices()
-            MaintenanceService.COMPACTION -> compactionService
+            MaintenanceService.COMPACTION -> Unit
             MaintenanceService.EXPIRY -> Unit
             MaintenanceService.CLEANUP -> Unit
             MaintenanceService.HYDRATOR -> Unit
@@ -510,10 +510,12 @@ class App private constructor(
             reachable = { hogliteBackendHealth.reachable(it) },
             outstandingAttempts = { hogliteBackendHealth.outstandingAttempts(it) },
         )
-        // Every pod, not only the loop's: a manual run spills too.
-        val spillDir = java.nio.file.Path.of(cfg.compactionSpillDir)
-        Metrics.registerSpillDirGauge(meterRegistry) {
-            com.posthog.hoglake.compaction.SpillDirectory.measuredBytes(spillDir)
+        // Combined servers may also spill on a manual run.
+        if (cfg.maintenanceService == null || cfg.maintenanceService == MaintenanceService.COMPACTION) {
+            val spillDir = java.nio.file.Path.of(cfg.compactionSpillDir)
+            Metrics.registerSpillDirGauge(meterRegistry) {
+                com.posthog.hoglake.compaction.SpillDirectory.measuredBytes(spillDir)
+            }
         }
         if (dataSource != null) Metrics.registerDbPoolGauges(meterRegistry, dataSource)
     }
@@ -791,21 +793,6 @@ class App private constructor(
         }
         val loops = BackgroundLoops()
         MaintenanceService.entries.forEach { it.register(this, loops) }
-        // Default interval 0 = off for now; the manual trigger stays live.
-        // The ONE jittered loop: N maintenance pods whose sweeps end
-        // together must not re-plan together (BackgroundLoops.Jitter has
-        // the 2026-10-21 incident). Seeded by the same pod identity that
-        // spreads the planners' bucket cursors.
-        loops.register(
-            "compaction",
-            cfg.compactionIntervalMs,
-            BackgroundLoops.Jitter(
-                BackgroundLoops.COMPACTION_JITTER_FRACTION,
-                CompactionService.identitySeed(plannerIdentity),
-            ),
-        ) {
-            compactionService.runOnceAllCatalogs()
-        }
         // Default 0 = off, like retirement: ONE workload rebuilds indexes.
         // The interval is a POLL; the run is due at the top of each UTC hour,
         // gated on the run ledger inside pollOnce (ReindexService).
