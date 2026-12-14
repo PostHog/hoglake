@@ -153,7 +153,12 @@ too. The connector's unfiltered `count(*)` above has this gap today.
 `count(*)` from metadata only when every file in the pinned scan has
 `record_count_verified: true`, and keep the refusals it already has
 (any deletion vector it has not validated, any predicate, staged files
-or deletes). Otherwise read the files.
+or deletes). Otherwise read the files. Validating a deletion vector
+includes checking that every position it marks lies in
+`[0, record_count)`: the catalog checks only the declared
+`delete_count`, never the bitmap, so subtracting the cardinality of a
+vector with an out-of-range position would count a row that does not
+exist.
 
 - The flag covers the row count only. It says nothing about column
   bounds: a hydrated file under the size floor is `provided` with no
@@ -204,7 +209,11 @@ path. Scans read one more column from rows they already fetch.
   result and in the compaction output's insert; clear it in
   `markFailed`.
 - [ ] `DataFile.record_count_verified` in `openapi/hoglake.yaml`, the
-  pyhoglake model, and the DuckDB client's wire struct.
+  pyhoglake model, and the DuckDB client's wire struct. Only scan
+  responses carry it. Other responses that reuse the `DataFile` schema
+  (change plans, manifest exports, partition file lookups) omit it, so
+  no mapper that skips the column can report a default `false` for a
+  verified file.
 - [ ] Stored-value tests: a client-stats registration scans `false`;
   a hydrated `pending` file scans `true`; a footer-count mismatch scans
   `false` (`failed`); a compaction output scans `true`, both when it
@@ -212,7 +221,9 @@ path. Scans read one more column from rows they already fetch.
   scans `false`; a pending compaction output whose hydration fails
   scans `false`; an understated `file_size_bytes` that lands on a
   parseable earlier footer scans `false`; row groups whose counts
-  overflow to `record_count` scan `false`; a negative row-group count
+  overflow to `record_count` scan `false`; a reader given an otherwise
+  valid deletion vector whose largest position equals `record_count`
+  reads the files; a negative row-group count
   that cancels part of a positive one, so the sum matches
   `record_count` without overflowing, scans `false`; in both of those cases a
   hydration that otherwise succeeds scans `provided` with the flag
