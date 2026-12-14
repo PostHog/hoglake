@@ -4,6 +4,7 @@ import com.posthog.hoglake.model.ColType
 import com.posthog.hoglake.model.ColumnDef
 import com.posthog.hoglake.model.CommitRequest
 import com.posthog.hoglake.model.DeleteFileRegistration
+import com.posthog.hoglake.model.ExpiryResult
 import com.posthog.hoglake.model.FileRegistration
 import com.posthog.hoglake.model.MaintenanceTrigger
 import com.posthog.hoglake.model.TableAppend
@@ -71,11 +72,13 @@ class HoglitePartialDeleteMaintenanceIntegrationTest {
         assertThat(exists(c, "multi.parquet")).isTrue()
         assertThat(exists(c, "second.puffin")).isTrue()
         assertLiveWithVector(c, "multi.parquet", "second.puffin", deleted = 3)
+        assertThat(queued(c)).isEmpty()
 
         // A later cycle finds nothing more to reclaim on the live table.
         ageSnapshots(c)
         val again = expire(c)
         assertThat(again.dataFilesQueued + again.deleteFilesQueued).isZero()
+        assertThat(queued(c)).isEmpty()
         assertThat(cleanup(c).objectsRemoved).isZero()
         assertThat(exists(c, "multi.parquet")).isTrue()
         assertThat(exists(c, "second.puffin")).isTrue()
@@ -199,9 +202,21 @@ class HoglitePartialDeleteMaintenanceIntegrationTest {
             )
         }
 
-    private fun expire(c: String) =
-        HogliteExpiry(store, 100, 10_000, retirement = HogliteRetirement(store))
-            .runOnce(c, 100, MaintenanceTrigger.MANUAL)
+    /** The expire route's backend; each sweep must also record one successful retirement run. */
+    private fun expire(c: String): ExpiryResult {
+        val before = retirementRuns(c)
+        val result = store.expiry.runOnce(c, 100, MaintenanceTrigger.MANUAL)
+        val after = retirementRuns(c)
+        assertThat(after).hasSize(before.size + 1)
+        assertThat(after.last()).isEqualTo("ok")
+        return result
+    }
+
+    private fun retirementRuns(c: String): List<String> =
+        store.catalogOperation(c) {
+            store.queryCatalog(c, "SELECT status FROM maintenance_runs WHERE task = 'retirement' ORDER BY id").rows
+                .map { it[0].toString() }
+        }
 
     private fun cleanup(c: String) =
         RemovalStore(engine.config()).use { objects ->
