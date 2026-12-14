@@ -6,8 +6,6 @@ import com.posthog.hoglake.model.HoglakeException
 import com.posthog.hoglake.model.MaintenanceTask
 import com.posthog.hoglake.model.MaintenanceTrigger
 import com.posthog.hoglake.model.RetirementResult
-import com.posthog.hoglake.observability.Audit
-import com.posthog.hoglake.observability.Metrics
 import com.posthog.hoglake.observability.RetirementGauges
 import com.posthog.hoglake.persistence.CatalogRepo
 import com.posthog.hoglake.persistence.CommitLockPath
@@ -308,54 +306,18 @@ class RetirementService(
     override fun runOnce(
         catalog: String,
         trigger: MaintenanceTrigger,
-    ): RetirementResult =
-        runStore.recorded(catalog, MaintenanceTask.RETIREMENT, trigger) {
-            runSweep(catalog)
-        }
+    ): RetirementResult = RetirementExecutor.runOnce(storage, catalog, trigger)
 
-    private fun runSweep(catalog: String): RetirementResult {
-        val result =
-            try {
-                sweep(catalog)
-            } catch (e: Throwable) {
-                Audit.event("retirement", catalog, null, Audit.failureOutcome(e), e.message)
-                throw e
-            }
-        Metrics.rowsRetired(catalog, result.rowsRetired + result.dvsRetired)
-        Metrics.retirementBatches(catalog, result.batches)
-        Metrics.retirementTimeouts(catalog, result.timeouts)
-        Metrics.retirementConvoyed(catalog, result.convoyed)
-        // A run that did nothing AND was not stopped by anything is the
-        // steady state of a catalog with no eligible drop, and an
-        // audit line per interval per catalog for that is noise. Every
-        // other shape — work done, a table skipped, the queue ceiling,
-        // the lock held elsewhere — is a fact worth a line.
-        val quiet =
-            result.rowsRetired == 0L && result.dvsRetired == 0L && result.timeouts == 0L &&
-                result.skippedTables == 0L && result.skippedQueueFull == 0L &&
-                result.skippedLocked == 0L && result.convoyed == 0L &&
-                result.tablesRemaining == 0L
-        if (quiet) {
-            log.debug { "retirement sweep for catalog '$catalog': nothing eligible" }
-        } else {
-            Audit.event(
-                "retirement",
-                catalog,
-                null,
-                outcome = if (result.skippedTables > 0) "invariant_violation" else "ok",
-                detail =
-                    "tables=${result.tables} rows_retired=${result.rowsRetired} " +
-                        "dvs_retired=${result.dvsRetired} paths_queued=${result.pathsQueued} " +
-                        "batches=${result.batches} timeouts=${result.timeouts} " +
-                        "skipped_tables=${result.skippedTables} " +
-                        "skipped_queue_full=${result.skippedQueueFull} " +
-                        "convoyed=${result.convoyed} " +
-                        "skipped_locked=${result.skippedLocked} " +
-                        "tables_remaining=${result.tablesRemaining}",
-            )
+    private val storage =
+        object : RetirementStorage {
+            override fun recorded(
+                catalog: String,
+                trigger: MaintenanceTrigger,
+                block: () -> RetirementResult,
+            ): RetirementResult = runStore.recorded(catalog, MaintenanceTask.RETIREMENT, trigger, block)
+
+            override fun sweep(catalog: String): RetirementResult = this@RetirementService.sweep(catalog)
         }
-        return result
-    }
 
     /** A dropped table that has sunk under the floor. */
     private data class Candidate(val tableId: Long, val droppedSnapshot: Long)
