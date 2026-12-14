@@ -202,8 +202,13 @@ internal class OpenApiResponseValidator(
                 .keyword(KeywordType.PROPERTY_NAMES)
                 .build()
 
-        /** What a schema object may carry: the dialect's keywords and `x-` extensions. */
-        private val KNOWN_KEYWORDS: Set<String> = dialect.keywords.keys
+        /**
+         * What a schema object may carry besides `x-` extensions: the dialect's
+         * keywords, and OpenAPI 3.0's boolean `exclusiveMinimum`/`exclusiveMaximum`,
+         * which are not keywords of their own because the library's `minimum` and
+         * `maximum` validators read them from the same schema.
+         */
+        private val KNOWN_KEYWORDS: Set<String> = dialect.keywords.keys + setOf("exclusiveMinimum", "exclusiveMaximum")
 
         private val mapper = ObjectMapper()
         private val documents = AtomicInteger()
@@ -244,6 +249,7 @@ internal class OpenApiResponseValidator(
             walk(node.get("items"), "$location/items", visit)
             walk(node.get("additionalProperties"), "$location/additionalProperties", visit)
             walk(node.get("not"), "$location/not", visit)
+            walk(node.get("propertyNames"), "$location/propertyNames", visit)
             for (keyword in listOf("allOf", "oneOf", "anyOf")) {
                 node.get(keyword)?.forEachIndexed { i, member -> walk(member, "$location/$keyword/$i", visit) }
             }
@@ -340,6 +346,8 @@ internal class OpenApiResponseValidator(
         val found = ArrayList<String>()
         for ((name, schema) in response(Key(operationId, status, mediaType)).reached) {
             walk(schema, if (name == ROOT) "<response>" else name) { location, node ->
+                // A propertyNames schema constrains keys, which are strings whatever it says.
+                if ("/propertyNames" in location) return@walk
                 openKind(node)?.let { found.add("$location: $it") }
             }
         }

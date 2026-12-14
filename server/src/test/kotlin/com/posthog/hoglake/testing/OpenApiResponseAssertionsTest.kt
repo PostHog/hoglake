@@ -349,8 +349,12 @@ class OpenApiResponseAssertionsTest {
                 "planLocalOnlyScan" to listOf(200, 400, 401, 403, 404, 405, 422, 501, 503),
                 "getChanges" to listOf(200, 404, 409, 410, 422, 503),
             )
-        // Bounds are decoded single values of the column's type, so their type
-        // is deliberately left open; every other reachable schema is closed.
+        // The four bounds (hoglake.yaml ScanColumnStats lower_bound/upper_bound,
+        // FileOrderingBounds lower_bound/upper_bound) declare no type because a
+        // bound is a decoded value of the column's type, which varies. That is
+        // intended, but it is also a gap: an object or array passes there too,
+        // where the prose allows only a scalar. Every other reachable schema is
+        // closed. A change to this list is a decision about the contract.
         val bounds =
             listOf(
                 "FileOrderingBounds/properties/lower_bound: any value",
@@ -358,18 +362,17 @@ class OpenApiResponseAssertionsTest {
                 "ScanColumnStats/properties/lower_bound: any value",
                 "ScanColumnStats/properties/upper_bound: any value",
             )
-        val expected =
-            statuses.flatMap {
-                    (op, codes) ->
-                codes.map { "$op $it" to if (it == 200) bounds else emptyList() }
-            }.toMap()
-        val actual = statuses.flatMap { (op, codes) -> codes.map { "$op $it" to openLocations(op, it) } }.toMap()
+
+        fun byStatus(locations: (String, Int) -> List<String>) =
+            statuses.flatMap { (op, codes) -> codes.map { "$op $it" to locations(op, it) } }.toMap()
+        val expected = byStatus { _, status -> if (status == 200) bounds else emptyList() }
+        val actual = byStatus { op, status -> openLocations(op, status) }
         assertThat(actual).isEqualTo(expected)
     }
 
     @Test
     fun `keywords outside the dialect fail closed, and propertyNames is enforced`() {
-        val spec =
+        val unknown =
             synthetic(
                 """
                 Other:
@@ -380,10 +383,38 @@ class OpenApiResponseAssertionsTest {
                       patternProperties: { "^x": { type: string } }
                 """,
             )
-        assertThat(spec.violations("getDerived", 200, """{"name": "a"}""", OpenApiResponseAssertions.JSON)).isEmpty()
-        assertThatThrownBy { spec.violations("getOther", 200, "{}", OpenApiResponseAssertions.JSON) }
+        assertThat(unknown.violations("getDerived", 200, """{"name": "a"}""", OpenApiResponseAssertions.JSON)).isEmpty()
+        assertThatThrownBy { unknown.violations("getOther", 200, "{}", OpenApiResponseAssertions.JSON) }
             .isInstanceOf(IllegalStateException::class.java)
             .hasMessageContaining("keyword 'patternProperties' at Other/properties/tags")
+
+        // Checked inside propertyNames too.
+        val nested =
+            synthetic(
+                """
+                Other:
+                  type: object
+                  propertyNames: { type: string, format: ipv5 }
+                  additionalProperties: { type: string }
+                """,
+            )
+        assertThatThrownBy { nested.violations("getOther", 200, "{}", OpenApiResponseAssertions.JSON) }
+            .isInstanceOf(IllegalStateException::class.java)
+            .hasMessageContaining("format 'ipv5' at Other/propertyNames")
+
+        // OpenAPI 3.0's boolean exclusiveMinimum is accepted, and enforced.
+        val exclusive =
+            synthetic(
+                """
+                Other:
+                  type: object
+                  properties:
+                    count: { type: integer, minimum: 0, exclusiveMinimum: true }
+                """,
+            )
+        assertThat(exclusive.violations("getOther", 200, """{"count": 1}""", OpenApiResponseAssertions.JSON)).isEmpty()
+        assertThat(exclusive.violations("getOther", 200, """{"count": 0}""", OpenApiResponseAssertions.JSON))
+            .singleElement().asString().contains("/count [minimum]")
 
         assertThat(componentViolations("CustomProperties", """{"owner.team": "lake"}""")).isEmpty()
         assertThat(componentViolations("CustomProperties", """{"Owner Team": "lake"}"""))
