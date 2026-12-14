@@ -109,7 +109,7 @@ jobs:
       # (fold(migrations) == schema.sql).
       - name: Server tests + ktlint
         working-directory: server
-        run: ./gradlew --no-daemon :test :ktlintCheck :checkOpenapiVersion
+        run: ./gradlew --no-daemon -PtestForks=3 :test :ktlintCheck :checkOpenapiVersion
 
   # The hoglite adapter's live tests, against the newest tested hoglited
   # build (ci/fetch-hoglited.sh): no pin, so an engine change that breaks
@@ -145,7 +145,7 @@ jobs:
         working-directory: server
         env:
           HOGLITE_REQUIRED: "1"
-        run: ./gradlew --no-daemon :test --tests 'com.posthog.hoglake.hoglite.*IntegrationTest'
+        run: ./gradlew --no-daemon -PtestForks=2 :test --tests 'com.posthog.hoglake.hoglite.*IntegrationTest'
 
       # The fail-closed proof: the live classes ran, and none skipped. The
       # same script closes the local run (ci/hoglite-live-local.sh).

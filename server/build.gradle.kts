@@ -256,6 +256,13 @@ tasks.test {
     // in a full run, ran the JVM out of memory and killed the executor
     // partway through (#738). 3g completes the full suite with headroom.
     maxHeapSize = "3g"
+    // Parallel test JVMs, one test class at a time in each: `-PtestForks=N`
+    // (CI's server-test and hoglite-live set it; unset runs one JVM, as
+    // before). Each fork is a separate JVM with its own 3g heap and its own
+    // Testcontainers (Postgres, Silo), so N forks need roughly N x (3g +
+    // containers) of memory. Test classes may not share fixed ports, files
+    // or other machine-wide state; the suite binds ephemeral ports.
+    maxParallelForks = providers.gradleProperty("testForks").map { it.toInt() }.getOrElse(1)
     testLogging {
         events("failed", "skipped")
         showStackTraces = true
