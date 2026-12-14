@@ -230,16 +230,17 @@ path. Scans read one more column from rows they already fetch.
   scans `false`; a pending compaction output whose hydration fails
   scans `false`; an understated `file_size_bytes` that lands on a
   parseable earlier footer scans `false`; row groups whose counts
-  overflow to `record_count` scan `false`; a reader given an otherwise
-  valid deletion vector whose largest position equals `record_count`
-  reads the files; a negative row-group count
+  overflow to `record_count` scan `false`; a negative row-group count
   that cancels part of a positive one, so the sum matches
-  `record_count` without overflowing, scans `false`; in both of those cases a
-  hydration that otherwise succeeds scans `provided` with the flag
-  `false`; a compaction whose appended row-group counts overflow to the
+  `record_count` without overflowing, scans `false`; for both the
+  overflow and the negative row-group count, a hydration that otherwise
+  succeeds scans `provided` with the flag `false`; a compaction whose appended row-group counts overflow to the
   survivor count does not mark its output `true`.
 - [ ] Reader tests: a scan with one `true` file and one explicit
-  `false` file reads the files; an all-`true` scan answers from
+  `false` file whose registered count differs from its Parquet row
+  count reads the files, and `count(*)` returns the physical total; an
+  all-`true` scan with an otherwise valid deletion vector whose largest
+  position equals `record_count` reads the files; an all-`true` scan answers from
   metadata; an all-`true` scan over replaceable, unversioned paths
   reads the files; an all-`true` scan where storage may move referenced
   objects to an archive class that needs a restore reads the files; an
