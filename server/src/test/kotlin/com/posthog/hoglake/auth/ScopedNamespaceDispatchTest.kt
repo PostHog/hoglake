@@ -951,7 +951,7 @@ class ScopedNamespaceDispatchTest {
                 fake.scanFiles["reports" to "metrics"]!![0].let { sf ->
                     sf.copy(
                         dataFile = sf.dataFile.copy(path = "s3://example-customer/tables/data.parquet"),
-                        deleteFile = DeleteFile(1L, 1L, "s3://other-bucket/leak.dv", "puffin", 1L, 64L, 2L),
+                        deleteFile = DeleteFile(1L, 1L, "s3://other-bucket/leak.dv", "puffin-dv", 1L, 64L, 2L),
                     )
                 }
             val scanDvOutOfGrant =
