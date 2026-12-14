@@ -1394,13 +1394,12 @@ class HogliteCatalogStore(
      * coexist under the same `(contained_field, contained_value)` key.
      */
     private fun ensureMultiContainmentIndex(catalog: String) {
-        val uniqueCount =
+        val indexSql =
             queryCatalog(
                 catalog,
-                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'namespaces_live_containment' " +
-                    "AND sql LIKE 'CREATE UNIQUE%'",
-            ).firstRow()?.get(0)?.asLong() ?: 0L
-        if (uniqueCount == 0L) return
+                "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'namespaces_live_containment'",
+            ).firstRow()?.get(0)?.asString()
+        if (indexSql == null || !indexSql.startsWith("CREATE UNIQUE", ignoreCase = true)) return
         val migrate = HogliteTx()
         migrate.add("DROP INDEX IF EXISTS namespaces_live_containment")
         migrate.add(

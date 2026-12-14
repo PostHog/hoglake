@@ -1219,4 +1219,87 @@ class ScopedNamespaceDispatchTest {
             assertThat(scanResp.status).isEqualTo(HttpStatusCode.OK)
             assertThat(fake.lastPlanScanArgs).isEqualTo(Triple(1_000, 1L * 1024 * 1024, true))
         }
+
+    @Test
+    fun `unmarked shared namespaces do not consume team quota and malformed inputs are rejected`() =
+        testApplication {
+            val fake = FakeCatalog()
+            // Populate 100 unmarked shared namespaces: these must not count toward team 42's 100-namespace quota.
+            repeat(100) { i ->
+                val name = "shared_$i"
+                fake.namespaces[name] = NamespaceInfo(fake.nextNsId.incrementAndGet(), name, null)
+            }
+            application { harness(config(), fake = fake) }
+            val rwTok = writableToken()
+            val base = "$LOCAL_ONLY_PREFIX/catalogs/example-catalog"
+
+            val nsCreate =
+                client.post("$base/namespaces") {
+                    header(HttpHeaders.Authorization, "Bearer $rwTok")
+                    setBody("""{"name":"team42_own"}""")
+                }
+            assertThat(nsCreate.status).isEqualTo(HttpStatusCode.Created)
+
+            val tblCreate =
+                client.post("$base/namespaces/team42_own/tables") {
+                    header(HttpHeaders.Authorization, "Bearer $rwTok")
+                    setBody("""{"name":"events","columns":[{"name":"x","type":"int"}]}""")
+                }
+            assertThat(tblCreate.status).isEqualTo(HttpStatusCode.Created)
+            val tblUuid = mapper.readTree(tblCreate.bodyAsText())["table_uuid"].asText()
+
+            // Out-of-range integer (> Long.MAX_VALUE) must be rejected with 400 Bad Request, not clamped to 0.
+            val overflowCommit =
+                client.post("$base/namespaces/team42_own/tables/events/commit") {
+                    header(HttpHeaders.Authorization, "Bearer $rwTok")
+                    setBody(
+                        """{"table_uuid":"$tblUuid","base_snapshot_id":999999999999999999999999999,""" +
+                            """"add_files":[{"path":"s3://example-customer/tables/a.parquet",""" +
+                            """"record_count":1,"file_size_bytes":10}]}""",
+                    )
+                }
+            assertThat(overflowCommit.status).isEqualTo(HttpStatusCode.BadRequest)
+
+            val overflowAlter =
+                client.post("$base/namespaces/team42_own/tables/events/alter") {
+                    header(HttpHeaders.Authorization, "Bearer $rwTok")
+                    setBody(
+                        """{"table_uuid":"$tblUuid","base_snapshot_id":999999999999999999999999999,""" +
+                            """"op":"drop_column","name":"x"}""",
+                    )
+                }
+            assertThat(overflowAlter.status).isEqualTo(HttpStatusCode.BadRequest)
+
+            val overflowRecordCount =
+                client.post("$base/namespaces/team42_own/tables/events/commit") {
+                    header(HttpHeaders.Authorization, "Bearer $rwTok")
+                    setBody(
+                        """{"table_uuid":"$tblUuid","base_snapshot_id":1,""" +
+                            """"add_files":[{"path":"s3://example-customer/tables/a.parquet",""" +
+                            """"record_count":999999999999999999999999999,"file_size_bytes":10}]}""",
+                    )
+                }
+            assertThat(overflowRecordCount.status).isEqualTo(HttpStatusCode.BadRequest)
+
+            // Malformed expected_dialect (non-string or blank) must be rejected with 400 Bad Request.
+            val nonStringDialect =
+                client.post("$base/namespaces/team42_own/views") {
+                    header(HttpHeaders.Authorization, "Bearer $rwTok")
+                    setBody(
+                        """{"name":"v1","dialect":"trino","sql":"SELECT 1",""" +
+                            """"replace":true,"expected_dialect":123}""",
+                    )
+                }
+            assertThat(nonStringDialect.status).isEqualTo(HttpStatusCode.BadRequest)
+
+            val blankDialect =
+                client.post("$base/namespaces/team42_own/views") {
+                    header(HttpHeaders.Authorization, "Bearer $rwTok")
+                    setBody(
+                        """{"name":"v1","dialect":"trino","sql":"SELECT 1",""" +
+                            """"replace":true,"expected_dialect":"   "}""",
+                    )
+                }
+            assertThat(blankDialect.status).isEqualTo(HttpStatusCode.BadRequest)
+        }
 }

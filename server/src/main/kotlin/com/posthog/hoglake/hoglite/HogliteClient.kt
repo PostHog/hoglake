@@ -897,10 +897,11 @@ class HogliteClient(
                     results.mapIndexed { _, r ->
                         val itemStatus = (r["status"] as Number).toInt()
                         val itemBody = r["body"]
+                        val itemDataPath = (r["data_path"] as? String)?.takeIf { it.isNotEmpty() }
 
                         @Suppress("UNCHECKED_CAST")
                         val parsed =
-                            if (itemStatus == 200) (itemBody as Map<String, Any?>).toQueryResult(null) else null
+                            if (itemStatus == 200) (itemBody as Map<String, Any?>).toQueryResult(itemDataPath) else null
                         BatchAnswer(itemStatus, json.writeValueAsString(itemBody), parsed)
                     }
                 }

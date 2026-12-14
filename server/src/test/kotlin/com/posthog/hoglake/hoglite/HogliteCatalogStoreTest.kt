@@ -1011,6 +1011,18 @@ class HogliteCatalogStoreTest {
     }
 
     @Test
+    fun `list via query-batch honors legacy manifest data_path when it disagrees with meta row`() {
+        seed("t-b-1", "b")
+        tenants["t-b-1"]!!.manifestDataPath = "s3://bucket/manifest-b"
+
+        val listed = store.listCatalogs(setOf("b"))
+
+        assertThat(listed.map { it.name }).containsExactly("b")
+        assertThat(listed.map { it.dataPath }).containsExactly("s3://bucket/manifest-b")
+        assertThat(requests).containsExactly("POST /v1/query-batch")
+    }
+
+    @Test
     fun `list skips a name the resolver does not know and keeps the other names`() {
         seed("t-a-1", "a")
         // A drop can remove "gone" from the mapping while a list is running.

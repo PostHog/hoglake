@@ -248,7 +248,9 @@ internal object LocalOnlyMetadataService {
                         store,
                         catalog,
                         checkNotNull(target.namespace),
-                        queryParam(query, "namespace_id")?.toLongOrNull(),
+                        queryParam(query, "namespace_id")?.let {
+                            it.toLongOrNull() ?: throw HoglakeException.Validation("invalid namespace_id")
+                        },
                         caller,
                         allowedFields,
                         cfg,
@@ -281,7 +283,10 @@ internal object LocalOnlyMetadataService {
                         catalog,
                         checkNotNull(target.namespace),
                         checkNotNull(target.table),
-                        queryParam(query, "table_uuid")?.let(UUID::fromString),
+                        queryParam(query, "table_uuid")?.let {
+                            runCatching { UUID.fromString(it) }.getOrNull()
+                                ?: throw HoglakeException.Validation("invalid table_uuid")
+                        },
                         caller,
                         allowedFields,
                         cfg,
@@ -361,7 +366,10 @@ internal object LocalOnlyMetadataService {
                         catalog,
                         checkNotNull(target.namespace),
                         checkNotNull(target.table),
-                        queryParam(query, "view_uuid")?.let(UUID::fromString),
+                        queryParam(query, "view_uuid")?.let {
+                            runCatching { UUID.fromString(it) }.getOrNull()
+                                ?: throw HoglakeException.Validation("invalid view_uuid")
+                        },
                         caller,
                         allowedFields,
                         cfg,
@@ -482,10 +490,11 @@ internal object LocalOnlyMetadataService {
             }
             throw HoglakeException.Forbidden("access denied")
         }
-        val visibleCount =
-            existing.count { isContainmentAllowed(caller, catalog, it.containment, allowedFields) }
-        if (visibleCount >= MAX_LIVE_NAMESPACES_PER_TEAM) {
-            throw HoglakeException.Forbidden("live namespace limit reached")
+        if (mark != null) {
+            val ownedCount = existing.count { it.containment == mark }
+            if (ownedCount >= MAX_LIVE_NAMESPACES_PER_TEAM) {
+                throw HoglakeException.Forbidden("live namespace limit reached")
+            }
         }
         val created =
             store.createNamespace(
@@ -661,11 +670,9 @@ internal object LocalOnlyMetadataService {
         val tableUuid =
             body.get("table_uuid")?.textValue()?.let { runCatching { UUID.fromString(it) }.getOrNull() }
                 ?: throw HoglakeException.Validation("table_uuid required")
-        val baseSnapshotNode = body.get("base_snapshot_id")
-        if (baseSnapshotNode == null || !baseSnapshotNode.isIntegralNumber) {
-            throw HoglakeException.Validation("base_snapshot_id required")
-        }
-        val baseSnapshotId = baseSnapshotNode.asLong()
+        val baseSnapshotId =
+            body.get("base_snapshot_id").asExactLong()
+                ?: throw HoglakeException.Validation("base_snapshot_id required")
         if (baseSnapshotId < 0) throw HoglakeException.Validation("base_snapshot_id must be non-negative")
         val addFiles = parseAddFiles(body.get("add_files"), catalog, grants)
         val addDeletes = parseAddDeleteFiles(body.get("add_delete_files"), catalog, grants)
@@ -723,10 +730,11 @@ internal object LocalOnlyMetadataService {
                 ?: throw HoglakeException.Validation("table_uuid required")
         val baseSnapshot =
             body.get("base_snapshot_id")?.takeIf { !it.isNull }?.let {
-                if (!it.isIntegralNumber || it.asLong() < 0) {
+                val parsed = it.asExactLong()
+                if (parsed == null || parsed < 0) {
                     throw HoglakeException.Validation("invalid base_snapshot_id")
                 }
-                it.asLong()
+                parsed
             }
         val opName = body.get("op")?.textValue() ?: throw HoglakeException.Validation("op required")
         val op: AlterOp =
@@ -884,7 +892,11 @@ internal object LocalOnlyMetadataService {
                 runCatching { UUID.fromString(text) }.getOrNull()
                     ?: throw HoglakeException.Validation("invalid expected_view_uuid")
             }
-        val expectedDialect = body.get("expected_dialect")?.takeIf { !it.isNull }?.textValue()
+        val expectedDialect =
+            body.get("expected_dialect")?.takeIf { !it.isNull }?.let {
+                it.textValue()?.takeIf { s -> s.isNotBlank() }
+                    ?: throw HoglakeException.Validation("invalid expected_dialect")
+            }
         val created =
             views.create(
                 catalog = catalog,
@@ -1014,15 +1026,14 @@ internal object LocalOnlyMetadataService {
                 throw HoglakeException.Forbidden("access denied")
             }
             val recordCount =
-                obj.get("record_count")?.takeIf { it.isIntegralNumber }?.asLong()
+                obj.get("record_count").asExactLong()
                     ?: throw HoglakeException.Validation("record_count required")
             val fileSizeBytes =
-                obj.get("file_size_bytes")?.takeIf { it.isIntegralNumber }?.asLong()
+                obj.get("file_size_bytes").asExactLong()
                     ?: throw HoglakeException.Validation("file_size_bytes required")
             val footerSize =
                 obj.get("footer_size")?.takeIf { !it.isNull }?.let {
-                    if (!it.isIntegralNumber) throw HoglakeException.Validation("invalid footer_size")
-                    it.asLong()
+                    it.asExactLong() ?: throw HoglakeException.Validation("invalid footer_size")
                 }
             FileRegistration(
                 path = path,
@@ -1043,17 +1054,17 @@ internal object LocalOnlyMetadataService {
         return arr.map { item ->
             val obj = item as? ObjectNode ?: throw HoglakeException.Validation("invalid add_delete_files entry")
             val dataFileId =
-                obj.get("data_file_id")?.takeIf { it.isIntegralNumber }?.asLong()
+                obj.get("data_file_id").asExactLong()
                     ?: throw HoglakeException.Validation("data_file_id required")
             val path = obj.get("path")?.textValue() ?: throw HoglakeException.Validation("missing delete file path")
             if (!grants.allowsPrimaryCatalogWrite(catalog, path)) {
                 throw HoglakeException.Forbidden("access denied")
             }
             val deleteCount =
-                obj.get("delete_count")?.takeIf { it.isIntegralNumber }?.asLong()
+                obj.get("delete_count").asExactLong()
                     ?: throw HoglakeException.Validation("delete_count required")
             val fileSizeBytes =
-                obj.get("file_size_bytes")?.takeIf { it.isIntegralNumber }?.asLong()
+                obj.get("file_size_bytes").asExactLong()
                     ?: throw HoglakeException.Validation("file_size_bytes required")
             DeleteFileRegistration(
                 dataFileId = dataFileId,
@@ -1063,6 +1074,9 @@ internal object LocalOnlyMetadataService {
             )
         }
     }
+
+    private fun JsonNode?.asExactLong(): Long? =
+        takeIf { it != null && it.isIntegralNumber && it.canConvertToLong() }?.longValue()
 
     private fun NamespaceInfo.toLocalDto() =
         LocalNamespaceResp(
