@@ -1865,4 +1865,59 @@ class RetirementServiceIntegrationTest {
             .describedAs("every statement of a batch, summed, must fit inside half the admission window")
             .isLessThanOrEqualTo(admission / 2)
     }
+
+    @Test
+    fun `mid-sweep failure after a committed batch preserves partial result on ledger and metrics`() {
+        val catalog = "ret-partial-failure"
+        val f = seed(catalog, files = 3, dvs = 0)
+        val drop =
+            catalogs.dropTable(
+                catalog,
+                "ns",
+                "doomed",
+                author = "integration-test",
+                message = "drop table fixture",
+            ).snapshotId
+        setFloor(f.catalogId, drop)
+
+        val registry = io.micrometer.core.instrument.simple.SimpleMeterRegistry()
+        com.posthog.hoglake.observability.Metrics.bind(registry)
+        try {
+            val failingService =
+                RetirementService(
+                    jdbi = jdbi,
+                    batchSize = 1,
+                    pauseMs = 1,
+                    sleep = { throw IllegalStateException("simulated mid-sweep failure after batch 1") },
+                )
+            val thrown =
+                org.assertj.core.api.Assertions.catchThrowable {
+                    failingService.runOnce(catalog, MaintenanceTrigger.MANUAL)
+                }
+            assertThat(thrown).isInstanceOf(com.posthog.hoglake.persistence.PartialResult::class.java)
+            val partial =
+                (thrown as com.posthog.hoglake.persistence.PartialResult).partial
+                    as com.posthog.hoglake.model.RetirementResult
+            assertThat(partial.batches).isEqualTo(1)
+            assertThat(partial.rowsRetired).isEqualTo(1)
+            assertThat(partial.tables).isEqualTo(1)
+            assertThat(partial.tablesRemaining).isEqualTo(1)
+            assertThat(
+                registry.find("hoglake_retirement_rows_retired_total").tag("catalog", catalog).counter()?.count(),
+            ).isEqualTo(1.0)
+            assertThat(
+                registry.find("hoglake_retirement_batches_total").tag("catalog", catalog).counter()?.count(),
+            ).isEqualTo(1.0)
+            val run =
+                jdbi.withHandleUnchecked { h ->
+                    MaintenanceRunStore(jdbi).lastByTask(h, f.catalogId)
+                }[MaintenanceTask.RETIREMENT]
+            assertThat(run).isNotNull
+            assertThat(run!!.status).isEqualTo("failed")
+            assertThat(run.resultJson).contains("\"batches\": 1")
+            assertThat(run.resultJson).contains("\"rows_retired\": 1")
+        } finally {
+            com.posthog.hoglake.observability.Metrics.clear()
+        }
+    }
 }

@@ -275,6 +275,35 @@ class MaintenancePhase2BUnificationTest {
         val result = HydratorRehydrateExecutor.rehydrateFailed(storage, "cat", "ns", "tbl")
         assertThat(result.requeued).isEqualTo(4)
         assertThat(hookScope).isEqualTo(42L)
+
+        var catalogHookCalled = false
+        var catalogHookScope: Long? = 99L
+        val nullableScopeStorage =
+            object : HydratorRehydrateStorage<Long?> {
+                override fun recorded(
+                    catalog: String,
+                    trigger: MaintenanceTrigger,
+                    block: () -> RehydrateResult,
+                ) = block()
+
+                override fun requeueFailed(
+                    catalog: String,
+                    namespace: String?,
+                    table: String?,
+                ): RequeueOutcome<Long?> = RequeueOutcome(requeued = 2, scope = null)
+
+                override fun onAfterRequeue(
+                    catalog: String,
+                    scope: Long?,
+                ) {
+                    catalogHookCalled = true
+                    catalogHookScope = scope
+                }
+            }
+        assertThat(HydratorRehydrateExecutor.rehydrateFailed(nullableScopeStorage, "cat", null, null).requeued)
+            .isEqualTo(2)
+        assertThat(catalogHookCalled).isTrue()
+        assertThat(catalogHookScope).isNull()
     }
 
     @Test

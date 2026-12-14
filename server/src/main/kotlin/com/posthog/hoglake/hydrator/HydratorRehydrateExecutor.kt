@@ -51,8 +51,7 @@ internal object HydratorRehydrateExecutor {
         namespace: String?,
         table: String?,
     ): RehydrateResult {
-        var hasScope = false
-        var scopeValue: S? = null
+        var outcome: RequeueOutcome<S>? = null
         val result =
             storage.recorded(catalog, MaintenanceTrigger.MANUAL) {
                 Audit.audited(
@@ -66,16 +65,12 @@ internal object HydratorRehydrateExecutor {
                             "namespace and table must be supplied together (or neither, for the whole catalog)",
                         )
                     }
-                    val outcome = storage.requeueFailed(catalog, namespace, table)
-                    scopeValue = outcome.scope
-                    hasScope = true
-                    RehydrateResult(outcome.requeued)
+                    val requeued = storage.requeueFailed(catalog, namespace, table)
+                    outcome = requeued
+                    RehydrateResult(requeued.requeued)
                 }
             }
-        if (hasScope) {
-            @Suppress("UNCHECKED_CAST")
-            storage.onAfterRequeue(catalog, scopeValue as S)
-        }
+        outcome?.let { storage.onAfterRequeue(catalog, it.scope) }
         return result
     }
 }
