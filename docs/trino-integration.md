@@ -106,6 +106,14 @@ too. The connector's unfiltered `count(*)` above has this gap today.
   a parseable earlier footer inside a longer object. Either check
   failing leaves the flag false (the hydration outcome itself is a
   separate decision).
+- A footer read proves that the registration agrees with the object's
+  Parquet metadata, not that its data pages decode. The writer supplies
+  both, so a matching footer over unreadable pages still verifies. The
+  reader rule therefore assumes trustworthy Parquet metadata: a
+  metadata answer can report rows that a full read would fail on. Only
+  a compaction output, whose rows the server wrote, certifies readable
+  rows; a reader that needs that guarantee must require it, or validate
+  the data.
 - The server sets it in statements that already record those facts.
   The hydrator's flip to `provided`, on PostgreSQL and on Hoglite, sets
   it true. A compaction output also gets true, because
@@ -144,12 +152,14 @@ or deletes). Otherwise read the files.
   proof of exact bounds for the surviving rows exists.
 - The flag describes the object the server read or wrote. Scans name
   objects by path, without a version, so a reader may use the flag only
-  where storage guarantees that the object at that path cannot change
-  for the life of the snapshot (for example, writers cannot overwrite
-  or the bucket enforces object lock), or where the scan pins an object
-  version. Where neither holds, such as writers that hold their own
-  storage credentials and can replace a key, the reader keeps reading
-  the files.
+  where storage guarantees that the path keeps resolving to the
+  verified object for the life of the snapshot (no writer can put a new
+  version or a delete marker at that key), or where the scan pins the
+  exact object version the server verified. Locking the verified
+  version alone is not enough: on a versioned bucket a new version or a
+  delete marker can still become current at the same key. Where neither
+  holds, such as writers that hold their own storage credentials and
+  can replace a key, the reader keeps reading the files.
 - The server establishes the count with its own storage access, not
   the caller's. A reader that relies on opening each object to enforce
   the caller's storage permissions must apply an equivalent check to
