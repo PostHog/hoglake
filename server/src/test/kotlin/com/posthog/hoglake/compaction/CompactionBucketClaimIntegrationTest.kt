@@ -8,7 +8,10 @@ import com.posthog.hoglake.model.ColumnDef
 import com.posthog.hoglake.model.CommitRequest
 import com.posthog.hoglake.model.CompactionResult
 import com.posthog.hoglake.model.FileRegistration
+import com.posthog.hoglake.model.NullOrder
 import com.posthog.hoglake.model.PartitionFieldDef
+import com.posthog.hoglake.model.SortDirection
+import com.posthog.hoglake.model.SortFieldDef
 import com.posthog.hoglake.model.TableAppend
 import com.posthog.hoglake.model.Transform
 import com.posthog.hoglake.persistence.Locks
@@ -834,5 +837,216 @@ class CompactionBucketClaimIntegrationTest {
             ).isFalse()
             h.execute("DELETE FROM hog_compaction_claim WHERE catalog_id = ?", catalogId)
         }
+    }
+
+    @Test
+    fun `bucket probing stops at the free-group budget so pods stay on disjoint rotated slices`() {
+        // Twelve buckets of three files each (36 total files, far below
+        // candidateBudget = 1 x 2 x 64 = 128). Without a group-budget stop,
+        // every pod probes all twelve buckets, discards its rotated slice,
+        // and converges on the same top groups. With the stop, each pod
+        // probes only `candidateHeadroom x maxGroupsPerRun = 2` buckets.
+        val days = (1..12).map { "2026-10-%02d".format(it) }
+        val cat = fixture(days = days, filesPerDay = 3)
+        val bounded =
+            cfg.copy(
+                maxGroupsPerRun = 2,
+                candidateHeadroom = 1,
+                maxInputFiles = 3,
+                maxFanIn = 64,
+                maxCandidates = 1_000,
+            )
+        val (catalogId, tableId) = ids(cat)
+        val identityA = "maintenance-a"
+        val startA = CompactionService.initialCursorOffset(identityA, catalogId, tableId, days.size)
+        val sliceA = setOf(startA, (startA + 1) % days.size)
+        val identityB =
+            generateSequence(1) { it + 1 }
+                .map { "maintenance-b-$it" }
+                .first { id ->
+                    val startB = CompactionService.initialCursorOffset(id, catalogId, tableId, days.size)
+                    startB !in sliceA && (startB + 1) % days.size !in sliceA
+                }
+        val podA = CompactionService(db.jdbi, store, bounded, plannerIdentity = identityA)
+        val podB = CompactionService(db.jdbi, store, bounded, plannerIdentity = identityB)
+
+        val (first, second) =
+            whileHeld(podA, cat, bounded) {
+                podB.runOnce(cat, bounded)
+            }
+
+        assertThat(first.bucketsConsidered)
+            .describedAs("pod A stops once its rotated slice fills the free-group budget")
+            .isEqualTo(2)
+        assertThat(first.candidatesTruncated).isEqualTo(1)
+        assertThat(first.groupsCompacted).isEqualTo(2)
+
+        assertThat(second.bucketsConsidered)
+            .describedAs("pod B stops at the same free-group budget instead of probing the whole table")
+            .isEqualTo(2)
+        assertThat(second.bucketsSkippedClaimed)
+            .describedAs("pod B started on a disjoint rotated slice and did not hit pod A's bucket claims")
+            .isZero()
+        assertThat(second.candidatesTruncated).isEqualTo(1)
+        assertThat(second.claimedElsewhere).isZero()
+        assertThat(second.groupsCompacted).isEqualTo(2)
+    }
+
+    @Test
+    fun `already-claimed groups do not exhaust the free-group budget`() {
+        // Three buckets of one group each; bucket 0 has a live GROUP claim
+        // (no bucket claim, simulating a partially claimed multi-group
+        // bucket or a live group claim without a bucket marker). With
+        // groupBudget = 1, probing bucket 0 yields 0 FREE groups, so the
+        // execution sweep must continue to bucket 1 and stop before bucket 2.
+        val days = listOf("2026-10-01", "2026-10-02", "2026-10-03")
+        val cat = fixture(days = days, filesPerDay = 3)
+        val bounded =
+            cfg.copy(
+                maxGroupsPerRun = 1,
+                candidateHeadroom = 1,
+                maxInputFiles = 3,
+                maxFanIn = 64,
+                maxCandidates = 1_000,
+            )
+        val (catalogId, tableId) = ids(cat)
+        val probe = CompactionService(db.jdbi, store, bounded)
+        val initial = probe.planTable(cat, "ns", "t", bounded)
+        assertThat(initial.groups)
+            .describedAs("metadata preview is unbounded by groupBudget")
+            .hasSize(3)
+        val firstGroup = initial.groups.first { it.partitionValues == listOf("2026-10-01") }
+        db.jdbi.useHandleUnchecked { h ->
+            assertThat(
+                CompactionClaimRepo.acquire(
+                    h,
+                    catalogId,
+                    tableId,
+                    CompactionClaimRepo.groupKey(firstGroup),
+                    firstGroup.files.map { it.dataFileId },
+                    UUID.randomUUID(),
+                    3600,
+                ),
+            ).isTrue()
+        }
+
+        val sibling = CompactionService(db.jdbi, store, bounded)
+        val result = sibling.runOnce(cat, bounded)
+        assertThat(result.bucketsConsidered)
+            .describedAs("probed past the claimed bucket to find a free group, then stopped before bucket 2")
+            .isEqualTo(2)
+        assertThat(result.candidatesTruncated).isEqualTo(1)
+        assertThat(result.claimedElsewhere).isEqualTo(1)
+        assertThat(result.groupsCompacted).isEqualTo(1)
+    }
+
+    @Test
+    fun `budget-refused groups do not exhaust the free-group budget`() {
+        // Three buckets on a sorted table under a 1,000-row sort chunk
+        // (2 columns + _hog_row_id = 3 nodes -> 576 B/row):
+        //  - 2026-10-01 has 20 files x 60 rows = 1,200 rows (> 1,000-row chunk
+        //    -> spills) with smaller bytes/file (sorts FIRST) and highest
+        //    total registered bytes, so `spillBytes` refuses it in metadata.
+        //  - 2026-10-02 and 2026-10-03 each have 2 files x 150 rows = 300 rows
+        //    (<= 1,000-row chunk -> single-chunk in-memory sort, no spill)
+        //    with larger bytes/file (sort 2nd and 3rd), admitted and rewritten.
+        // With groupBudget = 1, probing 2026-10-01 yields 0 ADMISSIBLE groups,
+        // so the sweep must continue to 2026-10-02 and stop before 2026-10-03.
+        val cat =
+            fixture(
+                layout =
+                    linkedMapOf(
+                        "2026-10-01" to (20 to 60),
+                        "2026-10-02" to (2 to 150),
+                        "2026-10-03" to (2 to 150),
+                    ),
+            )
+        alter.alterTable(
+            cat,
+            "ns",
+            "t",
+            listOf(AlterOp.SetSortOrder(listOf(SortFieldDef(1, SortDirection.ASC, NullOrder.NULLS_LAST)))),
+        )
+        val probe = CompactionService(db.jdbi, store, cfg)
+        val wide =
+            cfg.copy(
+                maxGroupsPerRun = 1,
+                candidateHeadroom = 1,
+                maxInputFiles = 20,
+                maxFanIn = 64,
+                maxCandidates = 1_000,
+            )
+        // Measure exact registered sizes under the default heap (single chunk,
+        // no refusals) before shrinking the sort chunk to 1,000 rows so day 1
+        // (1,200 rows) must spill while day 2 and day 3 (300 rows) stay in one
+        // chunk.
+        val fullPlan = probe.planTable(cat, "ns", "t", wide)
+        val day1 = fullPlan.groups.single { it.partitionValues == listOf("2026-10-01") }
+        val day2 = fullPlan.groups.single { it.partitionValues == listOf("2026-10-02") }
+        assertThat(day1.totalBytes / day1.files.size)
+            .describedAs("day 1 has smaller bytes/file so sampledBuckets orders it first")
+            .isLessThan(day2.totalBytes / day2.files.size)
+        assertThat(day1.totalBytes).isGreaterThan(day2.totalBytes * 2)
+
+        val bounded =
+            wide.copy(
+                sortedHeapBytes = CompactionConfig.SORTED_HEAP_BYTES_PER_NODE * 3L * 1_000L,
+                spillBytes = day1.totalBytes - 1,
+            )
+        val preview = probe.planTable(cat, "ns", "t", bounded)
+        assertThat(preview.spillRefusedGroups).isEqualTo(1)
+        assertThat(preview.mergeRefusedGroups).isZero()
+        assertThat(preview.groups).hasSize(2)
+
+        val worker = CompactionService(db.jdbi, store, bounded)
+        val result = worker.runOnce(cat, bounded)
+        assertThat(result.bucketsConsidered)
+            .describedAs("probed past the spill-refused bucket to find an admissible group, then stopped")
+            .isEqualTo(2)
+        assertThat(result.candidatesTruncated).isEqualTo(1)
+        assertThat(result.spillBudgetExceeded).isEqualTo(1)
+        assertThat(result.groupsCompacted).isEqualTo(1)
+    }
+
+    @Test
+    fun `in-tx packing cap stops once run is full and keeps probing when underfilled`() {
+        // Ten buckets of three files each (30 files total, well below
+        // candidateBudget). With maxInTxPackRows = 6, phase (a) packs two
+        // buckets (6 rows, 2 verified free groups) before bucket 3 hits the
+        // cumulative cap:
+        //  1) Room = 2 (headroom 3 -> groupBudget = 6): 2 verified >= 2, so the
+        //     planner stops after bucket 3 instead of probing all ten buckets.
+        //  2) Room = 4 (headroom 2 -> groupBudget = 8): 2 verified < 4, so the
+        //     planner must probe past bucket 3 and fill all four slots.
+        val days = (1..10).map { "2026-10-%02d".format(it) }
+        val catFull = fixture(days = days, filesPerDay = 3)
+        val fullCfg =
+            cfg.copy(
+                maxGroupsPerRun = 2,
+                candidateHeadroom = 3,
+                maxInputFiles = 3,
+                maxFanIn = 64,
+                maxCandidates = 1_000,
+            )
+        val fullWorker = CompactionService(db.jdbi, store, fullCfg)
+        fullWorker.maxInTxPackRows = 6
+
+        val fullResult = fullWorker.runOnce(catFull, fullCfg)
+        assertThat(fullResult.bucketsConsidered)
+            .describedAs("stopped at the packing cap with enough free work for the run instead of probing all 10")
+            .isEqualTo(3)
+        assertThat(fullResult.candidatesTruncated).isEqualTo(1)
+        assertThat(fullResult.groupsCompacted).isEqualTo(2)
+
+        val catUnderfilled = fixture(days = days, filesPerDay = 3)
+        val underfilledCfg = fullCfg.copy(maxGroupsPerRun = 4, candidateHeadroom = 2)
+        val underfilledWorker = CompactionService(db.jdbi, store, underfilledCfg)
+        underfilledWorker.maxInTxPackRows = 6
+
+        val underfilledResult = underfilledWorker.runOnce(catUnderfilled, underfilledCfg)
+        assertThat(underfilledResult.bucketsConsidered)
+            .describedAs("kept probing past bucket 3 because 2 verified groups cannot fill a 4-group run")
+            .isGreaterThan(3)
+        assertThat(underfilledResult.groupsCompacted).isEqualTo(4)
     }
 }

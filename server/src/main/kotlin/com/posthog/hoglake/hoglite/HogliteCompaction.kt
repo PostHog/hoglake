@@ -423,6 +423,11 @@ internal class HogliteCompaction(
         override fun <T> withPlanningSession(body: (CompactionStorage.PlanningSession) -> T): T =
             body(
                 object : CompactionStorage.PlanningSession {
+                    // Hoglite pages SQLite's `files_compaction_bucket` index via
+                    // a single per-tenant cursor bounded by `candidateBudget`
+                    // (no published bucket sample and no multi-pod bucket
+                    // rotation), so it inherits `PlanningSession.fetch`'s
+                    // default `maxGroups` delegation to this method.
                     override fun fetch(
                         catalog: String,
                         namespace: String,

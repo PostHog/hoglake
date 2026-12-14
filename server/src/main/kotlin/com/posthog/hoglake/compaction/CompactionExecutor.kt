@@ -7,6 +7,7 @@ import com.posthog.hoglake.compaction.CompactionService.Companion.wasInterrupt
 import com.posthog.hoglake.compaction.CompactionService.Companion.yieldsBeforePart
 import com.posthog.hoglake.compaction.CompactionService.GroupOutcome
 import com.posthog.hoglake.compaction.CompactionService.SweepInterrupted
+import com.posthog.hoglake.compaction.CompactionWork.Bucket
 import com.posthog.hoglake.compaction.CompactionWork.CandidateFetch
 import com.posthog.hoglake.compaction.CompactionWork.FreeGroups
 import com.posthog.hoglake.compaction.CompactionWork.PlanWithContext
@@ -196,7 +197,7 @@ internal class CompactionExecutor(
         claimant: UUID,
     ): PlannedWork =
         storage.withPlanningSession { source ->
-            val planned = planSnapshot(source, catalog, namespace, table, cfg)
+            val planned = planSnapshot(source, catalog, namespace, table, cfg, maxGroups = room)
             val (ctx, plan) = planned
             if (!cfg.claimsEnabled) {
                 return@withPlanningSession PlannedWork(plan, plan.groups.take(room).map { WorkItem(ctx, it) })
@@ -293,10 +294,15 @@ internal class CompactionExecutor(
      *    snapshot — the schema the rewrite will be shaped by, the sort
      *    spec whose `begin_snapshot` decides which files are trusted
      *    runs, and the files. That invariant is why this phase is a transaction
-     *    and not three autocommit reads.
-     *  - **(b) PACK**, outside a transaction: bin packing, a sorted
-     *    group's spill and merge budget refusals, the WARN. Pure CPU
-     *    over the rows phase (a) returned.
+     *    and not three autocommit reads. On execution sweeps (`maxGroups !=
+     *    null`), the bucket loop also runs per-bucket [BucketPacker] admission
+     *    on small buckets (strictly bounded by `MAX_IN_TX_PACK_BUCKET_ROWS`
+     *    per bucket and `MAX_IN_TX_PACK_ROWS` per plan; larger buckets are
+     *    deferred to phase (b)) solely to stop probing at `candidateHeadroom *
+     *    maxGroups` free, admissible groups rather than walking every bucket
+     *    in the table.
+     *  - **(b) PACK**, outside a transaction: final bin packing, refusal
+     *    logging, and global group ordering over the rows phase (a) returned.
      *  - **(c) CLAIM READ**, one short autocommit read: which of this
      *    table's files another maintainer is already rewriting.
      *
@@ -335,11 +341,12 @@ internal class CompactionExecutor(
         namespace: String,
         table: String,
         cfg: CompactionConfig,
+        maxGroups: Int? = null,
     ): PlanWithContext {
         val startedAt = System.nanoTime()
         // (a) One short read transaction: the table's identity, its
         // shape, and its candidate rows, all on one MVCC snapshot.
-        val fetched = source.fetch(catalog, namespace, table, cfg)
+        val fetched = source.fetch(catalog, namespace, table, cfg, maxGroups)
         // (b) Packing outside a transaction. The hook is the test seam that
         // makes this phase slower than the session's idle bound; see
         // [beforePacking].
@@ -524,6 +531,216 @@ internal class CompactionExecutor(
         files.sortedWith(compareBy({ it.rowIdStart }, { it.dataFileId }))
 
     /**
+     * Per-bucket packing and admission shared by Phase (b) [pack] and Phase (a)
+     * [CompactionService.fetchCandidates]'s free-group budget check.
+     *
+     * Does not log or mutate planning/claim state (reads [variantLayouts] and
+     * [memoryRefusals] caches only). Sharing this helper keeps the free-group
+     * stop in parity with [pack] so groups refused for object-prefix, variant
+     * layout, or spill/merge/row budgets cannot starve a sweep by exhausting
+     * `groupBudget`. Pass `recordRefusals = false` in Phase (a) to skip
+     * retaining refused group objects that are discarded at the end of the
+     * fetch.
+     */
+    internal inner class BucketPacker(
+        private val ctx: TableContext,
+        private val cfg: CompactionConfig,
+        budget: Long,
+        private val recordRefusals: Boolean = true,
+    ) {
+        // ONE CAPACITY: BYTES. The sorted path used to pack to a row
+        // ceiling as well, because its rewrite held the whole group in
+        // heap; on gigahog-prod-us's `ingest.events_raw` that closed
+        // every group far short of the target. The rewrite is an external
+        // merge sort now (hoglake#134) and a sorted group packs exactly
+        // like an unsorted one.
+        private val grouping = CompactionGrouping.of(budget)
+
+        // A VARIANT table's files pack BY LAYOUT where this process has
+        // learned one ([variantLayouts], filled by [layoutParts]'s probe):
+        // a file remembered in a layout other than the declared packs only
+        // with its own kind, a DuckDB-written one packs with nothing, and
+        // the rest — the declared layout's and the never-probed — pack
+        // together as every file did before. The planner reads no footer
+        // for this; a group it packs wrong is split by the probe once and
+        // remembered. Null when the table has no variant or the flag is
+        // off: nothing to keep apart.
+        private val declaredFingerprint =
+            if (ctx.variantCompaction && ctx.columns.allNodes().any { it.def.type == ColType.VARIANT }) {
+                runCatching { VariantLayout.fingerprint(VariantLayout.declared(ctx.columns)) }.getOrNull()
+            } else {
+                null
+            }
+
+        // A SORTED group of a remembered deviating layout is admitted against
+        // THAT layout's shape here, in metadata — the probe that first met
+        // the layout remembered its node, nesting and leaf counts beside its
+        // fingerprint (VariantLayoutMemory.Shape) — so a layout the budgets
+        // refuse is refused before another footer is read, uncharged and
+        // counted with the planner's refusals below, instead of re-probed
+        // and charged every sweep. Admission is recomputed each plan from
+        // the current inputs and the current budgets, and a declaration
+        // change makes the entries stale (re-probed once).
+        private val spill = ctx.sortSpill
+        private val declaredLeaves by lazy { runCatching { ParquetRewriter.outputLeafCount(ctx.columns) }.getOrNull() }
+
+        val spillRefused = mutableListOf<CompactionGroup>()
+        val mergeRefused = mutableListOf<CompactionGroup>()
+        val rowRefused = mutableListOf<CompactionGroup>()
+        val unresolvable = mutableListOf<CompactionGroup>()
+
+        // The budgets' verdict on a group in a known layout: null admits.
+        // Pure, so that a loan the planner only CONSIDERS (borrow, below)
+        // can be judged without being counted a refusal.
+        private fun refusalOfKnown(
+            group: CompactionGroup,
+            shapes: Map<Long, VariantLayoutMemory.Shape>,
+        ): BudgetRefusal? {
+            if (spill == null) return null
+            val partLeaves =
+                runCatching { ParquetRewriter.outputLeafCountOfShapes(ctx.columns, shapes) }.getOrNull() ?: return null
+            return budgetRefusal(ctx, cfg.sortSpillOfShapes(ctx.columns, shapes), partLeaves, group)
+        }
+
+        private fun recordBudgetRefusal(
+            refusal: BudgetRefusal,
+            group: CompactionGroup,
+        ) {
+            if (!recordRefusals) return
+            when (refusal) {
+                BudgetRefusal.SPILL -> spillRefused += group
+                BudgetRefusal.MERGE -> mergeRefused += group
+                BudgetRefusal.ROW -> {
+                    mergeRefused += group
+                    rowRefused += group
+                }
+            }
+        }
+
+        fun packBucket(
+            bucket: Bucket,
+            candidates: List<CompactionCandidate>,
+        ): List<CompactionGroup> {
+            // Groups admitted against their KNOWN shape: that verdict is the
+            // whole admission, so the declared-estimate filter below passes them
+            // through. Judged against the declared estimate as well, a group of
+            // files in a NARROWER historical layout (a declaration since
+            // widened) would be refused — uncharged, and for good — for rows it
+            // does not hold.
+            val judgedByShape =
+                java.util.Collections.newSetFromMap(java.util.IdentityHashMap<CompactionGroup, Boolean>())
+
+            fun admitKnown(
+                group: CompactionGroup,
+                shapes: Map<Long, VariantLayoutMemory.Shape>,
+            ): Boolean {
+                if (spill == null || declaredLeaves == null) return true
+                judgedByShape += group
+                val refusal = refusalOfKnown(group, shapes) ?: return true
+                recordBudgetRefusal(refusal, group)
+                return false
+            }
+
+            val out = mutableListOf<CompactionGroup>()
+            // THE FAN-IN SCALES WITH THE FILES IT IS CAPPING. Computed per
+            // bucket from the rows just fetched, so a bucket of 12 KiB
+            // files gets thousands of inputs and a bucket of 200 MB files
+            // still gets a handful.
+            val fanIn = cfg.effectiveMaxInputFiles(candidates.map { it.fileSizeBytes })
+            if (declaredFingerprint == null) {
+                val packed = grouping.groups(candidates, cfg.minInputFiles, fanIn) { it.fileSizeBytes }
+                for (take in packed) out += CompactionGroup(rowIdOrder(take), bucket.specId, bucket.values)
+            } else {
+                val divided = variantLayouts.populations(ctx.catalogId, declaredFingerprint, candidates)
+                // A remembered population with a short remainder may borrow idle
+                // unknowns to complete it (VariantLayoutGroups.borrow), under
+                // the packing below and the same shape admission: a loan to a
+                // group the budgets would refuse is never made, so the arrival
+                // is free for a population they admit. Idle means in no main
+                // group the declared estimate admits — the admission `fits`
+                // applies below, applied here first and uncounted, so that a
+                // main group the budgets refuse (no work this sweep or any
+                // other) does not keep its unknowns from a population that
+                // could use them. The object-prefix refusal (below) needs no
+                // such check: it depends only on the bucket, so a bucket it
+                // refuses refuses every group, loans included.
+                VariantLayoutGroups.borrow(
+                    divided,
+                    grouping,
+                    cfg.minInputFiles,
+                    fanIn,
+                    admit = { deviations, take ->
+                        val shapes = variantLayouts.shapeOf(deviations)
+                        val group = CompactionGroup(rowIdOrder(take), bucket.specId, bucket.values)
+                        shapes == null || refusalOfKnown(group, shapes) == null
+                    },
+                    admitMain = { take ->
+                        val leaves = spill?.let { declaredLeaves }
+                        val group = CompactionGroup(rowIdOrder(take), bucket.specId, bucket.values)
+                        spill == null || leaves == null || budgetRefusal(ctx, spill, leaves, group) == null
+                    },
+                ) { it.fileSizeBytes }
+                for (take in grouping.groups(divided.main, cfg.minInputFiles, fanIn) { it.fileSizeBytes }) {
+                    out += CompactionGroup(rowIdOrder(take), bucket.specId, bucket.values)
+                }
+                for (other in divided.others) {
+                    val shapes = variantLayouts.shapeOf(other.deviations)
+                    for (take in grouping.groups(other.files, cfg.minInputFiles, fanIn) { it.fileSizeBytes }) {
+                        val group = CompactionGroup(rowIdOrder(take), bucket.specId, bucket.values)
+                        if (shapes == null || admitKnown(group, shapes)) out += group
+                    }
+                }
+            }
+            // OBJECT-PREFIX LAYOUT: a group whose prefix cannot be named — no
+            // spec, no single identity key on the field, a missing or
+            // non-canonical value, or a layout whose column is not live or not
+            // of an allowed type, which refuses every group ([prefixValue]) —
+            // has no path its output may be written to. Refused HERE, in
+            // metadata and uncharged like the budget refusals below, because it
+            // re-refuses every sweep: the commit and DDL guards make it
+            // unreachable through the API, so a nonzero count is a broken
+            // invariant or a foreign row, and charging it would let one such
+            // bucket starve the sweep.
+            val (resolvable, bucketUnresolvable) =
+                if (ctx.objectPrefixFieldId == null) {
+                    out to emptyList()
+                } else {
+                    out.partition { prefixValue(ctx, it) != null }
+                }
+            if (recordRefusals) unresolvable += bucketUnresolvable
+            // A SORTED group the rewrite's own budgets would refuse is refused
+            // HERE, in metadata, uncharged — see [budgetRefusal]. Only
+            // configuration produces either (a spill budget small against the
+            // byte target, a heap budget small against it), so the same groups
+            // re-plan and re-refuse every sweep until an operator moves a knob.
+            // The leaf count is the output schema's; a live schema the rewrite
+            // cannot shape at all has no count, and its groups are left for
+            // the rewrite to refuse with its own typed reason. A group already
+            // judged against its known layout's shape ([judgedByShape]) is not
+            // judged again against the declared estimate: its rows are its
+            // layout's, wider or narrower than the declaration says.
+            val leaves = spill?.let { declaredLeaves }
+            return if (spill == null || leaves == null) {
+                resolvable
+            } else {
+                resolvable.filter { group ->
+                    if (group in judgedByShape) {
+                        true
+                    } else {
+                        val refusal = budgetRefusal(ctx, spill, leaves, group)
+                        if (refusal == null) {
+                            true
+                        } else {
+                            recordBudgetRefusal(refusal, group)
+                            false
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /**
      * PHASE (b): bin-pack the fetched candidates outside a transaction.
      *
      * Pure CPU by construction — every argument is already in memory —
@@ -535,186 +752,23 @@ internal class CompactionExecutor(
         cfg: CompactionConfig,
     ): PackedGroups {
         val ctx = fetched.ctx
-        // ONE CAPACITY: BYTES. The sorted path used to pack to a row
-        // ceiling as well, because its rewrite held the whole group in
-        // heap; on gigahog-prod-us's `ingest.events_raw` that closed
-        // every group far short of the target. The rewrite is an external
-        // merge sort now (hoglake#134) and a sorted group packs exactly
-        // like an unsorted one.
-        val grouping = CompactionGrouping.of(fetched.budget)
-        val out = mutableListOf<CompactionGroup>()
-        // A VARIANT table's files pack BY LAYOUT where this process has
-        // learned one ([variantLayouts], filled by [layoutParts]'s probe):
-        // a file remembered in a layout other than the declared packs only
-        // with its own kind, a DuckDB-written one packs with nothing, and
-        // the rest — the declared layout's and the never-probed — pack
-        // together as every file did before. The planner reads no footer
-        // for this; a group it packs wrong is split by the probe once and
-        // remembered. Null when the table has no variant or the flag is
-        // off: nothing to keep apart.
-        val declaredFingerprint =
-            if (ctx.variantCompaction && ctx.columns.allNodes().any { it.def.type == ColType.VARIANT }) {
-                runCatching { VariantLayout.fingerprint(VariantLayout.declared(ctx.columns)) }.getOrNull()
-            } else {
-                null
-            }
-        // A SORTED group of a remembered deviating layout is admitted against
-        // THAT layout's shape here, in metadata — the probe that first met
-        // the layout remembered its node, nesting and leaf counts beside its
-        // fingerprint (VariantLayoutMemory.Shape) — so a layout the budgets
-        // refuse is refused before another footer is read, uncharged and
-        // counted with the planner's refusals below, instead of re-probed
-        // and charged every sweep. Admission is recomputed each plan from
-        // the current inputs and the current budgets, and a declaration
-        // change makes the entries stale (re-probed once).
-        val spill = ctx.sortSpill
-        val spillRefused = mutableListOf<CompactionGroup>()
-        val mergeRefused = mutableListOf<CompactionGroup>()
-        val rowRefused = mutableListOf<CompactionGroup>()
-        // Groups admitted against their KNOWN shape: that verdict is the
-        // whole admission, so the declared-estimate filter below passes them
-        // through. Judged against the declared estimate as well, a group of
-        // files in a NARROWER historical layout (a declaration since
-        // widened) would be refused — uncharged, and for good — for rows it
-        // does not hold.
-        val judgedByShape = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<CompactionGroup, Boolean>())
-        val declaredLeaves by lazy { runCatching { ParquetRewriter.outputLeafCount(ctx.columns) }.getOrNull() }
-
-        // The budgets' verdict on a group in a known layout: null admits.
-        // Pure, so that a loan the planner only CONSIDERS (borrow, below)
-        // can be judged without being counted a refusal.
-        fun refusalOfKnown(
-            group: CompactionGroup,
-            shapes: Map<Long, VariantLayoutMemory.Shape>,
-        ): BudgetRefusal? {
-            if (spill == null) return null
-            val partLeaves =
-                runCatching { ParquetRewriter.outputLeafCountOfShapes(ctx.columns, shapes) }.getOrNull() ?: return null
-            return budgetRefusal(ctx, cfg.sortSpillOfShapes(ctx.columns, shapes), partLeaves, group)
-        }
-
-        fun admitKnown(
-            group: CompactionGroup,
-            shapes: Map<Long, VariantLayoutMemory.Shape>,
-        ): Boolean {
-            if (spill == null || declaredLeaves == null) return true
-            judgedByShape += group
-            return when (refusalOfKnown(group, shapes)) {
-                BudgetRefusal.SPILL -> false.also { spillRefused += group }
-                BudgetRefusal.MERGE -> false.also { mergeRefused += group }
-                BudgetRefusal.ROW ->
-                    false.also {
-                        mergeRefused += group
-                        rowRefused += group
-                    }
-                null -> true
-            }
-        }
+        val packer = BucketPacker(ctx, cfg, fetched.budget)
+        val fits = mutableListOf<CompactionGroup>()
         for ((bucket, candidates) in fetched.byBucket) {
-            // THE FAN-IN SCALES WITH THE FILES IT IS CAPPING. Computed per
-            // bucket from the rows just fetched, so a bucket of 12 KiB
-            // files gets thousands of inputs and a bucket of 200 MB files
-            // still gets a handful.
-            val fanIn = cfg.effectiveMaxInputFiles(candidates.map { it.fileSizeBytes })
-            if (declaredFingerprint == null) {
-                val packed = grouping.groups(candidates, cfg.minInputFiles, fanIn) { it.fileSizeBytes }
-                for (take in packed) out += CompactionGroup(rowIdOrder(take), bucket.specId, bucket.values)
-                continue
-            }
-            val divided = variantLayouts.populations(ctx.catalogId, declaredFingerprint, candidates)
-            // A remembered population with a short remainder may borrow idle
-            // unknowns to complete it (VariantLayoutGroups.borrow), under
-            // the packing below and the same shape admission: a loan to a
-            // group the budgets would refuse is never made, so the arrival
-            // is free for a population they admit. Idle means in no main
-            // group the declared estimate admits — the admission `fits`
-            // applies below, applied here first and uncounted, so that a
-            // main group the budgets refuse (no work this sweep or any
-            // other) does not keep its unknowns from a population that
-            // could use them. The object-prefix refusal (below) needs no
-            // such check: it depends only on the bucket, so a bucket it
-            // refuses refuses every group, loans included.
-            VariantLayoutGroups.borrow(
-                divided,
-                grouping,
-                cfg.minInputFiles,
-                fanIn,
-                admit = { deviations, take ->
-                    val shapes = variantLayouts.shapeOf(deviations)
-                    shapes == null ||
-                        refusalOfKnown(CompactionGroup(rowIdOrder(take), bucket.specId, bucket.values), shapes) == null
-                },
-                admitMain = { take ->
-                    val leaves = spill?.let { declaredLeaves }
-                    val group = CompactionGroup(rowIdOrder(take), bucket.specId, bucket.values)
-                    spill == null || leaves == null || budgetRefusal(ctx, spill, leaves, group) == null
-                },
-            ) { it.fileSizeBytes }
-            for (take in grouping.groups(divided.main, cfg.minInputFiles, fanIn) { it.fileSizeBytes }) {
-                out += CompactionGroup(rowIdOrder(take), bucket.specId, bucket.values)
-            }
-            for (other in divided.others) {
-                val shapes = variantLayouts.shapeOf(other.deviations)
-                for (take in grouping.groups(other.files, cfg.minInputFiles, fanIn) { it.fileSizeBytes }) {
-                    val group = CompactionGroup(rowIdOrder(take), bucket.specId, bucket.values)
-                    if (shapes == null || admitKnown(group, shapes)) out += group
-                }
-            }
+            fits += packer.packBucket(bucket, candidates)
         }
-        // OBJECT-PREFIX LAYOUT: a group whose prefix cannot be named — no
-        // spec, no single identity key on the field, a missing or
-        // non-canonical value, or a layout whose column is not live or not
-        // of an allowed type, which refuses every group ([prefixValue]) —
-        // has no path its output may be written to. Refused HERE, in
-        // metadata and uncharged like the budget refusals below, because it
-        // re-refuses every sweep: the commit and DDL guards make it
-        // unreachable through the API, so a nonzero count is a broken
-        // invariant or a foreign row, and charging it would let one such
-        // bucket starve the sweep.
-        val (resolvable, unresolvable) =
-            if (ctx.objectPrefixFieldId == null) out to emptyList() else out.partition { prefixValue(ctx, it) != null }
-        logPrefixRefusals(ctx, unresolvable)
-        // A SORTED group the rewrite's own budgets would refuse is refused
-        // HERE, in metadata, uncharged — see [budgetRefusal]. Only
-        // configuration produces either (a spill budget small against the
-        // byte target, a heap budget small against it), so the same groups
-        // re-plan and re-refuse every sweep until an operator moves a knob.
-        // The leaf count is the output schema's; a live schema the rewrite
-        // cannot shape at all has no count, and its groups are left for
-        // the rewrite to refuse with its own typed reason. A group already
-        // judged against its known layout's shape ([judgedByShape]) is not
-        // judged again against the declared estimate: its rows are its
-        // layout's, wider or narrower than the declaration says.
-        val leaves = spill?.let { declaredLeaves }
-        val fits =
-            if (spill == null || leaves == null) {
-                resolvable
-            } else {
-                resolvable.filter { group ->
-                    group in judgedByShape ||
-                        when (budgetRefusal(ctx, spill, leaves, group)) {
-                            BudgetRefusal.SPILL -> false.also { spillRefused += group }
-                            BudgetRefusal.MERGE -> false.also { mergeRefused += group }
-                            BudgetRefusal.ROW ->
-                                false.also {
-                                    mergeRefused += group
-                                    rowRefused += group
-                                }
-                            null -> true
-                        }
-                }
-            }
-        logBudgetRefusals(ctx, cfg, spillRefused, mergeRefused)
+        logPrefixRefusals(ctx, packer.unresolvable)
+        logBudgetRefusals(ctx, cfg, packer.spillRefused, packer.mergeRefused)
         // Most files first: every group now targets the same size, so the
         // one holding the most files buys the largest drop in file count
         // for the same bytes rewritten. Row-id order breaks ties, which
         // keeps a group's inputs adjacent in arrival order.
         return PackedGroups(
             fits.sortedWith(compareBy({ -it.files.size }, { it.files.first().rowIdStart })),
-            spillRefused.size.toLong(),
-            mergeRefused.size.toLong(),
-            unresolvable.size.toLong(),
-            rowRefused.size.toLong(),
+            packer.spillRefused.size.toLong(),
+            packer.mergeRefused.size.toLong(),
+            packer.unresolvable.size.toLong(),
+            packer.rowRefused.size.toLong(),
         )
     }
 
