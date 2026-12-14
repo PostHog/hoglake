@@ -100,21 +100,39 @@ too. The connector's unfiltered `count(*)` above has this gap today.
   it true. A compaction output also gets true, because
   `CompactionExecutor` refuses to commit unless the rows it wrote equal
   the survivor count it registers, and both backends use that executor.
-  It is false on registration with client-shipped stats, on `pending`
-  and `failed`, and on every row that exists before the column does.
+  That holds when the writer returned no footer and the output registers
+  `pending`: the server wrote the object, so its compaction insert sets
+  true regardless of `stats_state`, and the hydrator's later read does
+  not clear it. The field is false on a writer's registration, with or
+  without stats, on a hydration that ends `failed`, and on every row
+  that exists before the column does.
 - Storage is one `NOT NULL DEFAULT false` column on `hog_data_file` and
   on Hoglite's `files`. The migration adds it with no backfill, so every
   existing file starts unverified. That is correct but means no file
   written before the change is verified until something reads its
   footer (see the open questions).
 - Neither the commit routes nor any request body changes. A writer
-  cannot set the field; only a footer read by the server sets it.
+  cannot set the field; only the server's own footer read or its own
+  compaction write sets it.
 
-**Reader rule** (for a connector that adopts it): answer an aggregate
-from metadata only when every file in the pinned scan has
+**Reader rule** (for a connector that adopts it): answer an unfiltered
+`count(*)` from metadata only when every file in the pinned scan has
 `record_count_verified: true`, and keep the refusals it already has
 (any deletion vector it has not validated, any predicate, staged files
 or deletes). Otherwise read the files.
+
+- The flag covers the row count only. It says nothing about column
+  bounds: a hydrated file under the size floor is `provided` with no
+  stats rows, and a deletion vector can remove the row that supplied an
+  extremum. `MIN` and `MAX` stay on the file read until a separate
+  proof of exact bounds for the surviving rows exists.
+- The server establishes the count with its own storage access, not
+  the caller's. A reader that relies on opening each object to enforce
+  the caller's storage permissions must apply an equivalent check to
+  every file and deletion vector in the scan before it answers from
+  metadata; otherwise skipping the read would answer for objects the
+  caller may not open. The served read-session scan already checks
+  each returned path against the caller's verified grants.
 
 **Hoglite.** The same column and the same rule. Hoglite has no
 background hydrator loop, so its files are verified only by the bounded
@@ -134,10 +152,15 @@ path. Scans read one more column from rows they already fetch.
   compaction output's insert (both stores).
 - [ ] `DataFile.record_count_verified` in `openapi/hoglake.yaml`, the
   pyhoglake model, and the DuckDB client's wire struct.
-- [ ] Tests: a client-stats registration scans `false`; a hydrated
-  `pending` file scans `true`; a footer-count mismatch scans `false`
-  (`failed`); a compaction output scans `true`; an older row scans
-  `false`; the same answers on Hoglite.
+- [ ] Stored-value tests: a client-stats registration scans `false`;
+  a hydrated `pending` file scans `true`; a footer-count mismatch scans
+  `false` (`failed`); a compaction output scans `true`, both when it
+  registers `provided` and when it registers `pending`; an older row
+  scans `false`; the same answers on Hoglite.
+- [ ] Wire tests: the field on `.../scan`, `.../scan/pages` and the
+  served read-session scan; a mount relaying to a new host passes it
+  through, and a relay to an old host omits it. A reader given the
+  omitted field reads the files.
 
 **Open questions.**
 
@@ -145,10 +168,10 @@ path. Scans read one more column from rows they already fetch.
   never, the hydrator also claims them (a footer read per file on a
   path that today reads none), or a footer read on commit? The first
   keeps today's cost and leaves those files on the scan path.
-- Should one flag also cover column bounds? Hydrator and compaction
-  stats come from the footer; client-shipped bounds do not. One flag
-  meaning "count and stats are footer-derived" is simpler for readers,
-  and two flags say exactly what was checked.
+- What proves exact bounds for `MIN`/`MAX`? Footer-derived stats are
+  per-file and ignore deletion vectors, so a bounds flag alone is not
+  enough; a reader would also need survivor-exact bounds or no live
+  deletion vector on the files that supply the extremum.
 - Should a `failed` file that `/maintenance/rehydrate` requeues keep
   `false` until its next successful read? This proposal says yes.
 
