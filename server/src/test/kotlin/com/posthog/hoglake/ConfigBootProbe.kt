@@ -31,6 +31,8 @@ object ConfigBootProbe {
         try {
             val cfg = Config()
             println("CONSTRUCTED")
+            val loops = MaintenanceService.entries.associate { it.loopName to it.interval(cfg) }.filterValues { it > 0 }
+            println("api=${cfg.apiEnabled} loops=$loops")
             // A field the environment decides, for a parent that asserts
             // a default or an override on the shipped path.
             println("refuseCollidingNames=${cfg.refuseCollidingNames}")

@@ -211,7 +211,7 @@ class App private constructor(
         OptionsService(jdbi)
     }
 
-    private val expiryService by lazy {
+    internal val expiryService by lazy {
         ExpiryService(jdbi, cfg)
     }
 
@@ -260,7 +260,7 @@ class App private constructor(
      * same predicate the refusal prices on, and stating it at this call
      * site is how the two could quietly diverge.
      */
-    private val cleanupService by lazy {
+    internal val cleanupService by lazy {
         CleanupService(jdbi, removalStore, cfg)
     }
 
@@ -270,7 +270,7 @@ class App private constructor(
      * maintenance workload alone, because a batch takes the per-catalog
      * commit lock.
      */
-    private val retirementService by lazy {
+    internal val retirementService by lazy {
         RetirementService(
             jdbi,
             batchSize = cfg.retirementBatch,
@@ -282,11 +282,11 @@ class App private constructor(
     }
 
     /**
-     * The hourly index-bloat check + REINDEX (#268). Built on every pod:
+     * The hourly index-bloat check + REINDEX (#268). Also built on API pods:
      * the health page uses its estimate. The loop, and the
      * `hoglake_index_bloat_bytes` gauge, belong to the pod that runs it.
      */
-    private val reindexService by lazy {
+    internal val reindexService by lazy {
         ReindexService(
             jdbi,
             publishGauge = cfg.reindexIntervalMs > 0,
@@ -304,7 +304,7 @@ class App private constructor(
     }
 
     /** One hydrator: the background sweep loop AND the rehydrate route. */
-    private val hydrator by lazy {
+    internal val hydrator by lazy {
         Hydrator(
             jdbi,
             objectStore,
@@ -315,11 +315,11 @@ class App private constructor(
     }
 
     /** This pod's name, for the compaction planner's cursor spread and loop jitter. */
-    private val plannerIdentity by lazy {
+    internal val plannerIdentity by lazy {
         CompactionService.defaultPlannerIdentity()
     }
 
-    private val compactionService by lazy {
+    internal val compactionService by lazy {
         CompactionService(
             jdbi,
             objectStore,
@@ -373,7 +373,7 @@ class App private constructor(
         )
     }
 
-    private val maintenanceSummarySampler by lazy {
+    internal val maintenanceSummarySampler by lazy {
         MaintenanceSummarySampler(
             jdbi,
             cfg.compactionTargetBytes,
@@ -405,15 +405,17 @@ class App private constructor(
         CatalogMetrics(
             jdbi,
             meterRegistry,
-            // The six extended groups run where the maintenance summary
-            // is produced (the maintenance Deployment), so API replicas do
-            // not each republish the same instance-wide series.
-            extendedGroups = cfg.maintenanceSummaryIntervalMs > 0,
+            // In split deployments the metrics service reads the summary but never produces it.
+            extendedGroups =
+                cfg.maintenanceService == MaintenanceService.METRICS || cfg.maintenanceSummaryIntervalMs > 0,
         )
     }
 
+    // Bind before readiness. A constructor failure inside a loop would leave a permanently idle worker.
+    internal val dedicatedTick = cfg.maintenanceService?.bind?.invoke(this)
+
     init {
-        if (postgresReady()) initializePostgresServices()
+        if (cfg.maintenanceService == null && postgresReady()) initializePostgresServices()
     }
 
     /** Keep eager-mode service construction and gauges at boot, as before. */
@@ -490,16 +492,20 @@ class App private constructor(
         Metrics.bind(meterRegistry)
         Metrics.registerRequestPoolGauges(meterRegistry, requestDispatcher)
         Metrics.registerHealthProbeGauge(meterRegistry) { healthProbe.outstandingAttempts }
-        Metrics.registerHogliteBackendHealthGauges(
-            meterRegistry,
-            hogliteBackendHealth.backendIds,
-            reachable = { hogliteBackendHealth.reachable(it) },
-            outstandingAttempts = { hogliteBackendHealth.outstandingAttempts(it) },
-        )
-        // Every pod, not only the loop's: a manual run spills too.
-        val spillDir = java.nio.file.Path.of(cfg.compactionSpillDir)
-        Metrics.registerSpillDirGauge(meterRegistry) {
-            com.posthog.hoglake.compaction.SpillDirectory.measuredBytes(spillDir)
+        if (cfg.maintenanceService == null) {
+            Metrics.registerHogliteBackendHealthGauges(
+                meterRegistry,
+                hogliteBackendHealth.backendIds,
+                reachable = { hogliteBackendHealth.reachable(it) },
+                outstandingAttempts = { hogliteBackendHealth.outstandingAttempts(it) },
+            )
+        }
+        // Combined servers may also spill on a manual run.
+        if (cfg.maintenanceService == null || cfg.maintenanceService == MaintenanceService.COMPACTION) {
+            val spillDir = java.nio.file.Path.of(cfg.compactionSpillDir)
+            Metrics.registerSpillDirGauge(meterRegistry) {
+                com.posthog.hoglake.compaction.SpillDirectory.measuredBytes(spillDir)
+            }
         }
         if (dataSource != null) Metrics.registerDbPoolGauges(meterRegistry, dataSource)
     }
@@ -727,7 +733,9 @@ class App private constructor(
     fun startBackground(): AutoCloseable {
         synchronized(backgroundLock) {
             backgroundRequested = true
-            if (!backgroundClosed && hogliteBackground == null) hogliteBackground = startHogliteBackground()
+            if (cfg.maintenanceService == null && !backgroundClosed && hogliteBackground == null) {
+                hogliteBackground = startHogliteBackground()
+            }
         }
         startBackgroundIfReady()
         return AutoCloseable { closeBackground() }
@@ -776,46 +784,10 @@ class App private constructor(
             com.posthog.hoglake.compaction.SpillDirectory.sweepLeftovers(java.nio.file.Path.of(cfg.compactionSpillDir))
         }
         val loops = BackgroundLoops()
-        loops.register("maintenance_summary", cfg.maintenanceSummaryIntervalMs) {
-            maintenanceSummarySampler.tick(cfg.maintenanceSummaryBatch)
-        }
-        loops.register("hydrator", cfg.hydratorIntervalMs) { hydrator.runOnce() }
-        loops.register("expiry", cfg.expiryIntervalMs) {
-            expiryService.runOnceAllCatalogs(cfg.expiryBatchSize)
-        }
-        loops.register("cleanup", cfg.cleanupIntervalMs) {
-            cleanupService.runOnceAllCatalogs(cfg.cleanupBatchSize)
-        }
-        // Default interval 0 = off for now; the manual trigger stays live.
-        // The ONE jittered loop: N maintenance pods whose sweeps end
-        // together must not re-plan together (BackgroundLoops.Jitter has
-        // the 2026-10-21 incident). Seeded by the same pod identity that
-        // spreads the planners' bucket cursors.
-        loops.register(
-            "compaction",
-            cfg.compactionIntervalMs,
-            BackgroundLoops.Jitter(
-                BackgroundLoops.COMPACTION_JITTER_FRACTION,
-                CompactionService.identitySeed(plannerIdentity),
-            ),
-        ) {
-            compactionService.runOnceAllCatalogs()
-        }
-        // Default 0 = off, like compaction, and for a sharper reason: a retirement batch TAKES THE PER-CATALOG
-        // COMMIT LOCK, hundreds of times per run. On an API replica that
-        // is the commit tail taxing itself. The chart turns it on for the
-        // maintenance Deployment, where the drain it feeds also runs.
-        loops.register("retirement", cfg.retirementIntervalMs) {
-            retirementService.runOnceAllCatalogs()
-        }
-        // Default 0 = off, like retirement: ONE workload rebuilds indexes.
-        // The interval is a POLL; the run is due at the top of each UTC hour,
-        // gated on the run ledger inside pollOnce (ReindexService).
-        loops.register("reindex", cfg.reindexIntervalMs) { reindexService.pollOnce() }
-        loops.register("metrics", cfg.metricsIntervalMs) { metricsTick() }
+        MaintenanceService.entries.forEach { it.register(this, loops) }
         return AutoCloseable {
             loops.close()
-            removalStore.close()
+            if (removalStoreResource.isInitialized()) removalStore.close()
             closeObjectStore()
         }
     }
