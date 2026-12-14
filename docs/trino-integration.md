@@ -158,7 +158,12 @@ includes checking that every position it marks lies in
 `[0, record_count)`: the catalog checks only the declared
 `delete_count`, never the bitmap, so subtracting the cardinality of a
 vector with an out-of-range position would count a row that does not
-exist.
+exist. That bound uses the verified `record_count` and applies to the
+metadata shortcut only. On the file-read fallback the reader bounds
+positions by the file's physical row count, not the catalog value: an
+unverified file with 10 rows registered as 8 can carry a valid
+one-entry vector deleting position 8, and the catalog bound would
+reject it.
 
 - The flag covers the row count only. It says nothing about column
   bounds: a hydrated file under the size floor is `provided` with no
@@ -240,7 +245,10 @@ path. Scans read one more column from rows they already fetch.
   `false` file whose registered count differs from its Parquet row
   count reads the files, and `count(*)` returns the physical total; an
   all-`true` scan with an otherwise valid deletion vector whose largest
-  position equals `record_count` reads the files; an all-`true` scan answers from
+  position equals `record_count` reads the files; an unverified file
+  with 10 Parquet rows registered as 8, with a one-entry deletion vector
+  at position 8, reads the file and `count(*)` returns 9; an all-`true`
+  scan answers from
   metadata; an all-`true` scan over replaceable, unversioned paths
   reads the files; an all-`true` scan where storage may move referenced
   objects to an archive class that needs a restore reads the files; an
