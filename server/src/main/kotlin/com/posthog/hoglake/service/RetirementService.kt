@@ -6,8 +6,6 @@ import com.posthog.hoglake.model.HoglakeException
 import com.posthog.hoglake.model.MaintenanceTask
 import com.posthog.hoglake.model.MaintenanceTrigger
 import com.posthog.hoglake.model.RetirementResult
-import com.posthog.hoglake.observability.Audit
-import com.posthog.hoglake.observability.Metrics
 import com.posthog.hoglake.observability.RetirementGauges
 import com.posthog.hoglake.persistence.CatalogRepo
 import com.posthog.hoglake.persistence.CommitLockPath
@@ -308,54 +306,18 @@ class RetirementService(
     override fun runOnce(
         catalog: String,
         trigger: MaintenanceTrigger,
-    ): RetirementResult =
-        runStore.recorded(catalog, MaintenanceTask.RETIREMENT, trigger) {
-            runSweep(catalog)
-        }
+    ): RetirementResult = RetirementExecutor.runOnce(storage, catalog, trigger)
 
-    private fun runSweep(catalog: String): RetirementResult {
-        val result =
-            try {
-                sweep(catalog)
-            } catch (e: Throwable) {
-                Audit.event("retirement", catalog, null, Audit.failureOutcome(e), e.message)
-                throw e
-            }
-        Metrics.rowsRetired(catalog, result.rowsRetired + result.dvsRetired)
-        Metrics.retirementBatches(catalog, result.batches)
-        Metrics.retirementTimeouts(catalog, result.timeouts)
-        Metrics.retirementConvoyed(catalog, result.convoyed)
-        // A run that did nothing AND was not stopped by anything is the
-        // steady state of a catalog with no eligible drop, and an
-        // audit line per interval per catalog for that is noise. Every
-        // other shape — work done, a table skipped, the queue ceiling,
-        // the lock held elsewhere — is a fact worth a line.
-        val quiet =
-            result.rowsRetired == 0L && result.dvsRetired == 0L && result.timeouts == 0L &&
-                result.skippedTables == 0L && result.skippedQueueFull == 0L &&
-                result.skippedLocked == 0L && result.convoyed == 0L &&
-                result.tablesRemaining == 0L
-        if (quiet) {
-            log.debug { "retirement sweep for catalog '$catalog': nothing eligible" }
-        } else {
-            Audit.event(
-                "retirement",
-                catalog,
-                null,
-                outcome = if (result.skippedTables > 0) "invariant_violation" else "ok",
-                detail =
-                    "tables=${result.tables} rows_retired=${result.rowsRetired} " +
-                        "dvs_retired=${result.dvsRetired} paths_queued=${result.pathsQueued} " +
-                        "batches=${result.batches} timeouts=${result.timeouts} " +
-                        "skipped_tables=${result.skippedTables} " +
-                        "skipped_queue_full=${result.skippedQueueFull} " +
-                        "convoyed=${result.convoyed} " +
-                        "skipped_locked=${result.skippedLocked} " +
-                        "tables_remaining=${result.tablesRemaining}",
-            )
+    private val storage =
+        object : RetirementStorage {
+            override fun recorded(
+                catalog: String,
+                trigger: MaintenanceTrigger,
+                block: () -> RetirementResult,
+            ): RetirementResult = runStore.recorded(catalog, MaintenanceTask.RETIREMENT, trigger, block)
+
+            override fun sweep(catalog: String): RetirementResult = this@RetirementService.sweep(catalog)
         }
-        return result
-    }
 
     /** A dropped table that has sunk under the floor. */
     private data class Candidate(val tableId: Long, val droppedSnapshot: Long)
@@ -402,11 +364,27 @@ class RetirementService(
                 }
                 return@use empty.copy(skippedLocked = 1)
             }
+            var sweepResult: RetirementResult? = null
+            var sweepError: Throwable? = null
             try {
-                sweepLocked(catalog, catalogId, started)
+                sweepResult = sweepLocked(catalog, catalogId, started)
+            } catch (e: Throwable) {
+                sweepError = e
+                throw e
             } finally {
-                Locks.releaseCatalogRetirementLock(session, catalogId)
+                try {
+                    Locks.releaseCatalogRetirementLock(session, catalogId)
+                } catch (unlockError: Throwable) {
+                    if (sweepError != null) {
+                        if (unlockError !== sweepError) sweepError.addSuppressed(unlockError)
+                    } else if (sweepResult != null && sweepResult.batches > 0) {
+                        throw RetirementSweepFailure(unlockError, sweepResult)
+                    } else {
+                        throw unlockError
+                    }
+                }
             }
+            sweepResult
         }
     }
 
@@ -536,182 +514,207 @@ class RetirementService(
         // `tables_remaining` with the ones the budget never reached.
         var timedOutTables = 0
         var index = 0
-        while (index < candidates.size) {
-            if (budgetSpent(started)) break
-            val candidate = candidates[index]
-            // EVERY BATCH, EVERY TABLE, EVERY RUN RUNS AT THE CONFIGURED
-            // SIZE. There is no per-table memory of a size discovered by
-            // a rollback: the per-row cost is flat in the batch, so a
-            // cancelled batch was cold rather than big, and the class
-            // KDoc has the prod-us run where the alternative pinned a
-            // 13.9M-row retirement at 62 rows for a day.
-            val n = batchSize
-            var touched = false
-            var done = false
-            while (!done && !budgetSpent(started)) {
-                when (val outcome = batch(catalogId, catalog, candidate, n)) {
-                    is BatchOutcome.Retired -> {
-                        rows += outcome.rows
-                        dvs += outcome.dvs
-                        batches++
-                        // A COMMITTED BATCH ENDS THE TABLE'S TIMEOUT
-                        // STREAK, published once per table rather than
-                        // once per batch (the gauge republishes its
-                        // whole row set on every change). Whatever was
-                        // cold about the last run's attempt is warm
-                        // now, which is the normal outcome and the one
-                        // that must not leave an alerting series
-                        // behind.
-                        if (!touched) RetirementGauges.recovered(catalog, candidate.tableId)
-                        touched = true
-                        // THE DUTY CYCLE, and it is paid after EVERY
-                        // committed batch including the last of a
-                        // table. Skipping the trailing one would be
-                        // wrong, not merely tidier: the next hold this
-                        // pause protects is usually the NEXT TABLE's
-                        // first batch, taken by this same run
-                        // microseconds later, and on a catalog with
-                        // many small dropped tables "skip the last one"
-                        // degenerates to no pacing at all. The cost is
-                        // one pause per run charged against the run
-                        // budget, which the budget accounts for because
-                        // it is measured in wall clock.
-                        if (pauseMs > 0) sleep(pauseMs)
-                    }
-
-                    BatchOutcome.Drained -> {
-                        // The table is finished, and THIS ARM CAN BE THE
-                        // FIRST OUTCOME: the probe runs between the
-                        // candidate read and any committed batch, so a
-                        // table whose last rows went away in that window
-                        // (another maintainer, an operator's repair)
-                        // drains without ever reaching the Retired arm.
-                        // Its streak has to end here or it survives
-                        // until some later run's retain prunes it —
-                        // which on a catalog whose pages stay full is
-                        // not a bound anyone should rely on.
-                        RetirementGauges.recovered(catalog, candidate.tableId)
-                        done = true
-                    }
-
-                    BatchOutcome.Timeout -> {
-                        timeouts++
-                        // NO RESIZE, AND NO RETRY INSIDE THIS RUN. The
-                        // batch rolled back whole, the statement warmed
-                        // the pages it touched, and the next run asks
-                        // for the same rows at the same size — so the
-                        // cheapest thing this run can do is leave the
-                        // table alone and spend its budget on the next
-                        // one. Retrying here would hand the same cold
-                        // table a second hold within the same second;
-                        // halving, which is what this arm used to do,
-                        // bought a shorter hold by doing proportionally
-                        // less work (the cost is FLAT in the batch) and
-                        // then kept the smaller size forever.
-                        val streak = RetirementGauges.timedOut(catalog, candidate.tableId)
-                        log.warn {
-                            "retirement batch of $n rows on catalog '$catalog' table " +
-                                "${candidate.tableId} hit its ${callBoundMs}ms statement bound and " +
-                                "rolled back; leaving the table for the next run at the same size " +
-                                "(a cancelled batch is a COLD batch — the per-row cost is flat in " +
-                                "the batch size, and this statement has warmed the pages it " +
-                                "touched). $streak consecutive run(s) have now timed out on this " +
-                                "table; a standing count means HOGLAKE_RETIREMENT_BATCH " +
-                                "($batchSize) is too large for this table's per-row cascade, " +
-                                "which is an operator's call and not this loop's"
+        var touched = false
+        try {
+            while (index < candidates.size) {
+                if (budgetSpent(started)) break
+                val candidate = candidates[index]
+                // EVERY BATCH, EVERY TABLE, EVERY RUN RUNS AT THE CONFIGURED
+                // SIZE. There is no per-table memory of a size discovered by
+                // a rollback: the per-row cost is flat in the batch, so a
+                // cancelled batch was cold rather than big, and the class
+                // KDoc has the prod-us run where the alternative pinned a
+                // 13.9M-row retirement at 62 rows for a day.
+                val n = batchSize
+                touched = false
+                var candidateTimedOut = false
+                var done = false
+                while (!done && !budgetSpent(started)) {
+                    when (val outcome = batch(catalogId, catalog, candidate, n)) {
+                        is BatchOutcome.Retired -> {
+                            rows += outcome.rows
+                            dvs += outcome.dvs
+                            batches++
+                            // A COMMITTED BATCH ENDS THE TABLE'S TIMEOUT
+                            // STREAK, published once per table rather than
+                            // once per batch (the gauge republishes its
+                            // whole row set on every change). Whatever was
+                            // cold about the last run's attempt is warm
+                            // now, which is the normal outcome and the one
+                            // that must not leave an alerting series
+                            // behind.
+                            if (!touched) RetirementGauges.recovered(catalog, candidate.tableId)
+                            touched = true
+                            // THE DUTY CYCLE, and it is paid after EVERY
+                            // committed batch including the last of a
+                            // table. Skipping the trailing one would be
+                            // wrong, not merely tidier: the next hold this
+                            // pause protects is usually the NEXT TABLE's
+                            // first batch, taken by this same run
+                            // microseconds later, and on a catalog with
+                            // many small dropped tables "skip the last one"
+                            // degenerates to no pacing at all. The cost is
+                            // one pause per run charged against the run
+                            // budget, which the budget accounts for because
+                            // it is measured in wall clock.
+                            if (pauseMs > 0) sleep(pauseMs)
                         }
-                        timedOutTables++
-                        done = true
-                        // THE PAUSE IS PAID AFTER A TIMEOUT TOO. A
-                        // rolled-back batch still HELD the lock for its
-                        // whole statement bound before it was
-                        // cancelled, so moving straight on to the next
-                        // table's first batch would turn two tables'
-                        // holds into one near-continuous one — the duty
-                        // cycle is about the lock, and the lock does not
-                        // care whether the transaction committed.
-                        if (pauseMs > 0) sleep(pauseMs)
-                    }
 
-                    is BatchOutcome.Stuck -> {
-                        stuck++
-                        // ANY NON-TIMEOUT TERMINAL OUTCOME ENDS THE
-                        // STREAK, not only a committed batch. A table
-                        // that times out twice and then goes Stuck is
-                        // no longer failing on the statement bound, and
-                        // a gauge that kept republishing its 2 would be
-                        // alerting on the wrong fault forever while
-                        // `skipped_tables` carried the real one.
-                        RetirementGauges.recovered(catalog, candidate.tableId)
-                        log.error {
-                            "retirement batch on catalog '$catalog' table ${candidate.tableId} " +
-                                "could not retire safely: ${outcome.reason}; leaving this table " +
-                                "for operator repair and continuing with the next table"
+                        BatchOutcome.Drained -> {
+                            // The table is finished, and THIS ARM CAN BE THE
+                            // FIRST OUTCOME: the probe runs between the
+                            // candidate read and any committed batch, so a
+                            // table whose last rows went away in that window
+                            // (another maintainer, an operator's repair)
+                            // drains without ever reaching the Retired arm.
+                            // Its streak has to end here or it survives
+                            // until some later run's retain prunes it —
+                            // which on a catalog whose pages stay full is
+                            // not a bound anyone should rely on.
+                            RetirementGauges.recovered(catalog, candidate.tableId)
+                            done = true
                         }
-                        done = true
-                        // A failed batch held the commit lock even when its work rolled back.
-                        if (pauseMs > 0) sleep(pauseMs)
-                    }
 
-                    BatchOutcome.NotEligible -> {
-                        // The Stuck arm's rule: the table did not fail
-                        // on its statement bound this run, so its
-                        // streak is over. (The floor read under the
-                        // lock excluding a table the candidate query
-                        // admitted needs an operator's repair to
-                        // happen at all, and if it does, "this table
-                        // keeps timing out" is not the thing to say
-                        // about it.)
-                        RetirementGauges.recovered(catalog, candidate.tableId)
-                        log.debug {
-                            "retirement skipped catalog '$catalog' table ${candidate.tableId}: the " +
-                                "floor read under the lock no longer covers drop snapshot " +
-                                "${candidate.droppedSnapshot}"
+                        BatchOutcome.Timeout -> {
+                            timeouts++
+                            // NO RESIZE, AND NO RETRY INSIDE THIS RUN. The
+                            // batch rolled back whole, the statement warmed
+                            // the pages it touched, and the next run asks
+                            // for the same rows at the same size — so the
+                            // cheapest thing this run can do is leave the
+                            // table alone and spend its budget on the next
+                            // one. Retrying here would hand the same cold
+                            // table a second hold within the same second;
+                            // halving, which is what this arm used to do,
+                            // bought a shorter hold by doing proportionally
+                            // less work (the cost is FLAT in the batch) and
+                            // then kept the smaller size forever.
+                            val streak = RetirementGauges.timedOut(catalog, candidate.tableId)
+                            log.warn {
+                                "retirement batch of $n rows on catalog '$catalog' table " +
+                                    "${candidate.tableId} hit its ${callBoundMs}ms statement bound and " +
+                                    "rolled back; leaving the table for the next run at the same size " +
+                                    "(a cancelled batch is a COLD batch — the per-row cost is flat in " +
+                                    "the batch size, and this statement has warmed the pages it " +
+                                    "touched). $streak consecutive run(s) have now timed out on this " +
+                                    "table; a standing count means HOGLAKE_RETIREMENT_BATCH " +
+                                    "($batchSize) is too large for this table's per-row cascade, " +
+                                    "which is an operator's call and not this loop's"
+                            }
+                            candidateTimedOut = true
+                            done = true
+                            // THE PAUSE IS PAID AFTER A TIMEOUT TOO. A
+                            // rolled-back batch still HELD the lock for its
+                            // whole statement bound before it was
+                            // cancelled, so moving straight on to the next
+                            // table's first batch would turn two tables'
+                            // holds into one near-continuous one — the duty
+                            // cycle is about the lock, and the lock does not
+                            // care whether the transaction committed.
+                            if (pauseMs > 0) sleep(pauseMs)
                         }
-                        done = true
-                    }
 
-                    BatchOutcome.Convoyed -> {
-                        log.info {
-                            "retirement for catalog '$catalog' gave up the run: the commit lock was " +
-                                "not available inside ${commitLockTimeoutMs}ms. The catalog is busy; " +
-                                "the next interval continues"
+                        is BatchOutcome.Stuck -> {
+                            stuck++
+                            // ANY NON-TIMEOUT TERMINAL OUTCOME ENDS THE
+                            // STREAK, not only a committed batch. A table
+                            // that times out twice and then goes Stuck is
+                            // no longer failing on the statement bound, and
+                            // a gauge that kept republishing its 2 would be
+                            // alerting on the wrong fault forever while
+                            // `skipped_tables` carried the real one.
+                            RetirementGauges.recovered(catalog, candidate.tableId)
+                            log.error {
+                                "retirement batch on catalog '$catalog' table ${candidate.tableId} " +
+                                    "could not retire safely: ${outcome.reason}; leaving this table " +
+                                    "for operator repair and continuing with the next table"
+                            }
+                            done = true
+                            // A failed batch held the commit lock even when its work rolled back.
+                            if (pauseMs > 0) sleep(pauseMs)
                         }
-                        // COUNTED SEPARATELY from `timeouts`, because
-                        // the two ask for opposite remedies. A timeout
-                        // says the BATCH is too big for the table and
-                        // the answer is a smaller batch (set by an
-                        // operator, after
-                        // `hoglake_retirement_consecutive_timeouts` has
-                        // shown the same table failing run after run);
-                        // a convoy says somebody else holds the
-                        // catalog's commit lock and the answer is either
-                        // to leave it alone or to look at what is
-                        // holding it. Summed into one counter they would
-                        // cancel each other out as a signal.
-                        convoyed++
-                        return tally(
-                            tables + if (touched) 1 else 0,
-                            rows,
-                            dvs,
-                            batches,
-                            timeouts,
-                            stuck,
-                            convoyed,
-                            remaining = candidates.size - index + timedOutTables,
-                        )
+
+                        BatchOutcome.NotEligible -> {
+                            // The Stuck arm's rule: the table did not fail
+                            // on its statement bound this run, so its
+                            // streak is over. (The floor read under the
+                            // lock excluding a table the candidate query
+                            // admitted needs an operator's repair to
+                            // happen at all, and if it does, "this table
+                            // keeps timing out" is not the thing to say
+                            // about it.)
+                            RetirementGauges.recovered(catalog, candidate.tableId)
+                            log.debug {
+                                "retirement skipped catalog '$catalog' table ${candidate.tableId}: the " +
+                                    "floor read under the lock no longer covers drop snapshot " +
+                                    "${candidate.droppedSnapshot}"
+                            }
+                            done = true
+                        }
+
+                        BatchOutcome.Convoyed -> {
+                            log.info {
+                                "retirement for catalog '$catalog' gave up the run: the commit lock was " +
+                                    "not available inside ${commitLockTimeoutMs}ms. The catalog is busy; " +
+                                    "the next interval continues"
+                            }
+                            // COUNTED SEPARATELY from `timeouts`, because
+                            // the two ask for opposite remedies. A timeout
+                            // says the BATCH is too big for the table and
+                            // the answer is a smaller batch (set by an
+                            // operator, after
+                            // `hoglake_retirement_consecutive_timeouts` has
+                            // shown the same table failing run after run);
+                            // a convoy says somebody else holds the
+                            // catalog's commit lock and the answer is either
+                            // to leave it alone or to look at what is
+                            // holding it. Summed into one counter they would
+                            // cancel each other out as a signal.
+                            convoyed++
+                            return tally(
+                                tables + if (touched) 1 else 0,
+                                rows,
+                                dvs,
+                                batches,
+                                timeouts,
+                                stuck,
+                                convoyed,
+                                remaining = candidates.size - index + timedOutTables,
+                            )
+                        }
                     }
                 }
+                if (touched) {
+                    tables++
+                    touched = false
+                }
+                // ONLY advance past a table the run actually FINISHED with.
+                // A table the budget interrupted is still this catalog's
+                // work, and counting it as reached would make a paced run
+                // report `tables_remaining = 0` — indistinguishable from an
+                // idle one, which is the reading the counter exists to
+                // prevent.
+                if (!done) break
+                index++
+                if (candidateTimedOut) timedOutTables++
             }
-            if (touched) tables++
-            // ONLY advance past a table the run actually FINISHED with.
-            // A table the budget interrupted is still this catalog's
-            // work, and counting it as reached would make a paced run
-            // report `tables_remaining = 0` — indistinguishable from an
-            // idle one, which is the reading the counter exists to
-            // prevent.
-            if (!done) break
-            index++
+        } catch (e: Throwable) {
+            if (batches > 0) {
+                throw RetirementSweepFailure(
+                    e,
+                    tally(
+                        tables + if (touched) 1 else 0,
+                        rows,
+                        dvs,
+                        batches,
+                        timeouts,
+                        stuck,
+                        convoyed,
+                        remaining = candidates.size - index + timedOutTables,
+                    ),
+                )
+            }
+            throw e
         }
         // A table the run ENDED ON A TIMEOUT is past `index` and still
         // unfinished, so it is added back: `tables_remaining` means

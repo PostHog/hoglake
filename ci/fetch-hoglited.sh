@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# Fetch the newest tested hoglited build for the hoglite live tests.
+# Fetch the pinned tested hoglited build for the hoglite live tests.
 #
 # hoglite publishes one GitHub pre-release per tested main commit, tagged
-# build-<40-hex commit>. None is marked "latest", so this lists the
-# releases and takes the newest published build-* that carries the
-# binary and checksums.txt. It verifies the binary against that
-# checksums.txt and checks that `hoglited -version` names the commit of
-# the tag. Any failure stops the script: the caller must not run on an
-# unverified engine.
+# build-<40-hex commit>. This fetches the release pinned in
+# ci/hoglite-version (or HOGLITE_COMMIT when overridden locally), verifies
+# that it carries the binary and checksums.txt, verifies the binary
+# against checksums.txt, and checks that `hoglited -version` names the
+# pinned commit. Any failure stops the script: the caller must not run on
+# an unverified engine.
 #
 # Usage: ci/fetch-hoglited.sh <output-dir> [arch]
 # arch is amd64 or arm64; default: the host's. The binary lands in
@@ -19,13 +19,17 @@
 # sets HOGLITE_BINARY and HOGLITE_BUILD in $GITHUB_ENV. Needs gh
 # (GH_TOKEN in Actions), curl, jq and sha256sum (or shasum).
 #
-# HOGLITE_EXEC: a command prefix that runs the binary for the -version
-# check, for a host that cannot execute it (ci/hoglite-live-local.sh
-# fetches a Linux binary on macOS and runs the check in the container,
-# with <output-dir> mounted at the same path). Default: run directly.
+# Environment:
+#   HOGLITE_COMMIT  optional 40-hex commit SHA override (default: ci/hoglite-version)
+#   HOGLITE_EXEC    a command prefix that runs the binary for the -version
+#                   check, for a host that cannot execute it (ci/hoglite-live-local.sh
+#                   fetches a Linux binary on macOS and runs the check in the container,
+#                   with <output-dir> mounted at the same path). Default: run directly.
 set -euo pipefail
 
 repo=PostHog/hoglite
+script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+pin_file=$script_dir/hoglite-version
 out=${1:?usage: fetch-hoglited.sh <output-dir> [arch]}
 case ${2:-$(uname -m)} in
     x86_64 | amd64) arch=amd64 ;;
@@ -34,19 +38,29 @@ case ${2:-$(uname -m)} in
 esac
 asset=hoglited-linux-$arch
 
-# Newest first by publication time; drafts are not published builds.
-release=$(gh api "repos/$repo/releases?per_page=100" | jq -c --arg asset "$asset" '
-    [ .[]
-      | select(.draft | not)
-      | select(.tag_name | test("^build-[0-9a-f]{40}$"))
-      | select(any(.assets[]; .name == $asset) and any(.assets[]; .name == "checksums.txt")) ]
-    | sort_by(.published_at) | last // empty')
-if [[ -z "$release" ]]; then
-    echo "no published build-* release of $repo carries $asset and checksums.txt" >&2
+if [[ -n "${HOGLITE_COMMIT:-}" ]]; then
+    commit=${HOGLITE_COMMIT}
+else
+    if [[ ! -f "$pin_file" ]]; then
+        echo "missing hoglite pin file: $pin_file" >&2
+        exit 1
+    fi
+    commit=$( (grep -v '^[[:space:]]*#' "$pin_file" || true) | tr -d '[:space:]')
+fi
+if [[ ! "$commit" =~ ^[0-9a-f]{40}$ ]]; then
+    echo "invalid hoglite commit SHA '$commit' (expected 40 lowercase hex chars from HOGLITE_COMMIT or $pin_file)" >&2
     exit 1
 fi
-tag=$(jq -r .tag_name <<<"$release")
-commit=${tag#build-}
+tag="build-$commit"
+
+release=$(gh api "repos/$repo/releases/tags/$tag" | jq -c --arg asset "$asset" --arg tag "$tag" '
+    select(.draft | not)
+    | select(.tag_name == $tag)
+    | select(any(.assets[]; .name == $asset) and any(.assets[]; .name == "checksums.txt")) // empty')
+if [[ -z "$release" ]]; then
+    echo "pinned release $tag of $repo is missing, draft, or lacks $asset and checksums.txt" >&2
+    exit 1
+fi
 echo "hoglite build: $tag (published $(jq -r .published_at <<<"$release"), immutable: $(jq -r '.immutable // false' <<<"$release"))" >&2
 
 mkdir -p "$out/$tag"

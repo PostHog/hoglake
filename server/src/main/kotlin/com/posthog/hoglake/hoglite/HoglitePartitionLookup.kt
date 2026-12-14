@@ -1,17 +1,14 @@
 package com.posthog.hoglake.hoglite
 
-import com.posthog.hoglake.model.DataFile
 import com.posthog.hoglake.model.HoglakeException
 import com.posthog.hoglake.model.PartitionLookup
 import com.posthog.hoglake.model.PartitionLookupAggregates
-import com.posthog.hoglake.model.PartitionLookupInvalidRequest
 import com.posthog.hoglake.model.PartitionLookupStatsState
 import com.posthog.hoglake.model.PartitionLookupTotals
-import com.posthog.hoglake.model.PartitionLookupUnavailable
 import com.posthog.hoglake.model.StatsState
-import com.posthog.hoglake.model.validatePartitionLookupValues
 import com.posthog.hoglake.service.PartitionLookupBackend
 import com.posthog.hoglake.service.PartitionLookupCursor
+import com.posthog.hoglake.service.PartitionLookupExecutor
 import com.posthog.hoglake.store.NamespaceFence
 import java.nio.ByteBuffer
 import java.security.MessageDigest
@@ -74,29 +71,16 @@ internal class HoglitePartitionLookup(
         namespaceFence: NamespaceFence?,
     ): PartitionLookup {
         val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs.toLong())
-        if (specId <= 0) throw PartitionLookupInvalidRequest("spec_id must be positive")
-        if (limit != null && limit !in 1..500) throw PartitionLookupInvalidRequest("limit must be between 1 and 500")
-        validatePartitionLookupValues(values)
-        val continuation = cursor?.let { PartitionLookupCursor.parse(it) }
-        val effectiveLimit = limit ?: continuation?.limit ?: 100
-        if (continuation != null &&
-            ((limit != null && continuation.limit != limit) || (snapshot != null && continuation.snapshot != snapshot))
-        ) {
-            throw PartitionLookupInvalidRequest("cursor does not match snapshot or limit")
-        }
+        val (continuation, effectiveLimit) =
+            PartitionLookupExecutor.validateRequest(specId, values, snapshot, limit, cursor)
         return store.catalogOperation(catalog) {
             // One backend controller, keyed by immutable tenant incarnation rather than display name.
             val tenant = store.boundTenant(catalog)
-            try {
-                if (!admission.acquire(tenant, deadline)) {
-                    remainingMillis(deadline)
-                    busy()
-                }
-            } catch (_: InterruptedException) {
-                Thread.currentThread().interrupt()
-                busy()
-            }
-            try {
+            PartitionLookupExecutor.withAdmission(
+                acquire = { admission.acquire(tenant, it) },
+                release = { admission.release(tenant) },
+                deadline = deadline,
+            ) {
                 lookupBound(
                     catalog,
                     namespace,
@@ -110,8 +94,6 @@ internal class HoglitePartitionLookup(
                     allowedTableUuids,
                     namespaceFence,
                 )
-            } finally {
-                admission.release(tenant)
             }
         }
     }
@@ -129,13 +111,9 @@ internal class HoglitePartitionLookup(
         allowedTableUuids: Set<String>?,
         namespaceFence: NamespaceFence?,
     ): PartitionLookup {
-        remainingMillis(deadline)
+        PartitionLookupExecutor.remainingMillis(deadline)
         val m = store.meta(catalog)
-        val at = snapshot ?: continuation?.snapshot ?: m.head
-        if (at < 0 || at > m.head) {
-            throw HoglakeException.Validation("snapshot must be between 0 and catalog head")
-        }
-        if (at < m.earliestSnapshotId) throw HoglakeException.Expired("snapshot $at has expired")
+        val at = PartitionLookupExecutor.resolveSnapshot(snapshot, continuation, m.head, m.earliestSnapshotId)
         // Both names resolve by fold (docs/identifier-case.md), the
         // namespace to its incarnation alive at `at`.
         val ns =
@@ -156,14 +134,12 @@ internal class HoglitePartitionLookup(
             } catch (_: HoglakeException.NotFound) {
                 throw HoglakeException.NotFound("table '$namespace.$table' at snapshot $at")
             }
-        if (allowedTableUuids != null && resolved.tableUuid.toString() !in allowedTableUuids) {
-            throw HoglakeException.NotFound("table '$namespace.$table' in catalog '$catalog'", auditAt = "append_table")
-        }
+        PartitionLookupExecutor.checkAllowedTable(allowedTableUuids, resolved.tableUuid, catalog, namespace, table)
         val upper =
             continuation?.upper
                 ?: store.queryCatalog(catalog, "SELECT next_file_id FROM meta WHERE id = 1").firstRow()!![0].asLong()
         val scope =
-            PartitionLookupCursor.scope(
+            PartitionLookupExecutor.computeAndVerifyScope(
                 incarnationId(store.boundTenant(catalog)),
                 resolved.tableId,
                 resolved.tableUuid,
@@ -172,10 +148,8 @@ internal class HoglitePartitionLookup(
                 upper,
                 at,
                 effectiveLimit,
+                continuation,
             )
-        if (continuation != null && continuation.scope != scope) {
-            throw PartitionLookupInvalidRequest("cursor does not match lookup")
-        }
         // The spec as DEFINED at `at` (begun by then), retired or not:
         // expiry keeps every spec row (ExpiryService's never-cleared set),
         // so a retired spec is still inspectable while its files are.
@@ -188,16 +162,8 @@ internal class HoglitePartitionLookup(
                 specId,
                 at,
             ).firstRow()?.get(0)?.asLong()?.toInt()
-                ?: throw HoglakeException.Validation(
-                    "partition spec $specId is unavailable at snapshot $at " +
-                        "(unknown, future, or expired definition)",
-                )
-        if (arity != values.size) {
-            throw HoglakeException.Validation(
-                "values must contain the complete $arity-field tuple for spec $specId",
-            )
-        }
-        remainingMillis(deadline)
+        PartitionLookupExecutor.verifySpecArity(arity, specId, at, values.size)
+        PartitionLookupExecutor.remainingMillis(deadline)
         val includeAggregates = continuation == null
         val after = continuation?.after ?: -1
         val args = ArrayList<Any?>()
@@ -234,7 +200,7 @@ internal class HoglitePartitionLookup(
                     "ORDER BY f.id LIMIT ?",
                 *args.toTypedArray(),
             ).rows
-        remainingMillis(deadline)
+        PartitionLookupExecutor.remainingMillis(deadline)
         val candidateCount = candidates.size
         val window = candidates.take(candidateLimit)
         val lastExamined = window.lastOrNull()?.get(0)?.asLong()
@@ -256,24 +222,22 @@ internal class HoglitePartitionLookup(
                 else -> totals(matched)
             }
         val page = matched.take(effectiveLimit + 1).map { store.toDataFile(it) }
-        val returned: List<DataFile> = page.take(effectiveLimit)
-        val nextAfter =
-            when {
-                page.size > effectiveLimit -> returned.last().dataFileId
-                candidateCount > candidateLimit -> lastExamined
-                else -> null
-            }
         // The floor, last: see the class KDoc.
         if (store.meta(catalog).earliestSnapshotId > at) throw HoglakeException.Expired("snapshot $at has expired")
-        remainingMillis(deadline)
-        return PartitionLookup(
-            at,
-            resolved.tableUuid,
-            specId,
-            values,
-            aggregates,
-            returned,
-            nextAfter?.let { PartitionLookupCursor(at, it, upper, effectiveLimit, scope).encode() },
+        PartitionLookupExecutor.remainingMillis(deadline)
+        return PartitionLookupExecutor.assembleResponse(
+            at = at,
+            tableUuid = resolved.tableUuid,
+            specId = specId,
+            values = values,
+            upper = upper,
+            scope = scope,
+            aggregates = aggregates,
+            pageFiles = page,
+            candidateCount = candidateCount,
+            candidateLimit = candidateLimit,
+            lastExamined = lastExamined,
+            effectiveLimit = effectiveLimit,
         )
     }
 
@@ -313,18 +277,6 @@ internal class HoglitePartitionLookup(
         } catch (_: ArithmeticException) {
             PartitionLookupAggregates("unavailable", "overflow", null)
         }
-
-    private fun remainingMillis(deadline: Long): Long {
-        val remaining = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime())
-        if (remaining <= 0) timeout()
-        return remaining
-    }
-
-    private fun busy(): Nothing =
-        throw PartitionLookupUnavailable("busy", "partition lookup capacity is busy; retry shortly")
-
-    private fun timeout(): Nothing =
-        throw PartitionLookupUnavailable("timeout", "partition lookup exceeded its time budget")
 
     internal companion object {
         /**

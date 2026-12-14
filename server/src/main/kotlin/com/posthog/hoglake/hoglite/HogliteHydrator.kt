@@ -3,10 +3,13 @@ package com.posthog.hoglake.hoglite
 import com.fasterxml.jackson.module.kotlin.readValue
 import com.posthog.hoglake.hydrator.CatalogColumn
 import com.posthog.hoglake.hydrator.FooterFetch
-import com.posthog.hoglake.hydrator.FooterSplitOffsets
-import com.posthog.hoglake.hydrator.FooterStats
+import com.posthog.hoglake.hydrator.FooterHydration
+import com.posthog.hoglake.hydrator.FooterResolution
 import com.posthog.hoglake.hydrator.Hydrator
+import com.posthog.hoglake.hydrator.HydratorRehydrateExecutor
+import com.posthog.hoglake.hydrator.HydratorRehydrateStorage
 import com.posthog.hoglake.hydrator.ObjectStore
+import com.posthog.hoglake.hydrator.RequeueOutcome
 import com.posthog.hoglake.hydrator.TransientFetchException
 import com.posthog.hoglake.hydrator.asCatalogColumns
 import com.posthog.hoglake.model.ColumnStats
@@ -18,7 +21,6 @@ import com.posthog.hoglake.model.ObjectPrefix
 import com.posthog.hoglake.model.PartitionFieldDef
 import com.posthog.hoglake.model.RehydrateResult
 import com.posthog.hoglake.model.pathStaysUnder
-import com.posthog.hoglake.observability.Audit
 import com.posthog.hoglake.observability.Metrics
 import com.posthog.hoglake.persistence.PartialResult
 import com.posthog.hoglake.service.ExpiryService
@@ -100,80 +102,87 @@ internal class HogliteHydrator(
     private val log = KotlinLogging.logger {}
     private val footers = FooterFetch(maxWholeObjectBytes, maxFooterBytes)
 
+    private data class RequeueScope(
+        val tableId: Long?,
+        val after: Long?,
+    )
+
     override fun rehydrateFailed(
         catalog: String,
         namespace: String?,
         table: String?,
-    ): RehydrateResult {
-        var scope: Long? = null
-        var after: Long? = null
-        val result =
-            store.recorded(catalog, MaintenanceTask.HYDRATOR, MaintenanceTrigger.MANUAL) {
-                Audit.audited(
-                    "rehydrate",
-                    catalog,
-                    table?.let { "$namespace.$it" },
-                    detail = { "requeued=${it.requeued}" },
-                ) {
-                    if ((namespace == null) != (table == null)) {
-                        throw HoglakeException.Validation(
-                            "namespace and table must be supplied together (or neither, for the whole catalog)",
-                        )
+    ): RehydrateResult = HydratorRehydrateExecutor.rehydrateFailed(rehydrateStorage, catalog, namespace, table)
+
+    private val rehydrateStorage =
+        object : HydratorRehydrateStorage<RequeueScope> {
+            override fun recorded(
+                catalog: String,
+                trigger: MaintenanceTrigger,
+                block: () -> RehydrateResult,
+            ): RehydrateResult = store.recorded(catalog, MaintenanceTask.HYDRATOR, trigger, block)
+
+            override fun requeueFailed(
+                catalog: String,
+                namespace: String?,
+                table: String?,
+            ): RequeueOutcome<RequeueScope> {
+                store.meta(catalog)
+                val tableId =
+                    if (namespace != null && table != null) {
+                        store.liveTable(catalog, namespace, table).tableId
+                    } else {
+                        null
                     }
-                    store.meta(catalog)
-                    val tableId =
-                        if (namespace != null && table != null) {
-                            store.liveTable(
-                                catalog,
-                                namespace,
-                                table,
-                            ).tableId
-                        } else {
-                            null
-                        }
-                    scope = tableId
-                    // Read before the flip makes them pending again: the sweep starts after these.
-                    if (objects != null) after = refusalCursors[catalog to tableId] ?: lastFailed(catalog, tableId)
-                    val tx = HogliteTx()
-                    tx.add(
-                        "UPDATE files SET stats_state = 'pending' " +
-                            "WHERE stats_state = 'failed' AND end_snapshot IS NULL " +
-                            (if (tableId != null) "AND table_id = ? " else "") +
-                            "AND EXISTS (SELECT 1 FROM tables t WHERE t.id = files.table_id " +
-                            "AND t.dropped_snapshot IS NULL)",
-                        *(if (tableId != null) arrayOf(tableId) else emptyArray()),
-                    )
-                    val count = tx.add("SELECT changes()")
-                    val requeued =
-                        store.runTx(
-                            catalog,
-                            HogliteCatalogStore.freshTxid("rehydrate"),
-                            null,
-                            tx,
-                        )[count].firstRow()!![0].asLong()
-                    RehydrateResult(requeued)
-                }
+                // Read before the flip makes them pending again: the sweep starts after these.
+                val after =
+                    if (objects != null) {
+                        refusalCursors[catalog to tableId] ?: lastFailed(catalog, tableId)
+                    } else {
+                        null
+                    }
+                val tx = HogliteTx()
+                tx.add(
+                    "UPDATE files SET stats_state = 'pending' " +
+                        "WHERE stats_state = 'failed' AND end_snapshot IS NULL " +
+                        (if (tableId != null) "AND table_id = ? " else "") +
+                        "AND EXISTS (SELECT 1 FROM tables t WHERE t.id = files.table_id " +
+                        "AND t.dropped_snapshot IS NULL)",
+                    *(if (tableId != null) arrayOf(tableId) else emptyArray()),
+                )
+                val count = tx.add("SELECT changes()")
+                val requeued =
+                    store.runTx(
+                        catalog,
+                        HogliteCatalogStore.freshTxid("rehydrate"),
+                        null,
+                        tx,
+                    )[count].firstRow()!![0].asLong()
+                return RequeueOutcome(requeued, RequeueScope(tableId, after))
             }
-        if (objects != null) {
-            try {
-                hydratePending(catalog, scope, MaintenanceTrigger.MANUAL, after)
-            } catch (e: Exception) {
-                if (e is InterruptedException) Thread.currentThread().interrupt()
-                // The requeue committed: a lapse in the sweep or at its ledger row answers 503, not a 200
-                // that hides it (#680), also when a skip or a partial sweep carries it.
-                HogliteCatalogStore.tokenLapse(e)?.let { lapse ->
-                    if (lapse !== e) log.warn(e) { "hydration after rehydrate failed for catalog '$catalog'" }
-                    throw lapse
-                }
-                if (e is SweepSkipped) {
-                    log.warn { "rehydrate of catalog '$catalog' requeued only: ${e.message}" }
-                } else {
-                    log.error(e) { "hydration after rehydrate failed for catalog '$catalog'" }
+
+            override fun onAfterRequeue(
+                catalog: String,
+                scope: RequeueScope,
+            ) {
+                if (objects == null) return
+                try {
+                    hydratePending(catalog, scope.tableId, MaintenanceTrigger.MANUAL, scope.after)
+                } catch (e: Exception) {
+                    if (e is InterruptedException) Thread.currentThread().interrupt()
+                    // The requeue committed: a lapse in the sweep or at its ledger row answers 503, not a 200
+                    // that hides it (#680), also when a skip or a partial sweep carries it.
+                    HogliteCatalogStore.tokenLapse(e)?.let { lapse ->
+                        if (lapse !== e) log.warn(e) { "hydration after rehydrate failed for catalog '$catalog'" }
+                        throw lapse
+                    }
+                    if (e is SweepSkipped) {
+                        log.warn { "rehydrate of catalog '$catalog' requeued only: ${e.message}" }
+                    } else {
+                        log.error(e) { "hydration after rehydrate failed for catalog '$catalog'" }
+                    }
                 }
             }
         }
-        return result
-    }
 
     /**
      * One bounded sweep of [catalog]'s pending files ([tableId]'s only, when given), recorded as a
@@ -467,34 +476,45 @@ internal class HogliteHydrator(
             return
         }
         val footer = footers.read(FooterFetch.Target(file.path, file.fileSizeBytes, file.footerSize), ctx.reach.view)
-        val schema = footer.fileMetaData.schema
-        val missingFieldIds = FooterStats.missingFieldIds(schema)
-        val footerRows = footer.blocks.sumOf { it.rowCount }
-        if (footerRows != file.recordCount) {
-            log.error {
-                "REGISTRATION MISMATCH for file ${file.id} (${file.path}) of catalog '$catalog': parquet " +
-                    "footer has $footerRows rows but files.record_count is ${file.recordCount}; marking failed"
-            }
-            markFailed(ctx, file, missingFieldIds)
-            return
-        }
-        // [Hydrator]'s binding: id-bearing files against the live columns, id-less files by name
-        // against the columns visible at their begin_snapshot, encoded under each field id's latest
-        // type, live or dropped.
-        val columns =
-            if (FooterStats.usesFieldIds(schema)) {
-                ctx.liveColumns.getOrPut(file.tableId to file.schemaVersion) {
-                    store.columnsAt(catalog, file.tableId, ctx.head).asCatalogColumns()
+        val resolved =
+            when (
+                val resolution =
+                    FooterHydration.resolve(
+                        footer = footer,
+                        path = file.path,
+                        recordCount = file.recordCount,
+                        fileSizeBytes = file.fileSizeBytes,
+                        minFileBytes = minFileBytes,
+                        prefixFieldId = ctx.layouts[file.tableId],
+                        loadPrefixValue = { prefixValue(catalog, file, it, ctx.keyIndexes) },
+                        loadColumns = { usesFieldIds ->
+                            if (usesFieldIds) {
+                                ctx.liveColumns.getOrPut(file.tableId to file.schemaVersion) {
+                                    store.columnsAt(catalog, file.tableId, ctx.head).asCatalogColumns()
+                                }
+                            } else {
+                                store.columnsAt(catalog, file.tableId, file.beginSnapshot, latestTypes = true)
+                                    .asCatalogColumns()
+                            }
+                        },
+                    )
+            ) {
+                is FooterResolution.RegistrationMismatch -> {
+                    log.error {
+                        "REGISTRATION MISMATCH for file ${file.id} (${file.path}) of catalog '$catalog': parquet " +
+                            "footer has ${resolution.footerRows} rows but files.record_count is " +
+                            "${resolution.expectedRows}; marking failed"
+                    }
+                    markFailed(ctx, file, resolution.missingFieldIds)
+                    return
                 }
-            } else {
-                store.columnsAt(catalog, file.tableId, file.beginSnapshot, latestTypes = true).asCatalogColumns()
+
+                is FooterResolution.Resolved -> resolution
             }
-        val prefixFieldId = ctx.layouts[file.tableId]
-        val rawPrefix = prefixFieldId?.let { prefixValue(catalog, file, it, ctx.keyIndexes) }
-        val aggs = FooterStats.aggregate(footer, columns, file.path)
-        // The proof runs ahead of the floor: a file under it skips its stats, never the check.
-        val mismatch = prefixFieldId?.let { Hydrator.prefixMismatch(it, rawPrefix, columns, aggs) }
-        val belowFloor = file.fileSizeBytes < minFileBytes
+        val missingFieldIds = resolved.missingFieldIds
+        val aggs = resolved.aggs
+        val mismatch = resolved.mismatch
+        val belowFloor = resolved.belowFloor
         val stats =
             if (belowFloor) {
                 emptyList()
@@ -518,7 +538,7 @@ internal class HogliteHydrator(
                 "[]"
             }
         val offsetsJson =
-            FooterSplitOffsets.of(footer, file.fileSizeBytes)?.let { store.json.writeValueAsString(it) }
+            resolved.splitOffsets?.let { store.json.writeValueAsString(it) }
                 ?.takeIf { scannable(it) }
         val tx = HogliteTx()
         tx.add(
