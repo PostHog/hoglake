@@ -5,7 +5,10 @@ enum class MaintenanceService(
     internal val interval: (Config) -> Long,
     internal val bind: (App.() -> () -> Unit)? = null,
 ) {
-    MAINTENANCE_SUMMARY(Config::maintenanceSummaryIntervalMs),
+    MAINTENANCE_SUMMARY(Config::maintenanceSummaryIntervalMs, {
+        val sampler = maintenanceSummarySampler
+        { sampler.tick(cfg.maintenanceSummaryBatch) }
+    }),
     HYDRATOR(Config::hydratorIntervalMs, {
         val service = hydrator
         { service.runOnce() }

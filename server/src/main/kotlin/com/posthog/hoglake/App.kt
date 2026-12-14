@@ -373,7 +373,7 @@ class App private constructor(
         )
     }
 
-    private val maintenanceSummarySampler by lazy {
+    internal val maintenanceSummarySampler by lazy {
         MaintenanceSummarySampler(
             jdbi,
             cfg.compactionTargetBytes,
@@ -425,7 +425,7 @@ class App private constructor(
             MaintenanceService.HYDRATOR -> Unit
             MaintenanceService.RETIREMENT -> Unit
             MaintenanceService.REINDEX -> reindexService
-            MaintenanceService.MAINTENANCE_SUMMARY -> maintenanceSummarySampler
+            MaintenanceService.MAINTENANCE_SUMMARY -> Unit
             MaintenanceService.METRICS -> catalogMetrics
         }
     }
@@ -790,9 +790,6 @@ class App private constructor(
             com.posthog.hoglake.compaction.SpillDirectory.sweepLeftovers(java.nio.file.Path.of(cfg.compactionSpillDir))
         }
         val loops = BackgroundLoops()
-        loops.register("maintenance_summary", cfg.maintenanceSummaryIntervalMs) {
-            maintenanceSummarySampler.tick(cfg.maintenanceSummaryBatch)
-        }
         MaintenanceService.entries.forEach { it.register(this, loops) }
         // Default interval 0 = off for now; the manual trigger stays live.
         // The ONE jittered loop: N maintenance pods whose sweeps end
