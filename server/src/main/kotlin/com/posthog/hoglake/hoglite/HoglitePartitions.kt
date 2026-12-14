@@ -3,19 +3,13 @@ package com.posthog.hoglake.hoglite
 import com.posthog.hoglake.compaction.CompactionGrouping
 import com.posthog.hoglake.model.HoglakeException
 import com.posthog.hoglake.model.MAX_COLUMN_NESTING_DEPTH
-import com.posthog.hoglake.model.PartitionDebt
-import com.posthog.hoglake.model.PartitionGroup
 import com.posthog.hoglake.model.PartitionListing
-import com.posthog.hoglake.model.PartitionListingValue
-import com.posthog.hoglake.model.PartitionSpecField
-import com.posthog.hoglake.model.PartitionSpecSummary
 import com.posthog.hoglake.model.PartitionStatsReport
-import com.posthog.hoglake.model.PartitionValue
-import com.posthog.hoglake.model.PartitionValueDecoding
+import com.posthog.hoglake.service.PartitionFieldLabels
 import com.posthog.hoglake.service.PartitionListingBackend
+import com.posthog.hoglake.service.PartitionListingCodec
 import com.posthog.hoglake.service.PartitionListingService
 import com.posthog.hoglake.service.PartitionStatsBackend
-import com.posthog.hoglake.service.PartitionStatsService
 import com.posthog.hoglake.store.NamespaceFence
 
 /**
@@ -295,7 +289,7 @@ internal class HoglitePartitions(
         tableIds: Collection<Long>,
     ): Map<Pair<Long, Long>, List<String>> =
         tableIds.flatMap { tableId ->
-            fieldDefs(catalog, tableId).map { (specId, fields) -> (tableId to specId) to fields.map { it.first } }
+            fieldDefs(catalog, tableId).map { (specId, fields) -> (tableId to specId) to fields.map { it.name } }
         }.toMap()
 
     /** PartitionFieldLabels' live-or-latest rule, including retained parents of dropped nested sources. */
@@ -337,13 +331,7 @@ internal class HoglitePartitions(
         namespaceFence: NamespaceFence?,
     ): PartitionStatsReport =
         store.catalogOperation(catalog) {
-            if (table != null && namespace == null) {
-                throw HoglakeException.Validation("'table' filter requires 'namespace'")
-            }
-            if (limit <= 0) {
-                throw HoglakeException.Validation("limit must be positive (got $limit)")
-            }
-            val cappedLimit = limit.coerceAtMost(PartitionStatsService.MAX_LIMIT)
+            val cappedLimit = PartitionListingCodec.validateStatsParams(namespace, table, limit)
             // The 404 before the read, as on the Postgres path.
             if (namespace != null) {
                 val preNs = store.liveNamespace(catalog, namespace)
@@ -398,21 +386,17 @@ internal class HoglitePartitions(
             val names = fieldNames(catalog, top.map { it.first.tableId }.distinct())
             val partitions =
                 top.sortedWith(order).map { (g, debt) ->
-                    val fieldNames = g.specId?.let { names[g.tableId to it] } ?: emptyList()
-                    PartitionDebt(
+                    PartitionListingCodec.buildDebt(
                         namespace = g.namespace,
                         table = g.table,
                         tableUuid = java.util.UUID.fromString(g.tableUuid),
-                        partitionValues =
-                            g.values.orEmpty().mapIndexed { i, value ->
-                                PartitionValue(fieldNames.getOrElse(i) { "key_$i" }, value)
-                            },
                         specId = g.specId,
+                        values = g.values,
+                        fieldNames = g.specId?.let { names[g.tableId to it] } ?: emptyList(),
                         fileCount = g.fileCount,
                         smallFileCount = g.smallFileCount.toLong(),
                         totalBytes = g.totalBytes,
                         smallFileBytes = g.smallFileBytes,
-                        avgFileBytes = if (g.fileCount > 0) g.totalBytes / g.fileCount else 0,
                         dvCount = g.dvCount,
                         debtScore = debt,
                     )
@@ -442,9 +426,7 @@ internal class HoglitePartitions(
         namespaceFence: NamespaceFence?,
     ): PartitionListing =
         store.catalogOperation(catalog) {
-            if (limit <= 0) throw HoglakeException.Validation("limit must be positive (got $limit)")
-            if (offset < 0) throw HoglakeException.Validation("offset must be >= 0 (got $offset)")
-            val cappedLimit = limit.coerceAtMost(PartitionListingService.MAX_LIMIT)
+            val cappedLimit = PartitionListingCodec.validateListingParams(limit, offset)
             val descending = desc ?: sort.descendingByDefault
 
             // The 404 before the read, as on the Postgres path.
@@ -481,12 +463,7 @@ internal class HoglitePartitions(
                     }
                     val headSpec = store.specAt(catalog, t.tableId, head)
                     val arity = headSpec?.fields?.size ?: 0
-                    filters.firstOrNull { it.keyIndex < 0 || it.keyIndex >= arity }?.let {
-                        throw HoglakeException.Validation(
-                            "partition key_index ${it.keyIndex} is out of range for table " +
-                                "'$namespace.$table' ($arity partition keys)",
-                        )
-                    }
+                    PartitionListingCodec.validateFilterKeys(filters, arity, "$namespace.$table")
                     val groups =
                         groupsAt(catalog, ns.namespaceId, t.tableId, head, "table '$namespace.$table'") {
                             HoglakeException.Validation(
@@ -498,93 +475,45 @@ internal class HoglitePartitions(
                         }
                     Triple(t, headSpec, groups)
                 }
-            val names = fieldNames(catalog, listOf(t.tableId))
-            // Field labels WITH transforms for decoding (PartitionFieldLabels'
-            // Field carries transform + param; rebuild that here — the names
-            // map above flattens them away).
             val fieldsBySpec = fieldDefs(catalog, t.tableId)
-            val spec =
-                headSpec?.let { s ->
-                    val fields = fieldsBySpec[s.specId] ?: emptyList()
-                    PartitionSpecSummary(
-                        specId = s.specId,
-                        fields =
-                            s.fields.mapIndexed { i, f ->
-                                PartitionSpecField(
-                                    field = fields.getOrNull(i)?.first ?: "key_$i",
-                                    transform = f.transform.wire,
-                                    transformParam = f.transformParam,
-                                    sourceFieldId = f.sourceFieldId,
-                                )
-                            },
-                    )
-                }
-            val decoded =
+            val spec = headSpec?.let { PartitionListingCodec.summarizeSpec(it, fieldsBySpec[it.specId].orEmpty()) }
+            val rows =
                 groups.map { g ->
-                    val fields = g.specId?.let { fieldsBySpec[it] } ?: emptyList()
-                    val values =
-                        g.values.orEmpty().mapIndexed { i, raw ->
-                            val f = fields.getOrNull(i)
-                            PartitionListingValue(
-                                field = f?.first ?: "key_$i",
-                                raw = raw,
-                                decoded =
-                                    PartitionValueDecoding.decode(
-                                        f?.second ?: "identity",
-                                        raw,
-                                        f?.third,
-                                    ),
-                            )
-                        }
-                    DecodedGroup(
+                    PartitionListingCodec.RawGroup(
                         specId = g.specId,
-                        group =
-                            PartitionGroup(
-                                specId = g.specId,
-                                values = values,
-                                fileCount = g.fileCount,
-                                smallFileCount = g.smallFileCount.toLong(),
-                                totalBytes = g.totalBytes,
-                                smallFileBytes = g.smallFileBytes,
-                                avgFileBytes = if (g.fileCount > 0) g.totalBytes / g.fileCount else 0,
-                                dvCount = g.dvCount,
-                                debtScore = g.debt(smallFileThresholdBytes, minInputFiles, maxInputFiles),
-                                // Always measured here — there is no sample to
-                                // be unpublished.
-                                recordCount = g.recordCount,
-                                lastWrittenSnapshot = g.newestBeginSnapshot,
-                            ),
+                        values = g.values.orEmpty(),
+                        fileCount = g.fileCount,
+                        smallFileCount = g.smallFileCount.toLong(),
+                        totalBytes = g.totalBytes,
+                        smallFileBytes = g.smallFileBytes,
+                        dvCount = g.dvCount,
+                        debtScore = g.debt(smallFileThresholdBytes, minInputFiles, maxInputFiles),
+                        recordCount = g.recordCount,
+                        newestBeginSnapshot = g.newestBeginSnapshot,
                     )
                 }
-            val matching =
-                decoded.filter { d ->
-                    filters.all { f ->
-                        val value = d.group.values.getOrNull(f.keyIndex) ?: return@all false
-                        if (f.text.isEmpty()) {
-                            value.decoded == null
-                        } else {
-                            value.decoded != null && value.decoded.startsWith(f.text, ignoreCase = true)
-                        }
-                    }
-                }
-            val ordered = matching.sortedWith(comparator(sort, descending))
-            return PartitionListing(
+            return PartitionListingCodec.assembleListing(
+                rows = rows,
+                fieldsBySpec = fieldsBySpec,
+                measured = true,
+                spec = spec,
                 sampledAt = null,
                 sampleStarted = null,
                 sampledSnapshotId = null,
-                spec = spec,
-                total = matching.size,
-                staleSpecGroups = matching.count { it.specId != headSpec?.specId },
-                partitions = ordered.drop(offset).take(cappedLimit).map { it.group },
                 tableUuid = t.tableUuid,
+                filters = filters,
+                sort = sort,
+                descending = descending,
+                offset = offset,
+                cappedLimit = cappedLimit,
             )
         }
 
-    /** (spec_id -> [(displayName, transform, transformParam)]) for one table — PartitionFieldLabels over the tenant. */
+    /** (spec_id -> PartitionFieldLabels.Field list) for one table — PartitionFieldLabels over the tenant. */
     private fun fieldDefs(
         catalog: String,
         tableId: Long,
-    ): Map<Long, List<Triple<String, String, Int?>>> {
+    ): Map<Long, List<PartitionFieldLabels.Field>> {
         val paths = columnPaths(catalog, tableId)
         val rows =
             store.queryCatalog(
@@ -599,83 +528,18 @@ internal class HoglitePartitions(
                     Array<com.posthog.hoglake.model.PartitionFieldDef>::class.java,
                 )
             row[0].asLong() to
-                fields.map { f ->
+                fields.mapIndexed { i, f ->
                     val column = paths[f.sourceFieldId] ?: "field_${f.sourceFieldId}"
-                    Triple(
-                        if (f.transform.wire == "identity") column else "${column}_${f.transform.wire}",
-                        f.transform.wire,
-                        f.transformParam,
+                    PartitionFieldLabels.Field(
+                        keyIndex = i,
+                        name = if (f.transform.wire == "identity") column else "${column}_${f.transform.wire}",
+                        transform = f.transform.wire,
+                        transformParam = f.transformParam,
+                        sourceFieldId = f.sourceFieldId,
                     )
                 }
         }
     }
-
-    private class DecodedGroup(val specId: Long?, val group: PartitionGroup) {
-        /** (decoded, raw) per value — the partition sort's key, nulls first. */
-        val sortKey: List<Pair<String?, String?>> = group.values.map { it.decoded to it.raw }
-    }
-
-    /** The ordering, PartitionListingService.comparator verbatim. */
-    private fun comparator(
-        sort: PartitionListingService.SortColumn,
-        descending: Boolean,
-    ): Comparator<DecodedGroup> {
-        val tuple = Comparator<DecodedGroup> { a, b -> compareTuples(a.sortKey, b.sortKey) }
-        if (sort == PartitionListingService.SortColumn.PARTITION) {
-            return if (descending) tuple.reversed() else tuple
-        }
-        val measure =
-            Comparator<DecodedGroup> { a, b ->
-                val x = measureOf(sort, a) ?: 0L
-                val y = measureOf(sort, b) ?: 0L
-                if (descending) y.compareTo(x) else x.compareTo(y)
-            }
-        return measure.thenComparing(tuple)
-    }
-
-    private fun measureOf(
-        sort: PartitionListingService.SortColumn,
-        d: DecodedGroup,
-    ): Long? =
-        when (sort) {
-            PartitionListingService.SortColumn.PARTITION -> null
-            PartitionListingService.SortColumn.FILES -> d.group.fileCount
-            PartitionListingService.SortColumn.SMALL_FILES -> d.group.smallFileCount
-            PartitionListingService.SortColumn.DEBT -> d.group.debtScore
-            PartitionListingService.SortColumn.TOTAL_SIZE -> d.group.totalBytes
-            PartitionListingService.SortColumn.AVG_SIZE -> d.group.avgFileBytes
-            PartitionListingService.SortColumn.DVS -> d.group.dvCount
-            PartitionListingService.SortColumn.ROWS -> d.group.recordCount
-            PartitionListingService.SortColumn.LAST_WRITTEN -> d.group.lastWrittenSnapshot
-        }
-
-    /** Element-wise, nulls first; the shorter tuple sorts first on a tie. */
-    private fun compareTuples(
-        a: List<Pair<String?, String?>>,
-        b: List<Pair<String?, String?>>,
-    ): Int {
-        for (i in 0 until minOf(a.size, b.size)) {
-            val c = compareValue(a[i].first, b[i].first)
-            if (c != 0) return c
-            val r = compareValue(a[i].second, b[i].second)
-            if (r != 0) return r
-        }
-        return a.size.compareTo(b.size)
-    }
-
-    private fun compareValue(
-        a: String?,
-        b: String?,
-    ): Int =
-        if (a == null && b == null) {
-            0
-        } else if (a == null) {
-            -1
-        } else if (b == null) {
-            1
-        } else {
-            a.compareTo(b)
-        }
 
     /**
      * PG's one-dimensional text[] order: whole NULL and null elements LAST,

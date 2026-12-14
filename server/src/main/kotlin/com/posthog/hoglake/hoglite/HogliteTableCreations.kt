@@ -7,19 +7,12 @@ import com.posthog.hoglake.model.FileRegistration
 import com.posthog.hoglake.model.HoglakeException
 import com.posthog.hoglake.model.NamespaceInfo
 import com.posthog.hoglake.model.initialColumns
-import com.posthog.hoglake.model.pathStaysUnder
-import com.posthog.hoglake.model.validateFooterSize
-import com.posthog.hoglake.observability.Audit
-import com.posthog.hoglake.observability.Metrics
-import com.posthog.hoglake.service.AlterService
-import com.posthog.hoglake.service.Identifiers
 import com.posthog.hoglake.service.NameResolution
 import com.posthog.hoglake.service.TableCreation
 import com.posthog.hoglake.service.TableCreationBackend
 import com.posthog.hoglake.service.TableCreationDefinition
 import com.posthog.hoglake.service.TableCreationDefinitionCodec
-import com.posthog.hoglake.service.TableMetadata
-import com.posthog.hoglake.service.requireOperationMetadata
+import com.posthog.hoglake.service.TableCreationProtocol
 import com.posthog.hoglake.store.NamespaceFence
 import java.time.Instant
 import java.time.temporal.ChronoUnit
@@ -66,7 +59,13 @@ internal class HogliteTableCreations(
         namespaceFence: NamespaceFence?,
     ): TableCreation {
         var replay = false
-        return observed("prepare", catalog, operationId, { if (replay) "replayed" else it.state }, { definition }) {
+        return TableCreationProtocol.observed(
+            "prepare",
+            catalog,
+            operationId,
+            { if (replay) "replayed" else it.state },
+            { definition },
+        ) {
             store.catalogOperation(catalog) {
                 val meta = store.meta(catalog)
                 val encoded = TableCreationDefinitionCodec.encode(definition)
@@ -76,19 +75,7 @@ internal class HogliteTableCreations(
                     requireSameDefinition(existing, definition, operationId)
                     return@catalogOperation existing
                 }
-                // hoglake refuses a malformed definition at PREPARE, so the
-                // receipt never records something publish must reject.
-                TableMetadata.validateComment(definition.comment)
-                TableMetadata.validateProperties(definition.properties)
-                Identifiers.validate("table", definition.name)
-                if (definition.columns.isEmpty()) {
-                    throw HoglakeException.Validation("table '${definition.name}' must have at least one column")
-                }
-                com.posthog.hoglake.service.ColumnTrees.validate(definition.columns)
-                val cols = initialColumns(definition.columns)
-                AlterService.validatePartitionFields(cols, definition.partitionFields)
-                AlterService.validateSortFields(cols, definition.sortFields)
-                Identifiers.validate("namespace", definition.namespace)
+                TableCreationProtocol.validateDefinition(definition)
                 val ns = store.liveNamespace(catalog, definition.namespace)
                 namespaceFence?.check(ns)
                 // Sibling columns that differ only by case, and `_hog` in
@@ -100,34 +87,29 @@ internal class HogliteTableCreations(
                     colliding = store.collidingNames.at(catalog, ns.namespaceId),
                 )
                 definition.replacement?.let {
-                    if (it.expectedTableUuid != null) requireOperationMetadata(definition.author, definition.message)
-                    if (it.readSnapshot < meta.earliestSnapshotId || it.readSnapshot > meta.head) {
-                        throw HoglakeException.CommitConflict("replacement read snapshot is not retained")
-                    }
+                    TableCreationProtocol.validateReplacementSnapshot(
+                        it,
+                        meta.earliestSnapshotId,
+                        meta.head,
+                        definition.author,
+                        definition.message,
+                    )
                     val target =
                         tableAtOrNull(catalog, ns, definition.namespace, definition.name, it.readSnapshot)
-                    if (target?.tableUuid != it.expectedTableUuid) {
-                        throw HoglakeException.CommitConflict("replacement target does not match read snapshot")
-                    }
-                    // TableCreationService.prepare: no receipt is ever prepared
-                    // for a replacement no definition could publish. Live at head
-                    // is sound because the option has no unset; a set after the
-                    // read snapshot is `target_changed` at publish, and publish's
-                    // definition check below is the backstop.
-                    if (target != null && store.liveLayouts(catalog).containsKey(target.tableId)) {
-                        throw HoglakeException.Validation(
-                            "cannot replace table '${definition.namespace}.${definition.name}': it has the " +
-                                "object-prefix layout (object_prefix_field), which a replacement would not carry " +
-                                "over; drop the table and create it instead",
-                        )
-                    }
+                    val hasLayout = target != null && store.liveLayouts(catalog).containsKey(target.tableId)
+                    TableCreationProtocol.validateReplacementTarget(
+                        definition.namespace,
+                        definition.name,
+                        it,
+                        target?.tableUuid,
+                        hasLayout,
+                    )
                 }
                 // The receipt's write path carries a server-generated identity:
                 // even a future catalog recreation and reused operation id
                 // cannot reuse old object paths.
                 val tableUuid = UUID.randomUUID()
-                val namespacePath = if (ns.containment == null) "" else "${ns.name}/"
-                val writePath = meta.dataPath.trimEnd('/') + "/data/$namespacePath$tableUuid/"
+                val writePath = TableCreationProtocol.writePath(meta.dataPath, ns, tableUuid)
                 val now = Instant.now()
                 val tx = HogliteTx()
                 if (namespaceFence != null) store.addNamespaceFence(tx, namespaceFence)
@@ -181,7 +163,13 @@ internal class HogliteTableCreations(
     ): TableCreation {
         var replay = false
         var attempted: TableCreationDefinition? = null
-        return observed("abort", catalog, operationId, { if (replay) "replayed" else it.state }, { attempted }) {
+        return TableCreationProtocol.observed(
+            "abort",
+            catalog,
+            operationId,
+            { if (replay) "replayed" else it.state },
+            { attempted },
+        ) {
             store.catalogOperation(catalog) {
                 val operation = store.loadCreationOrThrow(catalog, operationId)
                 attempted = operation.definition
@@ -211,7 +199,13 @@ internal class HogliteTableCreations(
     ): TableCreation {
         var replay = false
         var attempted: TableCreationDefinition? = null
-        return observed("publish", catalog, operationId, { if (replay) "replayed" else it.state }, { attempted }) {
+        return TableCreationProtocol.observed(
+            "publish",
+            catalog,
+            operationId,
+            { if (replay) "replayed" else it.state },
+            { attempted },
+        ) {
             store.catalogOperation(catalog) {
                 val meta = store.meta(catalog)
                 val operation = store.loadCreationOrThrow(catalog, operationId)
@@ -224,16 +218,7 @@ internal class HogliteTableCreations(
                     return@catalogOperation operation
                 }
                 if (operation.state == "aborted") return@catalogOperation operation
-                if (files.size > 10000) throw HoglakeException.Validation("too many files")
-                if (files.map { it.path }.toSet().size != files.size) {
-                    throw HoglakeException.Validation("duplicate file paths")
-                }
-                files.forEach {
-                    if (!it.path.startsWith(operation.writePath) || !pathStaysUnder(it.path, operation.writePath)) {
-                        throw HoglakeException.Validation("file outside operation write_path")
-                    }
-                    it.validateFooterSize(required = true)
-                }
+                TableCreationProtocol.validatePublishFiles(files, operation.writePath)
                 val definition = operation.definition
                 // The namespace resolves by fold to its stored name, which the
                 // new rows carry and the containment check compares.
@@ -443,12 +428,7 @@ internal class HogliteTableCreations(
                 // binary) must land as a durable rejection, not a 422 that
                 // strands the receipt prepared forever.
                 try {
-                    TableMetadata.validateComment(definition.comment)
-                    TableMetadata.validateProperties(definition.properties)
-                    Identifiers.validate("table", definition.name)
-                    com.posthog.hoglake.service.ColumnTrees.validate(definition.columns)
-                    AlterService.validatePartitionFields(cols, definition.partitionFields)
-                    AlterService.validateSortFields(cols, definition.sortFields)
+                    TableCreationProtocol.validateDefinition(definition)
                     // CatalogService.createTable's backstop: replacing a table
                     // with the object-prefix layout would mint an incarnation
                     // without it under the same path scope. Reaching here means
@@ -746,37 +726,6 @@ internal class HogliteTableCreations(
         }
         return store.loadCreationOrThrow(catalog, operationId)
     }
-
-    private fun observed(
-        action: String,
-        catalog: String,
-        operation: UUID,
-        outcome: (TableCreation) -> String,
-        attemptedDefinition: () -> TableCreationDefinition? = { null },
-        block: () -> TableCreation,
-    ): TableCreation =
-        Audit.audited(
-            "table_creation_$action",
-            catalog,
-            operation.toString(),
-            successOutcome = outcome,
-            actor = { (it?.definition ?: attemptedDefinition())?.author },
-            message = { (it?.definition ?: attemptedDefinition())?.message },
-            detail = { "operation=$operation state=${it.state} snapshot=${it.snapshotId}" },
-        ) {
-            // The block returns only after its database transaction commits or rolls back.
-            val result =
-                try {
-                    block()
-                } catch (e: Throwable) {
-                    Metrics.tableCreationRecorded(catalog, action, Audit.failureOutcome(e))
-                    throw e
-                }
-            val status = outcome(result)
-            Metrics.tableCreationRecorded(catalog, action, status)
-            if (action == "publish" && status == "committed") Metrics.commitRecorded(catalog, "committed")
-            result
-        }
 
     /** registerInitialFiles checks this under PG's lock; the guard closes our preflight-to-tx gap. */
     private fun guardContainment(

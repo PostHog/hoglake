@@ -4,6 +4,7 @@ import com.posthog.hoglake.model.HoglakeException
 import com.posthog.hoglake.model.pathStaysUnder
 import com.posthog.hoglake.service.UploadBackend
 import com.posthog.hoglake.service.UploadClaim
+import com.posthog.hoglake.service.UploadProtocol
 import com.posthog.hoglake.store.NamespaceFence
 import java.time.Instant
 import java.time.temporal.ChronoUnit
@@ -41,68 +42,63 @@ internal class HogliteUploads(
         kind: String,
         namespaceFence: NamespaceFence?,
     ): UploadClaim =
-        store.catalogOperation(catalog) {
-            if (kind !in setOf("data", "delete")) throw HoglakeException.Validation("invalid upload file_kind")
-            val normalized = prefix.trimEnd('/')
-            // meta read: the catalog 404 and the data_path the prefix must
-            // stay under — verified against placement when configured.
-            val trusted = store.trustedDataPath(catalog, store.meta(catalog))
-            val dataPath =
-                store.placedDataPath(catalog, trusted, store.dataPathTemplate, "upload") { placed ->
-                    HoglakeException.DataPathUnverified(
-                        "upload claim refused: catalog '$catalog' data_path does not match placement '$placed' " +
-                            "under HOGLAKE_HOGLITE_DATA_PATH_TEMPLATE",
+        UploadProtocol.audited("upload_claim", catalog) {
+            store.catalogOperation(catalog) {
+                UploadProtocol.validateKind(kind)
+                // meta read: the catalog 404 and the data_path the prefix must
+                // stay under — verified against placement when configured.
+                val trusted = store.trustedDataPath(catalog, store.meta(catalog))
+                val dataPath =
+                    store.placedDataPath(catalog, trusted, store.dataPathTemplate, "upload") { placed ->
+                        HoglakeException.DataPathUnverified(
+                            "upload claim refused: catalog '$catalog' data_path does not match placement '$placed' " +
+                                "under HOGLAKE_HOGLITE_DATA_PATH_TEMPLATE",
+                        )
+                    }
+                val (normalized, path) = UploadProtocol.buildUploadTarget(prefix, kind, dataPath)
+                val now = Instant.now()
+                val expires = now.plus(24, ChronoUnit.HOURS)
+                // The path is a fresh random UUID, so this races nothing;
+                // INSERT OR IGNORE makes a retry of the SAME upload_id
+                // idempotent, and the identity check below rejects a reuse
+                // that changed the definition. Claim, renew and abandon are
+                // replay-safe (runTx's default): each sets a state its replay
+                // re-sets, so an unknown outcome keeps its Retry-After.
+                store.runTx(
+                    catalog,
+                    HogliteCatalogStore.freshTxid("upload-claim"),
+                    null,
+                    HogliteTx().apply {
+                        if (namespaceFence != null) store.addNamespaceFence(this, namespaceFence)
+                        add(
+                            "INSERT OR IGNORE INTO uploads(upload_id, owner, prefix, file_kind, path, state, " +
+                                "claimed_at, expires_at) VALUES (?, ?, ?, ?, ?, 'active', ?, ?)",
+                            id.toString(),
+                            owner.toString(),
+                            normalized,
+                            kind,
+                            path,
+                            HogliteSchema.fmt(now),
+                            HogliteSchema.fmt(expires),
+                        )
+                    },
+                )
+                val claim = load(catalog, id)
+                UploadProtocol.verifyClaimIdentity(claim, owner, normalized, kind)
+                // A retry returns the STORED row (INSERT OR IGNORE kept it), whose
+                // path a tenant writer can rewrite with raw SQL while keeping its
+                // owner, prefix and kind (#668). The path is a write destination,
+                // so it is held to the trusted data_path (audited and counted when
+                // outside it) and to the claim's own prefix before it is handed out.
+                val inside = store.underTrustedPrefix(catalog, dataPath, "upload", listOf(claim)) { listOf(it.path) }
+                if (inside.isEmpty() || !pathStaysUnder(claim.path, "$normalized/")) {
+                    throw HoglakeException.CommitConflict(
+                        "upload '$id' has a stored path outside its prefix or the catalog data_path; " +
+                            "claim a new upload id",
                     )
                 }
-            val path = "$normalized/trino-upload/${UUID.randomUUID()}.${if (kind == "data") "parquet" else "puffin"}"
-            val root = dataPath.trimEnd('/') + "/"
-            if (!pathStaysUnder(path, root)) {
-                throw HoglakeException.Validation("upload prefix must stay under the catalog data_path")
+                claim
             }
-            val now = Instant.now()
-            val expires = now.plus(24, ChronoUnit.HOURS)
-            // The path is a fresh random UUID, so this races nothing;
-            // INSERT OR IGNORE makes a retry of the SAME upload_id
-            // idempotent, and the identity check below rejects a reuse
-            // that changed the definition. Claim, renew and abandon are
-            // replay-safe (runTx's default): each sets a state its replay
-            // re-sets, so an unknown outcome keeps its Retry-After.
-            store.runTx(
-                catalog,
-                HogliteCatalogStore.freshTxid("upload-claim"),
-                null,
-                HogliteTx().apply {
-                    if (namespaceFence != null) store.addNamespaceFence(this, namespaceFence)
-                    add(
-                        "INSERT OR IGNORE INTO uploads(upload_id, owner, prefix, file_kind, path, state, " +
-                            "claimed_at, expires_at) VALUES (?, ?, ?, ?, ?, 'active', ?, ?)",
-                        id.toString(),
-                        owner.toString(),
-                        normalized,
-                        kind,
-                        path,
-                        HogliteSchema.fmt(now),
-                        HogliteSchema.fmt(expires),
-                    )
-                },
-            )
-            val claim = load(catalog, id)
-            if (claim.owner != owner || claim.prefix != normalized || claim.fileKind != kind) {
-                throw HoglakeException.CommitConflict("upload identity was reused with a different definition")
-            }
-            // A retry returns the STORED row (INSERT OR IGNORE kept it), whose
-            // path a tenant writer can rewrite with raw SQL while keeping its
-            // owner, prefix and kind (#668). The path is a write destination,
-            // so it is held to the trusted data_path (audited and counted when
-            // outside it) and to the claim's own prefix before it is handed out.
-            val inside = store.underTrustedPrefix(catalog, dataPath, "upload", listOf(claim)) { listOf(it.path) }
-            if (inside.isEmpty() || !pathStaysUnder(claim.path, "$normalized/")) {
-                throw HoglakeException.CommitConflict(
-                    "upload '$id' has a stored path outside its prefix or the catalog data_path; " +
-                        "claim a new upload id",
-                )
-            }
-            return claim
         }
 
     /** Renewal may win against expiry, but can never revive a fenced claim. */
@@ -110,21 +106,23 @@ internal class HogliteUploads(
         catalog: String,
         owner: UUID,
     ): Int =
-        store.catalogOperation(catalog) {
-            store.meta(catalog)
-            val expires = HogliteSchema.fmt(Instant.now().plus(24, ChronoUnit.HOURS))
-            val tx = HogliteTx()
-            val idx =
-                tx.add(
-                    "UPDATE uploads SET expires_at = ? WHERE owner = ? AND state = 'active'",
-                    expires,
-                    owner.toString(),
-                )
-            // Replay-safe as a FRESH renewal (#682), not a repeat: a retry
-            // after a lost answer extends the claims active then, from
-            // then, those made since included, as the next renewal would.
-            return store.runTx(catalog, HogliteCatalogStore.freshTxid("upload-renew"), null, tx)[idx]
-                .affected.toInt()
+        UploadProtocol.audited("upload_renew", catalog) {
+            store.catalogOperation(catalog) {
+                store.meta(catalog)
+                val expires = HogliteSchema.fmt(Instant.now().plus(24, ChronoUnit.HOURS))
+                val tx = HogliteTx()
+                val idx =
+                    tx.add(
+                        "UPDATE uploads SET expires_at = ? WHERE owner = ? AND state = 'active'",
+                        expires,
+                        owner.toString(),
+                    )
+                // Replay-safe as a FRESH renewal (#682), not a repeat: a retry
+                // after a lost answer extends the claims active then, from
+                // then, those made since included, as the next renewal would.
+                store.runTx(catalog, HogliteCatalogStore.freshTxid("upload-renew"), null, tx)[idx]
+                    .affected.toInt()
+            }
         }
 
     override fun abandon(
@@ -132,23 +130,25 @@ internal class HogliteUploads(
         owner: UUID,
         paths: List<String>,
     ): Int =
-        store.catalogOperation(catalog) {
-            store.meta(catalog)
-            if (paths.size > 10000) throw HoglakeException.Validation("too many upload paths")
-            if (paths.isEmpty()) return 0
-            // Registered claims are immutable: abort cannot retract a
-            // publication with an unknown response. The state predicate
-            // enforces that.
-            val tx = HogliteTx()
-            val idx =
-                tx.add(
-                    "UPDATE uploads SET state = 'abandoned' " +
-                        "WHERE owner = ? AND state = 'active' AND path IN (${paths.joinToString(",") { "?" }})",
-                    owner.toString(),
-                    *paths.toTypedArray(),
-                )
-            return store.runTx(catalog, HogliteCatalogStore.freshTxid("upload-abandon"), null, tx)[idx]
-                .affected.toInt()
+        UploadProtocol.audited("upload_abandon", catalog) {
+            store.catalogOperation(catalog) {
+                store.meta(catalog)
+                UploadProtocol.validateAbandonPaths(paths)
+                if (paths.isEmpty()) return@catalogOperation 0
+                // Registered claims are immutable: abort cannot retract a
+                // publication with an unknown response. The state predicate
+                // enforces that.
+                val tx = HogliteTx()
+                val idx =
+                    tx.add(
+                        "UPDATE uploads SET state = 'abandoned' " +
+                            "WHERE owner = ? AND state = 'active' AND path IN (${paths.joinToString(",") { "?" }})",
+                        owner.toString(),
+                        *paths.toTypedArray(),
+                    )
+                store.runTx(catalog, HogliteCatalogStore.freshTxid("upload-abandon"), null, tx)[idx]
+                    .affected.toInt()
+            }
         }
 
     /**
@@ -163,26 +163,28 @@ internal class HogliteUploads(
         catalog: String,
         limit: Int,
     ): Int =
-        store.catalogOperation(catalog) {
-            if (limit !in 1..10000) throw HoglakeException.Validation("limit must be between 1 and 10000")
-            // No trusted-data_path gate: the sweep only QUEUES removal rows
-            // (cleanup, gated, is what deletes; #668). The claim above is
-            // gated, because a claim licenses a write.
-            store.meta(catalog)
-            val now = HogliteSchema.now()
-            val restBefore = HogliteSchema.fmt(Instant.now().minusSeconds(ledgerRetentionSeconds))
-            val candidates =
-                store.queryCatalog(
-                    catalog,
-                    "SELECT upload_id FROM uploads " +
-                        "WHERE (state = 'active' AND expires_at <= ?) " +
-                        "OR (state = 'abandoned' AND (scheduled_at IS NULL OR scheduled_at <= ?)) " +
-                        "ORDER BY upload_id LIMIT ?",
-                    now,
-                    restBefore,
-                    limit.toLong(),
-                ).rows.map { it[0].asString() }
-            return candidates.sumOf { id -> fenceAndQueue(catalog, id, now, restBefore) }
+        UploadProtocol.audited("upload_schedule_expired", catalog) {
+            store.catalogOperation(catalog) {
+                UploadProtocol.validateScheduleLimit(limit)
+                // No trusted-data_path gate: the sweep only QUEUES removal rows
+                // (cleanup, gated, is what deletes; #668). The claim above is
+                // gated, because a claim licenses a write.
+                store.meta(catalog)
+                val now = HogliteSchema.now()
+                val restBefore = HogliteSchema.fmt(Instant.now().minusSeconds(ledgerRetentionSeconds))
+                val candidates =
+                    store.queryCatalog(
+                        catalog,
+                        "SELECT upload_id FROM uploads " +
+                            "WHERE (state = 'active' AND expires_at <= ?) " +
+                            "OR (state = 'abandoned' AND (scheduled_at IS NULL OR scheduled_at <= ?)) " +
+                            "ORDER BY upload_id LIMIT ?",
+                        now,
+                        restBefore,
+                        limit.toLong(),
+                    ).rows.map { it[0].asString() }
+                candidates.sumOf { id -> fenceAndQueue(catalog, id, now, restBefore) }
+            }
         }
 
     /** Fence one claim and queue its path; 1 if fenced, 0 if it stopped qualifying. */
