@@ -2388,9 +2388,13 @@ class HogliteCatalogStore(
                         sanitized?.let { json.writeValueAsString(it) },
                         f.splitOffsets?.let { json.writeValueAsString(it) },
                     )
-                    rowOffset = Math.addExact(rowOffset, f.recordCount)
-                    totalRecords = Math.addExact(totalRecords, f.recordCount)
-                    totalBytes = Math.addExact(totalBytes, f.fileSizeBytes)
+                    try {
+                        rowOffset = Math.addExact(rowOffset, f.recordCount)
+                        totalRecords = Math.addExact(totalRecords, f.recordCount)
+                        totalBytes = Math.addExact(totalBytes, f.fileSizeBytes)
+                    } catch (_: ArithmeticException) {
+                        throw HoglakeException.Validation("initial file totals overflow 64-bit integer")
+                    }
                 }
                 tx.add("UPDATE tables SET next_row_id = next_row_id + $rowOffset WHERE id = $newIdSql")
                 tx.add(

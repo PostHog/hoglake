@@ -238,6 +238,7 @@ class ScopedNamespaceDispatchTest {
         var lastNamespaceFence: NamespaceFence? = null
         var lastDropViewUuid: UUID? = null
         var usedKeysetListing = false
+        var lastReadDeadlineNanos: Long? = null
         var onBeforeDropNamespace: (() -> Unit)? = null
 
         val store: CatalogStore =
@@ -250,6 +251,7 @@ class ScopedNamespaceDispatchTest {
                     "listNamespaces" -> namespaces.values.toList()
                     "listNamespacesPage" -> {
                         usedKeysetListing = true
+                        lastReadDeadlineNanos = com.posthog.hoglake.hoglite.HogliteClient.activeDeadlineNanos()
                         val after = args!![1] as String?
                         val limit = args[2] as Int
                         val filtered =
@@ -1301,5 +1303,130 @@ class ScopedNamespaceDispatchTest {
                     )
                 }
             assertThat(blankDialect.status).isEqualTo(HttpStatusCode.BadRequest)
+        }
+
+    @Test
+    fun `writable scoped session cannot mutate unmarked shared namespaces and reads enforce a shared deadline`() =
+        testApplication {
+            val fake = FakeCatalog()
+            // Add an empty unmarked shared namespace plus a table and view in unmarked `org_shared`.
+            val emptySharedId = fake.nextNsId.incrementAndGet()
+            fake.namespaces["shared_empty"] = NamespaceInfo(emptySharedId, "shared_empty", null)
+            val sharedTableUuid = UUID.randomUUID()
+            fake.tables["org_shared" to "shared_metrics"] =
+                TableInfo(
+                    tableId = 199L,
+                    tableUuid = sharedTableUuid,
+                    namespace = "org_shared",
+                    name = "shared_metrics",
+                    columns = listOf(Column(1L, 0, ColumnDef("id", ColType.LONG, nullable = false))),
+                    readSnapshotId = 5L,
+                    recordCount = 1L,
+                    fileCount = 1L,
+                    fileSizeBytes = 128L,
+                    deleteCount = 0L,
+                )
+            val sharedViewUuid = UUID.randomUUID()
+            fake.views["org_shared" to "shared_v"] =
+                ViewInfo(
+                    viewId = 900L,
+                    viewUuid = sharedViewUuid,
+                    namespace = "org_shared",
+                    name = "shared_v",
+                    dialect = "trino",
+                    sql = "SELECT 1",
+                )
+            application { harness(config(), fake = fake) }
+            val rwTok = writableToken()
+            val base = "$LOCAL_ONLY_PREFIX/catalogs/example-catalog"
+
+            // Reads of unmarked shared namespaces remain allowed.
+            assertThat(
+                client.get("$base/namespaces/org_shared/tables") {
+                    header(HttpHeaders.Authorization, "Bearer $rwTok")
+                }.status,
+            ).isEqualTo(HttpStatusCode.OK)
+
+            // Every mutation against an unmarked shared namespace must be refused with 403 Forbidden.
+            assertThat(
+                client.delete("$base/namespaces/shared_empty?namespace_id=$emptySharedId") {
+                    header(HttpHeaders.Authorization, "Bearer $rwTok")
+                }.status,
+            ).isEqualTo(HttpStatusCode.Forbidden)
+            assertThat(fake.namespaces).containsKey("shared_empty")
+
+            assertThat(
+                client.post("$base/namespaces/org_shared/tables") {
+                    header(HttpHeaders.Authorization, "Bearer $rwTok")
+                    setBody("""{"name":"hijack","columns":[{"name":"x","type":"int"}]}""")
+                }.status,
+            ).isEqualTo(HttpStatusCode.Forbidden)
+
+            assertThat(
+                client.delete("$base/namespaces/org_shared/tables/shared_metrics?table_uuid=$sharedTableUuid") {
+                    header(HttpHeaders.Authorization, "Bearer $rwTok")
+                }.status,
+            ).isEqualTo(HttpStatusCode.Forbidden)
+
+            assertThat(
+                client.post("$base/namespaces/org_shared/tables/shared_metrics/commit") {
+                    header(HttpHeaders.Authorization, "Bearer $rwTok")
+                    setBody(
+                        """{"table_uuid":"$sharedTableUuid","base_snapshot_id":1,""" +
+                            """"add_files":[{"path":"s3://example-customer/tables/a.parquet",""" +
+                            """"record_count":1,"file_size_bytes":10}]}""",
+                    )
+                }.status,
+            ).isEqualTo(HttpStatusCode.Forbidden)
+
+            assertThat(
+                client.post("$base/namespaces/org_shared/tables/shared_metrics/alter") {
+                    header(HttpHeaders.Authorization, "Bearer $rwTok")
+                    setBody(
+                        """{"table_uuid":"$sharedTableUuid","op":"add_column",""" +
+                            """"column":{"name":"z","type":"int","nullable":true}}""",
+                    )
+                }.status,
+            ).isEqualTo(HttpStatusCode.Forbidden)
+
+            assertThat(
+                client.post("$base/namespaces/org_shared/tables/shared_metrics/truncate") {
+                    header(HttpHeaders.Authorization, "Bearer $rwTok")
+                    setBody("""{"table_uuid":"$sharedTableUuid"}""")
+                }.status,
+            ).isEqualTo(HttpStatusCode.Forbidden)
+
+            assertThat(
+                client.post("$base/namespaces/org_shared/views") {
+                    header(HttpHeaders.Authorization, "Bearer $rwTok")
+                    setBody("""{"name":"bad_v","dialect":"trino","sql":"SELECT 1"}""")
+                }.status,
+            ).isEqualTo(HttpStatusCode.Forbidden)
+
+            assertThat(
+                client.delete("$base/namespaces/org_shared/views/shared_v?view_uuid=$sharedViewUuid") {
+                    header(HttpHeaders.Authorization, "Bearer $rwTok")
+                }.status,
+            ).isEqualTo(HttpStatusCode.Forbidden)
+
+            assertThat(
+                client.post("$base/namespaces/org_shared/views/shared_v/rename") {
+                    header(HttpHeaders.Authorization, "Bearer $rwTok")
+                    setBody("""{"new_name":"renamed_v"}""")
+                }.status,
+            ).isEqualTo(HttpStatusCode.Forbidden)
+
+            // Dedicated scoped reads enforce a shared 5-second deadline on the request thread.
+            fake.lastReadDeadlineNanos = null
+            val beforeNsRead = System.nanoTime()
+            val nsListResp =
+                client.get("$base/namespaces") {
+                    header(HttpHeaders.Authorization, "Bearer $rwTok")
+                }
+            assertThat(nsListResp.status).isEqualTo(HttpStatusCode.OK)
+            val seenDeadline = fake.lastReadDeadlineNanos
+            assertThat(seenDeadline).isNotNull()
+            val remainingMs = (seenDeadline!! - beforeNsRead) / 1_000_000L
+            assertThat(remainingMs).isBetween(1L, 6_000L)
         }
 }

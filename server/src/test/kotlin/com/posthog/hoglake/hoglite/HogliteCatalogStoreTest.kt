@@ -713,9 +713,10 @@ class HogliteCatalogStoreTest {
             .hasMessageContaining("an operator deletes that row")
 
         // Without a placement template or legacy manifest header (unverified data_path), cleanup refuses it.
-        tenants["t-ok-1"]!!.manifestDataPath = null
+        seed("t-legacy-1", "legacy")
+        tenants["t-legacy-1"]!!.manifestDataPath = null
         val untemplated = HogliteCatalogStore(client, { "t-$it-1" })
-        val unverified = catchThrowable { untemplated.dropCatalog("ok", null, null) }
+        val unverified = catchThrowable { untemplated.dropCatalog("legacy", null, null) }
         assertThat(unverified).isInstanceOf(HoglakeException.CatalogNotEmpty::class.java)
         assertThat(unverified).hasMessageContaining("predates the trusted data_path")
     }
@@ -1020,6 +1021,68 @@ class HogliteCatalogStoreTest {
         assertThat(listed.map { it.name }).containsExactly("b")
         assertThat(listed.map { it.dataPath }).containsExactly("s3://bucket/manifest-b")
         assertThat(requests).containsExactly("POST /v1/query-batch")
+    }
+
+    @Test
+    fun `missing manifest data_path header after previously serving one fails closed on single and batch reads`() {
+        seed("t-a-1", "a")
+        seed("t-b-1", "b")
+        // First read observes and remembers legacy manifest data_path for both tenants.
+        assertThat(store.getCatalog("a").dataPath).isEqualTo("s3://bucket/a")
+        assertThat(store.listCatalogs(setOf("b")).map { it.dataPath }).containsExactly("s3://bucket/b")
+
+        // If the manifest data_path subsequently disappears, both single and batch reads fail closed (503).
+        tenants["t-a-1"]!!.manifestDataPath = null
+        tenants["t-b-1"]!!.manifestDataPath = null
+        assertThat(catchThrowable { store.getCatalog("a") })
+            .isInstanceOf(HoglakeException.BackendUnavailable::class.java)
+            .hasMessageContaining(HogliteClient.DATA_PATH_HEADER)
+        assertThat(catchThrowable { store.listCatalogs(setOf("b")) })
+            .isInstanceOf(HoglakeException.BackendUnavailable::class.java)
+            .hasMessageContaining(HogliteClient.DATA_PATH_HEADER)
+
+        // A tenant that has never served a manifest data_path is still allowed.
+        seed("t-c-1", "c")
+        tenants["t-c-1"]!!.manifestDataPath = null
+        assertThat(store.getCatalog("c").dataPath).isEqualTo("s3://bucket/c")
+    }
+
+    @Test
+    fun `createOrReplaceTable rejects initial files whose totals overflow 64-bit integer`() {
+        seed("t-ov-1", "ov")
+        tenants["t-ov-1"]!!.namespaces += Ns(1L, "ns")
+        val files =
+            listOf(
+                com.posthog.hoglake.model.FileRegistration(
+                    path = "s3://bucket/ov/data/ns/t/f1.parquet",
+                    recordCount = 1L,
+                    fileSizeBytes = Long.MAX_VALUE,
+                ),
+                com.posthog.hoglake.model.FileRegistration(
+                    path = "s3://bucket/ov/data/ns/t/f2.parquet",
+                    recordCount = 1L,
+                    fileSizeBytes = 1L,
+                ),
+            )
+        assertThat(
+            catchThrowable {
+                store.createOrReplaceTable(
+                    catalog = "ov",
+                    namespace = "ns",
+                    name = "t",
+                    columns =
+                        listOf(
+                            com.posthog.hoglake.model.ColumnDef(
+                                "id",
+                                com.posthog.hoglake.model.ColType.LONG,
+                            ),
+                        ),
+                    initialFiles = files,
+                )
+            },
+        )
+            .isInstanceOf(HoglakeException.Validation::class.java)
+            .hasMessageContaining("overflow")
     }
 
     @Test

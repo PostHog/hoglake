@@ -18,6 +18,7 @@ import com.posthog.hoglake.auth.ReadSessionProfile
 import com.posthog.hoglake.auth.ReadSessionStorageGrants
 import com.posthog.hoglake.auth.ReadSessionTarget
 import com.posthog.hoglake.auth.Scope
+import com.posthog.hoglake.hoglite.HogliteClient
 import com.posthog.hoglake.model.AlterOp
 import com.posthog.hoglake.model.ColType
 import com.posthog.hoglake.model.Column
@@ -58,8 +59,16 @@ internal object LocalOnlyMetadataService {
     internal const val SCOPED_TABLE_MAX_BYTES = 256 * 1024
     internal const val SCOPED_SCAN_MAX_FILES = 1_000
     internal const val SCOPED_SCAN_MAX_BYTES = 1L * 1024 * 1024
+    internal const val SCOPED_READ_DEADLINE_MS = 5_000L
     private val PROTECTED_SCHEMA_LIFECYCLE_RE = Regex("^local_team_[0-9]+$", RegexOption.IGNORE_CASE)
     private val wireJson = wireObjectMapper()
+
+    private fun <T> withScopedReadDeadline(body: (Long) -> T): T {
+        val requested = System.nanoTime() + SCOPED_READ_DEADLINE_MS * 1_000_000L
+        return HogliteClient.withDeadline(requested) {
+            body(HogliteClient.activeDeadlineNanos() ?: requested)
+        }
+    }
 
     internal fun isReservedLocalNamespace(
         name: String,
@@ -84,7 +93,9 @@ internal object LocalOnlyMetadataService {
         allowedFields: Set<String>,
         required: Scope = Scope.READ,
     ): Boolean {
-        if (containment == null) return true
+        if (containment == null) {
+            return required == Scope.READ || caller.kind != Caller.Kind.SCOPED
+        }
         if (containment.org != null || containment.field !in allowedFields || containment.value <= 0) {
             return false
         }
@@ -110,8 +121,13 @@ internal object LocalOnlyMetadataService {
             } catch (_: HoglakeException.NotFound) {
                 throw HoglakeException.NotFound(resource)
             }
-        if (!isContainmentAllowed(caller, catalog, info.containment, allowedFields, required)) {
+        if (!isContainmentAllowed(caller, catalog, info.containment, allowedFields, Scope.READ)) {
             throw HoglakeException.NotFound(resource)
+        }
+        if (required != Scope.READ &&
+            !isContainmentAllowed(caller, catalog, info.containment, allowedFields, required)
+        ) {
+            throw HoglakeException.Forbidden("access denied")
         }
         return info
     }
@@ -122,20 +138,21 @@ internal object LocalOnlyMetadataService {
         namespace: String,
         caller: Caller,
         cfg: Config,
-    ): NamespaceDto? {
-        if (isReservedLocalNamespace(namespace, cfg)) return null
-        val info =
-            try {
-                store.getNamespace(catalog, namespace)
-            } catch (_: HoglakeException.NotFound) {
-                return null
+    ): NamespaceDto? =
+        withScopedReadDeadline {
+            if (isReservedLocalNamespace(namespace, cfg)) return@withScopedReadDeadline null
+            val info =
+                try {
+                    store.getNamespace(catalog, namespace)
+                } catch (_: HoglakeException.NotFound) {
+                    return@withScopedReadDeadline null
+                }
+            val allowedFields = allowedPredicateFields(cfg)
+            if (!isContainmentAllowed(caller, catalog, info.containment, allowedFields, Scope.READ)) {
+                return@withScopedReadDeadline null
             }
-        val allowedFields = allowedPredicateFields(cfg)
-        if (!isContainmentAllowed(caller, catalog, info.containment, allowedFields, Scope.READ)) {
-            return null
+            info.toDto()
         }
-        return info.toDto()
-    }
 
     internal fun readTable(
         store: CatalogStore,
@@ -145,37 +162,38 @@ internal object LocalOnlyMetadataService {
         includeTotals: Boolean,
         caller: Caller,
         cfg: Config,
-    ): TableDto {
-        val allowedFields = allowedPredicateFields(cfg)
-        val ns = requireVisibleNamespace(store, catalog, namespace, caller, allowedFields, cfg, "table")
-        val fence = NamespaceFence(ns.namespaceId, ns.containment)
-        val info =
-            try {
-                store.getTable(
-                    catalog,
-                    ns.name,
-                    table,
-                    totals = includeTotals,
-                    namespaceFence = fence,
-                    maxMetadataBytes = SCOPED_TABLE_MAX_BYTES,
+    ): TableDto =
+        withScopedReadDeadline {
+            val allowedFields = allowedPredicateFields(cfg)
+            val ns = requireVisibleNamespace(store, catalog, namespace, caller, allowedFields, cfg, "table")
+            val fence = NamespaceFence(ns.namespaceId, ns.containment)
+            val info =
+                try {
+                    store.getTable(
+                        catalog,
+                        ns.name,
+                        table,
+                        totals = includeTotals,
+                        namespaceFence = fence,
+                        maxMetadataBytes = SCOPED_TABLE_MAX_BYTES,
+                    )
+                } catch (_: HoglakeException.NotFound) {
+                    throw HoglakeException.NotFound("table")
+                }
+            val dto = info.toDto()
+            val result =
+                if (includeTotals) {
+                    dto
+                } else {
+                    dto.copy(recordCount = null, fileCount = null, fileSizeBytes = null, deleteCount = null)
+                }
+            if (wireJson.writeValueAsBytes(result).size > SCOPED_TABLE_MAX_BYTES) {
+                throw HoglakeException.BackendResultTooLarge(
+                    "table metadata exceeds the dedicated read budget ($SCOPED_TABLE_MAX_BYTES bytes)",
                 )
-            } catch (_: HoglakeException.NotFound) {
-                throw HoglakeException.NotFound("table")
             }
-        val dto = info.toDto()
-        val result =
-            if (includeTotals) {
-                dto
-            } else {
-                dto.copy(recordCount = null, fileCount = null, fileSizeBytes = null, deleteCount = null)
-            }
-        if (wireJson.writeValueAsBytes(result).size > SCOPED_TABLE_MAX_BYTES) {
-            throw HoglakeException.BackendResultTooLarge(
-                "table metadata exceeds the dedicated read budget ($SCOPED_TABLE_MAX_BYTES bytes)",
-            )
+            result
         }
-        return result
-    }
 
     internal fun readScan(
         store: CatalogStore,
@@ -187,40 +205,41 @@ internal object LocalOnlyMetadataService {
         caller: Caller,
         grants: ReadSessionStorageGrants,
         cfg: Config,
-    ): List<ScanFileDto> {
-        val allowedFields = allowedPredicateFields(cfg)
-        val ns = requireVisibleNamespace(store, catalog, namespace, caller, allowedFields, cfg, "table")
-        val fence = NamespaceFence(ns.namespaceId, ns.containment)
-        val files =
-            try {
-                store.planScan(
-                    catalog = catalog,
-                    namespace = ns.name,
-                    table = table,
-                    snapshot = snapshot,
-                    expectedTableUuid = tableUuid,
-                    maxFiles = SCOPED_SCAN_MAX_FILES,
-                    maxBytes = SCOPED_SCAN_MAX_BYTES,
-                    failOnOffPrefix = true,
-                    namespaceFence = fence,
-                )
-            } catch (_: HoglakeException.NotFound) {
-                throw HoglakeException.NotFound("table")
-            } catch (_: HoglakeException.TableRecreated) {
-                throw HoglakeException.NotFound("table")
+    ): List<ScanFileDto> =
+        withScopedReadDeadline {
+            val allowedFields = allowedPredicateFields(cfg)
+            val ns = requireVisibleNamespace(store, catalog, namespace, caller, allowedFields, cfg, "table")
+            val fence = NamespaceFence(ns.namespaceId, ns.containment)
+            val files =
+                try {
+                    store.planScan(
+                        catalog = catalog,
+                        namespace = ns.name,
+                        table = table,
+                        snapshot = snapshot,
+                        expectedTableUuid = tableUuid,
+                        maxFiles = SCOPED_SCAN_MAX_FILES,
+                        maxBytes = SCOPED_SCAN_MAX_BYTES,
+                        failOnOffPrefix = true,
+                        namespaceFence = fence,
+                    )
+                } catch (_: HoglakeException.NotFound) {
+                    throw HoglakeException.NotFound("table")
+                } catch (_: HoglakeException.TableRecreated) {
+                    throw HoglakeException.NotFound("table")
+                }
+            val dtos = files.map { it.toDto() }
+            for (file in dtos) {
+                if (!grants.allowsPrimaryCatalogObject(catalog, file.dataFile.path)) {
+                    throw HoglakeException.Forbidden("access denied")
+                }
+                val dv = file.deleteFile
+                if (dv != null && !grants.allowsPrimaryCatalogObject(catalog, dv.path)) {
+                    throw HoglakeException.Forbidden("access denied")
+                }
             }
-        val dtos = files.map { it.toDto() }
-        for (file in dtos) {
-            if (!grants.allowsPrimaryCatalogObject(catalog, file.dataFile.path)) {
-                throw HoglakeException.Forbidden("access denied")
-            }
-            val dv = file.deleteFile
-            if (dv != null && !grants.allowsPrimaryCatalogObject(catalog, dv.path)) {
-                throw HoglakeException.Forbidden("access denied")
-            }
+            dtos
         }
-        return dtos
-    }
 
     internal fun execute(
         store: CatalogStore,
@@ -421,34 +440,38 @@ internal object LocalOnlyMetadataService {
         caller: Caller,
         allowedFields: Set<String>,
         cfg: Config,
-    ): LocalOnlyResult {
-        val visible = mutableListOf<NamespaceInfo>()
-        var cursor = after
-        var hasMore = false
-        while (true) {
-            val (rawPage, backendMore) = store.listNamespacesPage(catalog, cursor, LIST_PAGE_LIMIT)
-            for (ns in rawPage) {
-                if (!isReservedLocalNamespace(ns.name, cfg) &&
-                    isContainmentAllowed(caller, catalog, ns.containment, allowedFields)
-                ) {
-                    if (visible.size < LIST_PAGE_LIMIT) {
-                        visible += ns
-                    } else {
-                        hasMore = true
-                        break
+    ): LocalOnlyResult =
+        withScopedReadDeadline { deadline ->
+            val visible = mutableListOf<NamespaceInfo>()
+            var cursor = after
+            var hasMore = false
+            while (true) {
+                if (System.nanoTime() - deadline >= 0L) {
+                    throw HoglakeException.BackendUnavailable("scoped namespace listing timed out")
+                }
+                val (rawPage, backendMore) = store.listNamespacesPage(catalog, cursor, LIST_PAGE_LIMIT)
+                for (ns in rawPage) {
+                    if (!isReservedLocalNamespace(ns.name, cfg) &&
+                        isContainmentAllowed(caller, catalog, ns.containment, allowedFields)
+                    ) {
+                        if (visible.size < LIST_PAGE_LIMIT) {
+                            visible += ns
+                        } else {
+                            hasMore = true
+                            break
+                        }
                     }
                 }
+                if (hasMore || !backendMore || rawPage.isEmpty()) break
+                cursor = rawPage.last().name
             }
-            if (hasMore || !backendMore || rawPage.isEmpty()) break
-            cursor = rawPage.last().name
+            val resp =
+                LocalNamespacesResp(
+                    namespaces = visible.map { it.toLocalDto() },
+                    nextAfter = if (hasMore) visible.lastOrNull()?.name else null,
+                )
+            LocalOnlyResult(200, wireJson.writeValueAsString(resp))
         }
-        val resp =
-            LocalNamespacesResp(
-                namespaces = visible.map { it.toLocalDto() },
-                nextAfter = if (hasMore) visible.lastOrNull()?.name else null,
-            )
-        return LocalOnlyResult(200, wireJson.writeValueAsString(resp))
-    }
 
     private fun creationContainment(
         caller: Caller,
@@ -520,7 +543,17 @@ internal object LocalOnlyMetadataService {
         if (isProtectedSchemaLifecycle(namespace, cfg)) {
             throw HoglakeException.Forbidden("access denied")
         }
-        val ns = requireVisibleNamespace(store, catalog, namespace, caller, allowedFields, cfg, "namespace")
+        val ns =
+            requireVisibleNamespace(
+                store,
+                catalog,
+                namespace,
+                caller,
+                allowedFields,
+                cfg,
+                "namespace",
+                required = Scope.WRITE,
+            )
         if (expectedNamespaceId != null && ns.namespaceId != expectedNamespaceId) {
             throw HoglakeException.CommitConflict("namespace identity mismatch")
         }
@@ -546,19 +579,20 @@ internal object LocalOnlyMetadataService {
         caller: Caller,
         allowedFields: Set<String>,
         cfg: Config,
-    ): LocalOnlyResult {
-        val ns = requireVisibleNamespace(store, catalog, namespace, caller, allowedFields, cfg, "namespace")
-        val fence = NamespaceFence(ns.namespaceId, ns.containment)
-        val (page, hasMore) = store.listTablesPage(catalog, ns.name, after, LIST_PAGE_LIMIT, namespaceFence = fence)
-        val resp =
-            LocalTablesResp(
-                namespaceId = ns.namespaceId,
-                namespace = ns.name,
-                tables = page.map { LocalTableEntryResp(it.tableId, it.tableUuid, it.name) },
-                nextAfter = if (hasMore) page.lastOrNull()?.name else null,
-            )
-        return LocalOnlyResult(200, wireJson.writeValueAsString(resp))
-    }
+    ): LocalOnlyResult =
+        withScopedReadDeadline {
+            val ns = requireVisibleNamespace(store, catalog, namespace, caller, allowedFields, cfg, "namespace")
+            val fence = NamespaceFence(ns.namespaceId, ns.containment)
+            val (page, hasMore) = store.listTablesPage(catalog, ns.name, after, LIST_PAGE_LIMIT, namespaceFence = fence)
+            val resp =
+                LocalTablesResp(
+                    namespaceId = ns.namespaceId,
+                    namespace = ns.name,
+                    tables = page.map { LocalTableEntryResp(it.tableId, it.tableUuid, it.name) },
+                    nextAfter = if (hasMore) page.lastOrNull()?.name else null,
+                )
+            LocalOnlyResult(200, wireJson.writeValueAsString(resp))
+        }
 
     private fun createTable(
         store: CatalogStore,
@@ -571,7 +605,17 @@ internal object LocalOnlyMetadataService {
         allowedFields: Set<String>,
         cfg: Config,
     ): LocalOnlyResult {
-        val ns = requireVisibleNamespace(store, catalog, namespace, caller, allowedFields, cfg, "namespace")
+        val ns =
+            requireVisibleNamespace(
+                store,
+                catalog,
+                namespace,
+                caller,
+                allowedFields,
+                cfg,
+                "namespace",
+                required = Scope.WRITE,
+            )
         val fence = NamespaceFence(ns.namespaceId, ns.containment)
         val name = body.get("name")?.textValue() ?: throw HoglakeException.Validation("invalid table name")
         Identifiers.validate("table", name)
@@ -628,7 +672,17 @@ internal object LocalOnlyMetadataService {
         allowedFields: Set<String>,
         cfg: Config,
     ): LocalOnlyResult {
-        val ns = requireVisibleNamespace(store, catalog, namespace, caller, allowedFields, cfg, "table")
+        val ns =
+            requireVisibleNamespace(
+                store,
+                catalog,
+                namespace,
+                caller,
+                allowedFields,
+                cfg,
+                "table",
+                required = Scope.WRITE,
+            )
         val fence = NamespaceFence(ns.namespaceId, ns.containment)
         val existing = store.getTable(catalog, ns.name, table, totals = false)
         if (expectedTableUuid != null && existing.tableUuid != expectedTableUuid) {
@@ -666,7 +720,17 @@ internal object LocalOnlyMetadataService {
         allowedFields: Set<String>,
         cfg: Config,
     ): LocalOnlyResult {
-        val ns = requireVisibleNamespace(store, catalog, namespace, caller, allowedFields, cfg, "table")
+        val ns =
+            requireVisibleNamespace(
+                store,
+                catalog,
+                namespace,
+                caller,
+                allowedFields,
+                cfg,
+                "table",
+                required = Scope.WRITE,
+            )
         val tableUuid =
             body.get("table_uuid")?.textValue()?.let { runCatching { UUID.fromString(it) }.getOrNull() }
                 ?: throw HoglakeException.Validation("table_uuid required")
@@ -724,7 +788,17 @@ internal object LocalOnlyMetadataService {
         allowedFields: Set<String>,
         cfg: Config,
     ): LocalOnlyResult {
-        val ns = requireVisibleNamespace(store, catalog, namespace, caller, allowedFields, cfg, "table")
+        val ns =
+            requireVisibleNamespace(
+                store,
+                catalog,
+                namespace,
+                caller,
+                allowedFields,
+                cfg,
+                "table",
+                required = Scope.WRITE,
+            )
         val tableUuid =
             body.get("table_uuid")?.textValue()?.let { runCatching { UUID.fromString(it) }.getOrNull() }
                 ?: throw HoglakeException.Validation("table_uuid required")
@@ -796,7 +870,17 @@ internal object LocalOnlyMetadataService {
         allowedFields: Set<String>,
         cfg: Config,
     ): LocalOnlyResult {
-        val ns = requireVisibleNamespace(store, catalog, namespace, caller, allowedFields, cfg, "table")
+        val ns =
+            requireVisibleNamespace(
+                store,
+                catalog,
+                namespace,
+                caller,
+                allowedFields,
+                cfg,
+                "table",
+                required = Scope.WRITE,
+            )
         val fence = NamespaceFence(ns.namespaceId, ns.containment)
         val tableUuid =
             body.get("table_uuid")?.textValue()?.let { runCatching { UUID.fromString(it) }.getOrNull() }
@@ -831,19 +915,20 @@ internal object LocalOnlyMetadataService {
         caller: Caller,
         allowedFields: Set<String>,
         cfg: Config,
-    ): LocalOnlyResult {
-        val ns = requireVisibleNamespace(store, catalog, namespace, caller, allowedFields, cfg, "namespace")
-        val fence = NamespaceFence(ns.namespaceId, ns.containment)
-        val (page, hasMore) = views.listPage(catalog, ns.name, after, LIST_PAGE_LIMIT, namespaceFence = fence)
-        val resp =
-            LocalViewsResp(
-                namespaceId = ns.namespaceId,
-                namespace = ns.name,
-                views = page.map { it.toLocalViewResp() },
-                nextAfter = if (hasMore) page.lastOrNull()?.name else null,
-            )
-        return LocalOnlyResult(200, wireJson.writeValueAsString(resp))
-    }
+    ): LocalOnlyResult =
+        withScopedReadDeadline {
+            val ns = requireVisibleNamespace(store, catalog, namespace, caller, allowedFields, cfg, "namespace")
+            val fence = NamespaceFence(ns.namespaceId, ns.containment)
+            val (page, hasMore) = views.listPage(catalog, ns.name, after, LIST_PAGE_LIMIT, namespaceFence = fence)
+            val resp =
+                LocalViewsResp(
+                    namespaceId = ns.namespaceId,
+                    namespace = ns.name,
+                    views = page.map { it.toLocalViewResp() },
+                    nextAfter = if (hasMore) page.lastOrNull()?.name else null,
+                )
+            LocalOnlyResult(200, wireJson.writeValueAsString(resp))
+        }
 
     private fun getView(
         store: CatalogStore,
@@ -854,12 +939,13 @@ internal object LocalOnlyMetadataService {
         caller: Caller,
         allowedFields: Set<String>,
         cfg: Config,
-    ): LocalOnlyResult {
-        val ns = requireVisibleNamespace(store, catalog, namespace, caller, allowedFields, cfg, "view")
-        val fence = NamespaceFence(ns.namespaceId, ns.containment)
-        val info = views.get(catalog, ns.name, view, namespaceFence = fence)
-        return LocalOnlyResult(200, wireJson.writeValueAsString(info.toLocalViewResp()))
-    }
+    ): LocalOnlyResult =
+        withScopedReadDeadline {
+            val ns = requireVisibleNamespace(store, catalog, namespace, caller, allowedFields, cfg, "view")
+            val fence = NamespaceFence(ns.namespaceId, ns.containment)
+            val info = views.get(catalog, ns.name, view, namespaceFence = fence)
+            LocalOnlyResult(200, wireJson.writeValueAsString(info.toLocalViewResp()))
+        }
 
     private fun createView(
         store: CatalogStore,
@@ -871,7 +957,17 @@ internal object LocalOnlyMetadataService {
         allowedFields: Set<String>,
         cfg: Config,
     ): LocalOnlyResult {
-        val ns = requireVisibleNamespace(store, catalog, namespace, caller, allowedFields, cfg, "namespace")
+        val ns =
+            requireVisibleNamespace(
+                store,
+                catalog,
+                namespace,
+                caller,
+                allowedFields,
+                cfg,
+                "namespace",
+                required = Scope.WRITE,
+            )
         val fence = NamespaceFence(ns.namespaceId, ns.containment)
         val name = body.get("name")?.textValue() ?: throw HoglakeException.Validation("invalid view name")
         Identifiers.validate("view", name)
@@ -925,7 +1021,17 @@ internal object LocalOnlyMetadataService {
         allowedFields: Set<String>,
         cfg: Config,
     ): LocalOnlyResult {
-        val ns = requireVisibleNamespace(store, catalog, namespace, caller, allowedFields, cfg, "view")
+        val ns =
+            requireVisibleNamespace(
+                store,
+                catalog,
+                namespace,
+                caller,
+                allowedFields,
+                cfg,
+                "view",
+                required = Scope.WRITE,
+            )
         val fence = NamespaceFence(ns.namespaceId, ns.containment)
         val existing = views.get(catalog, ns.name, view, namespaceFence = fence)
         if (expectedViewUuid != null && existing.viewUuid != expectedViewUuid) {
@@ -963,7 +1069,17 @@ internal object LocalOnlyMetadataService {
         allowedFields: Set<String>,
         cfg: Config,
     ): LocalOnlyResult {
-        val ns = requireVisibleNamespace(store, catalog, namespace, caller, allowedFields, cfg, "view")
+        val ns =
+            requireVisibleNamespace(
+                store,
+                catalog,
+                namespace,
+                caller,
+                allowedFields,
+                cfg,
+                "view",
+                required = Scope.WRITE,
+            )
         val fence = NamespaceFence(ns.namespaceId, ns.containment)
         val newName = body.get("new_name")?.textValue() ?: throw HoglakeException.Validation("invalid new_name")
         Identifiers.validate("view", newName)

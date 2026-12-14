@@ -462,6 +462,14 @@ class HogliteClient(
      */
     internal val liveDataPaths: ConcurrentHashMap<String, String> = shared?.liveDataPaths ?: ConcurrentHashMap()
 
+    /**
+     * Last non-empty legacy `X-Hoglite-Data-Path` served by hoglite per tenant.
+     * Tenants created without a manifest `data_path` are never recorded here and
+     * legitimately omit the header; once a tenant has served one, a subsequent
+     * 200 omitting it fails closed as [HoglakeException.BackendUnavailable].
+     */
+    private val knownDataPaths: ConcurrentHashMap<String, String> = shared?.knownDataPaths ?: ConcurrentHashMap()
+
     private val breakers: Map<Pool, CircuitBreaker> =
         shared?.breakers ?: mapOf(
             Pool.STANDARD to CircuitBreaker(circuitFailureThreshold, circuitOpenMs),
@@ -894,10 +902,20 @@ class HogliteClient(
                     check(results != null && results.size == reads.size) {
                         "hoglite answered ${results?.size} results for a ${reads.size}-read batch"
                     }
-                    results.mapIndexed { _, r ->
+                    results.mapIndexed { i, r ->
                         val itemStatus = (r["status"] as Number).toInt()
                         val itemBody = r["body"]
-                        val itemDataPath = (r["data_path"] as? String)?.takeIf { it.isNotEmpty() }
+                        val itemDataPath =
+                            try {
+                                servedDataPath(
+                                    reads[i].tenant,
+                                    tenantScoped = true,
+                                    itemStatus,
+                                    (r["data_path"] as? String)?.takeIf { it.isNotEmpty() },
+                                )
+                            } catch (e: DataPathAnomaly) {
+                                throw HoglakeException.BackendUnavailable(e.message ?: "data_path anomaly")
+                            }
 
                         @Suppress("UNCHECKED_CAST")
                         val parsed =
@@ -998,7 +1016,10 @@ class HogliteClient(
                 mayHaveLanded = mayHaveDeleted,
             ) { status, bytes, _ ->
                 when (status) {
-                    200, 404 -> Unit
+                    200, 404 -> {
+                        knownDataPaths.remove(tenant)
+                        liveDataPaths.remove(tenant)
+                    }
                     // A 500 or 502 from the engine or a proxy in front of it
                     // may have followed the delete, as on `/tx`: final, not
                     // retried, but not "nothing was deleted" either.
@@ -1311,7 +1332,15 @@ class HogliteClient(
                     tokenLapsed = true,
                 )
             }
-            return parse(status, resp.body(), resp.headers().firstValue(DATA_PATH_HEADER).orElse(null))
+            val tenantScoped =
+                path.startsWith("/v1/t/") && !path.endsWith("/release") && !path.contains("/release?")
+            val served =
+                try {
+                    servedDataPath(tenant, tenantScoped, status, dataPathOf(resp))
+                } catch (e: DataPathAnomaly) {
+                    throw HoglakeException.BackendUnavailable(e.message ?: "data_path anomaly")
+                }
+            return parse(status, resp.body(), served)
         }
         while (true) {
             val pin = tenantRoutes[tenant]
@@ -1746,6 +1775,42 @@ class HogliteClient(
         }
     }
 
+    private class DataPathAnomaly(message: String) : RuntimeException(message)
+
+    private fun dataPathOf(resp: HttpResponse<ByteArray>): String? {
+        val values = resp.headers().allValues(DATA_PATH_HEADER).distinct()
+        if (values.size > 1) {
+            throw DataPathAnomaly("hoglite answered with ${values.size} differing $DATA_PATH_HEADER values")
+        }
+        return values.singleOrNull()?.takeIf { it.isNotEmpty() }
+    }
+
+    private fun servedDataPath(
+        tenant: String,
+        tenantScoped: Boolean,
+        status: Int,
+        served: String?,
+    ): String? {
+        if (tenant == BATCH_ROUTE_KEY) return served
+        if (status == 404) {
+            knownDataPaths.remove(tenant)
+            return served
+        }
+        if (served != null) {
+            knownDataPaths[tenant] = served
+            return served
+        }
+        if (status != 200 || !tenantScoped) return null
+        val known = knownDataPaths[tenant]
+        if (known != null) {
+            throw DataPathAnomaly(
+                "hoglite answered for tenant '$tenant' without $DATA_PATH_HEADER, which it served as '$known' " +
+                    "before; refusing to read the tenant as one without a data_path",
+            )
+        }
+        return null
+    }
+
     private fun parseTxResults(
         bytes: ByteArray,
         dataPath: String?,
@@ -1858,6 +1923,8 @@ class HogliteClient(
          * earlier deadline. A thread-local, so work [block] hands to
          * another thread is not bounded by it.
          */
+        internal fun activeDeadlineNanos(): Long? = callerDeadline.get()
+
         internal fun <T> withDeadline(
             deadlineNanos: Long,
             block: () -> T,
