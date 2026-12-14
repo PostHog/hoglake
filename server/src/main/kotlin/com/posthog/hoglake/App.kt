@@ -282,11 +282,11 @@ class App private constructor(
     }
 
     /**
-     * The hourly index-bloat check + REINDEX (#268). Built on every pod:
+     * The hourly index-bloat check + REINDEX (#268). Also built on API pods:
      * the health page uses its estimate. The loop, and the
      * `hoglake_index_bloat_bytes` gauge, belong to the pod that runs it.
      */
-    private val reindexService by lazy {
+    internal val reindexService by lazy {
         ReindexService(
             jdbi,
             publishGauge = cfg.reindexIntervalMs > 0,
@@ -424,7 +424,7 @@ class App private constructor(
             MaintenanceService.CLEANUP -> Unit
             MaintenanceService.HYDRATOR -> Unit
             MaintenanceService.RETIREMENT -> Unit
-            MaintenanceService.REINDEX -> reindexService
+            MaintenanceService.REINDEX -> Unit
             MaintenanceService.MAINTENANCE_SUMMARY -> Unit
             MaintenanceService.METRICS -> catalogMetrics
         }
@@ -793,10 +793,6 @@ class App private constructor(
         }
         val loops = BackgroundLoops()
         MaintenanceService.entries.forEach { it.register(this, loops) }
-        // Default 0 = off, like retirement: ONE workload rebuilds indexes.
-        // The interval is a POLL; the run is due at the top of each UTC hour,
-        // gated on the run ledger inside pollOnce (ReindexService).
-        loops.register("reindex", cfg.reindexIntervalMs) { reindexService.pollOnce() }
         loops.register("metrics", cfg.metricsIntervalMs) { metricsTick() }
         return AutoCloseable {
             loops.close()

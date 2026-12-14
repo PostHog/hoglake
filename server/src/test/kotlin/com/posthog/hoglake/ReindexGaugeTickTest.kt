@@ -41,6 +41,18 @@ class ReindexGaugeTickTest {
     }
 
     @Test
+    fun `a dedicated reindex worker refreshes even when its poll fails`() {
+        App.build(
+            Config(maintenanceService = MaintenanceService.REINDEX, reindexIntervalMs = 60_000),
+            Jdbi.create { throw SQLException("no database in this test") },
+        ).use { app ->
+            assertThat(app.cfg.metricsIntervalMs).isZero()
+            assertThatThrownBy { checkNotNull(app.dedicatedTick)() }.hasMessageContaining("no database")
+            assertThat(refreshFailures(app)).isEqualTo(1.0)
+        }
+    }
+
+    @Test
     fun `an API pod, where the loop is off, never refreshes`() {
         val app = app(reindexIntervalMs = 0)
         assertThatThrownBy { app.metricsTick() }.hasMessageContaining("no database")

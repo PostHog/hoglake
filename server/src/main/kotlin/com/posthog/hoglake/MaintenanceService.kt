@@ -38,7 +38,17 @@ enum class MaintenanceService(
         val service = retirementService
         { service.runOnceAllCatalogs() }
     }),
-    REINDEX(Config::reindexIntervalMs),
+    REINDEX(Config::reindexIntervalMs, {
+        val service = reindexService
+        {
+            try {
+                service.pollOnce()
+            } finally {
+                // Combined servers refresh on the metrics tick. A dedicated worker has no such tick.
+                if (cfg.maintenanceService != null) service.refreshGauge()
+            }
+        }
+    }),
     METRICS(Config::metricsIntervalMs),
     ;
 
