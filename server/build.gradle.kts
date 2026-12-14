@@ -1,14 +1,23 @@
+import org.gradle.api.tasks.StopExecutionException
 import java.lang.reflect.Modifier
 import java.net.URLClassLoader
 
 plugins {
-    kotlin("jvm") version "2.4.21"
+    kotlin("jvm") version "2.5.0"
     application
-    id("org.jlleitschuh.gradle.ktlint") version "12.1.2"
+    id("org.jlleitschuh.gradle.ktlint") version "15.0.0"
 }
 
 group = "com.posthog.hoglake"
 version = "1.4.12"
+
+// Pin the ktlint ENGINE separately from the Gradle plugin: plugin 15
+// defaults to a newer ktlint whose style flags ~11k existing lines
+// (chain wrapping, one-parameter-per-line). Moving the engine, and
+// reformatting the tree, is its own change.
+ktlint {
+    version.set("1.0.1")
+}
 
 repositories {
     mavenCentral()
@@ -31,7 +40,7 @@ val jdbiVersion = "3.55.0"
 val flywayVersion = "13.13.0"
 // >= 1.21.1: older versions pin Docker API 1.32, which OrbStack's Docker 29 rejects.
 val testcontainersVersion = "1.21.4"
-val awsSdkVersion = "2.59.11"
+val awsSdkVersion = "2.60.0"
 
 dependencies {
     // Background loops (BackgroundLoops.kt): explicit pin of the
@@ -103,7 +112,7 @@ dependencies {
     // Compaction applies DVs at rewrite time (PuffinDeletionVector.kt), and
     // the Java RoaringBitmap serialize/deserialize format IS the portable
     // interoperable format the spec requires.
-    implementation("org.roaringbitmap:RoaringBitmap:1.6.30")
+    implementation("org.roaringbitmap:RoaringBitmap:1.6.31")
 
     // Logging + observability
     implementation("ch.qos.logback:logback-classic:1.6.8")
@@ -221,6 +230,9 @@ val testShardSpec: Pair<Int, Int>? =
         null
     }
 
+val testShardDryRunPath: String? =
+    (project.findProperty("testShardDryRun") as String?)?.takeIf { it.isNotBlank() }
+
 fun isJunitTestableAnnotation(
     annotation: Annotation,
     visited: MutableSet<Class<*>> = mutableSetOf(),
@@ -298,12 +310,32 @@ fun matchesGradleTestPattern(
     pattern: String,
 ): Boolean {
     if (globMatches(pattern, fqcn)) return true
+    val simpleName = fqcn.substringAfterLast('.')
     if ('.' !in pattern) {
-        return globMatches(pattern, fqcn.substringAfterLast('.'))
+        return globMatches(pattern, simpleName) || globMatches(pattern.substringBefore('$'), simpleName)
     }
-    // Support method-level `--tests com.example.FooTest.bar` filters by also
-    // accepting an exact match on the class portion before the final dot.
-    return globMatches(pattern.substringBeforeLast('.'), fqcn)
+    // Strip a trailing method segment (e.g. `com.example.FooTest.bar` or
+    // Gradle's simple-name `FooTest.*accepted*` / `Outer$Inner.bar`).
+    val classPart = pattern.substringBeforeLast('.')
+    if (globMatches(classPart, fqcn)) return true
+    if ('.' !in classPart) {
+        if (globMatches(classPart, simpleName)) return true
+        if ('$' in classPart && globMatches(classPart.substringBefore('$'), simpleName)) return true
+    }
+    // Handle nested class + method patterns:
+    // - Simple name: `OuterTest.InnerNested.*` (first char uppercase)
+    // - FQN: `com.example.OuterTest.InnerNested.*` (segment before method starts uppercase)
+    if (pattern.firstOrNull()?.isUpperCase() == true) {
+        val leading = pattern.substringBefore('.').substringBefore('$')
+        if (globMatches(leading, simpleName)) return true
+    }
+    if ('.' in classPart) {
+        val lastClassSegment = classPart.substringAfterLast('.')
+        if (lastClassSegment.firstOrNull()?.isUpperCase() == true) {
+            if (globMatches(classPart.substringBeforeLast('.'), fqcn)) return true
+        }
+    }
+    return false
 }
 
 fun extractCliTestPatterns(requests: List<TaskExecutionRequest>): List<String> {
@@ -360,6 +392,14 @@ fun partitionTestShard(
     shardIndex: Int,
     shardTotal: Int,
 ): List<TestShardCandidate> {
+    // Reject impossible shard totals before allocating shard arrays/buckets
+    // (e.g. a typo like `-PtestShard=1/1000000000` must fail fast, not OOM).
+    if (candidates.isEmpty() || shardTotal > candidates.size) {
+        throw GradleException(
+            "testShard $shardIndex/$shardTotal cannot partition ${candidates.size} candidate test classes " +
+                "(total shards $shardTotal exceeds candidate count ${candidates.size})",
+        )
+    }
     // Deterministic Longest Processing Time first (LPT) partition keyed on
     // compiler-independent testable method count, tie-broken by FQCN. Every
     // runner on the same commit produces the exact same disjoint partition.
@@ -417,6 +457,15 @@ tasks.test {
     val hogliteBinarySet = hogliteBinary.isNotEmpty()
     if (isUnitOnly) {
         exclude("**/*IntegrationTest*")
+    }
+    if (testShardDryRunPath != null) {
+        // Redirect task outputs outside `build/` so nested dry-run checks inside
+        // TestShardingGateTest never wipe the outer `:test` run's results/reports.
+        val dryRunDir = file(testShardDryRunPath).parentFile.resolve("gradle-dry-run-outputs")
+        binaryResultsDirectory.set(dryRunDir.resolve("binary"))
+        reports.junitXml.outputLocation.set(dryRunDir.resolve("xml"))
+        reports.html.outputLocation.set(dryRunDir.resolve("html"))
+        outputs.upToDateWhen { false }
     }
     if (testShardSpec != null) {
         val (shardIndex, shardTotal) = testShardSpec
@@ -493,6 +542,12 @@ tasks.test {
                 val basePath = candidate.fqcn.replace('.', '/')
                 include("$basePath.class")
                 include("$basePath\$*.class")
+            }
+            if (testShardDryRunPath != null) {
+                val outFile = file(testShardDryRunPath)
+                outFile.parentFile?.mkdirs()
+                outFile.writeText(includes.sorted().joinToString("\n") + "\n")
+                throw StopExecutionException("Dry-run wrote test shard includes to $testShardDryRunPath")
             }
         }
     }

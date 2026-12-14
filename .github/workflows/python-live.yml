@@ -23,26 +23,18 @@ jobs:
           java-version: "25"
 
       # Per-job Gradle cache, saved only from main: see server-unit-lint in
-      # server.yml (#820). Keyed on reusable workflow `python-live` rather than
-      # caller `github.workflow` so Server, CI python, Bench image, and
-      # Millrace image share one entry for `:installDist`.
-      - name: Restore Gradle wrapper cache
-        id: gradle-wrapper-cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.gradle/wrapper
-          key: gradle-wrapper-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('**/gradle-wrapper.properties') }}
-          restore-keys: |
-            gradle-wrapper-${{ runner.os }}-${{ runner.arch }}-
-
+      # server.yml (#820).
       - name: Restore Gradle cache
         id: gradle-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ~/.gradle/caches
-          key: gradle-${{ runner.os }}-${{ runner.arch }}-python-live-${{ github.job }}-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties', '**/gradle/libs.versions.toml') }}
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ runner.arch }}-${{ github.workflow }}-${{ github.job }}-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties', '**/gradle/libs.versions.toml') }}
+          # Then any job's entry, so a new or renamed job starts warm.
           restore-keys: |
-            gradle-${{ runner.os }}-${{ runner.arch }}-python-live-${{ github.job }}-
+            gradle-${{ runner.os }}-${{ runner.arch }}-${{ github.workflow }}-${{ github.job }}-
             gradle-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Warn on a Gradle cache miss
@@ -62,7 +54,9 @@ jobs:
         if: success() && github.ref == 'refs/heads/main' && steps.gradle-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ~/.gradle/caches
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
           key: ${{ steps.gradle-cache.outputs.cache-primary-key }}
 
       - name: Test reports and service logs
@@ -103,23 +97,17 @@ jobs:
 
       # Per-job Gradle cache, shared across shards and saved only from main
       # by shard 1: see server-unit-lint in server.yml (#820).
-      - name: Restore Gradle wrapper cache
-        id: gradle-wrapper-cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.gradle/wrapper
-          key: gradle-wrapper-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('**/gradle-wrapper.properties') }}
-          restore-keys: |
-            gradle-wrapper-${{ runner.os }}-${{ runner.arch }}-
-
       - name: Restore Gradle cache
         id: gradle-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ~/.gradle/caches
-          key: gradle-${{ runner.os }}-${{ runner.arch }}-python-live-${{ github.job }}-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties', '**/gradle/libs.versions.toml') }}
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ runner.arch }}-${{ github.workflow }}-${{ github.job }}-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties', '**/gradle/libs.versions.toml') }}
+          # Then any job's entry, so a new or renamed job starts warm.
           restore-keys: |
-            gradle-${{ runner.os }}-${{ runner.arch }}-python-live-${{ github.job }}-
+            gradle-${{ runner.os }}-${{ runner.arch }}-${{ github.workflow }}-${{ github.job }}-
             gradle-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Warn on a Gradle cache miss
@@ -141,7 +129,9 @@ jobs:
         if: success() && github.ref == 'refs/heads/main' && matrix.shard == 1 && steps.gradle-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ~/.gradle/caches
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
           key: ${{ steps.gradle-cache.outputs.cache-primary-key }}
 
       - name: Test reports and service logs

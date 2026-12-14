@@ -1,7 +1,6 @@
 package com.posthog.hoglake
 
 import org.assertj.core.api.Assertions.assertThat
-import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.junit.jupiter.api.Test
 import org.junit.platform.engine.discovery.DiscoverySelectors
 import org.junit.platform.engine.support.descriptor.ClassSource
@@ -14,6 +13,7 @@ import java.io.File
 import java.lang.reflect.Modifier
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.concurrent.TimeUnit
 
 /**
  * Pins the fail-closed invariants of CI test splitting (`-PunitOnly`,
@@ -24,22 +24,25 @@ import java.nio.file.Path
  *     over the real compiled test classpath (via JUnit Platform's own launcher).
  *  2. Every `*IntegrationTest*` class carries `@Tag("integration")` at the class
  *     level, and no class carries `@Tag("integration")` only on individual methods.
- *  3. Reflection-based class discovery (used by `build.gradle.kts`) agrees 1:1
- *     with JUnit Platform's discovery.
- *  4. LPT shard partitioning is complete, disjoint, deterministic, balanced, and
- *     rejects invalid specs or empty shards.
+ *  3. The actual Gradle `tasks.test` sharding (`-PtestShard=<k>/<n>`) selects
+ *     non-empty, pairwise-disjoint shards whose union equals 100% of unsharded
+ *     JUnit Platform discovery for both `server-integration` (4 shards) and
+ *     `hoglite-live` (2 shards).
+ *  4. Gradle simple-name `--tests` filters (e.g. `PathStaysUnderTest.*accepted*`)
+ *     resolve cleanly with `-PtestShard`, and impossible/malformed shard specs
+ *     (including huge totals like `1/1000000000`) fail fast before allocation.
  *  5. `.github/workflows/server.yml` gates every split job/shard through the
  *     required `server-checks` gate and keeps matrix shard ranges aligned with
  *     `-PtestShard`.
  */
 class TestShardingGateTest {
     private val testClassesRoot: Path = Path.of("build/classes/kotlin/test")
+    private val projectDir: Path = Path.of("").toAbsolutePath()
 
-    private data class Candidate(
-        val fqcn: String,
-        val weight: Int,
-        val classTags: Set<String>,
-        val methodTags: Set<String>,
+    private data class GradleResult(
+        val exitCode: Int,
+        val output: String,
+        val includes: List<String>,
     )
 
     private fun isTestableAnnotation(
@@ -105,36 +108,6 @@ class TestShardingGateTest {
         return tags
     }
 
-    private fun discoverByReflection(): List<Candidate> {
-        val loader = TestShardingGateTest::class.java.classLoader
-        val found = mutableListOf<Candidate>()
-        Files.walk(testClassesRoot).use { stream ->
-            stream
-                .filter { Files.isRegularFile(it) && it.fileName.toString().endsWith(".class") }
-                .filter { '$' !in it.fileName.toString() }
-                .sorted()
-                .forEach { file ->
-                    val rel = testClassesRoot.relativize(file).toString()
-                    val fqcn = rel.removeSuffix(".class").replace(File.separatorChar, '.')
-                    val cls = Class.forName(fqcn, false, loader)
-                    if (cls.isInterface || cls.isEnum || cls.isAnnotation || Modifier.isAbstract(cls.modifiers)) {
-                        return@forEach
-                    }
-                    val (count, methodTags) = countTestableMethodsAndTags(cls)
-                    if (count == 0) return@forEach
-                    found.add(
-                        Candidate(
-                            fqcn = fqcn,
-                            weight = count,
-                            classTags = collectClassHierarchyTags(cls),
-                            methodTags = methodTags,
-                        ),
-                    )
-                }
-        }
-        return found
-    }
-
     private fun discoverJunitPlan(
         includeTag: String? = null,
         excludeTag: String? = null,
@@ -146,6 +119,12 @@ class TestShardingGateTest {
         if (excludeTag != null) builder.filters(TagFilter.excludeTags(excludeTag))
         return LauncherFactory.create().discover(builder.build())
     }
+
+    private fun topLevelClasses(plan: TestPlan): Set<String> =
+        plan.roots
+            .flatMap { plan.getChildren(it) }
+            .mapNotNull { (it.source.orElse(null) as? ClassSource)?.className }
+            .toSet()
 
     private fun leafIds(
         plan: TestPlan,
@@ -174,41 +153,92 @@ class TestShardingGateTest {
         return leaves
     }
 
-    private fun parseShardSpec(raw: String): Pair<Int, Int> {
-        val match =
-            Regex("""^([1-9][0-9]*)/([1-9][0-9]*)$""").matchEntire(raw)
-                ?: throw IllegalArgumentException("Invalid -PtestShard='$raw'")
-        val index = match.groupValues[1].toInt()
-        val total = match.groupValues[2].toInt()
-        require(index <= total) { "Invalid -PtestShard='$raw': shard index $index exceeds total shards $total" }
-        return index to total
+    /**
+     * Runs the actual Gradle `:test` task in read-only dry-run mode
+     * (`-PtestShardDryRun=<file>`), skipping all compilation/packaging tasks so
+     * `build/` is never mutated concurrently with sibling `-PtestForks` JVMs.
+     */
+    private fun runGradleTestShardDryRun(
+        extraArgs: List<String>,
+        hogliteBinary: Path? = null,
+    ): GradleResult {
+        val tmpDir = Files.createTempDirectory("hoglake-shard-gate-")
+        try {
+            val cacheDir = tmpDir.resolve("project-cache")
+            val outFile = tmpDir.resolve("includes.txt")
+            val gradlew = projectDir.resolve("gradlew").toString()
+            val cmd =
+                mutableListOf(
+                    gradlew,
+                    "--no-daemon",
+                    "--offline",
+                    "--console=plain",
+                    "--project-cache-dir",
+                    cacheDir.toString(),
+                    "-Dorg.gradle.jvmargs=-Xmx512m",
+                    "-Dkotlin.daemon.jvmargs=-Xmx256m",
+                    "-x",
+                    "compileKotlin",
+                    "-x",
+                    "compileJava",
+                    "-x",
+                    "compileTestKotlin",
+                    "-x",
+                    "compileTestJava",
+                    "-x",
+                    "generateVersionResource",
+                    "-x",
+                    "processResources",
+                    "-x",
+                    "processTestResources",
+                    "-x",
+                    "classes",
+                    "-x",
+                    "jar",
+                    "-x",
+                    "testClasses",
+                    "-PtestShardDryRun=$outFile",
+                )
+            cmd.addAll(extraArgs)
+            val pb = ProcessBuilder(cmd).directory(projectDir.toFile()).redirectErrorStream(true)
+            pb.environment()["JAVA_HOME"] = System.getProperty("java.home")
+            if (hogliteBinary != null) {
+                pb.environment()["HOGLITE_BINARY"] = hogliteBinary.toString()
+            } else {
+                pb.environment().remove("HOGLITE_BINARY")
+            }
+            val process = pb.start()
+            val output = process.inputStream.bufferedReader().readText()
+            val finished = process.waitFor(120, TimeUnit.SECONDS)
+            if (!finished) {
+                process.destroyForcibly()
+                error("Gradle shard dry-run timed out: $cmd\n$output")
+            }
+            val includes =
+                if (Files.exists(outFile)) {
+                    Files.readAllLines(outFile).filter { it.isNotBlank() }
+                } else {
+                    emptyList()
+                }
+            return GradleResult(exitCode = process.exitValue(), output = output, includes = includes)
+        } finally {
+            tmpDir.toFile().deleteRecursively()
+        }
     }
 
-    private fun partitionLpt(
-        candidates: List<Candidate>,
-        shardIndex: Int,
-        shardTotal: Int,
-    ): List<Candidate> {
-        val ordered = candidates.sortedWith(compareByDescending<Candidate> { it.weight }.thenBy { it.fqcn })
-        val weights = IntArray(shardTotal)
-        val counts = IntArray(shardTotal)
-        val buckets = Array(shardTotal) { mutableListOf<Candidate>() }
-        for (candidate in ordered) {
-            var target = 0
-            for (i in 1 until shardTotal) {
-                if (weights[i] < weights[target] ||
-                    (weights[i] == weights[target] && counts[i] < counts[target])
-                ) {
-                    target = i
-                }
-            }
-            buckets[target].add(candidate)
-            weights[target] += candidate.weight
-            counts[target] += 1
-        }
-        val selected = buckets[shardIndex - 1]
-        require(selected.isNotEmpty()) { "testShard $shardIndex/$shardTotal resolved to 0 test classes" }
-        return selected
+    private fun extractFqcnsFromIncludes(includes: List<String>): Set<String> {
+        val topLevel =
+            includes
+                .filter { it.endsWith(".class") && '$' !in it }
+                .map { it.removeSuffix(".class").replace('/', '.') }
+                .toSet()
+        // Every selected top-level class must also include its `$*.class` nested/inner pattern.
+        val expectedNested = topLevel.map { "${it.replace('.', '/')}\$*.class" }.toSet()
+        val actualNested = includes.filter { it.endsWith("\$*.class") }.toSet()
+        assertThat(actualNested)
+            .describedAs("tasks.test must include inner/nested class globs for every selected test class")
+            .isEqualTo(expectedNested)
+        return topLevel
     }
 
     @Test
@@ -229,137 +259,147 @@ class TestShardingGateTest {
 
     @Test
     fun `every IntegrationTest class carries class-level integration tag and no method-only tag exists`() {
-        val candidates = discoverByReflection()
-        val untaggedByName =
-            candidates
-                .filter { "IntegrationTest" in it.fqcn && "integration" !in it.classTags }
-                .map { it.fqcn }
+        val loader = TestShardingGateTest::class.java.classLoader
+        val untaggedByName = mutableListOf<String>()
+        val methodOnlyTagged = mutableListOf<String>()
+        Files.walk(testClassesRoot).use { stream ->
+            stream
+                .filter { Files.isRegularFile(it) && it.fileName.toString().endsWith(".class") }
+                .filter { '$' !in it.fileName.toString() }
+                .sorted()
+                .forEach { file ->
+                    val rel = testClassesRoot.relativize(file).toString()
+                    val fqcn = rel.removeSuffix(".class").replace(File.separatorChar, '.')
+                    val cls = Class.forName(fqcn, false, loader)
+                    if (cls.isInterface || cls.isEnum || cls.isAnnotation || Modifier.isAbstract(cls.modifiers)) {
+                        return@forEach
+                    }
+                    val (count, methodTags) = countTestableMethodsAndTags(cls)
+                    if (count == 0) return@forEach
+                    val classTags = collectClassHierarchyTags(cls)
+                    if ("IntegrationTest" in fqcn && "integration" !in classTags) {
+                        untaggedByName.add(fqcn)
+                    }
+                    if ("integration" in methodTags && "integration" !in classTags) {
+                        methodOnlyTagged.add(fqcn)
+                    }
+                }
+        }
         assertThat(untaggedByName)
             .describedAs(
                 "classes named *IntegrationTest* without @Tag(\"integration\") would be excluded by " +
                     "both -PunitOnly (filename exclude) and -PintegrationOnly (tag include)",
             )
             .isEmpty()
-
-        val methodOnlyTagged =
-            candidates
-                .filter { "integration" in it.methodTags && "integration" !in it.classTags }
-                .map { it.fqcn }
         assertThat(methodOnlyTagged)
             .describedAs("put @Tag(\"integration\") on the class, not only on individual methods")
             .isEmpty()
     }
 
     @Test
-    fun `reflection discovery matches JUnit Platform top-level class discovery`() {
-        val reflected = discoverByReflection().map { it.fqcn }.toSet()
-        val plan = discoverJunitPlan()
-        val junitClasses =
-            plan.roots.flatMap { plan.getChildren(it) }
-                .mapNotNull { (it.source.orElse(null) as? ClassSource)?.className }
-                .toSet()
+    fun `actual Gradle tasks test shards partition integration and hoglite suites completely without overlap`() {
+        val unshardedIntegration = topLevelClasses(discoverJunitPlan(includeTag = "integration"))
+        assertThat(unshardedIntegration).isNotEmpty()
 
-        assertThat(reflected)
-            .describedAs("build.gradle.kts reflection discovery must match JUnit Platform discovery 1:1")
-            .isEqualTo(junitClasses)
-    }
-
-    @Test
-    fun `shard spec parser accepts valid specs and rejects malformed or out-of-range specs`() {
-        assertThat(parseShardSpec("1/1")).isEqualTo(1 to 1)
-        assertThat(parseShardSpec("1/4")).isEqualTo(1 to 4)
-        assertThat(parseShardSpec("4/4")).isEqualTo(4 to 4)
-        assertThat(parseShardSpec("2/2")).isEqualTo(2 to 2)
-        assertThat(parseShardSpec("10/12")).isEqualTo(10 to 12)
-
-        for (bad in listOf("", "0/4", "5/4", "1/0", "-1/4", "1/4/2", "abc", "1 / 4", "01/4")) {
-            assertThatThrownBy { parseShardSpec(bad) }
-                .describedAs("invalid spec '%s' must be rejected", bad)
-                .isInstanceOf(IllegalArgumentException::class.java)
-        }
-    }
-
-    @Test
-    fun `LPT shard partitioning is complete, disjoint, deterministic, balanced, and rejects empty shards`() {
-        val synthetic =
-            listOf(
-                Candidate("com.example.AlphaTest", 50, emptySet(), emptySet()),
-                Candidate("com.example.BetaTest", 35, emptySet(), emptySet()),
-                Candidate("com.example.GammaTest", 22, emptySet(), emptySet()),
-                Candidate("com.example.DeltaTest", 15, emptySet(), emptySet()),
-                Candidate("com.example.EpsilonTest", 10, emptySet(), emptySet()),
-                Candidate("com.example.ZetaTest", 4, emptySet(), emptySet()),
-                Candidate("com.example.EtaTest", 1, emptySet(), emptySet()),
-            )
-        for (total in listOf(1, 2, 3, 4, 7)) {
-            val shards = (1..total).map { idx -> partitionLpt(synthetic, idx, total) }
-            val reversed = (1..total).map { idx -> partitionLpt(synthetic.reversed(), idx, total) }
-            assertThat(shards).describedAs("order-independent for %d shards", total).isEqualTo(reversed)
-            val all = shards.flatten()
-            assertThat(all.map { it.fqcn }).containsExactlyInAnyOrderElementsOf(synthetic.map { it.fqcn })
-            assertThat(all.map { it.fqcn }.toSet()).hasSize(synthetic.size)
-        }
-        assertThatThrownBy { partitionLpt(synthetic.take(2), 3, 3) }
-            .describedAs("empty shard must fail closed")
-            .isInstanceOf(IllegalArgumentException::class.java)
-
-        // Verify the real compiled integration and hoglite suites partition cleanly.
-        val allCandidates = discoverByReflection()
-        val integrationCandidates = allCandidates.filter { "integration" in it.classTags }
-        val integrationShards = (1..4).map { idx -> partitionLpt(integrationCandidates, idx, 4) }
+        val integrationShards =
+            (1..4).map { idx ->
+                val res = runGradleTestShardDryRun(listOf("-PintegrationOnly", "-PtestShard=$idx/4", ":test"))
+                assertThat(res.exitCode)
+                    .describedAs("Gradle shard %d/4 dry-run failed:\n%s", idx, res.output)
+                    .isZero()
+                extractFqcnsFromIncludes(res.includes)
+            }
         assertThat(integrationShards).allSatisfy { assertThat(it).isNotEmpty() }
-        assertThat(integrationShards.flatten().map { it.fqcn })
-            .containsExactlyInAnyOrderElementsOf(integrationCandidates.map { it.fqcn })
-
-        val hogliteCandidates =
-            allCandidates.filter {
-                it.fqcn.startsWith("com.posthog.hoglake.hoglite.") && it.fqcn.endsWith("IntegrationTest")
+        for (i in integrationShards.indices) {
+            for (j in i + 1 until integrationShards.size) {
+                assertThat(integrationShards[i] intersect integrationShards[j])
+                    .describedAs("server-integration shards %d and %d must be disjoint", i + 1, j + 1)
+                    .isEmpty()
             }
-        assertThat(hogliteCandidates).isNotEmpty()
-        val hogliteShards = (1..2).map { idx -> partitionLpt(hogliteCandidates, idx, 2) }
-        assertThat(hogliteShards).allSatisfy { assertThat(it).isNotEmpty() }
-        assertThat(hogliteShards.flatten().map { it.fqcn })
-            .containsExactlyInAnyOrderElementsOf(hogliteCandidates.map { it.fqcn })
+        }
+        val integrationUnion = integrationShards.fold(emptySet<String>()) { acc, s -> acc union s }
+        assertThat(integrationUnion)
+            .describedAs("union of actual Gradle server-integration shards 1..4 must equal unsharded discovery")
+            .isEqualTo(unshardedIntegration)
 
-        // Verify weighted server-integration partitioning (down-weighting skipped Hoglite
-        // classes when HOGLITE_BINARY is unset and boosting heavy Postgres scale/cost classes).
-        val weightedIntegration =
-            integrationCandidates.map { c ->
-                val simple = c.fqcn.substringAfterLast('.')
-                val w =
-                    when {
-                        c.fqcn.startsWith("com.posthog.hoglake.hoglite.") ->
-                            if ("Parity" in simple) maxOf(1, c.weight / 2) else 1
-                        simple.endsWith("Measurement") ||
-                            simple.endsWith("ScaleIntegrationTest") ||
-                            simple.endsWith("CostIntegrationTest") ||
-                            simple.endsWith("PropertyTest") ||
-                            simple.endsWith("TortureTest") -> maxOf(c.weight, 60)
-                        else -> c.weight
-                    }
-                c.copy(weight = w)
-            }
-        val weightedShards = (1..4).map { idx -> partitionLpt(weightedIntegration, idx, 4) }
-        assertThat(weightedShards).allSatisfy { assertThat(it).isNotEmpty() }
-        assertThat(weightedShards.flatten().map { it.fqcn })
-            .containsExactlyInAnyOrderElementsOf(integrationCandidates.map { it.fqcn })
-        val heavyPerShard =
-            weightedShards.map { shard ->
-                shard.count {
-                    val s = it.fqcn.substringAfterLast('.')
-                    !it.fqcn.startsWith("com.posthog.hoglake.hoglite.") &&
-                        (
-                            s.endsWith("Measurement") ||
-                                s.endsWith("ScaleIntegrationTest") ||
-                                s.endsWith("CostIntegrationTest") ||
-                                s.endsWith("PropertyTest") ||
-                                s.endsWith("TortureTest")
+        // Verify actual Gradle hoglite-live 2-shard selection against unsharded JUnit discovery.
+        val unshardedHoglite =
+            unshardedIntegration.filter {
+                it.startsWith("com.posthog.hoglake.hoglite.") && it.endsWith("IntegrationTest")
+            }.toSet()
+        assertThat(unshardedHoglite).isNotEmpty()
+        val dummyEngine = Files.createTempFile("hoglited-dummy-", "")
+        try {
+            val hogliteShards =
+                (1..2).map { idx ->
+                    val res =
+                        runGradleTestShardDryRun(
+                            listOf(
+                                "-PtestShard=$idx/2",
+                                ":test",
+                                "--tests",
+                                "com.posthog.hoglake.hoglite.*IntegrationTest",
+                            ),
+                            hogliteBinary = dummyEngine,
                         )
+                    assertThat(res.exitCode)
+                        .describedAs("Gradle hoglite shard %d/2 dry-run failed:\n%s", idx, res.output)
+                        .isZero()
+                    extractFqcnsFromIncludes(res.includes)
                 }
-            }
-        assertThat(heavyPerShard.max() - heavyPerShard.min())
-            .describedAs("heavy integration classes must be spread across shards, got %s", heavyPerShard)
-            .isLessThanOrEqualTo(2)
+            assertThat(hogliteShards).allSatisfy { assertThat(it).isNotEmpty() }
+            assertThat(hogliteShards[0] intersect hogliteShards[1])
+                .describedAs("hoglite-live shards 1 and 2 must be disjoint")
+                .isEmpty()
+            assertThat(hogliteShards[0] union hogliteShards[1])
+                .describedAs("union of actual Gradle hoglite-live shards 1..2 must equal unsharded discovery")
+                .isEqualTo(unshardedHoglite)
+        } finally {
+            Files.deleteIfExists(dummyEngine)
+        }
+    }
+
+    @Test
+    fun `actual Gradle task handles simple-name tests filters and rejects invalid or impossible shard totals`() {
+        val simpleMethod =
+            runGradleTestShardDryRun(
+                listOf("-PunitOnly", "-PtestShard=1/1", ":test", "--tests", "PathStaysUnderTest.*accepted*"),
+            )
+        assertThat(simpleMethod.exitCode).describedAs(simpleMethod.output).isZero()
+        assertThat(extractFqcnsFromIncludes(simpleMethod.includes))
+            .containsExactly("com.posthog.hoglake.model.PathStaysUnderTest")
+
+        val nestedSimple =
+            runGradleTestShardDryRun(
+                listOf("-PunitOnly", "-PtestShard=1/1", ":test", "--tests", "ScalarTypeParityTest.Promotions.*"),
+            )
+        assertThat(nestedSimple.exitCode).describedAs(nestedSimple.output).isZero()
+        assertThat(extractFqcnsFromIncludes(nestedSimple.includes))
+            .containsExactly("com.posthog.hoglake.model.ScalarTypeParityTest")
+
+        val wildcardSimple =
+            runGradleTestShardDryRun(
+                listOf("-PunitOnly", "-PtestShard=1/1", ":test", "--tests", "*StaysUnderTest.*accepted*"),
+            )
+        assertThat(wildcardSimple.exitCode).describedAs(wildcardSimple.output).isZero()
+        assertThat(extractFqcnsFromIncludes(wildcardSimple.includes))
+            .containsExactly("com.posthog.hoglake.model.PathStaysUnderTest")
+
+        // Impossible total must be rejected BEFORE allocating shard arrays (no OOM under -Xmx512m).
+        val hugeTotal = runGradleTestShardDryRun(listOf("-PunitOnly", "-PtestShard=1/1000000000", ":test"))
+        assertThat(hugeTotal.exitCode).isNotZero()
+        assertThat(hugeTotal.output).contains("exceeds candidate count")
+        assertThat(hugeTotal.output).doesNotContain("OutOfMemoryError")
+
+        // Malformed specs and mutually exclusive flags must fail closed.
+        for (badArgs in listOf(
+            listOf("-PtestShard=0/4", ":test"),
+            listOf("-PtestShard=5/4", ":test"),
+            listOf("-PunitOnly", "-PintegrationOnly", ":test"),
+        )) {
+            val bad = runGradleTestShardDryRun(badArgs)
+            assertThat(bad.exitCode).describedAs("expected failure for %s", badArgs).isNotZero()
+        }
     }
 
     @Test
@@ -409,7 +449,7 @@ class TestShardingGateTest {
                 .isEqualTo((1..shards.size).toList())
             assertThat(section)
                 .describedAs("$jobName must pass -PtestShard with matching total /${shards.size}")
-                .contains("""$expectedCommandFragment""")
+                .contains(expectedCommandFragment)
                 .contains("""-PtestShard="${'$'}{SHARD}/${shards.size}"""")
             assertThat(section)
                 .describedAs("$jobName concurrency group must include matrix.shard so shards do not cancel each other")
