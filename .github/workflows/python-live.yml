@@ -22,7 +22,7 @@ jobs:
           distribution: temurin
           java-version: "25"
 
-      # Per-job Gradle cache, saved only from main: see server-test in
+      # Per-job Gradle cache, saved only from main: see server-unit-lint in
       # server.yml (#820).
       - name: Restore Gradle cache
         id: gradle-cache
@@ -73,10 +73,16 @@ jobs:
   # caller (server.yml's server-checks gate, pyhoglake-checks.yml under
   # python-checks, bench-image.yml's publish gate) fans it in with no new
   # required-check name — "require the gate, not the leaf" (AGENTS.md), and
-  # no suite lives outside CI. Fails on skips the same as live-python.sh.
+  # no suite lives outside CI. Sharded deterministically across 2 runners
+  # via MILLRACE_LIVE_SHARD=<k>/2 (ci/select_live_millrace_shard.py); each
+  # shard fails closed on empty/skipped reports via ci/check_live_results.py.
   live-millrace:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     env:
       UV_PYTHON: "3.13"
     steps:
@@ -89,8 +95,8 @@ jobs:
           distribution: temurin
           java-version: "25"
 
-      # Per-job Gradle cache, saved only from main: see server-test in
-      # server.yml (#820).
+      # Per-job Gradle cache, shared across shards and saved only from main
+      # by shard 1: see server-unit-lint in server.yml (#820).
       - name: Restore Gradle cache
         id: gradle-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -114,11 +120,13 @@ jobs:
 
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
 
-      - name: Live millrace suite
+      - name: Live millrace suite (shard ${{ matrix.shard }}/2)
+        env:
+          MILLRACE_LIVE_SHARD: ${{ matrix.shard }}/2
         run: bash ci/live-millrace.sh
 
       - name: Save Gradle cache
-        if: success() && github.ref == 'refs/heads/main' && steps.gradle-cache.outputs.cache-hit != 'true'
+        if: success() && github.ref == 'refs/heads/main' && matrix.shard == 1 && steps.gradle-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -130,7 +138,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: live-millrace-${{ github.workflow }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: live-millrace-shard-${{ matrix.shard }}-${{ github.workflow }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: .artifacts/live-millrace/
           include-hidden-files: true
           if-no-files-found: error
