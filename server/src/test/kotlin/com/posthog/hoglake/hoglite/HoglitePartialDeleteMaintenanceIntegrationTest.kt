@@ -206,6 +206,9 @@ class HoglitePartialDeleteMaintenanceIntegrationTest {
     private fun expire(c: String): ExpiryResult {
         val before = retirementRuns(c)
         val result = store.expiry.runOnce(c, 100, MaintenanceTrigger.MANUAL)
+        // A failed or truncated purge returns normally; the zero-removal checks need a complete one.
+        assertThat(result.purgeFailures).isZero()
+        assertThat(result.purgeTruncated).isFalse()
         val after = retirementRuns(c)
         assertThat(after).hasSize(before.size + 1)
         assertThat(after.last()).isEqualTo("ok")
