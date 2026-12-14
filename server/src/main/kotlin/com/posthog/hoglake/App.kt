@@ -405,29 +405,17 @@ class App private constructor(
         CatalogMetrics(
             jdbi,
             meterRegistry,
-            // The six extended groups run where the maintenance summary
-            // is produced (the maintenance Deployment), so API replicas do
-            // not each republish the same instance-wide series.
-            extendedGroups = cfg.maintenanceSummaryIntervalMs > 0,
+            // In split deployments the metrics service reads the summary but never produces it.
+            extendedGroups =
+                cfg.maintenanceService == MaintenanceService.METRICS || cfg.maintenanceSummaryIntervalMs > 0,
         )
     }
 
+    // Bind before readiness. A constructor failure inside a loop would leave a permanently idle worker.
     internal val dedicatedTick = cfg.maintenanceService?.bind?.invoke(this)
 
     init {
-        // Validate the selected service synchronously. A constructor failure inside a
-        // loop would otherwise leave a permanently idle worker answering /healthz.
-        when (cfg.maintenanceService) {
-            null -> if (postgresReady()) initializePostgresServices()
-            MaintenanceService.COMPACTION -> Unit
-            MaintenanceService.EXPIRY -> Unit
-            MaintenanceService.CLEANUP -> Unit
-            MaintenanceService.HYDRATOR -> Unit
-            MaintenanceService.RETIREMENT -> Unit
-            MaintenanceService.REINDEX -> Unit
-            MaintenanceService.MAINTENANCE_SUMMARY -> Unit
-            MaintenanceService.METRICS -> catalogMetrics
-        }
+        if (cfg.maintenanceService == null && postgresReady()) initializePostgresServices()
     }
 
     /** Keep eager-mode service construction and gauges at boot, as before. */
@@ -504,12 +492,14 @@ class App private constructor(
         Metrics.bind(meterRegistry)
         Metrics.registerRequestPoolGauges(meterRegistry, requestDispatcher)
         Metrics.registerHealthProbeGauge(meterRegistry) { healthProbe.outstandingAttempts }
-        Metrics.registerHogliteBackendHealthGauges(
-            meterRegistry,
-            hogliteBackendHealth.backendIds,
-            reachable = { hogliteBackendHealth.reachable(it) },
-            outstandingAttempts = { hogliteBackendHealth.outstandingAttempts(it) },
-        )
+        if (cfg.maintenanceService == null) {
+            Metrics.registerHogliteBackendHealthGauges(
+                meterRegistry,
+                hogliteBackendHealth.backendIds,
+                reachable = { hogliteBackendHealth.reachable(it) },
+                outstandingAttempts = { hogliteBackendHealth.outstandingAttempts(it) },
+            )
+        }
         // Combined servers may also spill on a manual run.
         if (cfg.maintenanceService == null || cfg.maintenanceService == MaintenanceService.COMPACTION) {
             val spillDir = java.nio.file.Path.of(cfg.compactionSpillDir)
@@ -743,7 +733,9 @@ class App private constructor(
     fun startBackground(): AutoCloseable {
         synchronized(backgroundLock) {
             backgroundRequested = true
-            if (!backgroundClosed && hogliteBackground == null) hogliteBackground = startHogliteBackground()
+            if (cfg.maintenanceService == null && !backgroundClosed && hogliteBackground == null) {
+                hogliteBackground = startHogliteBackground()
+            }
         }
         startBackgroundIfReady()
         return AutoCloseable { closeBackground() }
@@ -774,7 +766,7 @@ class App private constructor(
      */
     private fun startHogliteBackground(): AutoCloseable {
         val loops = BackgroundLoops()
-        if (cfg.maintenanceService == null && hogliteBackendHealth.backendIds.isNotEmpty()) {
+        if (hogliteBackendHealth.backendIds.isNotEmpty()) {
             loops.register("hoglite_health", cfg.hogliteHealthIntervalMs) { hogliteBackendHealth.sample() }
         }
         return loops
@@ -793,7 +785,6 @@ class App private constructor(
         }
         val loops = BackgroundLoops()
         MaintenanceService.entries.forEach { it.register(this, loops) }
-        loops.register("metrics", cfg.metricsIntervalMs) { metricsTick() }
         return AutoCloseable {
             loops.close()
             if (removalStoreResource.isInitialized()) removalStore.close()

@@ -629,9 +629,8 @@ data class CatalogTotals(
  * WHERE THE EXTENDED GROUPS RUN. The core group runs on every pod that
  * samples (`HOGLAKE_METRICS_INTERVAL_MS > 0`), because `/v1/info` and the
  * catalogs listing are served from it. The six extended groups run only
- * when [extendedGroups] is true, which `App` sets from
- * `HOGLAKE_MAINTENANCE_SUMMARY_INTERVAL_MS > 0` — the maintenance
- * Deployment, which also produces the summary the tables group reads.
+ * when [extendedGroups] is true: on the dedicated metrics worker, or
+ * in combined mode where `HOGLAKE_MAINTENANCE_SUMMARY_INTERVAL_MS > 0`.
  * Otherwise every API replica would publish the same instance-wide
  * series, and a `sum by (table)` over them would multiply by the replica
  * count.

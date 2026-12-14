@@ -5,7 +5,7 @@ import com.posthog.hoglake.compaction.CompactionService
 /** Process roles, including the two samplers which have no maintenance ledger task. */
 enum class MaintenanceService(
     internal val interval: (Config) -> Long,
-    internal val bind: (App.() -> () -> Unit)? = null,
+    internal val bind: App.() -> () -> Unit,
 ) {
     MAINTENANCE_SUMMARY(Config::maintenanceSummaryIntervalMs, {
         val sampler = maintenanceSummarySampler
@@ -49,7 +49,9 @@ enum class MaintenanceService(
             }
         }
     }),
-    METRICS(Config::metricsIntervalMs),
+    METRICS(Config::metricsIntervalMs, {
+        if (cfg.maintenanceService == null) this::metricsTick else catalogMetrics::sampleOnce
+    }),
     ;
 
     internal val loopName = name.lowercase()
@@ -60,12 +62,11 @@ enum class MaintenanceService(
         app: App,
         loops: BackgroundLoops,
     ) {
-        val factory = bind ?: return
         val ms = interval(app.cfg)
         if (ms <= 0) return
         // In lazy PostgreSQL mode the initialization callback holds the runtime monitor.
         // Resolve services on the coroutine, never inside that callback.
-        val tick by lazy { app.dedicatedTick ?: factory(app) }
+        val tick by lazy { app.dedicatedTick ?: bind(app) }
         loops.register(loopName, ms, jitter(app)) { tick() }
     }
 
