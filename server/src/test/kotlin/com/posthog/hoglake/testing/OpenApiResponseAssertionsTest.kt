@@ -2,6 +2,7 @@ package com.posthog.hoglake.testing
 
 import com.posthog.hoglake.testing.OpenApiResponseAssertions.assertMatchesSpec
 import com.posthog.hoglake.testing.OpenApiResponseAssertions.componentViolations
+import com.posthog.hoglake.testing.OpenApiResponseAssertions.openLocations
 import com.posthog.hoglake.testing.OpenApiResponseAssertions.violations
 import org.assertj.core.api.Assertions.assertThat
 import org.assertj.core.api.Assertions.assertThatThrownBy
@@ -172,5 +173,220 @@ class OpenApiResponseAssertionsTest {
             componentViolations("Table", table.replace("\"read_snapshot_id\"", "\"extra\": 1, \"read_snapshot_id\"")),
         )
             .anySatisfy { assertThat(it).contains("[additionalProperties]").contains("extra") }
+    }
+
+    @Test
+    fun `int64 asserts its range`() {
+        fun scanWithId(id: String) =
+            """[{"data_file": ${dataFile.replace("\"data_file_id\": 1", "\"data_file_id\": $id")}}]"""
+        assertThat(violations("planScan", 200, scanWithId("${Long.MAX_VALUE}"))).isEmpty()
+        assertThat(violations("planScan", 200, scanWithId("${Long.MIN_VALUE}"))).isEmpty()
+        for (outside in listOf("9223372036854775808", "-9223372036854775809", "123456789012345678901234567890")) {
+            assertThat(violations("planScan", 200, scanWithId(outside)))
+                .describedAs(outside)
+                .anySatisfy { assertThat(it).contains("/0/data_file/data_file_id").contains("[format]") }
+        }
+    }
+
+    // Synthetic specs below. `@ref` stands for `$ref`, which a Kotlin string template would take.
+    private fun synthetic(other: String): OpenApiResponseValidator =
+        OpenApiResponseValidator.fromYaml(
+            """
+            openapi: 3.0.3
+            info: { title: synthetic, version: "1" }
+            paths:
+              /derived:
+                get:
+                  operationId: getDerived
+                  responses:
+                    "200":
+                      description: ok
+                      content:
+                        application/json:
+                          schema: { @ref: "#/components/schemas/Derived" }
+              /other:
+                get:
+                  operationId: getOther
+                  responses:
+                    "200":
+                      description: ok
+                      content:
+                        application/json:
+                          schema: { @ref: "#/components/schemas/Other" }
+            components:
+              schemas:
+            """.trimIndent().replace("@ref", "\$ref") + "\n" +
+                (base + "\n" + other.trimIndent()).prependIndent("    ").replace("@ref", "\$ref"),
+        )
+
+    private val base =
+        """
+        Base:
+          type: object
+          required: [name]
+          properties:
+            name: { type: string }
+            children:
+              type: array
+              maxItems: 1
+              items: { @ref: "#/components/schemas/Base" }
+        Derived:
+          allOf:
+            - @ref: "#/components/schemas/Base"
+            - type: object
+              properties:
+                id: { type: integer, format: int64 }
+                children:
+                  type: array
+                  items: { @ref: "#/components/schemas/Derived" }
+        """.trimIndent()
+
+    @Test
+    fun `an allOf member keeps its constraints on a property a later member redeclares`() {
+        val spec = synthetic("Other: { type: string }")
+        val one = """{"name": "a", "id": 1, "children": [{"name": "b", "id": 2}]}"""
+        assertThat(spec.violations("getDerived", 200, one, OpenApiResponseAssertions.JSON)).isEmpty()
+        // Base.children's maxItems: the earlier declaration still holds (it was dropped before).
+        val two = """{"name": "a", "id": 1, "children": [{"name": "b", "id": 2}, {"name": "c", "id": 3}]}"""
+        assertThat(spec.violations("getDerived", 200, two, OpenApiResponseAssertions.JSON))
+            .anySatisfy { assertThat(it).contains("/children").contains("[maxItems]") }
+        // A child is closed over Derived's union, and keeps Base's required name.
+        assertThat(
+            spec.violations(
+                "getDerived",
+                200,
+                """{"name": "a", "children": [{"name": "b", "x": 1}]}""",
+                OpenApiResponseAssertions.JSON,
+            ),
+        )
+            .anySatisfy { assertThat(it).contains("/children/0").contains("[additionalProperties]").contains("x") }
+        assertThat(
+            spec.violations(
+                "getDerived",
+                200,
+                """{"name": "a", "children": [{"id": 2}]}""",
+                OpenApiResponseAssertions.JSON,
+            ),
+        )
+            .anySatisfy { assertThat(it).contains("/children/0").contains("[required]").contains("name") }
+    }
+
+    @Test
+    fun `an allOf overlap that cannot be merged exactly fails loudly`() {
+        val spec =
+            synthetic(
+                """
+                Other:
+                  allOf:
+                    - @ref: "#/components/schemas/Base"
+                    - type: object
+                      properties:
+                        children: { type: string }
+                """,
+            )
+        assertThatThrownBy { spec.violations("getOther", 200, "{}", OpenApiResponseAssertions.JSON) }
+            .isInstanceOf(IllegalStateException::class.java)
+            .hasMessageContaining("both declare 'children'")
+    }
+
+    @Test
+    fun `formats fail closed, and only for the responses that reach them`() {
+        val spec =
+            synthetic(
+                """
+                Other:
+                  type: object
+                  properties:
+                    address: { type: string, format: ipv5 }
+                """,
+            )
+        assertThat(spec.violations("getDerived", 200, """{"name": "a"}""", OpenApiResponseAssertions.JSON)).isEmpty()
+        assertThatThrownBy { spec.violations("getOther", 200, "{}", OpenApiResponseAssertions.JSON) }
+            .isInstanceOf(IllegalStateException::class.java)
+            .hasMessageContaining("format 'ipv5' at Other/properties/address")
+    }
+
+    @Test
+    fun `an unrelated broken schema does not reach the requested response`() {
+        val spec = synthetic("Other: { @ref: \"#/components/schemas/Missing\" }")
+        assertThat(spec.violations("getDerived", 200, """{"name": "a"}""", OpenApiResponseAssertions.JSON)).isEmpty()
+        assertThatThrownBy { spec.violations("getOther", 200, "{}", OpenApiResponseAssertions.JSON) }
+            .isInstanceOf(IllegalStateException::class.java)
+            .hasMessageContaining("dangling")
+    }
+
+    @Test
+    fun `int32, double and byte are checked too`() {
+        val spec =
+            synthetic(
+                """
+                Other:
+                  type: object
+                  properties:
+                    small: { type: integer, format: int32 }
+                    ratio: { type: number, format: double }
+                    bytes: { type: string, format: byte }
+                """,
+            )
+
+        fun check(body: String) = spec.violations("getOther", 200, body, OpenApiResponseAssertions.JSON)
+        assertThat(check("""{"small": 2147483647, "ratio": 0.5, "bytes": "AAE="}""")).isEmpty()
+        assertThat(
+            check("""{"small": 2147483648}"""),
+        ).anySatisfy { assertThat(it).contains("/small").contains("[format]") }
+        assertThat(check("""{"ratio": 1e400}""")).anySatisfy { assertThat(it).contains("/ratio").contains("[format]") }
+        assertThat(check("""{"bytes": "AAE"}""")).anySatisfy { assertThat(it).contains("/bytes").contains("[format]") }
+        assertThat(
+            check("""{"bytes": "not base64!"}"""),
+        ).anySatisfy { assertThat(it).contains("/bytes").contains("[format]") }
+    }
+
+    @Test
+    fun `the open places scan and changes reach are pinned`() {
+        val statuses =
+            mapOf(
+                "planScan" to listOf(200, 400, 401, 403, 404, 410, 422, 503),
+                "planLocalOnlyScan" to listOf(200, 400, 401, 403, 404, 405, 422, 501, 503),
+                "getChanges" to listOf(200, 404, 409, 410, 422, 503),
+            )
+        // Bounds are decoded single values of the column's type, so their type
+        // is deliberately left open; every other reachable schema is closed.
+        val bounds =
+            listOf(
+                "FileOrderingBounds/properties/lower_bound: any value",
+                "FileOrderingBounds/properties/upper_bound: any value",
+                "ScanColumnStats/properties/lower_bound: any value",
+                "ScanColumnStats/properties/upper_bound: any value",
+            )
+        val expected =
+            statuses.flatMap {
+                    (op, codes) ->
+                codes.map { "$op $it" to if (it == 200) bounds else emptyList() }
+            }.toMap()
+        val actual = statuses.flatMap { (op, codes) -> codes.map { "$op $it" to openLocations(op, it) } }.toMap()
+        assertThat(actual).isEqualTo(expected)
+    }
+
+    @Test
+    fun `keywords outside the dialect fail closed, and propertyNames is enforced`() {
+        val spec =
+            synthetic(
+                """
+                Other:
+                  type: object
+                  properties:
+                    tags:
+                      type: object
+                      patternProperties: { "^x": { type: string } }
+                """,
+            )
+        assertThat(spec.violations("getDerived", 200, """{"name": "a"}""", OpenApiResponseAssertions.JSON)).isEmpty()
+        assertThatThrownBy { spec.violations("getOther", 200, "{}", OpenApiResponseAssertions.JSON) }
+            .isInstanceOf(IllegalStateException::class.java)
+            .hasMessageContaining("keyword 'patternProperties' at Other/properties/tags")
+
+        assertThat(componentViolations("CustomProperties", """{"owner.team": "lake"}""")).isEmpty()
+        assertThat(componentViolations("CustomProperties", """{"Owner Team": "lake"}"""))
+            .singleElement().asString().contains("[propertyNames]")
     }
 }

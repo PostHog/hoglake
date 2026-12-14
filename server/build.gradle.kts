@@ -135,7 +135,7 @@ dependencies {
     testImplementation("org.awaitility:awaitility:4.4.0")
     testImplementation("io.kotest:kotest-property:6.2.7")
     // OpenAPI 3.0 response validation (testing/OpenApiResponseAssertions.kt).
-    testImplementation("com.networknt:json-schema-validator:3.0.9")
+    testImplementation("com.networknt:json-schema-validator:2.0.8")
 
     // Coverage-guided fuzzing (docs/fuzzing.md layer 4): jazzer-junit @FuzzTest
     // targets in src/test/kotlin/com/posthog/hoglake/fuzz. Inside the normal
