@@ -170,13 +170,16 @@ positions by the file's physical row count, not the catalog value: an
 unverified file with 10 rows registered as 8 can carry a valid
 one-entry vector deleting position 8, and the catalog bound would
 reject it.
-The fallback also locates the Parquet footer from the object's actual
-length, not the registered `file_size_bytes`: an understated length
-can point at a parseable earlier footer, and a reader that opens the
-object with the registered length as a size hint would return that
-footer's count. Clients that pass registered file or footer sizes as
-open hints (the DuckDB client does) must not use them to locate the
-footer on this path.
+The fallback is the existing file-read path, and this proposal does
+not change it. That path has known gaps of its own, which exist
+whether or not the flag ships and need separate work: a reader that
+uses the registered `file_size_bytes` to locate the footer can reach a
+parseable earlier footer when the length is understated; split
+planning that ends the last range at the registered length can miss a
+row group past it; and on replaceable, unversioned paths a reader that
+skips cache validation (the DuckDB client sets
+`validate_external_file_cache = false` for these paths) can reuse a
+stale footer after a same-length replacement.
 
 - The flag covers the row count only. It says nothing about column
   bounds: a hydrated file under the size floor is `provided` with no
@@ -254,9 +257,7 @@ path. Scans read one more column from rows they already fetch.
   row scans `false` while `pending` and until such a hydration; an older row
   scans `false`; a pending compaction output whose hydration fails
   scans `false`; an understated `file_size_bytes` that lands on a
-  parseable earlier footer scans `false`, and a reader's fallback over
-  that file returns the count from the footer at the object's actual
-  end; row groups whose counts
+  parseable earlier footer scans `false`; row groups whose counts
   overflow to `record_count` scan `false`; a negative row-group count
   that cancels part of a positive one, so the sum matches
   `record_count` without overflowing, scans `false`; for both the
