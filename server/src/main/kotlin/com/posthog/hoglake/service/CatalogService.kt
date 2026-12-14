@@ -1588,6 +1588,7 @@ class CatalogService(
         atTimestamp: Instant? = null,
         totals: Boolean = true,
         namespaceFence: NamespaceFence? = null,
+        @Suppress("UNUSED_PARAMETER") maxMetadataBytes: Int? = null,
     ): TableInfo =
         jdbi.withHandleUnchecked { h ->
             val cat = requireCatalog(h, catalog)

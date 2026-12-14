@@ -230,9 +230,10 @@ internal class BoundCatalogStore(
         atTimestamp: Instant?,
         totals: Boolean,
         namespaceFence: NamespaceFence?,
+        maxMetadataBytes: Int?,
     ): TableInfo {
         val stored = grant.readAt(catalog, namespace, snapshot, atTimestamp)
-        return inner.getTable(catalog, stored, table, snapshot, atTimestamp, totals, namespaceFence)
+        return inner.getTable(catalog, stored, table, snapshot, atTimestamp, totals, namespaceFence, maxMetadataBytes)
     }
 
     override fun listTables(
@@ -398,6 +399,7 @@ internal class BoundCatalogStore(
         maxFiles: Int?,
         maxBytes: Long?,
         failOnOffPrefix: Boolean,
+        namespaceFence: NamespaceFence?,
     ): List<ScanFile> {
         val stored = grant.readAt(catalog, namespace, snapshot, atTimestamp)
         return inner.planScan(
@@ -414,6 +416,7 @@ internal class BoundCatalogStore(
             maxFiles,
             maxBytes,
             failOnOffPrefix,
+            namespaceFence,
         )
     }
 

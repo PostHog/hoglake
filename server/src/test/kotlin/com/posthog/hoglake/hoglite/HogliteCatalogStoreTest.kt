@@ -712,7 +712,8 @@ class HogliteCatalogStoreTest {
             .hasMessageContaining("outside the catalog's data_path stays queued")
             .hasMessageContaining("an operator deletes that row")
 
-        // Without a placement template (unverified data_path), the message explains cleanup refuses it.
+        // Without a placement template or legacy manifest header (unverified data_path), cleanup refuses it.
+        tenants["t-ok-1"]!!.manifestDataPath = null
         val untemplated = HogliteCatalogStore(client, { "t-$it-1" })
         val unverified = catchThrowable { untemplated.dropCatalog("ok", null, null) }
         assertThat(unverified).isInstanceOf(HoglakeException.CatalogNotEmpty::class.java)

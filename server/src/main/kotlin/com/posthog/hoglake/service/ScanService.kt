@@ -15,6 +15,7 @@ import com.posthog.hoglake.persistence.TableRepo
 import com.posthog.hoglake.persistence.TableRow
 import com.posthog.hoglake.persistence.TimeTravelRepo
 import com.posthog.hoglake.persistence.getBigintListOrNull
+import com.posthog.hoglake.store.NamespaceFence
 import org.jdbi.v3.core.Handle
 import org.jdbi.v3.core.Jdbi
 import org.jdbi.v3.core.kotlin.withHandleUnchecked
@@ -273,9 +274,10 @@ class ScanService(
         expectedTableUuid: UUID? = null,
         maxFiles: Int? = null,
         maxBytes: Long? = null,
+        namespaceFence: NamespaceFence? = null,
     ): List<ScanFile> =
         jdbi.withHandleUnchecked { h ->
-            val target = resolve(h, catalog, namespace, table, snapshot, atTimestamp)
+            val target = resolve(h, catalog, namespace, table, snapshot, atTimestamp, namespaceFence)
             val cat = target.cat
             val at = target.at
             val t = target.t
@@ -705,9 +707,14 @@ class ScanService(
         table: String,
         snapshot: Long?,
         atTimestamp: Instant?,
+        namespaceFence: NamespaceFence? = null,
     ): ScanTarget {
         val (cat, at) = resolveAt(h, catalog, snapshot, atTimestamp)
-        return ScanTarget(cat, at, resolveTable(h, catalog, cat, namespace, table, at, snapshot, atTimestamp))
+        return ScanTarget(
+            cat,
+            at,
+            resolveTable(h, catalog, cat, namespace, table, at, snapshot, atTimestamp, namespaceFence),
+        )
     }
 
     /**
@@ -767,11 +774,22 @@ class ScanService(
         at: Long,
         snapshot: Long?,
         atTimestamp: Instant?,
+        namespaceFence: NamespaceFence? = null,
     ): TableRow {
         // A pinned plan resolves the namespace incarnation alive at the
         // pin, as CatalogService's pinned reads do.
         val pinned = snapshot != null || atTimestamp != null
         val ns = NamespaceRepo.requireForRead(h, cat, namespace, at, pinned)
+        if (namespaceFence != null &&
+            (
+                ns.namespaceId != namespaceFence.expectedNamespaceId ||
+                    ns.containment != namespaceFence.expectedContainment
+            )
+        ) {
+            throw HoglakeException.NotFound(
+                "table '$namespace.$table' in catalog '$catalog' at snapshot $at",
+            )
+        }
         return TableRepo.findAt(h, cat.catalogId, ns.namespaceId, table, at)
             ?: throw HoglakeException.NotFound(
                 "table '$namespace.$table' in catalog '$catalog' at snapshot $at",

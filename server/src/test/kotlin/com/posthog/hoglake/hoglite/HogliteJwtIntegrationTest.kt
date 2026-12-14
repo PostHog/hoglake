@@ -6,6 +6,7 @@ import com.posthog.hoglake.App
 import com.posthog.hoglake.Config
 import com.posthog.hoglake.auth.AuthMode
 import com.posthog.hoglake.auth.AuthService
+import com.posthog.hoglake.auth.JwksSigningKeys
 import com.posthog.hoglake.auth.JwtVerifier
 import com.posthog.hoglake.auth.ReadSessionProfile
 import com.posthog.hoglake.auth.ReadSessionProfile.Companion.LOCAL_ONLY_PREFIX
@@ -91,7 +92,7 @@ class HogliteJwtIntegrationTest {
                     JwtVerifier(
                         TestTokens.ISSUER,
                         "hoglake",
-                        StaticSigningKeys(TestTokens.KID, pair.public as ECPublicKey),
+                        JwksSigningKeys.fromFile(jwksFile),
                         predicateFields = setOf("team_id"),
                         backends = cfg.backendKinds,
                         sessionProfile = true,

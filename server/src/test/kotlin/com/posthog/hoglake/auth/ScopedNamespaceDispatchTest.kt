@@ -463,12 +463,20 @@ class ScopedNamespaceDispatchTest {
                         CommitResult(snap.incrementAndGet(), 1L)
                     }
                     "planScan" -> {
-                        val key = findTableKey(args!![1] as String, args[2] as String)
+                        val nsInfo = findNs(args!![1] as String)
+                        val key = findTableKey(args[1] as String, args[2] as String)
                         val expectedUuid = args[9] as UUID?
                         val maxFiles = args[10] as Int?
                         val maxBytes = args[11] as Long?
                         val failOnOffPrefix = args[12] as Boolean
+                        val fence = args[13] as NamespaceFence?
                         lastPlanScanArgs = Triple(maxFiles, maxBytes, failOnOffPrefix)
+                        if (fence != null) {
+                            val atId = namespaceIdAtOverride ?: nsInfo.namespaceId
+                            if (atId != fence.expectedNamespaceId || nsInfo.containment != fence.expectedContainment) {
+                                throw HoglakeException.NotFound("table")
+                            }
+                        }
                         val existing = tables.getValue(key)
                         if (expectedUuid != null && existing.tableUuid != expectedUuid) {
                             throw HoglakeException.NotFound("table")

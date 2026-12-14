@@ -1310,7 +1310,7 @@ class HogliteClient(
                     tokenLapsed = true,
                 )
             }
-            return parse(status, resp.body(), null)
+            return parse(status, resp.body(), resp.headers().firstValue(DATA_PATH_HEADER).orElse(null))
         }
         while (true) {
             val pin = tenantRoutes[tenant]

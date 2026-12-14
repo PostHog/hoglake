@@ -55,6 +55,7 @@ internal data class LocalOnlyResult(
 internal object LocalOnlyMetadataService {
     private const val LIST_PAGE_LIMIT = 100
     private const val MAX_LIVE_NAMESPACES_PER_TEAM = 100
+    internal const val SCOPED_TABLE_MAX_BYTES = 256 * 1024
     internal const val SCOPED_SCAN_MAX_FILES = 1_000
     internal const val SCOPED_SCAN_MAX_BYTES = 1L * 1024 * 1024
     private val PROTECTED_SCHEMA_LIFECYCLE_RE = Regex("^local_team_[0-9]+$", RegexOption.IGNORE_CASE)
@@ -150,16 +151,30 @@ internal object LocalOnlyMetadataService {
         val fence = NamespaceFence(ns.namespaceId, ns.containment)
         val info =
             try {
-                store.getTable(catalog, ns.name, table, totals = includeTotals, namespaceFence = fence)
+                store.getTable(
+                    catalog,
+                    ns.name,
+                    table,
+                    totals = includeTotals,
+                    namespaceFence = fence,
+                    maxMetadataBytes = SCOPED_TABLE_MAX_BYTES,
+                )
             } catch (_: HoglakeException.NotFound) {
                 throw HoglakeException.NotFound("table")
             }
         val dto = info.toDto()
-        return if (includeTotals) {
-            dto
-        } else {
-            dto.copy(recordCount = null, fileCount = null, fileSizeBytes = null, deleteCount = null)
+        val result =
+            if (includeTotals) {
+                dto
+            } else {
+                dto.copy(recordCount = null, fileCount = null, fileSizeBytes = null, deleteCount = null)
+            }
+        if (wireJson.writeValueAsBytes(result).size > SCOPED_TABLE_MAX_BYTES) {
+            throw HoglakeException.BackendResultTooLarge(
+                "table metadata exceeds the dedicated read budget ($SCOPED_TABLE_MAX_BYTES bytes)",
+            )
         }
+        return result
     }
 
     internal fun readScan(
@@ -175,10 +190,7 @@ internal object LocalOnlyMetadataService {
     ): List<ScanFileDto> {
         val allowedFields = allowedPredicateFields(cfg)
         val ns = requireVisibleNamespace(store, catalog, namespace, caller, allowedFields, cfg, "table")
-        val atSnapshot = store.namespaceIdAt(catalog, ns.name, snapshot, null)
-        if (atSnapshot != null && atSnapshot != ns.namespaceId) {
-            throw HoglakeException.NotFound("table")
-        }
+        val fence = NamespaceFence(ns.namespaceId, ns.containment)
         val files =
             try {
                 store.planScan(
@@ -190,6 +202,7 @@ internal object LocalOnlyMetadataService {
                     maxFiles = SCOPED_SCAN_MAX_FILES,
                     maxBytes = SCOPED_SCAN_MAX_BYTES,
                     failOnOffPrefix = true,
+                    namespaceFence = fence,
                 )
             } catch (_: HoglakeException.NotFound) {
                 throw HoglakeException.NotFound("table")

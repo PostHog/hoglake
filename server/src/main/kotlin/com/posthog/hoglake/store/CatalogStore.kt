@@ -263,6 +263,7 @@ interface CatalogStore {
         atTimestamp: Instant? = null,
         totals: Boolean = true,
         namespaceFence: NamespaceFence? = null,
+        maxMetadataBytes: Int? = null,
     ): TableInfo
 
     fun listTables(
@@ -399,6 +400,7 @@ interface CatalogStore {
         maxFiles: Int? = null,
         maxBytes: Long? = null,
         failOnOffPrefix: Boolean = false,
+        namespaceFence: NamespaceFence? = null,
     ): List<ScanFile>
 
     /**

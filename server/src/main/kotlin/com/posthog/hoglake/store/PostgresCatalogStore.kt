@@ -199,7 +199,9 @@ class PostgresCatalogStore(
         atTimestamp: Instant?,
         totals: Boolean,
         namespaceFence: NamespaceFence?,
-    ): TableInfo = catalogs.getTable(catalog, namespace, table, snapshot, atTimestamp, totals, namespaceFence)
+        maxMetadataBytes: Int?,
+    ): TableInfo =
+        catalogs.getTable(catalog, namespace, table, snapshot, atTimestamp, totals, namespaceFence, maxMetadataBytes)
 
     override fun listTables(
         catalog: String,
@@ -315,6 +317,7 @@ class PostgresCatalogStore(
         maxFiles: Int?,
         maxBytes: Long?,
         failOnOffPrefix: Boolean,
+        namespaceFence: NamespaceFence?,
     ): List<ScanFile> =
         scans.planScan(
             catalog,
@@ -329,6 +332,7 @@ class PostgresCatalogStore(
             expectedTableUuid,
             maxFiles,
             maxBytes,
+            namespaceFence,
         )
 
     override fun planScanPage(

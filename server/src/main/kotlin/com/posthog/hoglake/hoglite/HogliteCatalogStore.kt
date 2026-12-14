@@ -2437,10 +2437,11 @@ class HogliteCatalogStore(
         atTimestamp: Instant?,
         totals: Boolean,
         namespaceFence: NamespaceFence?,
+        maxMetadataBytes: Int?,
     ): TableInfo =
         catalogOperation(catalog) {
             if (snapshot == null && atTimestamp == null) {
-                return headTable(catalog, namespace, table, totals, namespaceFence)
+                return headTable(catalog, namespace, table, totals, namespaceFence, maxMetadataBytes)
             }
             val m = meta(catalog)
             val at = resolveRead(catalog, m, snapshot, atTimestamp)
@@ -2459,7 +2460,7 @@ class HogliteCatalogStore(
                 // table_totals is exact at head only, so a pinned read
                 // aggregates the files visible at `at`.
                 val counts = if (totals) totalsAt(catalog, listOf(t.tableId), at).getValue(t.tableId) else null
-                return tableInfo(catalog, t, at, counts)
+                return tableInfo(catalog, t, at, counts, maxMetadataBytes)
             }
         }
 
@@ -2516,6 +2517,7 @@ class HogliteCatalogStore(
         table: String,
         totals: Boolean,
         namespaceFence: NamespaceFence? = null,
+        maxMetadataBytes: Int? = null,
     ): TableInfo {
         if (namespaceFence?.expectedContainment?.org != null) {
             throw HoglakeException.Validation("org-marked containment needs the Postgres backend")
@@ -2563,7 +2565,7 @@ class HogliteCatalogStore(
         // table_totals row.
         val counts = if (totals) (10..12).map { row[it].asLongOrNull() ?: 0L } else null
         return retainedRead(catalog, at) {
-            tableInfo(catalog, tableRowOf(row.subList(0, 9)), at, counts)
+            tableInfo(catalog, tableRowOf(row.subList(0, 9)), at, counts, maxMetadataBytes)
         }
     }
 
@@ -2597,7 +2599,28 @@ class HogliteCatalogStore(
         t: TableRow,
         at: Long,
         counts: List<Long>?,
+        maxMetadataBytes: Int? = null,
     ): TableInfo {
+        if (maxMetadataBytes != null) {
+            val estColumnBytes =
+                queryCatalog(
+                    catalog,
+                    "SELECT COALESCE(SUM(length(name) + COALESCE(length(type_params_json), 0) + " +
+                        "COALESCE(length(comment), 0) + 64), 0) FROM columns " +
+                        "WHERE table_id = ? AND begin_snapshot <= ? AND (end_snapshot IS NULL OR end_snapshot > ?)",
+                    t.tableId,
+                    at,
+                    at,
+                ).firstRow()?.get(0)?.asLong() ?: 0L
+            val overhead =
+                t.name.length + t.namespace.length + (t.comment?.length ?: 0) +
+                    t.properties.entries.sumOf { (k, v) -> k.length + v.length + 8 }
+            if (estColumnBytes + overhead > maxMetadataBytes) {
+                throw HoglakeException.BackendResultTooLarge(
+                    "table metadata exceeds the dedicated read budget ($maxMetadataBytes bytes)",
+                )
+            }
+        }
         val columns = columnsAt(catalog, t.tableId, at)
         return TableInfo(
             tableId = t.tableId,
@@ -4113,12 +4136,57 @@ class HogliteCatalogStore(
         maxFiles: Int?,
         maxBytes: Long?,
         failOnOffPrefix: Boolean,
+        namespaceFence: NamespaceFence?,
     ): List<ScanFile> =
         catalogOperation(catalog) {
             val m = meta(catalog)
             val at = resolveRead(catalog, m, snapshot, atTimestamp)
             return retainedRead(catalog, at) {
-                val ns = namespaceForRead(catalog, namespace, at, headRead = snapshot == null && atTimestamp == null)
+                val ns =
+                    if (namespaceFence != null) {
+                        if (namespaceFence.expectedContainment?.org != null) {
+                            throw HoglakeException.Validation("org-marked containment needs the Postgres backend")
+                        }
+                        val fenced =
+                            readCatalog(
+                                catalog,
+                                listOf(
+                                    HogliteStatement(
+                                        "SELECT COUNT(*) FROM meta WHERE id = 1 AND name = ? AND dropping = 0",
+                                        listOf(catalog),
+                                    ),
+                                    HogliteStatement(
+                                        "SELECT id, name, contained_field, contained_value FROM namespaces " +
+                                            "WHERE id = ? AND dropped_snapshot IS NULL",
+                                        listOf(namespaceFence.expectedNamespaceId),
+                                    ),
+                                    HogliteStatement(
+                                        HogliteNames.NAMESPACE_AT_CANDIDATES,
+                                        listOf(namespace, at, at, namespace),
+                                    ),
+                                ),
+                            )
+                        if ((fenced[0].firstRow()?.get(0)?.asLong() ?: 0L) != 1L) {
+                            throw HoglakeException.NotFound("table")
+                        }
+                        val liveNs =
+                            fenced[1].firstRow()?.let(::namespaceInfo)
+                                ?: throw HoglakeException.NotFound("table")
+                        if (liveNs.name != namespace || liveNs.containment != namespaceFence.expectedContainment) {
+                            throw HoglakeException.NotFound("table")
+                        }
+                        val atNs =
+                            resolveNamespace(namespace, fenced[2].rows)
+                                ?: throw HoglakeException.NotFound("table")
+                        if (atNs.namespaceId != namespaceFence.expectedNamespaceId ||
+                            atNs.containment != namespaceFence.expectedContainment
+                        ) {
+                            throw HoglakeException.NotFound("table")
+                        }
+                        atNs
+                    } else {
+                        namespaceForRead(catalog, namespace, at, headRead = snapshot == null && atTimestamp == null)
+                    }
                 val t =
                     tableForRead(
                         catalog,

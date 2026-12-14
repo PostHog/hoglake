@@ -13,6 +13,8 @@ import com.posthog.hoglake.api.ScanFileDto
 import com.posthog.hoglake.api.TableDto
 import com.posthog.hoglake.auth.AuthPolicy
 import com.posthog.hoglake.auth.Caller
+import com.posthog.hoglake.auth.Jwt
+import com.posthog.hoglake.auth.JwtViolation
 import com.posthog.hoglake.auth.ReadOnlyOperator
 import com.posthog.hoglake.auth.ReadSessionProfile
 import com.posthog.hoglake.auth.ReadSessionTarget
@@ -23,6 +25,7 @@ import com.posthog.hoglake.auth.StoreGrant
 import com.posthog.hoglake.auth.VerifiedBackendAuthority
 import com.posthog.hoglake.auth.hoglakeAuth
 import com.posthog.hoglake.auth.refuseIgnoredRouting
+import com.posthog.hoglake.auth.refuseTokenAtStore
 import com.posthog.hoglake.auth.remoteSchemasAmong
 import com.posthog.hoglake.auth.remoteTeamSchemas
 import com.posthog.hoglake.auth.requireCatalogEntitlement
@@ -1226,6 +1229,8 @@ class CatalogStoreSelector(
                         if (baseClient.usesStaticAuth) {
                             baseClient.forRequest()
                         } else {
+                            // Before the store exists, so before any backend call in caller_jwt mode.
+                            requireTokenLifetime(call, routing.catalog)
                             baseClient.forRequest(
                                 token = call.verifiedBackendToken,
                                 staticAuth = false,
@@ -1238,6 +1243,36 @@ class CatalogStoreSelector(
                     )
                 }
         }
+
+    /**
+     * Refuse a hoglite request on a long-running route ([LONG_RUNNING_ROUTES])
+     * in `caller_jwt` mode whose token has less than
+     * [Config.hogliteMinTokenLifetimeSeconds] left by hoglite's reckoning:
+     * `exp` plus hoglite's leeway, from when it verified here.
+     */
+    private fun requireTokenLifetime(
+        call: ApplicationCall,
+        catalog: String,
+    ) {
+        val minimum = cfg?.hogliteMinTokenLifetimeSeconds ?: return
+        if (minimum <= 0) return
+        val route = AuthPolicy.match(call.request.httpMethod, call.request.path()) ?: return
+        if (call.request.httpMethod to route.pattern !in LONG_RUNNING_ROUTES) return
+        val authority = call.verifiedBackendAuthority ?: return
+        val expiry = Jwt.seconds(Jwt.parse(authority.token).claims, "exp")
+        val left = expiry + HogliteClient.TOKEN_LEEWAY_SECONDS - authority.verifiedAt
+        if (left < minimum) {
+            call.refuseTokenAtStore(
+                HoglakeException.Unauthenticated(
+                    JwtViolation.EXPIRED,
+                    "the token has ${left}s left at the hoglite backend, under the ${minimum}s this operation " +
+                        "requires; nothing ran: retry with a fresh token",
+                ),
+                catalog,
+                at = "token_lifetime",
+            )
+        }
+    }
 
     /**
      * Build a store from trusted placement. This method does not discover
