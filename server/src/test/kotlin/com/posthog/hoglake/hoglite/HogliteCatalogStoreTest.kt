@@ -666,8 +666,8 @@ class HogliteCatalogStoreTest {
     @Test
     fun `a drop never deletes a tenant whose catalog never bootstrapped`() {
         for (tenant in listOf("t-wh-1", "t-x-1")) {
-            tenants[tenant] = Tenant()
             val catalog = tenant.removePrefix("t-").removeSuffix("-1")
+            tenants[tenant] = Tenant().apply { manifestDataPath = "s3://bucket/$catalog" }
             requests.clear()
             assertThatThrownBy { store.dropCatalog(catalog, null, null) }
                 .describedAs(catalog)
@@ -1072,10 +1072,38 @@ class HogliteCatalogStoreTest {
         val failure = catchThrowable { placedStore.createCatalog("partial", "s3://bucket/partial", null, null) }
 
         assertThat(failure)
-            .isInstanceOf(HoglakeException.Validation::class.java)
-            .hasMessageContaining("legacy manifest data_path")
+            .isInstanceOf(HoglakeException.AlreadyExists::class.java)
+            .hasMessageContaining("data_path")
         // Refused before bootstrap: tenant still has no catalog name.
         assertThat(tenants["t-partial-1"]!!.name).isNull()
+    }
+
+    @Test
+    fun `cold process createCatalog refuses template provisioning that overlaps a durable legacy prefix`() {
+        // Fresh client (empty liveDataPaths cache, as after a pod restart) provisioning under a template
+        // while a legacy tenant durably owns an overlapping parent prefix.
+        overlapWith = "s3://bucket"
+        val coldClient = HogliteClient("http://127.0.0.1:${server.address.port}")
+        val coldStore = HogliteCatalogStore(coldClient, { "t-$it-1" }, dataPathTemplate = "s3://bucket/{catalog}")
+
+        val failure = catchThrowable { coldStore.createCatalog("sub", "s3://bucket/sub", null, null) }
+
+        assertThat(failure)
+            .isInstanceOf(HoglakeException.Validation::class.java)
+            .hasMessageContaining("overlaps another catalog's")
+        assertThat(tenants).doesNotContainKey("t-sub-1")
+        overlapWith = null
+
+        // Reading a legacy tenant whose manifest data_path disagrees with the current template still caches
+        // its prefix so subsequent template creates in the same process cannot overlap it either.
+        seed("t-legacy-1", "legacy", dataPath = "s3://bucket/sub/nested")
+        tenants["t-legacy-1"]!!.manifestDataPath = "s3://bucket/sub/nested"
+        coldStore.getCatalog("legacy")
+        val overlapAfterRead = catchThrowable { coldStore.createCatalog("sub", "s3://bucket/sub", null, null) }
+        assertThat(overlapAfterRead)
+            .isInstanceOf(HoglakeException.Validation::class.java)
+            .hasMessageContaining("overlaps")
+        assertThat(tenants).doesNotContainKey("t-sub-1")
     }
 
     @Test

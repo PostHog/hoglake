@@ -960,9 +960,17 @@ class HogliteClient(
      */
     fun createTenant(
         tenant: String,
-        @Suppress("UNUSED_PARAMETER") dataPath: String? = null,
+        dataPath: String? = null,
     ): TenantCreate {
-        val body = "{}".toByteArray()
+        // Carry data_path when supplied so pre-cutover engines still enforce durable
+        // legacy manifest prefix ownership across cold restarts; dumb-DB engines
+        // ignore unknown fields in the create body.
+        val body =
+            if (dataPath != null) {
+                json.writeValueAsBytes(mapOf("data_path" to dataPath))
+            } else {
+                "{}".toByteArray()
+            }
         return call(
             tenant,
             "/v1/tenants/${tenantSegment(tenant)}",
@@ -971,7 +979,10 @@ class HogliteClient(
             method = "PUT",
         ) { status, bytes, servedDataPath ->
             when {
-                status == 200 || status == 409 || status == 422 -> TenantCreate(servedDataPath)
+                status == 200 -> TenantCreate(servedDataPath)
+                status == 409 && errorCode(bytes) in setOf(CODE_DATA_PATH_MISMATCH, CODE_DATA_PATH_OVERLAP) ->
+                    throw HogliteRejected(status, String(bytes))
+                status == 409 || status == 422 -> TenantCreate(servedDataPath)
                 else -> throw HogliteRejected(status, String(bytes))
             }
         }

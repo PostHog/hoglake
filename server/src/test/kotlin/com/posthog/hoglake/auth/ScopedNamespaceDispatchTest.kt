@@ -472,7 +472,12 @@ class ScopedNamespaceDispatchTest {
                         val expectedUuid = args[3] as UUID?
                         val existing = tables.getValue(key)
                         if (expectedUuid != null && existing.tableUuid != expectedUuid) {
-                            throw HoglakeException.CommitConflict("table_uuid mismatch")
+                            throw HoglakeException.TableRecreated(
+                                "table '${existing.namespace}.${existing.name}' no longer has the expected UUID",
+                                table = "${existing.namespace}.${existing.name}",
+                                expectedTableUuid = expectedUuid,
+                                currentTableUuid = existing.tableUuid,
+                            )
                         }
                         tables.remove(key)
                         scanFiles.remove(key)
@@ -1521,6 +1526,14 @@ class ScopedNamespaceDispatchTest {
             assertThat(fake.getTableCalls).isEqualTo(getTableBeforeDrop)
             fake.onBeforeDropTable = null
             fake.namespaces["reports"] = NamespaceInfo(17L, "reports", NamespaceContainment("team_id", 42L))
+
+            // Stale table_uuid on local-only dropTable maps production TableRecreated to 409 conflict.
+            val staleDropTable =
+                client.delete("$base/namespaces/reports/tables/metrics?table_uuid=$otherUuid") {
+                    header(HttpHeaders.Authorization, "Bearer $rwTok")
+                }
+            assertThat(staleDropTable.status).isEqualTo(HttpStatusCode.Conflict)
+            assertThat(mapper.readTree(staleDropTable.bodyAsText())["error"].asText()).isEqualTo("conflict")
 
             // Dedicated view listing caps response bytes at 256 KiB and advances next_after from the last returned view.
             val bigSql = "SELECT '" + "x".repeat(120 * 1024) + "'"

@@ -266,10 +266,10 @@ internal class StoreGrant private constructor(
     fun claim(
         name: String,
         prefix: String,
-    ) {
+    ): NamespaceFence? {
         open(name)
         refuseReadOnlyMutation(name)
-        if (scoped == null) return
+        if (scoped == null) return null
         val path = dataPath ?: store.getCatalog(name).dataPath.also { dataPath = it }
         val namespace =
             scopedClaimNamespace(
@@ -278,10 +278,11 @@ internal class StoreGrant private constructor(
                 named = { containedNamespace(name, it) },
                 owner = { field, value -> store.liveContainedFor(name, field, value) },
             )
-        if (namespace == null) {
+        return if (namespace == null) {
             refuse(HoglakeException.Forbidden(scopedClaimRefusal(path)), name)
+            null
         } else {
-            mustHold(name, namespace, Scope.WRITE)
+            mustHoldInfo(name, namespace, Scope.WRITE).second
         }
     }
 

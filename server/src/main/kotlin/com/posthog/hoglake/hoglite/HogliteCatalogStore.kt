@@ -401,7 +401,7 @@ class HogliteCatalogStore(
                 }
                 val createdTenant =
                     try {
-                        backendCall(name) { client.createTenant(tenantId) }
+                        backendCall(name) { client.createTenant(tenantId, dataPath) }
                     } catch (r: HogliteRejected) {
                         throw createRefusal(name, dataPath, r)
                     }
@@ -4914,7 +4914,7 @@ class HogliteCatalogStore(
                 served != null -> servedDataPath(catalog, rowDataPath, served) to true
                 else -> rowDataPath to false
             }
-        if (trusted) {
+        if (trusted || served != null) {
             operationBindings.get()?.get(catalog)?.tenant?.let { tid ->
                 client.liveDataPaths[tid] = effectiveDataPath.trimEnd('/')
             }

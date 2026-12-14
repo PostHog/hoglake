@@ -59,9 +59,11 @@ internal class BoundUploads(
         owner: UUID,
         prefix: String,
         kind: String,
+        namespaceFence: NamespaceFence?,
     ): UploadClaim {
-        grant.claim(catalog, prefix)
-        return inner.claim(catalog, id, owner, prefix, kind)
+        val grantFence = grant.claim(catalog, prefix)
+        val fence = namespaceFence ?: grantFence
+        return inner.claim(catalog, id, owner, prefix, kind, fence)
     }
 
     /** Keyed by the claim owner, an id the writer chose: open to a scoped caller (AuthPolicy.SCOPED_ROUTES). */

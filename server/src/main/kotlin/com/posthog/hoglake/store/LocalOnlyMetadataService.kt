@@ -692,15 +692,19 @@ internal object LocalOnlyMetadataService {
             )
         val fence = NamespaceFence(ns.namespaceId, ns.containment)
         val res =
-            store.dropTable(
-                catalog = catalog,
-                namespace = ns.name,
-                table = table,
-                expectedTableUuid = expectedTableUuid,
-                author = caller.subject,
-                message = "drop table",
-                namespaceFence = fence,
-            )
+            try {
+                store.dropTable(
+                    catalog = catalog,
+                    namespace = ns.name,
+                    table = table,
+                    expectedTableUuid = expectedTableUuid,
+                    author = caller.subject,
+                    message = "drop table",
+                    namespaceFence = fence,
+                )
+            } catch (_: HoglakeException.TableRecreated) {
+                throw HoglakeException.CommitConflict("table_uuid mismatch")
+            }
         val droppedUuid = res.droppedObjectUuid ?: expectedTableUuid
         return LocalOnlyResult(
             200,

@@ -4,6 +4,7 @@ import com.posthog.hoglake.model.HoglakeException
 import com.posthog.hoglake.model.pathStaysUnder
 import com.posthog.hoglake.service.UploadBackend
 import com.posthog.hoglake.service.UploadClaim
+import com.posthog.hoglake.store.NamespaceFence
 import java.time.Instant
 import java.time.temporal.ChronoUnit
 import java.util.UUID
@@ -38,6 +39,7 @@ internal class HogliteUploads(
         owner: UUID,
         prefix: String,
         kind: String,
+        namespaceFence: NamespaceFence?,
     ): UploadClaim =
         store.catalogOperation(catalog) {
             if (kind !in setOf("data", "delete")) throw HoglakeException.Validation("invalid upload file_kind")
@@ -70,6 +72,7 @@ internal class HogliteUploads(
                 HogliteCatalogStore.freshTxid("upload-claim"),
                 null,
                 HogliteTx().apply {
+                    if (namespaceFence != null) store.addNamespaceFence(this, namespaceFence)
                     add(
                         "INSERT OR IGNORE INTO uploads(upload_id, owner, prefix, file_kind, path, state, " +
                             "claimed_at, expires_at) VALUES (?, ?, ?, ?, ?, 'active', ?, ?)",

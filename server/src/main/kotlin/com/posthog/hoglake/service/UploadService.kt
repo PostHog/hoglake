@@ -1,9 +1,12 @@
 package com.posthog.hoglake.service
 
 import com.posthog.hoglake.model.HoglakeException
+import com.posthog.hoglake.model.NamespaceContainment
+import com.posthog.hoglake.model.NamespaceInfo
 import com.posthog.hoglake.model.pathStaysUnder
 import com.posthog.hoglake.persistence.CatalogRepo
 import com.posthog.hoglake.persistence.Pg
+import com.posthog.hoglake.store.NamespaceFence
 import org.jdbi.v3.core.Handle
 import org.jdbi.v3.core.Jdbi
 import org.jdbi.v3.core.kotlin.inTransactionUnchecked
@@ -69,11 +72,45 @@ class UploadService(
         owner: UUID,
         prefix: String,
         kind: String,
+        namespaceFence: NamespaceFence?,
     ): UploadClaim =
         inCatalog(catalog, "upload_claim") { h, catalogId ->
             if (kind !in setOf("data", "delete")) throw HoglakeException.Validation("invalid upload file_kind")
             val normalized = prefix.trimEnd('/')
             val cat = CatalogRepo.require(h, catalog)
+            if (namespaceFence != null) {
+                val fencedNs =
+                    h.createQuery(
+                        """
+                        SELECT namespace_id, name, contained_field, contained_value, contained_org
+                        FROM hog_namespace
+                        WHERE catalog_id = :catalogId AND namespace_id = :namespaceId AND NOT dropped
+                        """,
+                    )
+                        .bind("catalogId", catalogId)
+                        .bind("namespaceId", namespaceFence.expectedNamespaceId)
+                        .map { rs, _ ->
+                            val field = rs.getString("contained_field")
+                            val containment =
+                                if (field == null) {
+                                    null
+                                } else {
+                                    NamespaceContainment(
+                                        field = field,
+                                        value = rs.getLong("contained_value"),
+                                        org = rs.getString("contained_org"),
+                                    )
+                                }
+                            NamespaceInfo(
+                                namespaceId = rs.getLong("namespace_id"),
+                                name = rs.getString("name"),
+                                containment = containment,
+                            )
+                        }
+                        .findOne()
+                        .orElseThrow { HoglakeException.Forbidden("access denied") }
+                namespaceFence.check(fencedNs)
+            }
             val path = "$normalized/trino-upload/${UUID.randomUUID()}.${if (kind == "data") "parquet" else "puffin"}"
             val root = cat.dataPath.trimEnd('/') + "/"
             if (!pathStaysUnder(path, root)) {

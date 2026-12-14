@@ -710,6 +710,20 @@ class HogliteJwtIntegrationTest {
                             store.tableCreations.publish("lake", opId, emptyList(), namespaceFence = staleFence)
                         },
                     ).isInstanceOf(HoglakeException.Forbidden::class.java)
+                    // An ordinary scoped upload claim under the stale team-42 fence MUST also be refused (403)
+                    // when team_42 has been reassigned to team 99, inserting no active upload reservation.
+                    assertThat(
+                        org.assertj.core.api.Assertions.catchThrowable {
+                            store.uploads.claim(
+                                catalog = "lake",
+                                id = UUID.randomUUID(),
+                                owner = UUID.randomUUID(),
+                                prefix = "s3://example-customer/lake/data/team_42",
+                                kind = "data",
+                                namespaceFence = staleFence,
+                            )
+                        },
+                    ).isInstanceOf(HoglakeException.Forbidden::class.java)
                     assertThat(
                         org.assertj.core.api.Assertions.catchThrowable {
                             store.getTable("lake", "team_42", "raced_created")
