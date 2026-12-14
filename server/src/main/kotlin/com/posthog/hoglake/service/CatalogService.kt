@@ -1032,41 +1032,29 @@ class CatalogService(
             val bounded = limit.coerceIn(1, 1000)
             val filterClause = StringBuilder()
             val filterBinds = mutableListOf<Pair<String, Any>>()
+            val arrayBinds = mutableListOf<Pair<String, List<Long>>>()
             if (containmentFilter != null) {
                 val disjuncts = mutableListOf<String>()
                 if (containmentFilter.includeUncontained) {
                     disjuncts += "contained_field IS NULL"
                 }
-                val totalValueBinds = containmentFilter.allowedFieldValues.values.sumOf { it.size }
-                val allFields =
-                    if (totalValueBinds > 500) {
-                        (containmentFilter.allowedAllValueFields + containmentFilter.allowedFieldValues.keys).sorted()
-                    } else {
-                        containmentFilter.allowedAllValueFields.sorted()
-                    }
-                allFields.forEachIndexed { idx, field ->
+                containmentFilter.allowedAllValueFields.sorted().forEachIndexed { idx, field ->
                     val name = "cf_all_$idx"
                     disjuncts += "(contained_org IS NULL AND contained_field = :$name AND contained_value > 0)"
                     filterBinds += name to field
                 }
-                if (totalValueBinds <= 500) {
-                    containmentFilter.allowedFieldValues.entries
-                        .filter { it.key !in containmentFilter.allowedAllValueFields && it.value.isNotEmpty() }
-                        .sortedBy { it.key }
-                        .forEachIndexed { fIdx, (field, values) ->
-                            val fName = "cf_val_$fIdx"
-                            filterBinds += fName to field
-                            val placeholders =
-                                values.sorted().mapIndexed { vIdx, v ->
-                                    val vName = "cv_${fIdx}_$vIdx"
-                                    filterBinds += vName to v
-                                    ":$vName"
-                                }.joinToString(", ")
-                            disjuncts +=
-                                "(contained_org IS NULL AND contained_field = :$fName " +
-                                "AND contained_value IN ($placeholders))"
-                        }
-                }
+                containmentFilter.allowedFieldValues.entries
+                    .filter { it.key !in containmentFilter.allowedAllValueFields && it.value.isNotEmpty() }
+                    .sortedBy { it.key }
+                    .forEachIndexed { fIdx, (field, values) ->
+                        val fName = "cf_val_$fIdx"
+                        val vName = "cv_val_$fIdx"
+                        filterBinds += fName to field
+                        arrayBinds += vName to values.sorted()
+                        disjuncts +=
+                            "(contained_org IS NULL AND contained_field = :$fName " +
+                            "AND contained_value = ANY(CAST(:$vName AS bigint[])))"
+                    }
                 if (disjuncts.isNotEmpty()) {
                     filterClause.append(" AND (").append(disjuncts.joinToString(" OR ")).append(")")
                 }
@@ -1087,6 +1075,7 @@ class CatalogService(
                     .also { q ->
                         if (after != null) q.bind("after", after)
                         filterBinds.forEach { (k, v) -> q.bind(k, v) }
+                        arrayBinds.forEach { (k, v) -> q.bindArray(k, Long::class.javaObjectType, v) }
                     }
                     .bind("limit", bounded + 1)
                     .map { rs, _ ->

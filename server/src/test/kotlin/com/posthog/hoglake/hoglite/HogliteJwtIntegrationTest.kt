@@ -445,6 +445,39 @@ class HogliteJwtIntegrationTest {
                         }.status,
                     ).isEqualTo(HttpStatusCode.OK)
 
+                    // A view right below the 256 KiB cap (261,900 B ASCII SQL) must round-trip through
+                    // create, GET, and list without being falsely rejected or skipped by SQL prefiltering.
+                    val nearLimitSql = "SELECT '" + "a".repeat(261_890) + "'"
+                    val nearCreate =
+                        client.post("$base/namespaces/team_work/views") {
+                            header(HttpHeaders.Authorization, "Bearer $rwSession")
+                            setBody(
+                                json.writeValueAsString(
+                                    mapOf("name" to "v_near", "dialect" to "trino", "sql" to nearLimitSql),
+                                ),
+                            )
+                        }
+                    assertThat(nearCreate.status).isEqualTo(HttpStatusCode.Created)
+                    val nearUuid = json.readTree(nearCreate.bodyAsText())["view_uuid"].asText()
+                    val nearGet =
+                        client.get("$base/namespaces/team_work/views/v_near") {
+                            header(HttpHeaders.Authorization, "Bearer $rwSession")
+                        }
+                    assertThat(nearGet.status).isEqualTo(HttpStatusCode.OK)
+                    assertThat(json.readTree(nearGet.bodyAsText())["sql"].asText()).isEqualTo(nearLimitSql)
+                    val nearList =
+                        client.get("$base/namespaces/team_work/views") {
+                            header(HttpHeaders.Authorization, "Bearer $rwSession")
+                        }
+                    assertThat(nearList.status).isEqualTo(HttpStatusCode.OK)
+                    assertThat(json.readTree(nearList.bodyAsText())["views"].map { it["name"].asText() })
+                        .containsExactly("v_near")
+                    assertThat(
+                        client.delete("$base/namespaces/team_work/views/v_near?view_uuid=$nearUuid") {
+                            header(HttpHeaders.Authorization, "Bearer $rwSession")
+                        }.status,
+                    ).isEqualTo(HttpStatusCode.OK)
+
                     assertThat(
                         client.post("$base/namespaces/team_work/tables/t1/truncate") {
                             header(HttpHeaders.Authorization, "Bearer $rwSession")

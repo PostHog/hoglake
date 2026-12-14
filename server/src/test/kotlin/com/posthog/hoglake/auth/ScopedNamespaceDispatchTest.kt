@@ -717,7 +717,8 @@ class ScopedNamespaceDispatchTest {
                     }
                     val v = views[nsInfo.name to name] ?: throw HoglakeException.NotFound("view '$name'")
                     if (maxResponseBytes != null &&
-                        v.name.length + v.dialect.length + v.sql.length + 256 > maxResponseBytes
+                        v.name.length + v.dialect.length + v.sql.length +
+                        com.posthog.hoglake.service.ViewResponseBudget.MIN_VIEW_JSON_OVERHEAD > maxResponseBytes
                     ) {
                         throw HoglakeException.BackendResultTooLarge("view exceeds budget")
                     }
@@ -763,11 +764,13 @@ class ScopedNamespaceDispatchTest {
                         val hasMore = filtered.size > limit
                         return ViewPage(page, hasMore, if (hasMore) page.lastOrNull()?.name else null)
                     }
-                    val budget = (maxResponseBytes - 256).coerceAtLeast(1)
+                    val budget = maxResponseBytes.toLong()
                     val chosen = mutableListOf<ViewInfo>()
-                    var used = 0
+                    var used = 0L
                     for (v in filtered.take(limit)) {
-                        val est = v.name.length + v.dialect.length + v.sql.length + 160
+                        val est =
+                            v.name.length + v.dialect.length + v.sql.length +
+                                com.posthog.hoglake.service.ViewResponseBudget.MIN_VIEW_JSON_OVERHEAD
                         if (chosen.isNotEmpty() && used + est > budget) break
                         if (est > budget) {
                             val hasMore = filtered.size > 1
@@ -1665,6 +1668,33 @@ class ScopedNamespaceDispatchTest {
                 }
             assertThat(hugeCreateView.status).isEqualTo(HttpStatusCode.UnprocessableEntity)
             assertThat(fake.views).doesNotContainKey("reports" to "v_too_big")
+
+            // A view near the 256 KiB cap (261,900 bytes of plain ASCII SQL) passes create, GET, and list.
+            val nearLimitSql = "SELECT '" + "a".repeat(261_890) + "'"
+            val nearLimitCreate =
+                client.post("$base/namespaces/reports/views") {
+                    header(HttpHeaders.Authorization, "Bearer $rwTok")
+                    setBody(
+                        mapper.writeValueAsString(
+                            mapOf("name" to "v_near", "dialect" to "trino", "sql" to nearLimitSql),
+                        ),
+                    )
+                }
+            assertThat(nearLimitCreate.status).isEqualTo(HttpStatusCode.Created)
+            val nearLimitGet =
+                client.get("$base/namespaces/reports/views/v_near") {
+                    header(HttpHeaders.Authorization, "Bearer $rwTok")
+                }
+            assertThat(nearLimitGet.status).isEqualTo(HttpStatusCode.OK)
+            assertThat(nearLimitGet.bodyAsText().toByteArray().size).isLessThanOrEqualTo(256 * 1024)
+            val nearLimitList =
+                client.get("$base/namespaces/reports/views?after=c_small") {
+                    header(HttpHeaders.Authorization, "Bearer $rwTok")
+                }
+            assertThat(nearLimitList.status).isEqualTo(HttpStatusCode.OK)
+            assertThat(mapper.readTree(nearLimitList.bodyAsText())["views"].map { it["name"].asText() })
+                .containsExactly("v_near")
+            fake.views.remove("reports" to "v_near")
 
             // Local-only createTable rejects a request whose body fits 256 KiB but whose response (with generated
             // field_id/nullable/ordinal metadata) exceeds 256 KiB, BEFORE committing.

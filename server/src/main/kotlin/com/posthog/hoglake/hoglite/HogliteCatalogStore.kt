@@ -1525,29 +1525,18 @@ class HogliteCatalogStore(
                 if (containmentFilter.includeUncontained) {
                     disjuncts += "contained_field IS NULL"
                 }
-                val totalValueBinds = containmentFilter.allowedFieldValues.values.sumOf { it.size }
-                val allFields =
-                    if (totalValueBinds > 500) {
-                        (containmentFilter.allowedAllValueFields + containmentFilter.allowedFieldValues.keys).sorted()
-                    } else {
-                        containmentFilter.allowedAllValueFields.sorted()
-                    }
-                for (field in allFields) {
+                for (field in containmentFilter.allowedAllValueFields.sorted()) {
                     disjuncts += "(contained_field = ? AND contained_value > 0)"
                     args += field
                 }
-                if (totalValueBinds <= 500) {
-                    for (
-                    (field, values) in containmentFilter.allowedFieldValues.entries
-                        .filter { it.key !in containmentFilter.allowedAllValueFields && it.value.isNotEmpty() }
-                        .sortedBy { it.key }
-                    ) {
-                        val sortedValues = values.sorted()
-                        val placeholders = List(sortedValues.size) { "?" }.joinToString(", ")
-                        disjuncts += "(contained_field = ? AND contained_value IN ($placeholders))"
-                        args += field
-                        args.addAll(sortedValues)
-                    }
+                for (
+                (field, values) in containmentFilter.allowedFieldValues.entries
+                    .filter { it.key !in containmentFilter.allowedAllValueFields && it.value.isNotEmpty() }
+                    .sortedBy { it.key }
+                ) {
+                    disjuncts += "(contained_field = ? AND contained_value IN (SELECT value FROM json_each(?)))"
+                    args += field
+                    args += json.writeValueAsString(values.sorted())
                 }
                 if (disjuncts.isNotEmpty()) {
                     sql.append(" AND (").append(disjuncts.joinToString(" OR ")).append(")")

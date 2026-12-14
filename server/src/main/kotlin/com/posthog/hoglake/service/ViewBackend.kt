@@ -14,6 +14,15 @@ import java.util.UUID
  * without mutating the view.
  */
 internal object ViewResponseBudget {
+    /**
+     * Strict lower bound on the fixed JSON overhead of a single serialized view object
+     * (`{"view_id":...,"view_uuid":"...","namespace":"...","name":"...","dialect":"...","sql":"..."}`
+     * is at least 111 bytes before field values). Backends use this lower bound for SQL
+     * prefiltering so no view that fits the wire JSON cap is ever falsely rejected or skipped;
+     * callers then enforce the exact serialized JSON byte cap.
+     */
+    const val MIN_VIEW_JSON_OVERHEAD = 100L
+
     private val wireJson = wireObjectMapper()
 
     fun checkRenamed(
@@ -101,7 +110,7 @@ interface ViewBackend {
             val hasMore = filtered.size > limit
             return ViewPage(page, hasMore, if (hasMore) page.lastOrNull()?.name else null)
         }
-        val budget = (maxResponseBytes - 256).coerceAtLeast(1)
+        val budget = maxResponseBytes.toLong()
         val chosen = mutableListOf<ViewInfo>()
         var used = 0L
         for (v in filtered.take(limit)) {
@@ -109,7 +118,7 @@ interface ViewBackend {
                 v.name.toByteArray().size.toLong() +
                     v.dialect.toByteArray().size.toLong() +
                     v.sql.toByteArray().size.toLong() +
-                    160L
+                    ViewResponseBudget.MIN_VIEW_JSON_OVERHEAD
             if (chosen.isNotEmpty() && used + est > budget) break
             if (est > budget) {
                 val hasMore = filtered.size > 1

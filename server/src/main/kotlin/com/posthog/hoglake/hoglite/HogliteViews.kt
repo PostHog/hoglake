@@ -253,7 +253,9 @@ internal class HogliteViews(
                 }
                 val viewStmt =
                     if (maxResponseBytes != null) {
-                        val budget = (maxResponseBytes - 256).coerceAtLeast(1).toLong()
+                        val budget =
+                            (maxResponseBytes.toLong() - ViewResponseBudget.MIN_VIEW_JSON_OVERHEAD)
+                                .coerceAtLeast(1L)
                         HogliteStatement(
                             "SELECT id, view_uuid, dialect, " +
                                 "CASE WHEN length(CAST(name AS BLOB)) + length(CAST(dialect AS BLOB)) + " +
@@ -427,7 +429,7 @@ internal class HogliteViews(
                     try {
                         val pageStmt =
                             if (maxResponseBytes != null) {
-                                val budget = (maxResponseBytes - 256).coerceAtLeast(1).toLong()
+                                val budget = maxResponseBytes.toLong()
                                 HogliteStatement(
                                     "SELECT s.id, v.view_uuid, s.name, v.dialect, " +
                                         "CASE WHEN s.rn = 1 AND s.cum_bytes > ? THEN NULL ELSE v.sql_text END " +
@@ -440,7 +442,8 @@ internal class HogliteViews(
                                         "FROM (" +
                                         "SELECT id, name, " +
                                         "length(CAST(name AS BLOB)) + length(CAST(dialect AS BLOB)) + " +
-                                        "length(CAST(sql_text AS BLOB)) + 160 AS row_bytes " +
+                                        "length(CAST(sql_text AS BLOB)) + " +
+                                        "${ViewResponseBudget.MIN_VIEW_JSON_OVERHEAD} AS row_bytes " +
                                         "FROM views INDEXED BY views_live $whereClause ORDER BY name LIMIT $pageSize" +
                                         ")" +
                                         ") s " +

@@ -167,7 +167,9 @@ class ViewService(
                 throw HoglakeException.NotFound("view '$namespace.$name' in catalog '$catalog'")
             }
             if (maxResponseBytes != null) {
-                val budget = (maxResponseBytes - 256).coerceAtLeast(1).toLong()
+                val budget =
+                    (maxResponseBytes.toLong() - ViewResponseBudget.MIN_VIEW_JSON_OVERHEAD)
+                        .coerceAtLeast(1L)
                 val candidates =
                     h.createQuery(
                         """
@@ -290,11 +292,11 @@ class ViewService(
                         .map { rs, _ -> rs.getString("name") to rs.getLong("est_bytes") }
                         .list()
                 if (sizes.isEmpty()) return@inTransactionUnchecked ViewPage(emptyList(), false, null)
-                val budget = (maxResponseBytes - 256).coerceAtLeast(1).toLong()
+                val budget = maxResponseBytes.toLong()
                 var used = 0L
                 var fit = 0
                 for ((viewName, estRaw) in sizes.take(bounded)) {
-                    val est = estRaw + 160L
+                    val est = estRaw + ViewResponseBudget.MIN_VIEW_JSON_OVERHEAD
                     if (fit > 0 && used + est > budget) break
                     if (est > budget) {
                         val hasMore = sizes.size > 1
