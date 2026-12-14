@@ -1,35 +1,29 @@
 package com.posthog.hoglake.hoglite
 
 import com.posthog.hoglake.model.HoglakeException
-import com.posthog.hoglake.model.LoopObservation
-import com.posthog.hoglake.model.MaintenanceBacklog
 import com.posthog.hoglake.model.MaintenanceRun
-import com.posthog.hoglake.model.MaintenanceRunPage
 import com.posthog.hoglake.model.MaintenanceRunStatus
-import com.posthog.hoglake.model.MaintenanceStatus
 import com.posthog.hoglake.model.MaintenanceTask
-import com.posthog.hoglake.model.MaintenanceTaskStatus
 import com.posthog.hoglake.model.MaintenanceTrigger
+import com.posthog.hoglake.service.CatalogMaintenanceSnapshot
 import com.posthog.hoglake.service.MaintenanceStatusBackend
-import java.time.Duration
-import java.time.Instant
+import com.posthog.hoglake.service.MaintenanceStatusService
+import com.posthog.hoglake.service.MaintenanceStatusStorage
 
 /**
- * Read one tenant's maintenance ledger and indexed live backlogs.
- * No registry, fleet sampler, or PostgreSQL service participates.
+ * Thin SQLite persistence adapter for [MaintenanceStatusService]: reads one tenant's
+ * maintenance ledger and indexed live backlogs in a single consistent snapshot.
  * Older schemas report unknown backlogs when the required indexes are absent.
- * Hoglite has no hydrator loop (#675): the hydrator, like reindex, reports no interval and a null
- * loop, so a caller reads it as manual only (rehydrate's sweep).
  */
-internal class HogliteMaintenanceStatus(
+internal class HogliteMaintenanceStatusStorage(
     private val store: HogliteCatalogStore,
-    private val expiryIntervalMs: Long,
-    private val cleanupIntervalMs: Long,
-    private val compactionIntervalMs: Long,
-    private val retirementIntervalMs: Long,
-    private val smallFileThresholdBytes: Long,
-) : MaintenanceStatusBackend {
-    override fun status(catalog: String): MaintenanceStatus =
+) : MaintenanceStatusStorage {
+    override val looplessTasks: Set<MaintenanceTask> = LOOPLESS
+
+    override fun readCatalogStatus(
+        catalog: String,
+        smallFileThresholdBytes: Long,
+    ): CatalogMaintenanceSnapshot =
         store.catalogOperation(catalog) {
             val indexes =
                 store.queryCatalog(
@@ -83,86 +77,41 @@ internal class HogliteMaintenanceStatus(
                         listOf(task.wire),
                     )
             }
-            // Every value uses the same read snapshot and the same tenant binding.
             val results = store.readCatalog(catalog, statements).iterator()
-            // metaRow is where the refusal lives: a missing row, or a tenant
-            // whose meta names another catalog, is the missing catalog. The
-            // name check below is belt and braces.
             val meta = store.metaRow(catalog, results.next())
             if (meta.name != catalog) throw HoglakeException.NotFound("catalog '$catalog'")
             val hydration = if ("files_live_stats" in indexes) results.next().firstRow() else null
             val removals = if ("removals_queued_at" in indexes) results.next().firstRow() else null
             val small = if ("files_live_size" in indexes) results.next().firstRow()?.get(0).asLongOrNull() else null
-            val lastRuns = tasks.associateWith { results.next().firstRow()?.let { toRun(catalog, it) } }
+            val lastRuns =
+                tasks.mapNotNull { task -> results.next().firstRow()?.let { task to toRun(catalog, it) } }.toMap()
             val loopRuns =
                 loops.associateWith {
                     results.next().rows.map { HogliteSchema.parse(it[0].asString()) }
                 }
-            val now = Instant.now()
-            val ageSeconds =
-                (removals?.get(1) as? String)?.let {
-                    val age = Duration.between(HogliteSchema.parse(it), now).toMillis() / 1000.0
-                    age.coerceAtLeast(0.0)
-                }
-            MaintenanceStatus(
+            CatalogMaintenanceSnapshot(
                 catalog = catalog,
-                tasks =
-                    tasks.map { task ->
-                        MaintenanceTaskStatus(
-                            task = task,
-                            loopIntervalMs = loopIntervalOf(task),
-                            lastRun = lastRuns[task],
-                            backlog =
-                                when (task) {
-                                    MaintenanceTask.HYDRATOR ->
-                                        MaintenanceBacklog.HydratorBacklog(
-                                            hydration?.get(0).asLongOrNull(),
-                                            hydration?.get(1).asLongOrNull(),
-                                        )
-                                    MaintenanceTask.EXPIRY ->
-                                        MaintenanceBacklog.ExpiryBacklog(
-                                            meta.retentionSeconds,
-                                            meta.consumerFloor,
-                                            meta.earliestSnapshotId,
-                                            meta.head,
-                                        )
-                                    MaintenanceTask.CLEANUP ->
-                                        MaintenanceBacklog.CleanupBacklog(
-                                            removals?.get(0).asLongOrNull(),
-                                            ageSeconds,
-                                        )
-                                    MaintenanceTask.COMPACTION ->
-                                        MaintenanceBacklog.CompactionBacklog(
-                                            small,
-                                            smallFileThresholdBytes,
-                                        )
-                                    MaintenanceTask.RETIREMENT -> MaintenanceBacklog.RetirementBacklog
-                                    MaintenanceTask.REINDEX -> MaintenanceBacklog.ReindexBacklog
-                                    MaintenanceTask.VERIFY -> error("removed task")
-                                },
-                            loop =
-                                if (task in LOOPLESS) {
-                                    null
-                                } else {
-                                    observe(
-                                        task,
-                                        loopRuns[task].orEmpty(),
-                                        now,
-                                    )
-                                },
-                        )
-                    },
+                retentionSeconds = meta.retentionSeconds,
+                consumerFloor = meta.consumerFloor,
+                earliestSnapshotId = meta.earliestSnapshotId,
+                headSnapshotId = meta.head,
+                pendingFiles = hydration?.get(0).asLongOrNull(),
+                failedFiles = hydration?.get(1).asLongOrNull(),
+                queuedRemovals = removals?.get(0).asLongOrNull(),
+                oldestQueuedAt = (removals?.get(1) as? String)?.let { HogliteSchema.parse(it) },
+                smallFiles = small,
+                lastRuns = lastRuns,
+                loopRuns = loopRuns,
             )
         }
 
-    override fun runs(
+    override fun readCatalogRuns(
         catalog: String,
         task: MaintenanceTask?,
         before: Long?,
-        limit: Int,
-    ): MaintenanceRunPage {
-        val cap = validateLimit(limit)
-        return store.catalogOperation(catalog) {
+        limitPlusOne: Int,
+    ): List<MaintenanceRun> =
+        store.catalogOperation(catalog) {
             val predicates = mutableListOf<String>()
             val args = mutableListOf<Any?>()
             if (task != null) {
@@ -173,7 +122,7 @@ internal class HogliteMaintenanceStatus(
                 predicates += "id < ?"
                 args += before
             }
-            args += cap + 1L
+            args += limitPlusOne.toLong()
             val where = if (predicates.isEmpty()) "" else " WHERE " + predicates.joinToString(" AND ")
             val results =
                 store.readCatalog(
@@ -184,45 +133,8 @@ internal class HogliteMaintenanceStatus(
                     ),
                 )
             store.metaRow(catalog, results[0])
-            page(results[1].rows.map { toRun(catalog, it) }, cap)
+            results[1].rows.map { toRun(catalog, it) }
         }
-    }
-
-    private fun loopIntervalOf(task: MaintenanceTask): Long? =
-        when (task) {
-            MaintenanceTask.EXPIRY -> expiryIntervalMs
-            MaintenanceTask.CLEANUP -> cleanupIntervalMs
-            MaintenanceTask.COMPACTION -> compactionIntervalMs
-            MaintenanceTask.RETIREMENT -> retirementIntervalMs
-            // Reindex is PostgreSQL-only, and the hydrator has no Hoglite loop.
-            else -> null
-        }
-
-    /** The ledger-cadence observation, MaintenanceStatusService.observe verbatim. */
-    private fun observe(
-        task: MaintenanceTask,
-        loopRuns: List<Instant>,
-        now: Instant,
-    ): LoopObservation? {
-        if (!task.hasLoop) return null
-        val lastRunAt = loopRuns.maxOrNull()
-        val gaps =
-            loopRuns.sortedDescending()
-                .zipWithNext { newer, older -> Duration.between(older, newer).toMillis() }
-                .filter { it > 0 }
-                .sorted()
-        val median = gaps.getOrNull(gaps.size / 2)?.takeIf { task.loopRecordsEverySweep }
-        val live =
-            median != null &&
-                lastRunAt != null &&
-                Duration.between(lastRunAt, now).toMillis() <=
-                maxOf(median * STALE_GAP_MULTIPLE, MIN_STALE_WINDOW_MS)
-        return LoopObservation(
-            intervalMs = median?.takeIf { live },
-            lastRunAt = lastRunAt,
-            recordsEverySweep = task.loopRecordsEverySweep,
-        )
-    }
 
     private fun toRun(
         catalog: String,
@@ -241,27 +153,27 @@ internal class HogliteMaintenanceStatus(
             resultJson = row[7] as? String,
         )
 
-    private fun page(
-        rows: List<MaintenanceRun>,
-        cap: Int,
-    ): MaintenanceRunPage = MaintenanceRunPage(runs = rows.take(cap), hasMore = rows.size > cap)
-
-    private fun validateLimit(limit: Int): Int {
-        if (limit <= 0) throw HoglakeException.Validation("limit must be positive (got $limit)")
-        return limit.coerceAtMost(MAX_LIMIT)
-    }
-
-    companion object {
-        private const val MAX_LIMIT = 500
-
+    private companion object {
         /** Tasks no Hoglite loop runs: reindex is PostgreSQL-only, and hydration runs inside rehydrate. */
         private val LOOPLESS = setOf(MaintenanceTask.REINDEX, MaintenanceTask.HYDRATOR)
-
-        /** Stop reporting the cadence after three missed intervals. */
-        private const val STALE_GAP_MULTIPLE = 3L
-        private const val MIN_STALE_WINDOW_MS = 30_000L
 
         private const val RUN_SELECT =
             "SELECT id, task, run_trigger, started_at, finished_at, status, error, result_json FROM maintenance_runs"
     }
 }
+
+internal class HogliteMaintenanceStatus(
+    store: HogliteCatalogStore,
+    expiryIntervalMs: Long,
+    cleanupIntervalMs: Long,
+    compactionIntervalMs: Long,
+    retirementIntervalMs: Long,
+    smallFileThresholdBytes: Long,
+) : MaintenanceStatusBackend by MaintenanceStatusService.forStorage(
+        storage = HogliteMaintenanceStatusStorage(store),
+        expiryIntervalMs = expiryIntervalMs,
+        cleanupIntervalMs = cleanupIntervalMs,
+        compactionIntervalMs = compactionIntervalMs,
+        retirementIntervalMs = retirementIntervalMs,
+        smallFileThresholdBytes = smallFileThresholdBytes,
+    )
