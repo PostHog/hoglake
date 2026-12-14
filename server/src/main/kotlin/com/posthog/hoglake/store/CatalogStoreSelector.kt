@@ -3,6 +3,7 @@ package com.posthog.hoglake.store
 import com.fasterxml.jackson.core.JsonFactory
 import com.fasterxml.jackson.core.StreamReadFeature
 import com.fasterxml.jackson.databind.DeserializationFeature
+import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.databind.ObjectMapper
 import com.fasterxml.jackson.databind.node.ArrayNode
 import com.fasterxml.jackson.databind.node.ObjectNode
@@ -50,6 +51,7 @@ import com.posthog.hoglake.hoglite.ScopedReadOutcome
 import com.posthog.hoglake.hydrator.ObjectStore
 import com.posthog.hoglake.model.CatalogInfo
 import com.posthog.hoglake.model.HoglakeException
+import com.posthog.hoglake.model.MAX_COLUMN_NESTING_DEPTH
 import com.posthog.hoglake.service.AlterBackend
 import com.posthog.hoglake.service.CleanupBackend
 import com.posthog.hoglake.service.CompactionBackend
@@ -375,12 +377,12 @@ class CatalogStoreSelector(
     }
 
     private fun validateLocalColumn(
-        col: com.fasterxml.jackson.databind.JsonNode,
+        col: JsonNode,
         errorMessage: String,
         depth: Int,
         nodes: IntArray,
     ) {
-        if (depth > LOCAL_COLUMN_MAX_DEPTH) {
+        if (depth > MAX_COLUMN_NESTING_DEPTH) {
             throw HoglakeException.Validation(errorMessage)
         }
         nodes[0] += 1
@@ -420,7 +422,7 @@ class CatalogStoreSelector(
                 ?: throw HoglakeException.Validation("invalid create table body")
         val nodes = intArrayOf(0)
         for (col in columns) {
-            validateLocalColumn(col, "invalid create table body", depth = 0, nodes = nodes)
+            validateLocalColumn(col, "invalid create table body", depth = 1, nodes = nodes)
         }
         node.get("add_files")?.let { arr ->
             if (!arr.isArray) throw HoglakeException.Validation("invalid create table body")
@@ -458,7 +460,7 @@ class CatalogStoreSelector(
                 "invalid alter table body",
             )
         node.get("column")?.let { col ->
-            validateLocalColumn(col, "invalid alter table body", depth = 0, nodes = intArrayOf(0))
+            validateLocalColumn(col, "invalid alter table body", depth = 1, nodes = intArrayOf(0))
         }
         node.get("to")?.textValue()?.let { toName ->
             if (toName.lowercase(java.util.Locale.ROOT).startsWith("_hog")) {
@@ -1413,6 +1415,9 @@ class CatalogStoreSelector(
          */
         const val PEER_READ_TIMEOUT_MS = 5_000
 
+        private val LOCAL_COLUMN_KEYS = setOf("name", "type", "type_params", "nullable", "children", "comment")
+        private const val LOCAL_COLUMN_MAX_NODES = 1024
+
         /**
          * The routes selected for [requireTokenLifetime], by method and
          * AuthPolicy pattern: the ones whose hoglite request runs a number
@@ -1426,10 +1431,6 @@ class CatalogStoreSelector(
          * reject after it), but a fixed few, on a short request; a token
          * that lapses between them still answers `commit_outcome_unknown`.
          */
-        private val LOCAL_COLUMN_KEYS = setOf("name", "type", "type_params", "nullable", "children", "comment")
-        private const val LOCAL_COLUMN_MAX_DEPTH = 64
-        private const val LOCAL_COLUMN_MAX_NODES = 1024
-
         val LONG_RUNNING_ROUTES =
             setOf(
                 HttpMethod.Post to "/v1/catalogs/{catalog}/maintenance/expire",
