@@ -7259,10 +7259,12 @@ components:
             rows only for those.
 
             Summed across the sweep's tables, so the pair is a ratio and
-            not an equality: considered well below available means the
-            candidate budget is the binding constraint and the remaining
-            buckets wait for a later sweep, which is correct and is why
-            the planner rotates the bucket it starts at rather than
+            not an equality: considered well below available means a
+            fetch budget (candidate row budget, bucket probe limit, or
+            the per-sweep free-group budget) is the binding constraint
+            and the remaining buckets wait for a later sweep or sibling
+            pod, which is correct and is why the planner rotates the
+            bucket it starts at rather than
             re-visiting the top of a fixed order.
         buckets_available:
           type: integer

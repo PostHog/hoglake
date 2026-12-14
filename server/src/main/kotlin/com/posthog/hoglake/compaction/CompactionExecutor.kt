@@ -296,9 +296,11 @@ internal class CompactionExecutor(
      *    runs, and the files. That invariant is why this phase is a transaction
      *    and not three autocommit reads. On execution sweeps (`maxGroups !=
      *    null`), the bucket loop also runs per-bucket [BucketPacker] admission
-     *    on small buckets (skipped once `candidateBudget` or `bucketLimit` is
-     *    reached) solely to stop probing at `candidateHeadroom * maxGroups`
-     *    free, admissible groups rather than walking every bucket in the table.
+     *    on small buckets (strictly bounded by `MAX_IN_TX_PACK_BUCKET_ROWS`
+     *    per bucket and `MAX_IN_TX_PACK_ROWS` per plan; larger buckets are
+     *    deferred to phase (b)) solely to stop probing at `candidateHeadroom *
+     *    maxGroups` free, admissible groups rather than walking every bucket
+     *    in the table.
      *  - **(b) PACK**, outside a transaction: final bin packing, refusal
      *    logging, and global group ordering over the rows phase (a) returned.
      *  - **(c) CLAIM READ**, one short autocommit read: which of this

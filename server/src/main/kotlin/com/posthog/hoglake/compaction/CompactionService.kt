@@ -1645,6 +1645,7 @@ class CompactionService(
         var considered = 0L
         var skipped = 0L
         var freeGroupsFound = 0L
+        var inTxPackedRows = 0
         var truncated = false
         for (bucket in rotated(ctx, sampled)) {
             if (fetched >= candidateBudget ||
@@ -1676,10 +1677,19 @@ class CompactionService(
             fetched += taken.size
             if (taken.isNotEmpty()) {
                 byBucket[bucket.bucket] = taken
-                // Skip per-bucket admission when the candidate or bucket limit
-                // is already full and the loop is about to exit on the next
-                // iteration (e.g. a single 50k-row bucket filling the budget).
-                if (bucketPacker != null && fetched < candidateBudget && considered < bucketLimit) {
+                // Bound in-transaction JVM packing work strictly so an
+                // expensive bucket (e.g. one just below `candidateBudget`, or
+                // with variant layout borrowing) cannot stall an open
+                // PostgreSQL snapshot against `idle_in_transaction_session_timeout`.
+                // Larger buckets or plans past the cumulative row cap are
+                // deferred to phase (b) outside the transaction.
+                if (bucketPacker != null &&
+                    fetched < candidateBudget &&
+                    considered < bucketLimit &&
+                    taken.size <= MAX_IN_TX_PACK_BUCKET_ROWS &&
+                    inTxPackedRows + taken.size <= MAX_IN_TX_PACK_ROWS
+                ) {
+                    inTxPackedRows += taken.size
                     val admitted = bucketPacker.packBucket(bucket.bucket, taken)
                     freeGroupsFound +=
                         if (heldFiles.isEmpty()) {
@@ -3930,6 +3940,21 @@ class CompactionService(
          * toward its 200,000 ceiling.
          */
         const val MAX_NEW_BUCKETS = 50_000
+
+        /**
+         * Maximum candidate rows in ONE bucket that phase (a) will pack inside
+         * the read transaction to update `freeGroupsFound`. Larger buckets are
+         * deferred to phase (b) outside the transaction so a single expensive
+         * bucket cannot hold the PostgreSQL snapshot open past
+         * `idle_in_transaction_session_timeout`.
+         */
+        internal const val MAX_IN_TX_PACK_BUCKET_ROWS = 512
+
+        /**
+         * Cumulative candidate rows phase (a) may pack inside one table plan's
+         * read transaction before deferring remaining buckets to phase (b).
+         */
+        internal const val MAX_IN_TX_PACK_ROWS = 8_192
 
         /**
          * [candidateSql]'s `verifiedOnly` fragment: the per-value mount

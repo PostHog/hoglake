@@ -942,21 +942,23 @@ class CompactionBucketClaimIntegrationTest {
 
     @Test
     fun `budget-refused groups do not exhaust the free-group budget`() {
-        // Three buckets on a sorted table:
-        //  - 2026-10-01 has many tiny files -> lowest bytes/file (sorts FIRST),
-        //    but highest total registered bytes, so `spillBytes` refuses it in
-        //    metadata.
-        //  - 2026-10-02 and 2026-10-03 each have two slightly larger files ->
-        //    higher bytes/file (sort 2nd and 3rd), lower total bytes, admitted.
+        // Three buckets on a sorted table under a 1,000-row sort chunk
+        // (2 columns + _hog_row_id = 3 nodes -> 576 B/row):
+        //  - 2026-10-01 has 20 files x 60 rows = 1,200 rows (> 1,000-row chunk
+        //    -> spills) with smaller bytes/file (sorts FIRST) and highest
+        //    total registered bytes, so `spillBytes` refuses it in metadata.
+        //  - 2026-10-02 and 2026-10-03 each have 2 files x 150 rows = 300 rows
+        //    (<= 1,000-row chunk -> single-chunk in-memory sort, no spill)
+        //    with larger bytes/file (sort 2nd and 3rd), admitted and rewritten.
         // With groupBudget = 1, probing 2026-10-01 yields 0 ADMISSIBLE groups,
         // so the sweep must continue to 2026-10-02 and stop before 2026-10-03.
         val cat =
             fixture(
                 layout =
                     linkedMapOf(
-                        "2026-10-01" to (20 to 1),
-                        "2026-10-02" to (2 to 30),
-                        "2026-10-03" to (2 to 30),
+                        "2026-10-01" to (20 to 60),
+                        "2026-10-02" to (2 to 150),
+                        "2026-10-03" to (2 to 150),
                     ),
             )
         alter.alterTable(
@@ -974,14 +976,26 @@ class CompactionBucketClaimIntegrationTest {
                 maxFanIn = 64,
                 maxCandidates = 1_000,
             )
+        // Measure exact registered sizes under the default heap (single chunk,
+        // no refusals) before shrinking the sort chunk to 1,000 rows so day 1
+        // (1,200 rows) must spill while day 2 and day 3 (300 rows) stay in one
+        // chunk.
         val fullPlan = probe.planTable(cat, "ns", "t", wide)
-        val day1Bytes = fullPlan.groups.single { it.partitionValues == listOf("2026-10-01") }.totalBytes
-        val day2Bytes = fullPlan.groups.single { it.partitionValues == listOf("2026-10-02") }.totalBytes
-        assertThat(day1Bytes).isGreaterThan(day2Bytes * 2)
+        val day1 = fullPlan.groups.single { it.partitionValues == listOf("2026-10-01") }
+        val day2 = fullPlan.groups.single { it.partitionValues == listOf("2026-10-02") }
+        assertThat(day1.totalBytes / day1.files.size)
+            .describedAs("day 1 has smaller bytes/file so sampledBuckets orders it first")
+            .isLessThan(day2.totalBytes / day2.files.size)
+        assertThat(day1.totalBytes).isGreaterThan(day2.totalBytes * 2)
 
-        val bounded = wide.copy(spillBytes = day1Bytes - 1)
+        val bounded =
+            wide.copy(
+                sortedHeapBytes = CompactionConfig.SORTED_HEAP_BYTES_PER_NODE * 3L * 1_000L,
+                spillBytes = day1.totalBytes - 1,
+            )
         val preview = probe.planTable(cat, "ns", "t", bounded)
         assertThat(preview.spillRefusedGroups).isEqualTo(1)
+        assertThat(preview.mergeRefusedGroups).isZero()
         assertThat(preview.groups).hasSize(2)
 
         val worker = CompactionService(db.jdbi, store, bounded)

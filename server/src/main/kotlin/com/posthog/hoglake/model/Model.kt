@@ -1718,14 +1718,15 @@ data class CompactionResult(
      * sampler's published generation, best compaction value first.
      *
      * SUMMED ACROSS THE SWEEP'S TABLES, so the pair is a ratio and not
-     * an equality: `considered` well below `available` means the
-     * candidate budget is the binding constraint and the remaining
-     * buckets wait for a later sweep, which is correct and is why the
-     * planner rotates the bucket it starts at
-     * (`CompactionService.bucketCursor`) rather than re-visiting the
-     * top of a fixed order. Equality would only mean "every table saw
-     * every bucket", which is a per-table statement this sum cannot
-     * make.
+     * an equality: `considered` well below `available` means a fetch
+     * budget (`candidateBudget`, `bucketLimit`, or the per-sweep
+     * free-group budget `candidateHeadroom * maxGroups`) is the binding
+     * constraint and the remaining buckets wait for a later sweep or a
+     * sibling pod, which is correct and is why the planner rotates the
+     * bucket it starts at (`CompactionService.bucketCursor`) rather than
+     * re-visiting the top of a fixed order. Equality would only mean
+     * "every table saw every bucket", which is a per-table statement
+     * this sum cannot make.
      */
     @get:JsonInclude(JsonInclude.Include.NON_DEFAULT)
     val bucketsConsidered: Long = 0,
