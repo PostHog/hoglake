@@ -153,6 +153,7 @@ class ViewService(
         namespace: String,
         name: String,
         namespaceFence: NamespaceFence?,
+        maxResponseBytes: Int?,
     ): ViewInfo =
         jdbi.inTransactionUnchecked(TransactionIsolationLevel.REPEATABLE_READ) { h ->
             val cat = requireCatalog(h, catalog)
@@ -164,6 +165,60 @@ class ViewService(
                 )
             ) {
                 throw HoglakeException.NotFound("view '$namespace.$name' in catalog '$catalog'")
+            }
+            if (maxResponseBytes != null) {
+                val budget = (maxResponseBytes - 256).coerceAtLeast(1).toLong()
+                val candidates =
+                    h.createQuery(
+                        """
+                        SELECT view_id, view_uuid, name, dialect,
+                               CASE WHEN octet_length(name) + octet_length(dialect) + octet_length(sql) > :budget
+                                    THEN NULL ELSE sql END AS sql,
+                               octet_length(name) + octet_length(dialect) + octet_length(sql) AS est_bytes
+                        FROM hog_view
+                        WHERE catalog_id = :catalogId AND namespace_id = :namespaceId
+                          AND lower(name) = lower(:name) AND end_snapshot IS NULL
+                        ORDER BY (name = :name) DESC, name ASC
+                        LIMIT :limit
+                        """,
+                    )
+                        .bind("budget", budget)
+                        .bind("catalogId", cat.catalogId)
+                        .bind("namespaceId", ns.namespaceId)
+                        .bind("name", name)
+                        .bind("limit", NameResolution.CANDIDATE_LIMIT)
+                        .map { rs, _ ->
+                            Pair(
+                                rs.getString("sql"),
+                                Triple(
+                                    rs.getLong("view_id"),
+                                    rs.getObject("view_uuid", UUID::class.java),
+                                    Triple(rs.getString("name"), rs.getString("dialect"), rs.getLong("est_bytes")),
+                                ),
+                            )
+                        }
+                        .list()
+                val matched =
+                    NameResolution.resolve(
+                        "view",
+                        name,
+                        candidates,
+                        NameResolution.inNamespace(ns.name),
+                    ) { it.second.third.first }
+                        ?: throw HoglakeException.NotFound("view '$namespace.$name' in catalog '$catalog'")
+                val sqlText =
+                    matched.first
+                        ?: throw HoglakeException.BackendResultTooLarge(
+                            "view metadata exceeds the dedicated read budget ($maxResponseBytes bytes)",
+                        )
+                return@inTransactionUnchecked ViewInfo(
+                    viewId = matched.second.first,
+                    viewUuid = matched.second.second,
+                    namespace = ns.name,
+                    name = matched.second.third.first,
+                    dialect = matched.second.third.second,
+                    sql = sqlText,
+                )
             }
             ViewRepo.findLiveByName(h, cat.catalogId, ns.namespaceId, ns.name, name)
                 ?: throw HoglakeException.NotFound(

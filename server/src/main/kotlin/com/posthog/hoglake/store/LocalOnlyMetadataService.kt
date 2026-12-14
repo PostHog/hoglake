@@ -968,8 +968,21 @@ internal object LocalOnlyMetadataService {
         withScopedReadDeadline {
             val ns = requireVisibleNamespace(store, catalog, namespace, caller, allowedFields, cfg, "view")
             val fence = NamespaceFence(ns.namespaceId, ns.containment)
-            val info = views.get(catalog, ns.name, view, namespaceFence = fence)
-            LocalOnlyResult(200, wireJson.writeValueAsString(info.toLocalViewResp()))
+            val info =
+                views.get(
+                    catalog,
+                    ns.name,
+                    view,
+                    namespaceFence = fence,
+                    maxResponseBytes = SCOPED_TABLE_MAX_BYTES,
+                )
+            val bytes = wireJson.writeValueAsBytes(info.toLocalViewResp())
+            if (bytes.size > SCOPED_TABLE_MAX_BYTES) {
+                throw HoglakeException.BackendResultTooLarge(
+                    "view metadata exceeds the dedicated read budget ($SCOPED_TABLE_MAX_BYTES bytes)",
+                )
+            }
+            LocalOnlyResult(200, String(bytes))
         }
 
     private fun createView(

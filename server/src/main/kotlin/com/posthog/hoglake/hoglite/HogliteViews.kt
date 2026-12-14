@@ -249,12 +249,35 @@ internal class HogliteViews(
         namespace: String,
         name: String,
         namespaceFence: NamespaceFence?,
+        maxResponseBytes: Int?,
     ): ViewInfo =
         store.catalogOperation(catalog) {
             if (namespaceFence != null) {
                 if (namespaceFence.expectedContainment?.org != null) {
                     throw HoglakeException.Validation("org-marked containment needs the Postgres backend")
                 }
+                val viewStmt =
+                    if (maxResponseBytes != null) {
+                        val budget = (maxResponseBytes - 256).coerceAtLeast(1).toLong()
+                        HogliteStatement(
+                            "SELECT id, view_uuid, dialect, " +
+                                "CASE WHEN length(CAST(name AS BLOB)) + length(CAST(dialect AS BLOB)) + " +
+                                "length(CAST(sql_text AS BLOB)) > ? THEN NULL ELSE sql_text END, " +
+                                "name FROM views " +
+                                "WHERE namespace = ? AND namespace_id = ? AND name = ? COLLATE NOCASE " +
+                                "AND dropped_snapshot IS NULL ORDER BY name = ? DESC, name " +
+                                "LIMIT ${NameResolution.CANDIDATE_LIMIT}",
+                            listOf(budget, namespace, namespaceFence.expectedNamespaceId, name, name),
+                        )
+                    } else {
+                        HogliteStatement(
+                            "SELECT id, view_uuid, dialect, sql_text, name FROM views " +
+                                "WHERE namespace = ? AND namespace_id = ? AND name = ? COLLATE NOCASE " +
+                                "AND dropped_snapshot IS NULL ORDER BY name = ? DESC, name " +
+                                "LIMIT ${NameResolution.CANDIDATE_LIMIT}",
+                            listOf(namespace, namespaceFence.expectedNamespaceId, name, name),
+                        )
+                    }
                 val results =
                     store.readCatalog(
                         catalog,
@@ -268,13 +291,7 @@ internal class HogliteViews(
                                     "WHERE id = ? AND dropped_snapshot IS NULL",
                                 listOf(namespaceFence.expectedNamespaceId),
                             ),
-                            HogliteStatement(
-                                "SELECT id, view_uuid, dialect, sql_text, name FROM views " +
-                                    "WHERE namespace = ? AND namespace_id = ? AND name = ? COLLATE NOCASE " +
-                                    "AND dropped_snapshot IS NULL ORDER BY name = ? DESC, name " +
-                                    "LIMIT ${NameResolution.CANDIDATE_LIMIT}",
-                                listOf(namespace, namespaceFence.expectedNamespaceId, name, name),
-                            ),
+                            viewStmt,
                         ),
                     )
                 if ((results[0].firstRow()?.get(0)?.asLong() ?: 0L) != 1L) {
@@ -293,13 +310,18 @@ internal class HogliteViews(
                         NameResolution.inNamespace(liveNs.name),
                     ) { it[4].asString() }
                         ?: throw HoglakeException.NotFound("view")
+                val sqlText =
+                    row[3]?.asString()
+                        ?: throw HoglakeException.BackendResultTooLarge(
+                            "view metadata exceeds the dedicated read budget ($maxResponseBytes bytes)",
+                        )
                 return@catalogOperation ViewInfo(
                     viewId = row[0].asLong(),
                     viewUuid = UUID.fromString(row[1].asString()),
                     namespace = liveNs.name,
                     name = row[4].asString(),
                     dialect = row[2].asString(),
-                    sql = row[3].asString(),
+                    sql = sqlText,
                 )
             }
             // liveNamespace reads the meta row too: the catalog 404 first, as on the Postgres path.
@@ -383,56 +405,45 @@ internal class HogliteViews(
                 val whereClause =
                     "WHERE namespace = ? AND namespace_id = ? AND dropped_snapshot IS NULL" +
                         (if (after == null) "" else " AND name > ?")
-                if (maxResponseBytes != null) {
-                    val probe =
-                        store.readCatalog(
-                            catalog,
-                            listOf(
-                                HogliteStatement(
-                                    "SELECT COUNT(*) FROM meta WHERE id = 1 AND name = ? AND dropping = 0",
-                                    listOf(catalog),
-                                ),
-                                HogliteStatement(
-                                    "SELECT id, name, contained_field, contained_value FROM namespaces " +
-                                        "WHERE id = ? AND dropped_snapshot IS NULL",
-                                    listOf(namespaceFence.expectedNamespaceId),
-                                ),
-                                HogliteStatement(
-                                    "SELECT length(CAST(name AS BLOB)) + length(CAST(dialect AS BLOB)) + " +
-                                        "length(CAST(sql_text AS BLOB)) FROM views INDEXED BY views_live " +
-                                        "$whereClause ORDER BY name LIMIT ${pageSize + 1}",
-                                    filterArgs,
-                                ),
-                            ),
-                        )
-                    if ((probe[0].firstRow()?.get(0)?.asLong() ?: 0L) != 1L) {
-                        throw HoglakeException.NotFound("namespace")
-                    }
-                    val probeNsRow = probe[1].firstRow() ?: throw HoglakeException.NotFound("namespace")
-                    val probeNs = store.namespaceInfo(probeNsRow)
-                    if (probeNs.name != namespace || probeNs.containment != namespaceFence.expectedContainment) {
-                        throw HoglakeException.NotFound("namespace")
-                    }
-                    val sizes = probe[2].rows.map { it[0].asLong() }
-                    if (sizes.isEmpty()) return emptyList<ViewInfo>() to false
-                    val budget = (maxResponseBytes - 256).coerceAtLeast(1).toLong()
-                    var used = 0L
-                    var fit = 0
-                    for (estRaw in sizes.take(pageSize)) {
-                        val est = estRaw + 160L
-                        if (fit > 0 && used + est > budget) break
-                        if (est > budget) {
-                            throw HoglakeException.BackendResultTooLarge(
-                                "view metadata exceeds the dedicated read budget ($maxResponseBytes bytes)",
-                            )
-                        }
-                        used += est
-                        fit++
-                    }
-                    pageSize = fit
-                }
                 while (true) {
                     try {
+                        val pageStmt =
+                            if (maxResponseBytes != null) {
+                                val budget = (maxResponseBytes - 256).coerceAtLeast(1).toLong()
+                                HogliteStatement(
+                                    "SELECT id, view_uuid, name, dialect, " +
+                                        "CASE WHEN rn = 1 AND cum_bytes > ? THEN NULL ELSE sql_text END " +
+                                        "FROM (" +
+                                        "SELECT id, view_uuid, name, dialect, sql_text, " +
+                                        "ROW_NUMBER() OVER (ORDER BY name) AS rn, " +
+                                        "SUM(length(CAST(name AS BLOB)) + length(CAST(dialect AS BLOB)) + " +
+                                        "length(CAST(sql_text AS BLOB)) + 160) " +
+                                        "OVER (ORDER BY name ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) " +
+                                        "AS cum_bytes " +
+                                        "FROM (" +
+                                        "SELECT id, view_uuid, name, dialect, sql_text FROM views " +
+                                        "INDEXED BY views_live $whereClause ORDER BY name LIMIT $pageSize" +
+                                        ")" +
+                                        ") WHERE cum_bytes <= ? OR rn = 1 ORDER BY rn",
+                                    buildList {
+                                        add(budget)
+                                        addAll(filterArgs)
+                                        add(budget)
+                                    },
+                                )
+                            } else {
+                                HogliteStatement(
+                                    "SELECT id, view_uuid, name, dialect, sql_text FROM views " +
+                                        "INDEXED BY views_live $whereClause ORDER BY name LIMIT $pageSize",
+                                    filterArgs,
+                                )
+                            }
+                        val countStmt =
+                            HogliteStatement(
+                                "SELECT COUNT(*) FROM (SELECT 1 FROM views INDEXED BY views_live " +
+                                    "$whereClause ORDER BY name LIMIT ${pageSize + 1})",
+                                filterArgs,
+                            )
                         val results =
                             store.readCatalog(
                                 catalog,
@@ -446,16 +457,8 @@ internal class HogliteViews(
                                             "WHERE id = ? AND dropped_snapshot IS NULL",
                                         listOf(namespaceFence.expectedNamespaceId),
                                     ),
-                                    HogliteStatement(
-                                        "SELECT id, view_uuid, name, dialect, sql_text FROM views " +
-                                            "INDEXED BY views_live $whereClause ORDER BY name LIMIT $pageSize",
-                                        filterArgs,
-                                    ),
-                                    HogliteStatement(
-                                        "SELECT EXISTS(SELECT 1 FROM views INDEXED BY views_live " +
-                                            "$whereClause ORDER BY name LIMIT 1 OFFSET $pageSize)",
-                                        filterArgs,
-                                    ),
+                                    pageStmt,
+                                    countStmt,
                                 ),
                             )
                         if ((results[0].firstRow()?.get(0)?.asLong() ?: 0L) != 1L) {
@@ -468,19 +471,26 @@ internal class HogliteViews(
                         }
                         val page =
                             results[2].rows.map { row ->
+                                val sqlText =
+                                    row[4]?.asString()
+                                        ?: throw HoglakeException.BackendResultTooLarge(
+                                            "view metadata exceeds the dedicated read budget " +
+                                                "($maxResponseBytes bytes)",
+                                        )
                                 ViewInfo(
                                     viewId = row[0].asLong(),
                                     viewUuid = UUID.fromString(row[1].asString()),
                                     namespace = liveNs.name,
                                     name = row[2].asString(),
                                     dialect = row[3].asString(),
-                                    sql = row[4].asString(),
+                                    sql = sqlText,
                                 )
                             }
-                        val hasMore = (results[3].firstRow()?.get(0)?.asLong() ?: 0L) != 0L
+                        val totalCount = results[3].firstRow()?.get(0)?.asLong() ?: 0L
+                        val hasMore = totalCount > page.size.toLong()
                         return page to hasMore
                     } catch (e: HoglakeException.BackendResultTooLarge) {
-                        if (pageSize <= 1) throw e
+                        if (maxResponseBytes != null || pageSize <= 1) throw e
                         pageSize = maxOf(1, pageSize / 2)
                     }
                 }

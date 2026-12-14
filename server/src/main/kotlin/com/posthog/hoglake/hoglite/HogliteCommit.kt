@@ -240,6 +240,12 @@ internal object HogliteCommit {
         // line up against its own last commit.
         val resolved = LinkedHashMap<String, HogliteCatalogStore.TableRow>()
         for (t in order.values) {
+            if (namespaceFence != null) {
+                val ns =
+                    plan.resolvedNamespace(t)
+                        ?: throw HoglakeException.NotFound("namespace '${t.namespace}' in catalog '$catalog'")
+                namespaceFence.check(ns)
+            }
             val row =
                 try {
                     plan.table(t)

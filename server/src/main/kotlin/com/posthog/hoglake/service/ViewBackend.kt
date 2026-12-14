@@ -30,6 +30,7 @@ interface ViewBackend {
         namespace: String,
         name: String,
         namespaceFence: NamespaceFence? = null,
+        maxResponseBytes: Int? = null,
     ): ViewInfo
 
     fun list(

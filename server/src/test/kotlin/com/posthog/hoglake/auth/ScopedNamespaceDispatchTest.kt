@@ -333,7 +333,14 @@ class ScopedNamespaceDispatchTest {
                         val nsInfo = findNs(args!![1] as String)
                         val fence = args[6] as NamespaceFence?
                         lastNamespaceFence = fence
-                        fence?.check(nsInfo)
+                        if (fence != null &&
+                            (
+                                nsInfo.namespaceId != fence.expectedNamespaceId ||
+                                    nsInfo.containment != fence.expectedContainment
+                            )
+                        ) {
+                            throw HoglakeException.NotFound("table")
+                        }
                         val key = findTableKey(args[1] as String, args[2] as String)
                         val t = tables.getValue(key)
                         val includeTotals = args[5] as Boolean
@@ -656,6 +663,7 @@ class ScopedNamespaceDispatchTest {
                     namespace: String,
                     name: String,
                     namespaceFence: NamespaceFence?,
+                    maxResponseBytes: Int?,
                 ): ViewInfo {
                     callCount++
                     val nsInfo = findNs(namespace)
@@ -667,7 +675,13 @@ class ScopedNamespaceDispatchTest {
                     ) {
                         throw HoglakeException.NotFound("view '$name'")
                     }
-                    return views[nsInfo.name to name] ?: throw HoglakeException.NotFound("view '$name'")
+                    val v = views[nsInfo.name to name] ?: throw HoglakeException.NotFound("view '$name'")
+                    if (maxResponseBytes != null &&
+                        v.name.length + v.dialect.length + v.sql.length + 256 > maxResponseBytes
+                    ) {
+                        throw HoglakeException.BackendResultTooLarge("view exceeds budget")
+                    }
+                    return v
                 }
 
                 override fun list(
@@ -1461,7 +1475,7 @@ class ScopedNamespaceDispatchTest {
                 client.delete("$base/namespaces/reports/tables/metrics?table_uuid=$otherUuid") {
                     header(HttpHeaders.Authorization, "Bearer $rwTok")
                 }
-            assertThat(racedDropTable.status).isEqualTo(HttpStatusCode.Forbidden)
+            assertThat(racedDropTable.status).isEqualTo(HttpStatusCode.NotFound)
             fake.onBeforeGetTable = null
             fake.namespaces["reports"] = NamespaceInfo(17L, "reports", NamespaceContainment("team_id", 42L))
 
@@ -1480,5 +1494,14 @@ class ScopedNamespaceDispatchTest {
             val page1Json = mapper.readTree(page1.bodyAsText())
             assertThat(page1Json["views"].map { it["name"].asText() }).containsExactly("v_a", "v_b")
             assertThat(page1Json["next_after"].asText()).isEqualTo("v_b")
+
+            // Single-view GET also enforces the 256 KiB dedicated read budget.
+            val hugeSql = "SELECT '" + "x".repeat(300 * 1024) + "'"
+            fake.views["reports" to "huge_v"] = ViewInfo(904L, UUID.randomUUID(), "reports", "huge_v", "trino", hugeSql)
+            val hugeGet =
+                client.get("$base/namespaces/reports/views/huge_v") {
+                    header(HttpHeaders.Authorization, "Bearer $rwTok")
+                }
+            assertThat(hugeGet.status).isEqualTo(HttpStatusCode.UnprocessableEntity)
         }
 }

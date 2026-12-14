@@ -203,9 +203,10 @@ internal class BoundViews(
         namespace: String,
         name: String,
         namespaceFence: NamespaceFence?,
+        maxResponseBytes: Int?,
     ): ViewInfo {
         val stored = grant.read(catalog, namespace)
-        return inner.get(catalog, stored, name, namespaceFence)
+        return inner.get(catalog, stored, name, namespaceFence, maxResponseBytes)
     }
 
     override fun list(
