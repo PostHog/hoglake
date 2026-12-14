@@ -529,8 +529,8 @@ class HogliteWriteReplayIntegrationTest {
             assertThat(dropping()).isEqualTo(1L)
 
             f.store.dropCatalog(c2, "other", "finish")
-            val replacement = f.store.createCatalog(c2, "s3://hoglake-it/$c2-new", "other", "recreate")
-            assertThat(replacement.dataPath).isEqualTo("s3://hoglake-it/$c2-new")
+            val replacement = f.store.createCatalog(c2, "s3://hoglake-it/$c2", "other", "recreate")
+            assertThat(replacement.dataPath).isEqualTo("s3://hoglake-it/$c2")
             f.store.dropCatalog(c2, "test", "drop")
             assertThatThrownBy { f.store.getCatalog(c2) }
                 .describedAs("the replacement")
