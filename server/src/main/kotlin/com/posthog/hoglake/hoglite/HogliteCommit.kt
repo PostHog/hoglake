@@ -3,6 +3,8 @@ package com.posthog.hoglake.hoglite
 import com.fasterxml.jackson.module.kotlin.readValue
 import com.posthog.hoglake.commit.COMMIT_FINGERPRINT_LENGTH
 import com.posthog.hoglake.commit.COMMIT_FINGERPRINT_VERSION
+import com.posthog.hoglake.commit.ClaimSettlementRow
+import com.posthog.hoglake.commit.CommitProtocol
 import com.posthog.hoglake.commit.CommitService.Companion.BLIND_PARTITIONED_REFUSAL
 import com.posthog.hoglake.commit.CommitService.Companion.MAX_FILE_RECORD_COUNT
 import com.posthog.hoglake.commit.CommitService.Companion.MAX_WARNED_BLIND_PARTITIONED
@@ -99,22 +101,7 @@ internal object HogliteCommit {
         namespaceFences: Map<String, NamespaceFence> = emptyMap(),
     ): CommitResult {
         // Match CommitService's transaction admission before any planning or writes.
-        FileEnds.validate(request)
-        if (request.allowPendingDeletes &&
-            (
-                request.idempotencyKey == null || request.readSnapshot == null ||
-                    !request.requireUnchangedTables ||
-                    request.appends.any { it.expectedTableUuid == null } ||
-                    request.deletes.any { it.expectedTableUuid == null }
-            )
-        ) {
-            throw HoglakeException.Validation("transaction requires guarded idempotent publication")
-        }
-        if (request.deletes.any { table -> table.files.any { it.dataFilePath != null } } &&
-            !request.allowPendingDeletes
-        ) {
-            throw HoglakeException.Validation("pending delete targets require /commit/transaction")
-        }
+        CommitProtocol.validateAdmission(request)
         // Schema changes and receipts removed during recovery replan on
         // separate budgets, so one never spends the other's: PostgreSQL
         // serializes the commit behind its lock and refuses neither. Both
@@ -2122,25 +2109,22 @@ internal object HogliteCommit {
         retainedPaths: Set<Pair<String, String>>,
         paths: Map<String, String>,
         owner: UUID?,
-    ): List<String> {
-        val settle = mutableListOf<String>()
-        for (claim in claims) {
-            val path = claim[1].asString()
-            val kind = claim[2].asString()
-            val state = claim[3].asString()
-            val claimOwner = claim[4].asString()
-            if (state == "registered" && kind == paths[path] && (path to kind) in retainedPaths) {
-                continue
-            }
-            if (state != "active" || claimOwner != owner?.toString() || kind != paths[path]) {
-                throw HoglakeException.CommitConflict(
-                    "upload is fenced, already registered, or belongs to another operation",
-                )
-            }
-            settle += claim[0].asString()
-        }
-        return settle
-    }
+    ): List<String> =
+        CommitProtocol.claimsToSettle(
+            claims =
+                claims.map { claim ->
+                    ClaimSettlementRow(
+                        id = claim[0].asString(),
+                        path = claim[1].asString(),
+                        fileKind = claim[2].asString(),
+                        state = claim[3].asString(),
+                        owner = claim[4].asString(),
+                    )
+                },
+            retained = retainedPaths,
+            kinds = paths,
+            owner = owner,
+        )
 
     private fun ByteArray.toHex(): String = joinToString("") { "%02x".format(it) }
 }

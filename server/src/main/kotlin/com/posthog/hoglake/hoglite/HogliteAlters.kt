@@ -15,8 +15,8 @@ import com.posthog.hoglake.model.allNodes
 import com.posthog.hoglake.model.assignFieldIds
 import com.posthog.hoglake.model.boundReencodeFor
 import com.posthog.hoglake.model.canPromoteTo
-import com.posthog.hoglake.observability.Audit
 import com.posthog.hoglake.service.AlterBackend
+import com.posthog.hoglake.service.AlterProtocol
 import com.posthog.hoglake.service.AlterService
 import com.posthog.hoglake.service.CollidingNames
 import com.posthog.hoglake.service.ColumnTrees
@@ -66,16 +66,8 @@ internal class HogliteAlters(
         namespaceFence: NamespaceFence?,
         maxResponseBytes: Int?,
     ): TableInfo =
-        Audit.audited(
-            "table_alter",
-            catalog,
-            "$namespace.$table",
-            detail = { "ops=${summarize(ops)}" },
-            actor = { author },
-            message = { message },
-        ) {
+        AlterProtocol.auditedAlter(catalog, namespace, table, ops, author, message) {
             store.catalogOperation(catalog) {
-                if (ops.isEmpty()) throw HoglakeException.Validation("ops must contain at least one operation")
                 var original: Triple<Long, Long, UUID>? = null
                 // The schema fence and the file fence replan on separate budgets,
                 // so steady appends to the promoted table never spend the schema
@@ -107,39 +99,14 @@ internal class HogliteAlters(
                             currentTableUuid = t.tableUuid,
                         )
                     }
-                    // The head and the table's fence (t.schemaVersion) come from
-                    // the same snapshot: the shape below is read at meta.head,
-                    // which includes every DDL the fence counts and nothing
-                    // later, so the schema guard cannot pass a plan made against
-                    // older definitions (e.g. set_object_prefix_field approved
-                    // against a spec a concurrent alter just replaced), and any
-                    // later DDL trips the fence.
-                    if (expectedTableUuid != null && t.tableUuid != expectedTableUuid) {
-                        throw HoglakeException.TableRecreated(
-                            "table '${ns.name}.${t.name}' no longer has the expected UUID: it was " +
-                                "recreated; re-read it before retrying",
-                            table = "${ns.name}.${t.name}",
-                            expectedTableUuid = expectedTableUuid,
-                            currentTableUuid = t.tableUuid,
-                        )
-                    }
-                    if (readSnapshot != null) {
-                        if (readSnapshot < 0 || readSnapshot > meta.head) {
-                            throw HoglakeException.Validation("read_snapshot must be between zero and catalog head")
-                        }
-                        if (readSnapshot < meta.earliestSnapshotId) {
-                            throw HoglakeException.Expired("read_snapshot is below the expiry floor")
-                        }
-                        if (ddlChangedSince(catalog, t.tableId, readSnapshot)) {
-                            throw HoglakeException.DdlSinceReadSnapshot(
-                                "concurrent DDL since snapshot $readSnapshot on table(s): " +
-                                    "${ns.name}.${t.name}; re-read the table and re-issue the alter, " +
-                                    "replaying this request cannot succeed",
-                                tables = listOf("${ns.name}.${t.name}"),
-                                readSnapshot = readSnapshot,
-                            )
-                        }
-                    }
+                    AlterProtocol.checkExpectedTableUuid(ns.name, t.name, expectedTableUuid, t.tableUuid)
+                    AlterProtocol.checkReadSnapshot(
+                        readSnapshot = readSnapshot,
+                        headSnapshotId = meta.head,
+                        earliestSnapshotId = meta.earliestSnapshotId,
+                        namespace = ns.name,
+                        table = t.name,
+                    ) { snap -> ddlChangedSince(catalog, t.tableId, snap) }
 
                     // Live shape as of the pre-alter head.
                     val state =
@@ -389,12 +356,6 @@ internal class HogliteAlters(
             }
         }
 
-    private fun summarize(ops: List<AlterOp>): String =
-        ops.groupingBy { it::class.simpleName ?: "Op" }
-            .eachCount()
-            .entries
-            .joinToString(",") { (kind, n) -> if (n == 1) kind else "${kind}x$n" }
-
     private fun ddlChangedSince(
         catalog: String,
         tableId: Long,
@@ -448,13 +409,6 @@ internal class HogliteAlters(
         val original: List<ColumnStats>,
         var stats: List<ColumnStats> = original,
         var touched: Boolean = false,
-    )
-
-    private class Located(
-        val column: Column,
-        val parent: Column?,
-        /** The column's dotted path in STORED spellings, whatever the request spelled. */
-        val storedPath: String = column.def.name,
     )
 
     private fun applyOp(
@@ -1313,128 +1267,39 @@ internal class HogliteAlters(
         state.staged += { site.found(CollidingNames.Kind.COLUMN, refusal) }
     }
 
-    // ---- the pure forest walkers (AlterService's, one copy each) ---------
+    // ---- the pure forest walkers (delegated to AlterProtocol) ------------
 
     private fun requireColumn(
         state: TableState,
         path: String,
-    ): Located {
-        val shown = Identifiers.cap(path)
-        val segments = path.split('.')
-        if (segments.any { it.isEmpty() }) {
-            throw HoglakeException.Validation(
-                "invalid column path '$shown': a path is dot-separated column names, none empty",
-            )
-        }
-        var siblings = state.cols
-        var parent: Column? = null
-        var current: Column? = null
-        val stored = mutableListOf<String>()
-        for ((i, segment) in segments.withIndex()) {
-            if (i > 0) {
-                val container =
-                    current ?: throw HoglakeException.Validation("column '$shown' does not exist")
-                assertStructInterior(container, segments.take(i).joinToString("."), path)
-                parent = container
-                siblings = container.children
-            }
-            val candidates = siblings.filter { it.def.name == segment }
-            if (candidates.size > 1) {
-                throw HoglakeException.Validation(
-                    "column path '$shown' is ambiguous: ${candidates.size} live columns are named " +
-                        "'$segment' here (field ids ${candidates.map { it.fieldId }.sorted()}); " +
-                        "the catalog is inconsistent and this ALTER will not guess",
-                )
-            }
-            // By fold (docs/identifier-case.md, "Resolution"): the exact
-            // spelling, else the one fold-equal sibling, else ambiguous.
-            current =
-                NameResolution.among("column", segment, siblings, state.where) { it.def.name }
-                    ?: throw HoglakeException.Validation(
-                        if (i == 0) {
-                            "column '$shown' does not exist"
-                        } else {
-                            "column '$shown' does not exist: struct " +
-                                "'${segments.take(i).joinToString(".")}' has no field " +
-                                "'${Identifiers.cap(segment)}'"
-                        },
-                    )
-            stored += current.def.name
-        }
-        return Located(current!!, parent, stored.joinToString("."))
-    }
+    ): AlterProtocol.Located = AlterProtocol.requireColumn(state.cols, state.where, path)
 
-    /** AlterService.resolveVariantShredding: the addressed column and its new `type_params`, or the refusal. */
     private fun resolveVariantShredding(
         state: TableState,
         op: AlterOp.SetVariantShredding,
-    ): Pair<Located, Map<String, Any?>?> {
-        val located = requireColumn(state, op.name)
-        val params =
-            VariantShredding.alteredTypeParams(
-                located.column.def,
-                op.name,
-                nested = located.parent != null,
-                op.shredding,
-            )
-        return located to params
-    }
+    ): Pair<AlterProtocol.Located, Map<String, Any?>?> =
+        AlterProtocol.resolveVariantShredding(state.cols, state.where, op)
 
-    /** Whether [op], validated, re-declares what its column declares in [state]. */
     private fun unchangedVariantShredding(
         state: TableState,
         op: AlterOp.SetVariantShredding,
-    ): Boolean {
-        val (located, _) = resolveVariantShredding(state, op)
-        return VariantShredding.same(located.column.def.typeParams, op.shredding)
-    }
+    ): Boolean = AlterProtocol.unchangedVariantShredding(state.cols, state.where, op)
 
     private fun requireStructParentLocated(
         state: TableState,
         path: String,
-    ): Located {
-        val located = requireColumn(state, path)
-        assertStructInterior(located.column, path, path)
-        return located
-    }
-
-    private fun assertStructInterior(
-        container: Column,
-        containerPath: String,
-        fullPath: String,
-    ) {
-        if (container.def.type == ColType.STRUCT) return
-        if (container.def.type.isNested) {
-            throw HoglakeException.Validation(
-                "cannot address '${Identifiers.cap(fullPath)}': " +
-                    "'$containerPath' is a '${container.def.type.wire}', " +
-                    "and list/map internals (element, key, value) cannot be added, dropped or " +
-                    "renamed — only struct fields can",
-            )
-        }
-        throw HoglakeException.Validation(
-            "cannot address '${Identifiers.cap(fullPath)}': " +
-                "'$containerPath' is '${container.def.type.wire}', not a struct",
-        )
-    }
+    ): AlterProtocol.Located = AlterProtocol.requireStructParent(state.cols, state.where, path)
 
     private fun depthOf(
         state: TableState,
         node: Column,
-    ): Int = AlterService.findChain(state.cols, node.fieldId, emptyList())?.size ?: 1
+    ): Int = AlterProtocol.depthOf(state.cols, node)
 
     private fun replaceNode(
         siblings: List<Column>,
         fieldId: Long,
         transform: (Column) -> Column,
-    ): List<Column> =
-        siblings.map { c ->
-            when {
-                c.fieldId == fieldId -> transform(c)
-                c.children.isEmpty() -> c
-                else -> c.copy(children = replaceNode(c.children, fieldId, transform))
-            }
-        }
+    ): List<Column> = AlterProtocol.replaceNode(siblings, fieldId, transform)
 
     private companion object {
         /** Jackson's encoding of a ByteArray, which is how `stats_json` stores a bound. */

@@ -878,7 +878,7 @@ class CatalogStoreSelector(
         call: ApplicationCall,
         catalog: String,
         postgres: () -> UploadBackend,
-    ): UploadBackend = handOut(call, catalog, postgres, ::BoundUploads) { it.uploads }
+    ): UploadBackend = handOutSubBackend(call, catalog, postgres, ::BoundUploads) { it.uploadsBackend() }
 
     fun tableCreations(
         call: ApplicationCall,
@@ -890,7 +890,8 @@ class CatalogStoreSelector(
         call: ApplicationCall,
         catalog: String,
         postgres: () -> TableCreationBackend,
-    ): TableCreationBackend = handOut(call, catalog, postgres, ::BoundTableCreations) { it.tableCreations }
+    ): TableCreationBackend =
+        handOutSubBackend(call, catalog, postgres, ::BoundTableCreations) { it.tableCreationsBackend() }
 
     fun alters(
         call: ApplicationCall,
@@ -902,7 +903,7 @@ class CatalogStoreSelector(
         call: ApplicationCall,
         catalog: String,
         postgres: () -> AlterBackend,
-    ): AlterBackend = handOut(call, catalog, postgres, ::BoundAlters) { it.alters }
+    ): AlterBackend = handOutSubBackend(call, catalog, postgres, ::BoundAlters) { it.altersBackend() }
 
     fun views(
         call: ApplicationCall,
@@ -914,7 +915,7 @@ class CatalogStoreSelector(
         call: ApplicationCall,
         catalog: String,
         postgres: () -> ViewBackend,
-    ): ViewBackend = handOut(call, catalog, postgres, ::BoundViews) { it.views }
+    ): ViewBackend = handOutSubBackend(call, catalog, postgres, ::BoundViews) { it.viewsBackend() }
 
     fun partitionStats(
         call: ApplicationCall,
@@ -926,7 +927,8 @@ class CatalogStoreSelector(
         call: ApplicationCall,
         catalog: String,
         postgres: () -> PartitionStatsBackend,
-    ): PartitionStatsBackend = handOut(call, catalog, postgres, ::BoundPartitionStats) { it.partitions }
+    ): PartitionStatsBackend =
+        handOutSubBackend(call, catalog, postgres, ::BoundPartitionStats) { it.partitionStatsBackend() }
 
     fun partitionListing(
         call: ApplicationCall,
@@ -938,7 +940,8 @@ class CatalogStoreSelector(
         call: ApplicationCall,
         catalog: String,
         postgres: () -> PartitionListingBackend,
-    ): PartitionListingBackend = handOut(call, catalog, postgres, ::BoundPartitionListing) { it.partitions }
+    ): PartitionListingBackend =
+        handOutSubBackend(call, catalog, postgres, ::BoundPartitionListing) { it.partitionListingBackend() }
 
     fun partitionLookup(
         call: ApplicationCall,
@@ -950,7 +953,8 @@ class CatalogStoreSelector(
         call: ApplicationCall,
         catalog: String,
         postgres: () -> PartitionLookupBackend,
-    ): PartitionLookupBackend = handOut(call, catalog, postgres, ::BoundPartitionLookup) { it.partitionLookup }
+    ): PartitionLookupBackend =
+        handOutSubBackend(call, catalog, postgres, ::BoundPartitionLookup) { it.partitionLookupBackend() }
 
     /** Resolve options through the same request-scoped store as catalog operations. */
     fun options(
@@ -963,7 +967,7 @@ class CatalogStoreSelector(
         call: ApplicationCall,
         catalog: String,
         postgres: () -> OptionsBackend,
-    ): OptionsBackend = handOut(call, catalog, postgres, ::BoundOptions) { it.options }
+    ): OptionsBackend = handOutSubBackend(call, catalog, postgres, ::BoundOptions) { it.optionsBackend() }
 
     fun expiry(
         call: ApplicationCall,
@@ -975,7 +979,7 @@ class CatalogStoreSelector(
         call: ApplicationCall,
         catalog: String,
         postgres: () -> ExpiryBackend,
-    ): ExpiryBackend = handOut(call, catalog, postgres, ::BoundExpiry) { it.expiry }
+    ): ExpiryBackend = handOutSubBackend(call, catalog, postgres, ::BoundExpiry) { it.expiryBackend() }
 
     fun cleanup(
         call: ApplicationCall,
@@ -1025,7 +1029,7 @@ class CatalogStoreSelector(
         call: ApplicationCall,
         catalog: String,
         postgres: () -> RetirementBackend,
-    ): RetirementBackend = handOut(call, catalog, postgres, ::BoundRetirement) { it.retirement }
+    ): RetirementBackend = handOutSubBackend(call, catalog, postgres, ::BoundRetirement) { it.retirementBackend() }
 
     fun hydratorMaintenance(
         call: ApplicationCall,
@@ -1085,7 +1089,7 @@ class CatalogStoreSelector(
         call: ApplicationCall,
         catalog: String,
     ) {
-        if (local(call, catalog).store is HogliteCatalogStore) throw notOnHoglite()
+        if ((local(call, catalog).store as? CatalogSubBackends)?.supportsPostgresOnlyOps == false) throw notOnHoglite()
     }
 
     private fun notOnHoglite() = HoglakeException.NotSupported("this operation is not supported on a hoglite backend")
@@ -1103,7 +1107,7 @@ class CatalogStoreSelector(
         postgres: () -> TableCreationBackend,
     ): String {
         val local = local(call, catalog)
-        val backend = (local.store as? HogliteCatalogStore)?.tableCreations ?: postgres()
+        val backend = (local.store as? CatalogSubBackends)?.tableCreationsBackend() ?: postgres()
         return backend.status(catalog, operationId).definition.namespace.also { local.grant?.found(operationId, it) }
     }
 
@@ -1130,7 +1134,7 @@ class CatalogStoreSelector(
         binding: CatalogBinding,
     ): Handed {
         if (binding !is CatalogBinding.Local) return Handed(binding)
-        val alwaysEnforce = (binding.store as? HogliteCatalogStore)?.usesStaticAuth == true
+        val alwaysEnforce = (binding.store as? CatalogSubBackends)?.enforcesGrantAlways == true
         val grant =
             StoreGrant.of(call, catalog, binding.store, alwaysEnforce = alwaysEnforce)
                 ?: return Handed(binding, binding.store)
@@ -1145,6 +1149,23 @@ class CatalogStoreSelector(
         forCatalog(call, catalog)
         // forCatalog resolved [catalog] last, so the request's one entry is its.
         return call.attributes[boundCatalog].second
+    }
+
+    /**
+     * The sub-backend of [catalog] for this request: the store's own
+     * [CatalogSubBackends] provider or the PostgreSQL service, wrapped in
+     * the caller's view ([view]).
+     */
+    private fun <T : Any> handOutSubBackend(
+        call: ApplicationCall,
+        catalog: String,
+        postgres: () -> T,
+        view: (StoreGrant, T) -> T,
+        subBackend: (CatalogSubBackends) -> T,
+    ): T {
+        val local = local(call, catalog)
+        val backend = (local.store as? CatalogSubBackends)?.let(subBackend) ?: postgres()
+        return local.grant?.let { view(it, backend) } ?: backend
     }
 
     /**
@@ -1170,8 +1191,9 @@ class CatalogStoreSelector(
         store: CatalogStore?,
     ): CatalogStore? =
         store?.let {
-            val alwaysEnforce = (it as? HogliteCatalogStore)?.usesStaticAuth == true
-            StoreGrant.of(call, null, it, alwaysEnforce = alwaysEnforce)?.let { grant -> BoundCatalogStore(grant, it) }
+            val alwaysEnforce = (it as? CatalogSubBackends)?.enforcesGrantAlways == true
+            StoreGrant.of(call, null, it, alwaysEnforce = alwaysEnforce)
+                ?.let { grant -> BoundCatalogStore(grant, it) }
                 ?: it
         }
 

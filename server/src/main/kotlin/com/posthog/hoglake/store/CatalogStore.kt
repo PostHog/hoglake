@@ -92,16 +92,12 @@ data class NamespaceContainmentFilter(
  * Implementations:
  *
  *  - [PostgresCatalogStore] delegates to CatalogService, CommitService and
- *    ScanService. The server uses only this implementation.
- *  - The hoglite adapter implements the same surface against the hoglite
- *    engine. Nothing constructs it in the server yet.
+ *    ScanService.
+ *  - [com.posthog.hoglake.hoglite.HogliteCatalogStore] implements the same
+ *    surface against a multi-tenant SQLite backend.
  *
  * The parameter defaults are the defaults of the PostgreSQL services. A
  * route that leaves out an argument thus gets the same value as before.
- *
- * The surface contains only operations that both implementations have.
- * Routes for backend-specific features (alters, uploads, table creations,
- * views, maintenance) keep their own services.
  */
 interface CatalogStore {
     // ---- catalogs -------------------------------------------------------

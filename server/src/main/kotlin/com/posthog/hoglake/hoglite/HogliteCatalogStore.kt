@@ -152,10 +152,34 @@ class HogliteCatalogStore(
     internal val dataPathTemplate: String? = null,
     /** HOGLAKE_SCAN_PAGE_*: the bounds of one page of [planScanPage], the same as PostgreSQL's. */
     internal val scanPageLimits: ScanPageLimits = ScanPageLimits.DEFAULT,
-) : CatalogStore {
+) : CatalogStore, com.posthog.hoglake.store.CatalogSubBackends {
     internal val json: ObjectMapper = jacksonObjectMapper()
 
     internal val usesStaticAuth: Boolean get() = client.usesStaticAuth
+
+    override val enforcesGrantAlways: Boolean get() = usesStaticAuth
+
+    override val supportsPostgresOnlyOps: Boolean get() = false
+
+    override fun uploadsBackend(): com.posthog.hoglake.service.UploadBackend = uploads
+
+    override fun tableCreationsBackend(): com.posthog.hoglake.service.TableCreationBackend = tableCreations
+
+    override fun altersBackend(): com.posthog.hoglake.service.AlterBackend = alters
+
+    override fun viewsBackend(): com.posthog.hoglake.service.ViewBackend = views
+
+    override fun partitionStatsBackend(): com.posthog.hoglake.service.PartitionStatsBackend = partitions
+
+    override fun partitionListingBackend(): com.posthog.hoglake.service.PartitionListingBackend = partitions
+
+    override fun partitionLookupBackend(): com.posthog.hoglake.service.PartitionLookupBackend = partitionLookup
+
+    override fun optionsBackend(): com.posthog.hoglake.service.OptionsBackend = options
+
+    override fun expiryBackend(): com.posthog.hoglake.service.ExpiryBackend = expiry
+
+    override fun retirementBackend(): com.posthog.hoglake.service.RetirementBackend = retirement
 
     private val log = io.github.oshai.kotlinlogging.KotlinLogging.logger {}
 
