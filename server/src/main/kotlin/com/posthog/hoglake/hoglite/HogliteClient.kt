@@ -1335,17 +1335,29 @@ class HogliteClient(
             val tenantScoped =
                 path.startsWith("/v1/t/") && !path.endsWith("/release") && !path.contains("/release?")
             val served =
-                try {
-                    servedDataPath(tenant, tenantScoped, status, dataPathOf(resp))
-                } catch (e: DataPathAnomaly) {
-                    if (txid != null && status == 200) {
-                        throw HoglakeException.CommitOutcomeUnknown(
-                            txid,
-                            e.message ?: "data_path anomaly",
-                            applied = true,
-                        )
+                when {
+                    method == "DELETE" -> {
+                        if (status == 404) knownDataPaths.remove(tenant)
+                        null
                     }
-                    throw HoglakeException.BackendUnavailable(e.message ?: "data_path anomaly")
+                    status == 404 -> {
+                        knownDataPaths.remove(tenant)
+                        null
+                    }
+                    status != 200 -> null
+                    else ->
+                        try {
+                            servedDataPath(tenant, tenantScoped, status, dataPathOf(resp))
+                        } catch (e: DataPathAnomaly) {
+                            if (txid != null) {
+                                throw HoglakeException.CommitOutcomeUnknown(
+                                    txid,
+                                    e.message ?: "data_path anomaly",
+                                    applied = true,
+                                )
+                            }
+                            throw HoglakeException.BackendUnavailable(e.message ?: "data_path anomaly")
+                        }
                 }
             return parse(status, resp.body(), served)
         }

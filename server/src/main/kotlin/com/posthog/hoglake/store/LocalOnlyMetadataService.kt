@@ -928,6 +928,7 @@ internal object LocalOnlyMetadataService {
                 )
             var kept = viewPage.views
             var nextAfter = viewPage.nextAfter
+            var droppedTrailing = false
             var encoded: String
             while (true) {
                 val resp =
@@ -943,7 +944,8 @@ internal object LocalOnlyMetadataService {
                     break
                 }
                 if (kept.size <= 1) {
-                    val skippedCursor = if (viewPage.hasMore) kept.firstOrNull()?.name else null
+                    val skippedCursor =
+                        if (viewPage.hasMore || droppedTrailing) kept.firstOrNull()?.name else null
                     val skippedResp =
                         LocalViewsResp(
                             namespaceId = ns.namespaceId,
@@ -955,6 +957,7 @@ internal object LocalOnlyMetadataService {
                     break
                 }
                 kept = kept.dropLast(1)
+                droppedTrailing = true
                 nextAfter = kept.lastOrNull()?.name
             }
             LocalOnlyResult(200, encoded)

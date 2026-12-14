@@ -2109,15 +2109,9 @@ class HogliteCatalogStore(
             // decimal params, duplicates) are hoglake's own object — same
             // refusals, same messages, as the Postgres path.
             ColumnTrees.validate(columns)
-            val m = meta(catalog)
             val ns = liveNamespace(catalog, namespace)
             if (namespaceFence != null) {
-                if (ns.namespaceId != namespaceFence.expectedNamespaceId) {
-                    throw HoglakeException.CommitConflict("namespace '${ns.name}' no longer has the expected identity")
-                }
-                if (ns.containment != namespaceFence.expectedContainment) {
-                    throw HoglakeException.Forbidden("access denied")
-                }
+                namespaceFence.check(ns)
             }
             // Again with the site, once the namespace is resolved: sibling
             // columns that differ only by case, and `_hog` in another case,
@@ -2128,13 +2122,15 @@ class HogliteCatalogStore(
             val maxFieldId = assigned.flatMap { it.selfAndDescendants() }.maxOf { it.fieldId }
 
             // Validate initial CTAS files BEFORE allocating any snapshot or touching the DB.
+            val m = if (initialFiles.isNotEmpty()) meta(catalog) else null
             val sanitizedFiles =
                 if (initialFiles.isNotEmpty()) {
+                    val dataPath = checkNotNull(m).dataPath
                     val liveColumnTypes =
                         assigned.flatMap { it.selfAndDescendants() }
                             .filter { !it.def.type.isNested }
                             .associate { it.fieldId to it.def.type }
-                    val dataPrefix = StoragePrefix.of(m.dataPath)
+                    val dataPrefix = StoragePrefix.of(dataPath)
                     val seenPaths = HashSet<String>(initialFiles.size)
                     initialFiles.map { f ->
                         if (f.path.isBlank()) {
@@ -2155,7 +2151,8 @@ class HogliteCatalogStore(
             val initialPaths = sanitizedFiles.map { it.first.path }
             val containmentNames =
                 if (initialPaths.isNotEmpty()) {
-                    (listOf(ns.name) + initialPaths.flatMap { Containment.segments(m.dataPath, it) }).distinct()
+                    val dataPath = checkNotNull(m).dataPath
+                    (listOf(ns.name) + initialPaths.flatMap { Containment.segments(dataPath, it) }).distinct()
                 } else {
                     emptyList()
                 }
@@ -2174,9 +2171,10 @@ class HogliteCatalogStore(
                     emptySet()
                 }
             if (initialPaths.isNotEmpty() && containedNamespaces.isNotEmpty()) {
+                val dataPath = checkNotNull(m).dataPath
                 val refused =
                     initialPaths.mapNotNull { p ->
-                        Containment.violation(m.dataPath, ns.name, p, containedNamespaces)?.let { p to it }
+                        Containment.violation(dataPath, ns.name, p, containedNamespaces)?.let { p to it }
                     }
                 if (refused.isNotEmpty()) {
                     val (first, why) = refused.first()
@@ -2272,7 +2270,8 @@ class HogliteCatalogStore(
                             ).rows.map { it[0].asString() }.toSet()
                         val refused =
                             initialPaths.mapNotNull { p ->
-                                Containment.violation(m.dataPath, ns.name, p, nowContained)?.let { p to it }
+                                Containment.violation(checkNotNull(m).dataPath, ns.name, p, nowContained)
+                                    ?.let { p to it }
                             }
                         if (refused.isNotEmpty()) {
                             val (first, why) = refused.first()
