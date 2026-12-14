@@ -7,6 +7,14 @@ plugins {
 group = "com.posthog.hoglake"
 version = "1.4.12"
 
+// Pin the ktlint ENGINE separately from the Gradle plugin: plugin 15
+// defaults to a newer ktlint whose style flags ~11k existing lines
+// (chain wrapping, one-parameter-per-line). Moving the engine, and
+// reformatting the tree, is its own change.
+ktlint {
+    version.set("1.0.1")
+}
+
 repositories {
     mavenCentral()
 }
