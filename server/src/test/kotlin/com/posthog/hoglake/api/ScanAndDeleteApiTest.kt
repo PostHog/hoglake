@@ -8,6 +8,7 @@ import com.posthog.hoglake.commit.CommitService
 import com.posthog.hoglake.service.CatalogService
 import com.posthog.hoglake.service.ScanService
 import com.posthog.hoglake.store.PostgresCatalogStore
+import com.posthog.hoglake.testing.OpenApiResponseAssertions.bodyMatchingSpec
 import com.posthog.hoglake.testing.PgTestSupport
 import io.ktor.client.HttpClient
 import io.ktor.client.request.get
@@ -162,7 +163,10 @@ class ScanAndDeleteApiTest {
             }
 
             // Scan at head: [f1 + DV, f2 without DV], ordered by row_id_start.
-            val scan = body(client.get("/v1/catalogs/sc/namespaces/ns/tables/events/scan"))
+            val scan =
+                json.readTree(
+                    client.get("/v1/catalogs/sc/namespaces/ns/tables/events/scan").bodyMatchingSpec("planScan"),
+                )
             assertThat(scan).hasSize(2)
             scan[0].let { sf ->
                 val df = sf["data_file"]
@@ -195,7 +199,12 @@ class ScanAndDeleteApiTest {
             }
 
             // Time travel: before the delete, f1 has no DV.
-            val at3 = body(client.get("/v1/catalogs/sc/namespaces/ns/tables/events/scan?snapshot=3"))
+            val at3 =
+                json.readTree(
+                    client.get(
+                        "/v1/catalogs/sc/namespaces/ns/tables/events/scan?snapshot=3",
+                    ).bodyMatchingSpec("planScan"),
+                )
             assertThat(at3).hasSize(2)
             assertThat(at3[0].has("delete_file")).isFalse()
 
