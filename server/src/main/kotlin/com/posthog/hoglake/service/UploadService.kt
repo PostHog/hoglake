@@ -552,20 +552,21 @@ class UploadService(
             retained: Set<Pair<String, String>>,
             kinds: Map<String, String>,
             owner: UUID?,
-        ): List<UUID> {
-            for (claim in claims) {
-                if (claim.state == "registered" && claim.fileKind == kinds[claim.path] &&
-                    (claim.path to claim.fileKind) in retained
-                ) {
-                    continue
-                }
-                if (claim.state != "active" || claim.owner != owner || claim.fileKind != kinds[claim.path]) {
-                    throw HoglakeException.CommitConflict(
-                        "upload is fenced, already registered, or belongs to another operation",
-                    )
-                }
-            }
-            return claims.filter { it.state == "active" }.map { it.uploadId }
-        }
+        ): List<UUID> =
+            com.posthog.hoglake.commit.CommitProtocol.claimsToSettle(
+                claims =
+                    claims.map {
+                        com.posthog.hoglake.commit.ClaimSettlementRow(
+                            id = it.uploadId,
+                            owner = it.owner.toString(),
+                            path = it.path,
+                            fileKind = it.fileKind,
+                            state = it.state,
+                        )
+                    },
+                retained = retained,
+                kinds = kinds,
+                owner = owner,
+            )
     }
 }

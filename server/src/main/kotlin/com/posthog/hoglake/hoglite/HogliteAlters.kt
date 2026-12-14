@@ -45,11 +45,9 @@ internal const val MAX_FILE_SET_REPLANS = 3
  * read_snapshot DDL fence), the DDL snapshot allocation, the
  * `table_altered` change row, and the per-op effects — column version
  * rows ended/opened, table version rows ended/opened, spec
- * replacements — land together. The op-by-op VALIDATION logic is a
- * direct port of AlterService's: same refusal order, same messages,
- * same typed exceptions; the pure validators (requireColumn,
- * replaceNode, the struct-interior rules) are duplicated here because
- * AlterService's are private to it and worth exactly one copy each.
+ * replacements — land together. Shared validation, audit framing, and
+ * column-forest helpers live in [AlterProtocol] so PostgreSQL and Hoglite
+ * enforce the same refusal order, messages, and typed exceptions.
  */
 internal class HogliteAlters(
     private val store: HogliteCatalogStore,

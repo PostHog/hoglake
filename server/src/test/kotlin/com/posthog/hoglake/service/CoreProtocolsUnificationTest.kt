@@ -1,5 +1,11 @@
 package com.posthog.hoglake.service
 
+import com.posthog.hoglake.auth.AuthMode
+import com.posthog.hoglake.auth.AuthService
+import com.posthog.hoglake.auth.JwtVerifier
+import com.posthog.hoglake.auth.StaticSigningKeys
+import com.posthog.hoglake.auth.TestTokens
+import com.posthog.hoglake.auth.installAuth
 import com.posthog.hoglake.commit.ClaimSettlementRow
 import com.posthog.hoglake.commit.CommitProtocol
 import com.posthog.hoglake.model.AlterOp
@@ -10,9 +16,23 @@ import com.posthog.hoglake.model.CommitRequest
 import com.posthog.hoglake.model.DeleteFileRegistration
 import com.posthog.hoglake.model.HoglakeException
 import com.posthog.hoglake.model.TableDeletes
+import com.posthog.hoglake.store.CatalogStore
+import com.posthog.hoglake.store.CatalogStoreSelector
+import com.posthog.hoglake.store.CatalogSubBackends
+import io.ktor.client.request.get
+import io.ktor.client.request.header
+import io.ktor.http.HttpHeaders
+import io.ktor.http.HttpStatusCode
+import io.ktor.server.response.respondText
+import io.ktor.server.routing.get
+import io.ktor.server.routing.routing
+import io.ktor.server.testing.testApplication
 import org.assertj.core.api.Assertions.assertThat
 import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.junit.jupiter.api.Test
+import java.lang.reflect.Proxy
+import java.security.interfaces.ECPublicKey
+import java.time.Instant
 import java.util.UUID
 
 class CoreProtocolsUnificationTest {
@@ -136,5 +156,137 @@ class CoreProtocolsUnificationTest {
                 owner = owner,
             )
         }.isInstanceOf(HoglakeException.CommitConflict::class.java)
+
+        // PostgreSQL UploadService.claimsToSettle delegates to CommitProtocol.claimsToSettle.
+        val pgClaimId = UUID.randomUUID()
+        val pgSettled =
+            UploadService.claimsToSettle(
+                claims =
+                    listOf(
+                        UploadClaim(
+                            uploadId = pgClaimId,
+                            owner = owner,
+                            prefix = "s3://b",
+                            path = "s3://b/a.parquet",
+                            fileKind = "data",
+                            state = "active",
+                            expiresAt = Instant.EPOCH.plusSeconds(60),
+                        ),
+                    ),
+                retained = emptySet(),
+                kinds = mapOf("s3://b/a.parquet" to "data"),
+                owner = owner,
+            )
+        assertThat(pgSettled).containsExactly(pgClaimId)
+    }
+
+    @Test
+    fun `CatalogStoreSelector dispatches via CatalogSubBackends capabilities for non-Hoglite providers`() {
+        val sentinelOptions =
+            com.posthog.hoglake.model.CatalogOptions(
+                snapshotRetentionSeconds = 42L,
+                consumerFloor = false,
+                earliestSnapshotId = 0L,
+            )
+        var customOptionsCalled = false
+        val customOptions =
+            Proxy.newProxyInstance(
+                OptionsBackend::class.java.classLoader,
+                arrayOf(OptionsBackend::class.java),
+            ) { _, method, _ ->
+                if (method.name == "get") {
+                    customOptionsCalled = true
+                    sentinelOptions
+                } else {
+                    error("unexpected call: ${method.name}")
+                }
+            } as OptionsBackend
+        val pgOptions =
+            Proxy.newProxyInstance(
+                OptionsBackend::class.java.classLoader,
+                arrayOf(OptionsBackend::class.java),
+            ) { _, method, _ -> error("unexpected call: ${method.name}") } as OptionsBackend
+        val unusedStore =
+            Proxy.newProxyInstance(
+                CatalogStore::class.java.classLoader,
+                arrayOf(CatalogStore::class.java),
+            ) { _, method, _ -> error("unexpected store call: ${method.name}") } as CatalogStore
+
+        val provider =
+            object : CatalogStore by unusedStore, CatalogSubBackends {
+                override val enforcesGrantAlways: Boolean = true
+
+                override fun uploadsBackend(): UploadBackend = error("unused")
+
+                override fun tableCreationsBackend(): TableCreationBackend = error("unused")
+
+                override fun altersBackend(): AlterBackend = error("unused")
+
+                override fun viewsBackend(): ViewBackend = error("unused")
+
+                override fun partitionStatsBackend(): PartitionStatsBackend = error("unused")
+
+                override fun partitionListingBackend(): PartitionListingBackend = error("unused")
+
+                override fun partitionLookupBackend(): PartitionLookupBackend = error("unused")
+
+                override fun optionsBackend(): OptionsBackend = customOptions
+
+                override fun expiryBackend(): ExpiryBackend = error("unused")
+
+                override fun retirementBackend(): RetirementBackend = error("unused")
+            }
+        // Fail-closed default for non-PostgreSQL capability providers.
+        assertThat(provider.supportsPostgresOnlyOps).isFalse()
+
+        val selector = CatalogStoreSelector(provider)
+        val pair = TestTokens.keyPair()
+        val auth =
+            AuthService(
+                AuthMode.WARN,
+                JwtVerifier(
+                    TestTokens.ISSUER,
+                    TestTokens.AUDIENCE,
+                    StaticSigningKeys(TestTokens.KID, pair.public as ECPublicKey),
+                ) { 1_700_000_100L },
+            )
+        val tenantToken = TestTokens.mint(pair, TestTokens.tenantClaims(catalogs = mapOf("alpha" to listOf("read"))))
+
+        var handedStore: CatalogStore? = null
+        var handedOptions: OptionsBackend? = null
+        var pgOnlyThrew = false
+        testApplication {
+            application {
+                installAuth(auth)
+                routing {
+                    get("/v1/catalogs/{catalog}") {
+                        handedStore = selector.forCatalog(call, "alpha")
+                        handedOptions = selector.options(call, "alpha") { pgOptions }
+                        pgOnlyThrew =
+                            try {
+                                selector.requirePostgres(call, "alpha")
+                                false
+                            } catch (_: HoglakeException.NotSupported) {
+                                true
+                            }
+                        call.respondText("ok")
+                    }
+                }
+            }
+            val resp =
+                client.get("/v1/catalogs/alpha") {
+                    header(HttpHeaders.Authorization, "Bearer $tenantToken")
+                }
+            assertThat(resp.status).isEqualTo(HttpStatusCode.OK)
+        }
+        // Even in WARN mode, enforcesGrantAlways=true wraps the provider in BoundCatalogStore,
+        // and the bound wrapper must never expose raw CatalogSubBackends.
+        assertThat(handedStore).isNotNull().isNotSameAs(provider)
+        assertThat(handedStore).isNotInstanceOf(CatalogSubBackends::class.java)
+        // Dispatch chose provider.optionsBackend() (wrapped in BoundOptions), never pgOptions.
+        assertThat(handedOptions).isNotNull().isNotSameAs(pgOptions)
+        assertThat(handedOptions!!.get("alpha")).isEqualTo(sentinelOptions)
+        assertThat(customOptionsCalled).isTrue()
+        assertThat(pgOnlyThrew).isTrue()
     }
 }

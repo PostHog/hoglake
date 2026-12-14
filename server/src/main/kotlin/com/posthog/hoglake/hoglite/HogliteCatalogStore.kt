@@ -103,7 +103,7 @@ fun interface HogliteTenantResolver {
  *
  * It implements [CatalogStore], the seam used by the request-scoped backend selector.
  */
-class HogliteCatalogStore(
+internal class HogliteCatalogStore(
     internal val client: HogliteClient,
     /** Catalog name -> tenant id. See [HogliteTenantResolver]. */
     private val tenants: HogliteTenantResolver,

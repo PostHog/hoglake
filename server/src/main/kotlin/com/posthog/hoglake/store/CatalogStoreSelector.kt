@@ -1169,9 +1169,11 @@ class CatalogStoreSelector(
     }
 
     /**
-     * The sub-backend of [catalog] for this request: the hoglite store's
-     * own ([hoglite]) or the PostgreSQL service, chosen from the store
-     * itself and handed out as the caller's view of it ([view]).
+     * Selector-owned maintenance backend of [catalog] for this request
+     * (`cleanup`, `compaction`, `hydratorMaintenance`, `maintenanceStatus`):
+     * constructed from the hoglite store plus selector-owned resources
+     * ([objectStore], [removalStore], cursor caches), or falling back to
+     * the PostgreSQL service, and wrapped in the caller's view ([view]).
      */
     private fun <T : Any> handOut(
         call: ApplicationCall,
