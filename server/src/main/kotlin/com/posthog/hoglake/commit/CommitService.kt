@@ -241,22 +241,7 @@ class CommitService(
         val deletes = request.deletes.sumOf { it.files.size }
         val result =
             try {
-                FileEnds.validate(request)
-                if (request.allowPendingDeletes &&
-                    (
-                        request.idempotencyKey == null || request.readSnapshot == null ||
-                            !request.requireUnchangedTables ||
-                            request.appends.any { it.expectedTableUuid == null } ||
-                            request.deletes.any { it.expectedTableUuid == null }
-                    )
-                ) {
-                    throw HoglakeException.Validation("transaction requires guarded idempotent publication")
-                }
-                if (request.deletes.any { table -> table.files.any { it.dataFilePath != null } } &&
-                    !request.allowPendingDeletes
-                ) {
-                    throw HoglakeException.Validation("pending delete targets require /commit/transaction")
-                }
+                CommitProtocol.validateAdmission(request)
                 // Canonicalizing large registrations needs neither a connection nor
                 // the catalog lock. Receipt comparison and publication stay locked.
                 val requestJson = request.idempotencyKey?.let { commitFingerprint(request) }
