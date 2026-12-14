@@ -1011,17 +1011,17 @@ class CompactionBucketClaimIntegrationTest {
     @Test
     fun `in-tx packing cap preserves the early stop instead of falling back to full-table probing`() {
         // Ten buckets of three files each (30 files total, well below
-        // candidateBudget). With maxGroupsPerRun = 4 and candidateHeadroom = 2
-        // (groupBudget = 8), setting maxInTxPackRows = 6 lets phase (a) pack
-        // only two buckets (6 rows, 2 free groups) before bucket 3 hits the
-        // packing cap. Because freeGroupsFound > 0, the planner must stop after
-        // bucket 3 instead of probing all ten buckets.
+        // candidateBudget). With maxGroupsPerRun = 2 and candidateHeadroom = 3
+        // (groupBudget = 6, minRunGroups = 2), setting maxInTxPackRows = 6 lets
+        // phase (a) pack two buckets (6 rows, 2 verified free groups >=
+        // minRunGroups) before bucket 3 hits the cumulative packing cap. The
+        // planner must stop after bucket 3 instead of probing all ten buckets.
         val days = (1..10).map { "2026-10-%02d".format(it) }
         val cat = fixture(days = days, filesPerDay = 3)
         val bounded =
             cfg.copy(
-                maxGroupsPerRun = 4,
-                candidateHeadroom = 2,
+                maxGroupsPerRun = 2,
+                candidateHeadroom = 3,
                 maxInputFiles = 3,
                 maxFanIn = 64,
                 maxCandidates = 1_000,
@@ -1031,9 +1031,9 @@ class CompactionBucketClaimIntegrationTest {
 
         val result = worker.runOnce(cat, bounded)
         assertThat(result.bucketsConsidered)
-            .describedAs("stopped at the packing cap with free work in hand instead of probing all 10 buckets")
+            .describedAs("stopped at the packing cap with enough free work for the run instead of probing all 10")
             .isEqualTo(3)
         assertThat(result.candidatesTruncated).isEqualTo(1)
-        assertThat(result.groupsCompacted).isEqualTo(3)
+        assertThat(result.groupsCompacted).isEqualTo(2)
     }
 }

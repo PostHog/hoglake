@@ -1633,7 +1633,14 @@ class CompactionService(
         // top groups in `pack()`. Metadata previews (`planTable`, `maxGroups ==
         // null`) stay unbounded by group count so debt-parity callers still see
         // the full candidate budget even when `maxGroupsPerRun` is small.
-        val groupBudget = maxGroups?.let { cfg.candidateHeadroom.toLong() * maxOf(1, it).toLong() }
+        val minRunGroups = maxGroups?.let { maxOf(1, it).toLong() }
+        val groupBudget = minRunGroups?.let { cfg.candidateHeadroom.toLong() * it }
+        val minFollowUpBatch =
+            if (minRunGroups != null && groupBudget != null) {
+                minOf(minRunGroups, maxOf(1L, groupBudget / 4))
+            } else {
+                1L
+            }
         val bucketPacker = groupBudget?.let { executor.BucketPacker(ctx, cfg, budget, recordRefusals = false) }
         val held = liveBucketClaims(h, ctx, cfg)
         val byBucket = LinkedHashMap<Bucket, List<CompactionCandidate>>()
@@ -1699,33 +1706,38 @@ class CompactionService(
                 // expensive bucket (e.g. one just below `candidateBudget`, or
                 // with variant layout borrowing) cannot stall an open
                 // PostgreSQL snapshot against `idle_in_transaction_session_timeout`.
-                // Claim overlap is checked lazily via a scoped SQL intersection
-                // only when accumulated groups reach `groupBudget` or the
-                // packing cap, so sweeps that skip every bucket via markers
-                // decode zero claimed file ids.
-                if (groupBudget != null &&
+                // Claim overlap is checked in batches via a scoped SQL
+                // intersection only once enough unchecked groups accumulate
+                // (at least `max(minFollowUpBatch, remaining)` so a stretch of
+                // claimed buckets cannot degrade to one claim scan per bucket),
+                // and sweeps that skip every bucket via markers decode zero
+                // claimed file ids.
+                if (minRunGroups != null &&
+                    groupBudget != null &&
                     bucketPacker != null &&
                     fetched < candidateBudget &&
                     considered < bucketLimit
                 ) {
-                    if (taken.size <= maxInTxPackBucketRows &&
-                        inTxPackedRows + taken.size <= maxInTxPackRows
-                    ) {
+                    if (taken.size > maxInTxPackBucketRows) {
+                        // Single oversized bucket: defer its packing to phase
+                        // (b) without exhausting the cumulative cap or cutting
+                        // short a sweep whose verified work is still below
+                        // `minRunGroups`.
+                    } else if (inTxPackedRows + taken.size <= maxInTxPackRows) {
                         inTxPackedRows += taken.size
                         uncheckedGroups += bucketPacker.packBucket(bucket.bucket, taken)
-                        if (freeGroupsFound + uncheckedGroups.size >= groupBudget) {
+                        val needed = maxOf(minFollowUpBatch, groupBudget - freeGroupsFound)
+                        if (uncheckedGroups.size >= needed) {
                             flushUncheckedGroups()
                         }
-                    } else if (inTxPackedRows + taken.size > maxInTxPackRows) {
-                        // Packing cap reached: flush what we packed and stop
-                        // probing once we have free admissible work so
-                        // concurrent replicas keep their rotated slices instead
-                        // of falling back to scanning the whole table. When
-                        // every packed bucket so far was claimed or refused
-                        // (`freeGroupsFound == 0`), keep probing so the sweep
-                        // cannot starve.
+                    } else {
+                        // Cumulative packing cap reached: flush what we packed
+                        // and stop probing only once verified free work can
+                        // fill the run (`freeGroupsFound >= minRunGroups`),
+                        // preserving rotated slices without under-filling a
+                        // sweep when earlier buckets were claimed or refused.
                         flushUncheckedGroups()
-                        if (freeGroupsFound > 0) packCapReached = true
+                        if (freeGroupsFound >= minRunGroups) packCapReached = true
                     }
                 }
             }
