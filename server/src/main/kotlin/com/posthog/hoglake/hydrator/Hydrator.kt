@@ -14,7 +14,6 @@ import com.posthog.hoglake.model.ObjectPrefixLayout
 import com.posthog.hoglake.model.RehydrateResult
 import com.posthog.hoglake.model.SplitOffsets
 import com.posthog.hoglake.model.boundReencodeFor
-import com.posthog.hoglake.observability.Audit
 import com.posthog.hoglake.observability.Metrics
 import com.posthog.hoglake.persistence.CatalogRepo
 import com.posthog.hoglake.persistence.LayoutRepo
@@ -635,75 +634,71 @@ class Hydrator(
         catalog: String,
         namespace: String?,
         table: String?,
-    ): RehydrateResult =
-        runStore.recorded(catalog, MaintenanceTask.HYDRATOR, MaintenanceTrigger.MANUAL) {
-            rehydrateFailedAudited(catalog, namespace, table)
-        }
+    ): RehydrateResult = HydratorRehydrateExecutor.rehydrateFailed(rehydrateStorage, catalog, namespace, table)
 
-    private fun rehydrateFailedAudited(
-        catalog: String,
-        namespace: String? = null,
-        table: String? = null,
-    ): RehydrateResult =
-        Audit.audited(
-            "rehydrate",
-            catalog,
-            table?.let { "$namespace.$it" },
-            detail = { "requeued=${it.requeued}" },
-        ) {
-            if ((namespace == null) != (table == null)) {
-                throw HoglakeException.Validation(
-                    "namespace and table must be supplied together (or neither, for the whole catalog)",
-                )
-            }
-            jdbi.inTransactionUnchecked { h ->
-                val cat = CatalogRepo.require(h, catalog)
-                val tableId =
-                    if (namespace != null && table != null) {
-                        val ns =
-                            NamespaceRepo.findLiveByName(h, cat.catalogId, namespace)
-                                ?: throw HoglakeException.NotFound(
-                                    "namespace '$namespace' in catalog '$catalog'",
-                                )
-                        val t =
-                            TableRepo.findLive(h, cat.catalogId, ns.namespaceId, table)
-                                ?: throw HoglakeException.NotFound(
-                                    "table '$namespace.$table' in catalog '$catalog'",
-                                )
-                        t.tableId
-                    } else {
-                        null
-                    }
+    private val rehydrateStorage =
+        object : HydratorRehydrateStorage<Unit> {
+            override fun recorded(
+                catalog: String,
+                trigger: MaintenanceTrigger,
+                block: () -> RehydrateResult,
+            ): RehydrateResult = runStore.recorded(catalog, MaintenanceTask.HYDRATOR, trigger, block)
+
+            override fun requeueFailed(
+                catalog: String,
+                namespace: String?,
+                table: String?,
+            ): RequeueOutcome<Unit> {
                 val requeued =
-                    h.createUpdate(
-                        // The named-table form is already refused by
-                        // `TableRepo.findLive` above, which excludes a
-                        // dropped table and 404s. This clause is the
-                        // WHOLE-CATALOG form's half of the same rule:
-                        // requeueing a dropped table's failed rows to
-                        // 'pending' would hand the sweep work it now
-                        // declines to claim, so the rows would sit
-                        // 'pending' forever and the hydrator backlog
-                        // gauge would report a queue nothing is draining.
-                        """
-                        UPDATE hog_data_file f
-                           SET stats_state = 'pending'
-                        WHERE f.catalog_id = :catalogId AND f.stats_state = 'failed'
-                          AND f.end_snapshot IS NULL
-                          AND (:tableId::bigint IS NULL OR f.table_id = :tableId)
-                          AND EXISTS (
-                              SELECT 1 FROM hog_table t
-                              WHERE t.catalog_id = f.catalog_id
-                                AND t.table_id = f.table_id
-                                AND t.dropped_snapshot IS NULL)
-                        """,
-                    )
-                        .bind("catalogId", cat.catalogId)
-                        .apply {
-                            if (tableId == null) bindNull("tableId", Types.BIGINT) else bind("tableId", tableId)
-                        }
-                        .execute()
-                RehydrateResult(requeued.toLong())
+                    jdbi.inTransactionUnchecked { h ->
+                        val cat = CatalogRepo.require(h, catalog)
+                        val tableId =
+                            if (namespace != null && table != null) {
+                                val ns =
+                                    NamespaceRepo.findLiveByName(h, cat.catalogId, namespace)
+                                        ?: throw HoglakeException.NotFound(
+                                            "namespace '$namespace' in catalog '$catalog'",
+                                        )
+                                val t =
+                                    TableRepo.findLive(h, cat.catalogId, ns.namespaceId, table)
+                                        ?: throw HoglakeException.NotFound(
+                                            "table '$namespace.$table' in catalog '$catalog'",
+                                        )
+                                t.tableId
+                            } else {
+                                null
+                            }
+                        h.createUpdate(
+                            // The named-table form is already refused by
+                            // `TableRepo.findLive` above, which excludes a
+                            // dropped table and 404s. This clause is the
+                            // WHOLE-CATALOG form's half of the same rule:
+                            // requeueing a dropped table's failed rows to
+                            // 'pending' would hand the sweep work it now
+                            // declines to claim, so the rows would sit
+                            // 'pending' forever and the hydrator backlog
+                            // gauge would report a queue nothing is draining.
+                            """
+                            UPDATE hog_data_file f
+                               SET stats_state = 'pending'
+                            WHERE f.catalog_id = :catalogId AND f.stats_state = 'failed'
+                              AND f.end_snapshot IS NULL
+                              AND (:tableId::bigint IS NULL OR f.table_id = :tableId)
+                              AND EXISTS (
+                                  SELECT 1 FROM hog_table t
+                                  WHERE t.catalog_id = f.catalog_id
+                                    AND t.table_id = f.table_id
+                                    AND t.dropped_snapshot IS NULL)
+                            """,
+                        )
+                            .bind("catalogId", cat.catalogId)
+                            .apply {
+                                if (tableId == null) bindNull("tableId", Types.BIGINT) else bind("tableId", tableId)
+                            }
+                            .execute()
+                            .toLong()
+                    }
+                return RequeueOutcome(requeued, Unit)
             }
         }
 
@@ -734,57 +729,48 @@ class Hydrator(
         signals: CommittedSignals,
     ): Prepared? {
         val footer = readFooter(file, objects)
-        // The field-id contract check rides the footer we already hold.
-        val missingFieldIds = FooterStats.missingFieldIds(footer.fileMetaData.schema)
-        val footerRows = footer.blocks.sumOf { it.rowCount }
-        if (footerRows != file.recordCount) {
-            signals.afterCommit {
-                log.error {
-                    "REGISTRATION MISMATCH for file ${file.dataFileId} (${file.path}): " +
-                        "parquet footer has $footerRows rows but hog_data_file.record_count " +
-                        "is ${file.recordCount}; marking failed, writing no stats " +
-                        "(sweep started ${signals.sweepStartedAt})"
+        val resolved =
+            when (
+                val resolution =
+                    FooterHydration.resolve(
+                        footer = footer,
+                        path = file.path,
+                        recordCount = file.recordCount,
+                        fileSizeBytes = file.fileSizeBytes,
+                        minFileBytes = minFileBytes,
+                        maxSplitOffsetRowGroups = maxSplitOffsetRowGroups,
+                        prefixFieldId = prefix?.fieldId,
+                        loadPrefixValue = { prefix?.rawValue },
+                        loadColumns = { usesFieldIds ->
+                            if (usesFieldIds) {
+                                catalogColumns(h, file, at = null)
+                            } else {
+                                catalogColumns(h, file, at = file.beginSnapshot)
+                            }
+                        },
+                    )
+            ) {
+                is FooterResolution.RegistrationMismatch -> {
+                    signals.afterCommit {
+                        log.error {
+                            "REGISTRATION MISMATCH for file ${file.dataFileId} (${file.path}): " +
+                                "parquet footer has ${resolution.footerRows} rows but hog_data_file.record_count " +
+                                "is ${resolution.expectedRows}; marking failed, writing no stats " +
+                                "(sweep started ${signals.sweepStartedAt})"
+                        }
+                    }
+                    markFailed(h, file, resolution.missingFieldIds, signals)
+                    return null
                 }
+
+                is FooterResolution.Resolved -> resolution
             }
-            markFailed(h, file, missingFieldIds, signals)
-            return null
-        }
-        // Column binding: id-bearing files map by field id, a stable
-        // identity — the LIVE column set is correct at any time. Id-less
-        // files bind by NAME, so the names must resolve against the schema
-        // the file was committed under (visible at its begin_snapshot),
-        // never live-at-hydration: a drop+add-same-name between commit and
-        // this sweep would otherwise land the old incarnation's stats
-        // under the NEW field id, poisoning pruning on the new column.
-        // Their TYPES are each field id's latest ([catalogColumns] joins
-        // them by field id): a promote after the commit must not leave this
-        // file's bounds in the old width. A promote after THIS read is
-        // [writeNarrow]'s.
-        val columns =
-            if (FooterStats.usesFieldIds(footer.fileMetaData.schema)) {
-                catalogColumns(h, file, at = null)
-            } else {
-                catalogColumns(h, file, at = file.beginSnapshot)
-            }
-        // FooterStats.aggregate applies StatsSanity before it returns,
-        // so these are already checked: a bound the catalog type cannot
-        // decode, or one that sorts above its partner, never reaches
-        // here (same rule the commit path runs on client-supplied
-        // column_stats).
-        val aggs = FooterStats.aggregate(footer, columns, file.path)
-        // THE OBJECT-PREFIX PROOF, ahead of the floor: a file under it
-        // skips its stats rows, never the check of its tenant boundary.
-        val mismatch = prefix?.let { prefixMismatch(it.fieldId, it.rawValue, columns, aggs) }
-        // THE SIZE FLOOR (#432): below it the aggregate is computed and
-        // discarded. Strictly below: a file of exactly [minFileBytes]
-        // gets its rows.
-        val belowFloor = file.fileSizeBytes < minFileBytes
-        // Row-group start offsets ride the same footer and the same flip,
-        // so a file is never `provided` in one statement and offset-less
-        // in the next. The FOOTER is authoritative: it overwrites any
-        // list the registration shipped, and null (no usable list) clears
-        // one, because a list the footer contradicts is worse than none.
-        val splitOffsets = FooterSplitOffsets.of(footer, file.fileSizeBytes, maxSplitOffsetRowGroups)
+        val missingFieldIds = resolved.missingFieldIds
+        val columns = resolved.columns
+        val aggs = resolved.aggs
+        val mismatch = resolved.mismatch
+        val belowFloor = resolved.belowFloor
+        val splitOffsets = resolved.splitOffsets
         if (splitOffsets == null) {
             val rowGroups = footer.blocks.size
             log.debug {

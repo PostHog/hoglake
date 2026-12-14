@@ -4,7 +4,6 @@ import com.posthog.hoglake.compaction.CompactionGrouping
 import com.posthog.hoglake.model.HoglakeException
 import com.posthog.hoglake.model.PartitionDebt
 import com.posthog.hoglake.model.PartitionStatsReport
-import com.posthog.hoglake.model.PartitionValue
 import com.posthog.hoglake.persistence.CatalogRepo
 import com.posthog.hoglake.persistence.NamespaceRepo
 import com.posthog.hoglake.persistence.TableRepo
@@ -80,13 +79,7 @@ class PartitionStatsService(
         limit: Int,
         namespaceFence: NamespaceFence?,
     ): PartitionStatsReport {
-        if (table != null && namespace == null) {
-            throw HoglakeException.Validation("'table' filter requires 'namespace'")
-        }
-        if (limit <= 0) {
-            throw HoglakeException.Validation("limit must be positive (got $limit)")
-        }
-        val cappedLimit = limit.coerceAtMost(MAX_LIMIT)
+        val cappedLimit = PartitionListingCodec.validateStatsParams(namespace, table, limit)
         return jdbi.inTransactionUnchecked { h ->
             // First statement of the transaction: one consistent
             // read-only MVCC snapshot for both queries below.
@@ -165,26 +158,21 @@ class PartitionStatsService(
         val totalGroups: Long,
         val staleSpecGroups: Long,
     ) {
-        fun toDebt(fieldNames: Map<Pair<Long, Long>, List<String>>): PartitionDebt {
-            val names = specId?.let { fieldNames[tableId to it] } ?: emptyList()
-            return PartitionDebt(
+        fun toDebt(fieldNames: Map<Pair<Long, Long>, List<String>>): PartitionDebt =
+            PartitionListingCodec.buildDebt(
                 namespace = namespace,
                 table = table,
                 tableUuid = tableUuid,
-                partitionValues =
-                    (values ?: emptyList()).mapIndexed { i, value ->
-                        PartitionValue(names.getOrElse(i) { "key_$i" }, value)
-                    },
                 specId = specId,
+                values = values,
+                fieldNames = specId?.let { fieldNames[tableId to it] } ?: emptyList(),
                 fileCount = fileCount,
                 smallFileCount = smallFileCount,
                 totalBytes = totalBytes,
                 smallFileBytes = smallFileBytes,
-                avgFileBytes = if (fileCount > 0) totalBytes / fileCount else 0,
                 dvCount = dvCount,
                 debtScore = debtScore,
             )
-        }
     }
 
     /**

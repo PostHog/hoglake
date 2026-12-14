@@ -1,14 +1,17 @@
 package com.posthog.hoglake.hoglite
 
-import com.posthog.hoglake.RequestAdmission
 import com.posthog.hoglake.model.ExpiryResult
 import com.posthog.hoglake.model.HoglakeException
 import com.posthog.hoglake.model.MaintenanceTask
 import com.posthog.hoglake.model.MaintenanceTrigger
 import com.posthog.hoglake.observability.Audit
-import com.posthog.hoglake.observability.Metrics
-import com.posthog.hoglake.persistence.PartialResult
+import com.posthog.hoglake.service.ExpiryAdvanceAttempt
+import com.posthog.hoglake.service.ExpiryAdvanceOutcome
 import com.posthog.hoglake.service.ExpiryBackend
+import com.posthog.hoglake.service.ExpiryExecutor
+import com.posthog.hoglake.service.ExpiryFloorPlan
+import com.posthog.hoglake.service.ExpiryPurgeOutcome
+import com.posthog.hoglake.service.ExpiryStorage
 import io.github.oshai.kotlinlogging.KotlinLogging
 import java.time.DateTimeException
 
@@ -62,12 +65,46 @@ internal class HogliteExpiry(
         catalog: String,
         batchSize: Int,
         trigger: MaintenanceTrigger,
-    ): ExpiryResult {
-        val arrived = RequestAdmission.current()?.enqueuedNanos ?: System.nanoTime()
-        return store.recorded(catalog, MaintenanceTask.EXPIRY, trigger) {
-            runSweep(catalog, batchSize)
-        }.also { retire(catalog, trigger, arrived, it.dataFilesQueued + it.deleteFilesQueued) }
-    }
+    ): ExpiryResult = ExpiryExecutor.runOnce(storage, catalog, batchSize, trigger)
+
+    private val storage =
+        object : ExpiryStorage<HogliteCatalogStore.MetaRow> {
+            override fun recorded(
+                catalog: String,
+                trigger: MaintenanceTrigger,
+                block: () -> ExpiryResult,
+            ): ExpiryResult = store.recorded(catalog, MaintenanceTask.EXPIRY, trigger, block)
+
+            override fun prepare(catalog: String): Pair<HogliteCatalogStore.MetaRow, Long> {
+                // No trusted-data_path gate: phase B only QUEUES removal
+                // rows, and cleanup (gated, #668) is what deletes; a legacy
+                // tenant must still be able to satisfy its drop guards.
+                val pre = store.meta(catalog)
+                return pre to pre.earliestSnapshotId
+            }
+
+            override fun advanceFloor(
+                catalog: String,
+                context: HogliteCatalogStore.MetaRow,
+                batchSize: Int,
+            ): ExpiryAdvanceAttempt =
+                ExpiryAdvanceAttempt.Succeeded(this@HogliteExpiry.advanceFloor(catalog, context, batchSize))
+
+            override fun purge(
+                catalog: String,
+                context: HogliteCatalogStore.MetaRow,
+                knownFloor: Long,
+            ): ExpiryPurgeOutcome = this@HogliteExpiry.purge(catalog, knownFloor)
+
+            override fun onAfterSweep(
+                catalog: String,
+                trigger: MaintenanceTrigger,
+                arrivedNanos: Long,
+                result: ExpiryResult,
+            ) {
+                retire(catalog, trigger, arrivedNanos, result.dataFilesQueued + result.deleteFilesQueued)
+            }
+        }
 
     /** Run [retirement], whose queue ceiling leaves room for the [queued] rows this sweep's purge added. */
     private fun retire(
@@ -113,109 +150,13 @@ internal class HogliteExpiry(
         }
     }
 
-    private fun runSweep(
-        catalog: String,
-        batchSize: Int,
-    ): ExpiryResult {
-        val pre =
-            try {
-                if (batchSize <= 0) {
-                    throw HoglakeException.Validation("batch size must be positive (got $batchSize)")
-                }
-                // No trusted-data_path gate: phase B only QUEUES removal
-                // rows, and cleanup (gated, #668) is what deletes; a legacy
-                // tenant must still be able to satisfy its drop guards.
-                store.meta(catalog)
-            } catch (e: Throwable) {
-                Audit.event("expiry", catalog, null, Audit.failureOutcome(e), e.message)
-                throw e
-            }
-        val attempt = runCatching { advanceFloor(catalog, pre, batchSize) }
-        // Drain an earlier sweep's backlog even when this floor advance failed.
-        val purge =
-            try {
-                purge(catalog, pre.earliestSnapshotId)
-            } catch (e: HoglakeException.CommitOutcomeUnknown) {
-                // The lapse wins, but a failed floor advance is still counted and audited.
-                attempt.exceptionOrNull()?.let { a ->
-                    Metrics.expiryAdvanceFailures(catalog)
-                    Audit.event("expiry", catalog, null, Audit.failureOutcome(a), a.message)
-                    if (a !== e) e.addSuppressed(a)
-                }
-                Audit.event("expiry", catalog, null, Audit.failureOutcome(e), e.message)
-                throw e
-            }
-        Metrics.expiryPurgeRows(catalog, purge.dataRows + purge.deleteRows)
-        Metrics.expiryPurgeFailures(catalog, purge.failures)
-        if (purge.truncated) Metrics.expiryPurgeTruncated(catalog)
-        val advance = attempt.getOrNull() ?: Advance(0, purge.floor, null, 0)
-        val result =
-            ExpiryResult(
-                snapshotsExpired = advance.snapshotsExpired,
-                dataFilesQueued = purge.dataRows,
-                deleteFilesQueued = purge.deleteRows,
-                newEarliestSnapshotId = advance.newEarliest,
-                flooredByConsumer = advance.flooredBy,
-                offsetsReleased = advance.offsetsReleased,
-                dataFilesPurged = purge.dataRows,
-                purgePages = purge.pages,
-                purgeFailures = purge.failures,
-                purgeTruncated = purge.truncated,
-                purgeRemaining = purge.remaining,
-                advanceHalvings = 0,
-                purgeHalvings = 0,
-            )
-        attempt.exceptionOrNull()?.let { e ->
-            Metrics.expiryAdvanceFailures(catalog)
-            Audit.event("expiry", catalog, null, Audit.failureOutcome(e), e.message)
-            // Keep typed HTTP refusals unchanged, as PostgreSQL does.
-            throw if (e is HoglakeException) e else AdvanceFailed(e, result)
-        }
-        Metrics.snapshotsExpired(catalog, result.snapshotsExpired)
-        if (result.snapshotsExpired > 0 || result.dataFilesQueued > 0 || result.deleteFilesQueued > 0 ||
-            result.offsetsReleased > 0 || result.flooredByConsumer != null ||
-            result.purgeFailures > 0 || result.purgeTruncated
-        ) {
-            Audit.event(
-                "expiry",
-                catalog,
-                null,
-                "ok",
-                "snapshots_expired=${result.snapshotsExpired} " +
-                    "data_files_queued=${result.dataFilesQueued} delete_files_queued=${result.deleteFilesQueued} " +
-                    "offsets_released=${result.offsetsReleased} purge_failures=${result.purgeFailures} " +
-                    "purge_truncated=${result.purgeTruncated}",
-            )
-        }
-        result.flooredByConsumer?.let { consumer ->
-            log.warn {
-                "expiry for catalog '$catalog' floored by consumer '$consumer' " +
-                    "(earliest stays at ${result.newEarliestSnapshotId})"
-            }
-        }
-        return result
-    }
-
-    /** Preserve the purge result on failed runs without changing typed HTTP errors. */
-    private class AdvanceFailed(
-        cause: Throwable,
-        override val partial: ExpiryResult,
-    ) : RuntimeException(cause.message, cause), PartialResult
-
     // ---- phase A ---------------------------------------------------------
-
-    private class Advance(
-        val snapshotsExpired: Long,
-        val newEarliest: Long,
-        val flooredBy: String?,
-        val offsetsReleased: Long,
-    )
 
     private fun advanceFloor(
         catalog: String,
         pre: HogliteCatalogStore.MetaRow,
         batchSize: Int,
-    ): Advance {
+    ): ExpiryAdvanceOutcome {
         // The forward catch-all for offsets a replacement left behind:
         // OffsetRepo.SUPERSEDED_LINEAGE_CTE verbatim (SQLite's WITH
         // RECURSIVE is the same), over the tenant's tables/offsets.
@@ -265,7 +206,7 @@ internal class HogliteExpiry(
 
         val retention =
             pre.retentionSeconds
-                ?: return Advance(0, pre.earliestSnapshotId, null, released)
+                ?: return ExpiryAdvanceOutcome(0, pre.earliestSnapshotId, null, released)
 
         // Oldest snapshot still inside the retention window, the cutoff
         // on the ENGINE's clock: the one that stamped every ts
@@ -309,19 +250,18 @@ internal class HogliteExpiry(
                 null
             }
 
-        val unfloored =
-            minOf(
-                firstFresh ?: Long.MAX_VALUE,
-                pre.head,
-                pre.earliestSnapshotId + batchSize,
+        val plan =
+            ExpiryFloorPlan.compute(
+                earliestSnapshotId = pre.earliestSnapshotId,
+                headSnapshotId = pre.head,
+                batchSize = batchSize,
+                firstFresh = firstFresh,
+                minOffset = minOffset,
             )
-        val newEarliest = minOf(unfloored, minOffset?.second ?: Long.MAX_VALUE)
-        val flooredBy =
-            minOffset
-                ?.takeIf { it.second < unfloored && unfloored > pre.earliestSnapshotId }
-                ?.first
-        if (newEarliest <= pre.earliestSnapshotId) {
-            return Advance(0, pre.earliestSnapshotId, flooredBy, released)
+        val newEarliest = plan.newEarliest
+        val flooredBy = plan.flooredByConsumer
+        if (!plan.shouldAdvance) {
+            return ExpiryAdvanceOutcome(0, pre.earliestSnapshotId, flooredBy, released)
         }
 
         val tx = HogliteTx()
@@ -410,20 +350,10 @@ internal class HogliteExpiry(
             newEarliest,
         )
         val results = store.runTx(catalog, HogliteCatalogStore.freshTxid("expiry-advance"), null, tx)
-        return Advance(results[snapshots].affected, newEarliest, flooredBy, released)
+        return ExpiryAdvanceOutcome(results[snapshots].affected, newEarliest, flooredBy, released)
     }
 
     // ---- phase B ---------------------------------------------------------
-
-    private class Purge(
-        val dataRows: Long,
-        val deleteRows: Long,
-        val pages: Long,
-        val failures: Long,
-        val truncated: Boolean,
-        val remaining: Long?,
-        val floor: Long,
-    )
 
     /**
      * [runCatching] for phase B's best-effort steps, except that a token
@@ -440,14 +370,19 @@ internal class HogliteExpiry(
     private fun purge(
         catalog: String,
         knownFloor: Long,
-    ): Purge {
+    ): ExpiryPurgeOutcome {
         // Read the floor FRESH: it is monotone, so a value read now is at
         // least phase A's. A floor of 0 skips the phase: every ended
         // row's end_snapshot >= 1, so nothing is eligible.
         val floor =
             recovering { store.meta(catalog).earliestSnapshotId }.getOrNull()
-                ?: return Purge(0, 0, 0, 1, truncated = true, remaining = null, floor = knownFloor)
-        if (floor <= 0) return Purge(0, 0, 0, 0, truncated = false, remaining = 0, floor = floor)
+                ?: return ExpiryPurgeOutcome(
+                    failures = 1,
+                    truncated = true,
+                    remaining = null,
+                    floor = knownFloor,
+                )
+        if (floor <= 0) return ExpiryPurgeOutcome(floor = floor)
 
         val started = System.nanoTime()
         var dataRows = 0L
@@ -630,7 +565,15 @@ internal class HogliteExpiry(
             } else {
                 0L
             }
-        return Purge(dataRows, deleteRows, pages, failures, truncated, remaining, floor)
+        return ExpiryPurgeOutcome(
+            dataRows = dataRows,
+            deleteRows = deleteRows,
+            pages = pages,
+            failures = failures,
+            truncated = truncated,
+            remaining = remaining,
+            floor = floor,
+        )
     }
 
     internal companion object {

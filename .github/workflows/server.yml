@@ -142,7 +142,7 @@ jobs:
 
       - name: Server unit tests + ktlint
         working-directory: server
-        run: ./gradlew --no-daemon -PunitOnly :test :ktlintCheck :checkOpenapiVersion
+        run: ./gradlew --no-daemon -PunitOnly -PtestForks=3 :test :ktlintCheck :checkOpenapiVersion
 
       - name: Save Gradle wrapper cache
         if: success() && github.ref == 'refs/heads/main' && steps.gradle-wrapper-cache.outputs.cache-hit != 'true'
@@ -168,7 +168,8 @@ jobs:
 
   # Docker-backed integration tests, sharded deterministically across 4
   # runners via -PintegrationOnly -PtestShard=<k>/4 (LPT by testable method
-  # count). Includes the schema-equivalence gate (fold(migrations) == schema.sql).
+  # count) with 2 parallel JVMs per runner. Includes the schema-equivalence
+  # gate (fold(migrations) == schema.sql).
   server-integration:
     needs: changes
     if: needs.changes.outputs.server == 'true'
@@ -227,7 +228,7 @@ jobs:
         working-directory: server
         env:
           SHARD: ${{ matrix.shard }}
-        run: ./gradlew --no-daemon -PintegrationOnly -PtestShard="${SHARD}/4" :test
+        run: ./gradlew --no-daemon -PintegrationOnly -PtestForks=2 -PtestShard="${SHARD}/4" :test
 
       - name: Save Gradle cache
         if: success() && github.ref == 'refs/heads/main' && matrix.shard == 1 && steps.gradle-cache.outputs.cache-hit != 'true'
@@ -244,11 +245,14 @@ jobs:
           path: server/build/reports/tests/test
           retention-days: 7
 
-  # The hoglite adapter's live tests, against the newest tested hoglited
-  # build (ci/fetch-hoglited.sh): no pin, so an engine change that breaks
-  # the adapter turns this job red on the next run. HOGLITE_REQUIRED=1
-  # makes a missing engine a failure, never a skip. server-integration runs
-  # the same classes without an engine, so the Hoglite half skips there.
+  # The hoglite adapter's live tests, against the pinned tested hoglited
+  # build (ci/hoglite-version via ci/fetch-hoglited.sh) so upstream
+  # hoglite changes cannot break unrelated hoglake PRs. Bump
+  # ci/hoglite-version explicitly to adopt a newer hoglite commit.
+  # HOGLITE_REQUIRED=1 makes a missing engine a failure, never a skip.
+  # server-integration runs the same classes without an engine, so the
+  # Hoglite half skips there. Kept at 1 JVM fork per shard because
+  # HogliteConformanceEngine picks hoglited's port with ServerSocket(0).
   hoglite-live:
     needs: changes
     if: needs.changes.outputs.server == 'true'
@@ -300,7 +304,7 @@ jobs:
           repo.maven.apache.org in the Gradle step is a cold-cache flake, not a code
           problem: re-run the job. See the Gradle cache comment in server.yml (#820)."
 
-      - name: Fetch the newest hoglited build
+      - name: Fetch pinned hoglited build
         env:
           GH_TOKEN: ${{ github.token }}
         run: ci/fetch-hoglited.sh "$RUNNER_TEMP/hoglite"
