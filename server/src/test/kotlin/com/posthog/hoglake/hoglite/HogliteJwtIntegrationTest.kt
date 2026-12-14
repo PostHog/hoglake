@@ -806,6 +806,50 @@ class HogliteJwtIntegrationTest {
                             store.views.list("lake", "team_42", namespaceFence = staleFence)
                         },
                     ).isInstanceOf(HoglakeException.NotFound::class.java)
+                    // Fenced view rename (including same-name no-op), replace, and drop under a stale fence
+                    // must fail with Forbidden BEFORE disclosing the new team's view SQL, dialect, or existence.
+                    assertThat(
+                        org.assertj.core.api.Assertions.catchThrowable {
+                            store.views.rename(
+                                "lake",
+                                "team_42",
+                                "secret_v",
+                                "secret_v",
+                                author = "op",
+                                message = "same-name rename",
+                                namespaceFence = staleFence,
+                            )
+                        },
+                    ).isInstanceOf(HoglakeException.Forbidden::class.java)
+                    assertThat(
+                        org.assertj.core.api.Assertions.catchThrowable {
+                            store.views.create(
+                                "lake",
+                                "team_42",
+                                "secret_v",
+                                "SELECT 1",
+                                dialect = "trino",
+                                author = "op",
+                                message = "raced replace",
+                                replace = true,
+                                expectedDialect = "spark",
+                                namespaceFence = staleFence,
+                            )
+                        },
+                    ).isInstanceOf(HoglakeException.Forbidden::class.java)
+                    assertThat(
+                        org.assertj.core.api.Assertions.catchThrowable {
+                            store.views.drop(
+                                "lake",
+                                "team_42",
+                                "secret_v",
+                                author = "op",
+                                message = "raced drop",
+                                expectedViewUuid = UUID.randomUUID(),
+                                namespaceFence = staleFence,
+                            )
+                        },
+                    ).isInstanceOf(HoglakeException.Forbidden::class.java)
                     assertThat(
                         org.assertj.core.api.Assertions.catchThrowable {
                             store.planScanPage(
@@ -883,6 +927,7 @@ class HogliteJwtIntegrationTest {
                     )
                     val upstream = HttpClient.newHttpClient()
                     val renamedOnTx = java.util.concurrent.atomic.AtomicBoolean(false)
+                    val proxyResponses = java.util.concurrent.CopyOnWriteArrayList<String>()
                     val proxy = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress(0), 0)
                     proxy.createContext("/") { ex ->
                         val bodyBytes = ex.requestBody.readAllBytes()
@@ -915,6 +960,7 @@ class HogliteJwtIntegrationTest {
                                 }
                                 .build()
                         val res = upstream.send(req, HttpResponse.BodyHandlers.ofByteArray())
+                        proxyResponses += String(res.body())
                         res.headers().firstValue("Content-Type").ifPresent {
                             ex.responseHeaders.add("Content-Type", it)
                         }
@@ -952,6 +998,40 @@ class HogliteJwtIntegrationTest {
                         assertThat(racedTruncate).isInstanceOf(HoglakeException.NotFound::class.java)
                         assertThat(renamedOnTx.get()).isTrue()
                         assertThat(store.listFiles("lake", "team_42", "trunc_new")).hasSize(1)
+
+                        // View replacement must never fetch the old view's sql_text from the backend.
+                        val oldSentinel = "OLD_VIEW_SQL_MUST_NOT_BE_READ"
+                        val sentinelView =
+                            store.views.create(
+                                "lake",
+                                "team_42",
+                                "replace_sentinel_v",
+                                "SELECT '$oldSentinel'",
+                                "trino",
+                                "op",
+                                "seed sentinel",
+                            )
+                        val team99Ns = store.getNamespace("lake", "team_42")
+                        val team99Fence =
+                            com.posthog.hoglake.store.NamespaceFence(team99Ns.namespaceId, team99Ns.containment)
+                        proxyResponses.clear()
+                        val replaced =
+                            proxyStore.views.create(
+                                catalog = "lake",
+                                namespace = "team_42",
+                                name = "replace_sentinel_v",
+                                sql = "SELECT 123",
+                                dialect = "trino",
+                                author = "op",
+                                message = "replace without reading old sql",
+                                replace = true,
+                                expectedViewUuid = sentinelView.viewUuid,
+                                expectedDialect = "trino",
+                                namespaceFence = team99Fence,
+                            )
+                        assertThat(replaced.sql).isEqualTo("SELECT 123")
+                        assertThat(proxyResponses).isNotEmpty()
+                        assertThat(proxyResponses.none { it.contains(oldSentinel) }).isTrue()
                     } finally {
                         proxy.stop(0)
                     }
