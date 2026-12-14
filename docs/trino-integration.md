@@ -224,10 +224,18 @@ files stay unverified and readers keep reading them.
 **Scale.** The field is written inside statements that already update
 the file row: no extra statement, lock, or object read on the commit
 path. Scans read one more column from rows they already fetch.
+On the reader, nothing gets faster at first. With no backfill, every
+existing file is unverified, and the rule needs every file in a scan
+to be verified, so one fresh client-stats registration sends an
+otherwise verified scan back to opening every file. Before the
+connector gate is turned on, measure object opens for a representative
+mixed scan.
 
 **Checklist.**
 
-- [ ] Migration on PostgreSQL; the column in its scan queries,
+- [ ] Migration on PostgreSQL, with `server/schema.sql` and the
+  `hog_data_file` entry in `HogSchemaColumns` updated to match (CI
+  compares the live schema with both); the column in its scan queries,
   including the served stream scan (`MountReadService.scopedScan`),
   which has its own projection and mapper. The
   mount relay needs no change: `MountHostClient` streams scan responses
@@ -235,7 +243,8 @@ path. Scans read one more column from rows they already fetch.
   wire test below checks it).
 - [ ] Hoglite: a tenant upgrade path first, then the column through it.
 - [ ] Footer verification: overflow-checked, non-negative row-group sum;
-  the object's actual length from the read response equals
+  that sum equals the footer's file-level `FileMetaData.num_rows`; the
+  object's actual length from the read response equals
   `file_size_bytes`.
 - [ ] Set it in the hydrator's `provided` flip from the footer checks'
   result and in the compaction output's insert; clear it in
@@ -259,7 +268,9 @@ path. Scans read one more column from rows they already fetch.
   row scans `false` while `pending` and until such a hydration; an older row
   scans `false`; a pending compaction output whose hydration fails
   scans `false`; an understated `file_size_bytes` that lands on a
-  parseable earlier footer scans `false`; row groups whose counts
+  parseable earlier footer scans `false`;
+  a footer whose row-group sum matches `record_count` but whose
+  `FileMetaData.num_rows` differs scans `false`; row groups whose counts
   overflow to `record_count` scan `false`; a negative row-group count
   that cancels part of a positive one, so the sum matches
   `record_count` without overflowing, scans `false`; for both the
