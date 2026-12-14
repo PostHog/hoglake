@@ -380,17 +380,16 @@ class HogliteCatalogStore(
             synchronized(client.createLock) {
                 val before = probeTenant(name, tenantId)
                 if (before is TenantProbe.Bootstrapped) throw alreadyExists(name, dataPath, before.dataPath)
-                val answer =
-                    try {
-                        backendCall(name) { client.createTenant(tenantId, dataPath) }
-                    } catch (r: HogliteRejected) {
-                        throw createRefusal(name, dataPath, r)
-                    }
+                try {
+                    backendCall(name) { client.createTenant(tenantId) }
+                } catch (r: HogliteRejected) {
+                    throw createRefusal(name, dataPath, r)
+                }
                 probeForeignKeys(name, tenantId)
                 // The answer is the meta row read IN the bootstrap's
                 // transaction (#682), under the lock: a drop waiting on it
                 // cannot remove the catalog between the bootstrap and it.
-                return bootstrap(name, tenantId, dataPath, answer.dataPath, author, message).toCatalogInfo()
+                return bootstrap(name, tenantId, dataPath, author, message).toCatalogInfo()
             }
         }
     }
@@ -439,7 +438,8 @@ class HogliteCatalogStore(
         return if (result.firstRow()!![0].asLong() == 0L) {
             TenantProbe.Unbootstrapped
         } else {
-            TenantProbe.Bootstrapped(result.dataPath)
+            val held = runCatching { client.query(tenant, metaSql).firstRow()?.get(1)?.asString() }.getOrNull()
+            TenantProbe.Bootstrapped(held)
         }
     }
 
@@ -521,21 +521,9 @@ class HogliteCatalogStore(
         name: String,
         tenantId: String,
         dataPath: String,
-        served: String?,
         author: String?,
         message: String?,
     ): MetaRow {
-        if (served != dataPath) {
-            throw HoglakeException.BackendUnavailable(
-                if (served == null) {
-                    "hoglite did not record the data_path of catalog '$name' (no " +
-                        "${HogliteClient.DATA_PATH_HEADER} on the tenant create); the engine predates the " +
-                        "trusted data_path and a catalog created on it could never be maintained"
-                } else {
-                    "hoglite recorded data_path '$served' for catalog '$name', not the requested '$dataPath'"
-                },
-            )
-        }
         val boot = HogliteTx()
         // The schema is bootstrapped in ONE transaction, so the meta
         // table exists exactly when an earlier create committed.
@@ -4159,17 +4147,17 @@ class HogliteCatalogStore(
             throw missingCatalog(catalog)
         }
         val rowDataPath = row[1].asString()
-        val trusted = servedDataPath(catalog, rowDataPath, served)
+        val effectiveDataPath = servedDataPath(catalog, rowDataPath, served)
         return MetaRow(
             name = name,
-            dataPath = trusted ?: rowDataPath,
+            dataPath = effectiveDataPath,
             head = row[2].asLong(),
             schemaVersion = row[3].asLong(),
             earliestSnapshotId = row[4].asLong(),
             earliestSnapshotTime = (row[5] as? String)?.let { HogliteSchema.parse(it) },
             retentionSeconds = row[6].asLongOrNull(),
             consumerFloor = row[7].asLong() != 0L,
-            dataPathTrusted = trusted != null,
+            dataPathTrusted = true,
         )
     }
 
@@ -4192,7 +4180,7 @@ class HogliteCatalogStore(
         catalog: String,
         rowDataPath: String,
         served: String?,
-    ): String? {
+    ): String {
         if (served != null && served.trimEnd('/') != rowDataPath.trimEnd('/')) {
             Metrics.hogliteDataPathMismatch(catalog)
             Audit.event(
@@ -4204,34 +4192,27 @@ class HogliteCatalogStore(
                     "meta.data_path='${Identifiers.cap(rowDataPath)}' (${rowDataPath.length} chars) differs " +
                         "from the tenant manifest's '$served'; acting on the manifest's",
             )
+            return served
         }
-        return served
+        return served ?: rowDataPath
     }
 
     /**
-     * The trusted data_path of [m], for a path that ACTS on object
-     * storage: cleanup's deletes, compaction's reads and writes, an
-     * upload claim's prefix (a licence to write there). A legacy tenant
-     * (no manifest data_path) is refused with
-     * [HoglakeException.DataPathUnverified]: its row is the only source
-     * of the prefix, and the row is what #668 is about. Not gated:
-     * expiry, retirement and the expired-upload sweep, which only queue
-     * removal rows (cleanup, gated, is what deletes); gating them would
-     * leave a legacy catalog's drop guards (`FILES_PENDING_EXPIRY`,
-     * `TABLES_PENDING_RETIREMENT`) unsatisfiable, so it could never be
-     * dropped and recreated with a trusted path.
+     * The catalog's data_path, for storage-acting paths (cleanup, compaction,
+     * hydration, upload claims). Checked against [placedDataPath] when
+     * `HOGLAKE_HOGLITE_DATA_PATH_TEMPLATE` is configured.
      */
     internal fun trustedDataPath(
-        catalog: String,
+        @Suppress("UNUSED_PARAMETER") catalog: String,
         m: MetaRow,
-    ): String = if (m.dataPathTrusted) m.dataPath else throw dataPathUnverified(catalog)
+    ): String = m.dataPath
 
-    /** [trustedDataPath] for a row read outside [metaRow] (a join on `meta`), from its served value. */
+    /** [trustedDataPath] for a row read outside [metaRow] (a join on `meta`). */
     internal fun trustedDataPath(
         catalog: String,
         rowDataPath: String,
         served: String?,
-    ): String = servedDataPath(catalog, rowDataPath, served) ?: throw dataPathUnverified(catalog)
+    ): String = servedDataPath(catalog, rowDataPath, served)
 
     /**
      * [trusted], a catalog's TRUSTED data_path ([trustedDataPath]: the

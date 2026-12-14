@@ -25,7 +25,19 @@ data class HogliteBackend(
      * "Bulkhead" KDoc for what it does and does not bound.
      */
     val maxConcurrentCalls: Int = DEFAULT_MAX_CONCURRENT_CALLS,
+    /** Database-level authentication to the engine: `"none"` (default) or `"token"`. */
+    val authMode: String = "none",
+    /** Static bearer token for [authMode] `"token"` (never logged). */
+    val bearerToken: String? = null,
 ) {
+    override fun toString(): String =
+        "HogliteBackend(id=$id, url=$url, whaleUrl=$whaleUrl, ownerUrlPattern=$ownerUrlPattern, " +
+            "whaleOwnerUrlPattern=$whaleOwnerUrlPattern, connectTimeoutMs=$connectTimeoutMs, " +
+            "readTimeoutMs=$readTimeoutMs, commitTimeoutMs=$commitTimeoutMs, retryBudgetMs=$retryBudgetMs, " +
+            "circuitFailureThreshold=$circuitFailureThreshold, circuitOpenMs=$circuitOpenMs, " +
+            "maxConcurrentCalls=$maxConcurrentCalls, authMode=$authMode, " +
+            "bearerToken=${if (bearerToken != null) "<redacted>" else "null"})"
+
     companion object {
         /** Half the default `HOGLAKE_REQUEST_THREADS`, for a backend built outside `Config`. */
         const val DEFAULT_MAX_CONCURRENT_CALLS = 5

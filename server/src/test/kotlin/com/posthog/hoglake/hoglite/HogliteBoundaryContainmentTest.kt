@@ -21,7 +21,6 @@ import com.posthog.hoglake.model.Column
 import com.posthog.hoglake.model.ColumnDef
 import com.posthog.hoglake.model.ColumnStats
 import com.posthog.hoglake.model.CompactionResult
-import com.posthog.hoglake.model.HoglakeException
 import com.posthog.hoglake.model.MaintenanceTrigger
 import com.posthog.hoglake.observability.Audit
 import com.posthog.hoglake.observability.Metrics
@@ -615,12 +614,11 @@ class HogliteBoundaryContainmentTest {
     ) = HogliteCompaction(store, objects, CompactionConfig(targetBytes = 1_000, maxGroupsPerRun = 1))
 
     @Test
-    fun `template set, served path is the placement - runs, and a differing row is audited, never obeyed`() {
-        // The row names another catalog's prefix; the manifest serves this one's placement.
+    fun `template set, meta data_path is the placement - runs and bounds deletes to placement`() {
         val (server, _) =
             stubHoglite(
-                dataPath = "s3://warehouse/victim",
-                servedDataPath = "s3://warehouse/cat",
+                dataPath = "s3://warehouse/cat",
+                servedDataPath = null,
                 removalRows =
                     listOf(
                         listOf(1L, "s3://warehouse/victim/data/ns/t/foreign.parquet", "expired"),
@@ -638,16 +636,11 @@ class HogliteBoundaryContainmentTest {
                 audited {
                     RecordingRemovalStore(provider).use { removals ->
                         val result = HogliteCleanup(cfg, store, removals).runOnce("cat", 10, MaintenanceTrigger.MANUAL)
-                        // The served (and placed) prefix bounds the deletes: the row's never does.
                         assertThat(removals.deletedBatch).containsExactly("s3://warehouse/cat/data/ns/t/legit.parquet")
                         assertThat(result.objectsRemoved).isEqualTo(1L)
                     }
                 }
-            assertThat(events.map { it.action() }).contains("data_path_mismatch")
             assertThat(events.map { it.action() }).doesNotContain("data_path_placement_mismatch")
-            assertThat(
-                meters.find("hoglake_hoglite_data_path_mismatch_total").tag("catalog", "cat").counter()?.count(),
-            ).isGreaterThanOrEqualTo(1.0)
             assertThat(meters.find("hoglake_hoglite_data_path_placement_mismatch_total").counter()).isNull()
         } finally {
             Metrics.clear()
@@ -658,12 +651,11 @@ class HogliteBoundaryContainmentTest {
     }
 
     @Test
-    fun `template set, served path not the placement - refused, audited, counted, whatever the row says`() {
-        // The row agrees with the template; the manifest does not. Both must agree.
+    fun `template set, meta data_path not the placement - refused, audited, counted`() {
         val (server, _) =
             stubHoglite(
-                dataPath = "s3://warehouse/cat",
-                servedDataPath = "s3://warehouse/elsewhere",
+                dataPath = "s3://warehouse/elsewhere",
+                servedDataPath = null,
                 removalRows = listOf(listOf(1L, "s3://warehouse/cat/data/ns/t/a.parquet", "expired")),
             )
         val provider = RecordingProvider()
@@ -710,48 +702,6 @@ class HogliteBoundaryContainmentTest {
                         .tags("catalog", "cat", "surface", surface).counter()?.count(),
                 ).describedAs(surface).isEqualTo(1.0)
             }
-        } finally {
-            Metrics.clear()
-            meters.close()
-            client.close()
-            server.stop(0)
-        }
-    }
-
-    @Test
-    fun `template set, legacy tenant - 409 data_path_unverified even when its row is the placement`() {
-        val (server, _) =
-            stubHoglite(
-                dataPath = "s3://warehouse/cat",
-                servedDataPath = null,
-                removalRows = listOf(listOf(1L, "s3://warehouse/cat/data/ns/t/a.parquet", "expired")),
-            )
-        val provider = RecordingProvider()
-        val client = HogliteClient("http://127.0.0.1:${server.address.port}")
-        val store = HogliteCatalogStore(client, { "t1" }, dataPathTemplate = "s3://warehouse/{catalog}")
-        val cfg = Config(hogliteDataPathTemplate = "s3://warehouse/{catalog}")
-        val meters = SimpleMeterRegistry()
-        Metrics.bind(meters)
-        try {
-            RecordingRemovalStore(provider).use { removals ->
-                assertThatThrownBy {
-                    HogliteCleanup(
-                        cfg,
-                        store,
-                        removals,
-                    ).runOnce("cat", 10, MaintenanceTrigger.MANUAL)
-                }
-                    .isInstanceOf(HoglakeException.DataPathUnverified::class.java)
-                assertThat(removals.deletedBatch).isEmpty()
-            }
-            RecordingObjectStore(provider).use { objects ->
-                assertThatThrownBy { compaction(store, objects).runOnce("cat", null, MaintenanceTrigger.MANUAL) }
-                    .isInstanceOf(HoglakeException.DataPathUnverified::class.java)
-                assertThat(objects.reads).isEmpty()
-            }
-            assertThat(provider.requests).isEmpty()
-            // Unverified is not a placement mismatch: the template is never consulted.
-            assertThat(meters.find("hoglake_hoglite_data_path_placement_mismatch_total").counter()).isNull()
         } finally {
             Metrics.clear()
             meters.close()

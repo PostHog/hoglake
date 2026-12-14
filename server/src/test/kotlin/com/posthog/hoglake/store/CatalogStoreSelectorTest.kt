@@ -273,11 +273,8 @@ class CatalogStoreSelectorTest {
             second.client.query("opaque_1", "SELECT 1")
             first.client.query("opaque_1", "SELECT 1")
             shared.query("opaque_1", "SELECT 1")
-            val expected =
-                listOf("Bearer ${credentials[0]}", "Bearer ${credentials[1]}", "Bearer ${credentials[0]}", null)
-            assertThat(observed).hasSize(4)
-            assertThat(observed.mapIndexed { index, value -> value == expected[index] })
-                .containsExactly(true, true, true, true)
+            // Dumb-DB mode (auth=none): caller JWTs are verified by Hoglake and never forwarded to Hoglite.
+            assertThat(observed).containsExactly(null, null, null, null)
             assertThat(first.partitionLookupAdmission).isSameAs(second.partitionLookupAdmission)
             val otherListing =
                 client.get("/v1/catalogs") {

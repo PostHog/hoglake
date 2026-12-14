@@ -1,0 +1,1118 @@
+package com.posthog.hoglake.store
+
+import com.fasterxml.jackson.annotation.JsonInclude
+import com.fasterxml.jackson.databind.JsonNode
+import com.fasterxml.jackson.databind.node.ArrayNode
+import com.fasterxml.jackson.databind.node.ObjectNode
+import com.posthog.hoglake.Config
+import com.posthog.hoglake.api.ColumnDefDto
+import com.posthog.hoglake.api.ColumnDto
+import com.posthog.hoglake.api.NamespaceContainmentDto
+import com.posthog.hoglake.api.NamespaceDto
+import com.posthog.hoglake.api.ScanFileDto
+import com.posthog.hoglake.api.TableDto
+import com.posthog.hoglake.api.toDto
+import com.posthog.hoglake.auth.Caller
+import com.posthog.hoglake.auth.ReadSessionProfile
+import com.posthog.hoglake.auth.ReadSessionStorageGrants
+import com.posthog.hoglake.auth.ReadSessionTarget
+import com.posthog.hoglake.auth.Scope
+import com.posthog.hoglake.model.AlterOp
+import com.posthog.hoglake.model.ColType
+import com.posthog.hoglake.model.Column
+import com.posthog.hoglake.model.CommitRequest
+import com.posthog.hoglake.model.DeleteFileRegistration
+import com.posthog.hoglake.model.FileRegistration
+import com.posthog.hoglake.model.HoglakeException
+import com.posthog.hoglake.model.NamespaceContainment
+import com.posthog.hoglake.model.NamespaceInfo
+import com.posthog.hoglake.model.TableAppend
+import com.posthog.hoglake.model.TableDeletes
+import com.posthog.hoglake.model.TableInfo
+import com.posthog.hoglake.model.ViewInfo
+import com.posthog.hoglake.service.AlterBackend
+import com.posthog.hoglake.service.Identifiers
+import com.posthog.hoglake.service.TeamNamespaces
+import com.posthog.hoglake.service.ViewBackend
+import com.posthog.hoglake.wireObjectMapper
+import java.util.UUID
+
+/** Outcome of a locally executed `/v1/local-only/...` metadata request. */
+internal data class LocalOnlyResult(
+    val statusCode: Int,
+    val body: String,
+)
+
+/**
+ * Backend-neutral execution of dedicated read-session and `/v1/local-only/...`
+ * metadata routes over [CatalogStore], [AlterBackend], and [ViewBackend].
+ *
+ * All authorization, namespace containment, reserved-name filtering, writable
+ * checks, and primary-catalog storage prefix checks are enforced here in the
+ * catalog server — identically across PostgreSQL and Hoglite backends.
+ */
+internal object LocalOnlyMetadataService {
+    private const val LIST_PAGE_LIMIT = 100
+    private const val MAX_LIVE_NAMESPACES_PER_TEAM = 1_000
+    private val PROTECTED_SCHEMA_LIFECYCLE_RE = Regex("^local_team_[0-9]+$", RegexOption.IGNORE_CASE)
+    private val wireJson = wireObjectMapper()
+
+    internal fun isReservedLocalNamespace(
+        name: String,
+        cfg: Config,
+    ): Boolean =
+        cfg.reservedNamespaces.isReserved(name) ||
+            TeamNamespaces.hasShape(name) ||
+            name.equals("information_schema", ignoreCase = true)
+
+    internal fun isProtectedSchemaLifecycle(
+        name: String,
+        cfg: Config,
+    ): Boolean = isReservedLocalNamespace(name, cfg) || PROTECTED_SCHEMA_LIFECYCLE_RE.matches(name)
+
+    internal fun allowedPredicateFields(cfg: Config): Set<String> =
+        cfg.authPredicateFields.split(',').map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+
+    internal fun isContainmentAllowed(
+        caller: Caller,
+        catalog: String,
+        containment: NamespaceContainment?,
+        allowedFields: Set<String>,
+        required: Scope = Scope.READ,
+    ): Boolean {
+        if (containment == null) return true
+        if (containment.org != null || containment.field !in allowedFields || containment.value <= 0) {
+            return false
+        }
+        return caller.mayUseContained(catalog, containment.field, containment.value, null, required)
+    }
+
+    private fun requireVisibleNamespace(
+        store: CatalogStore,
+        catalog: String,
+        namespace: String,
+        caller: Caller,
+        allowedFields: Set<String>,
+        cfg: Config,
+        resource: String,
+        required: Scope = Scope.READ,
+    ): NamespaceInfo {
+        if (isReservedLocalNamespace(namespace, cfg)) {
+            throw HoglakeException.NotFound(resource)
+        }
+        val info =
+            try {
+                store.getNamespace(catalog, namespace)
+            } catch (_: HoglakeException.NotFound) {
+                throw HoglakeException.NotFound(resource)
+            }
+        if (!isContainmentAllowed(caller, catalog, info.containment, allowedFields, required)) {
+            throw HoglakeException.NotFound(resource)
+        }
+        return info
+    }
+
+    internal fun readNamespace(
+        store: CatalogStore,
+        catalog: String,
+        namespace: String,
+        caller: Caller,
+        cfg: Config,
+    ): NamespaceDto? {
+        if (isReservedLocalNamespace(namespace, cfg)) return null
+        val info =
+            try {
+                store.getNamespace(catalog, namespace)
+            } catch (_: HoglakeException.NotFound) {
+                return null
+            }
+        val allowedFields = allowedPredicateFields(cfg)
+        if (!isContainmentAllowed(caller, catalog, info.containment, allowedFields, Scope.READ)) {
+            return null
+        }
+        return info.toDto()
+    }
+
+    internal fun readTable(
+        store: CatalogStore,
+        catalog: String,
+        namespace: String,
+        table: String,
+        includeTotals: Boolean,
+        caller: Caller,
+        cfg: Config,
+    ): TableDto {
+        val allowedFields = allowedPredicateFields(cfg)
+        val ns = requireVisibleNamespace(store, catalog, namespace, caller, allowedFields, cfg, "table")
+        val info =
+            try {
+                store.getTable(catalog, ns.name, table, totals = includeTotals)
+            } catch (_: HoglakeException.NotFound) {
+                throw HoglakeException.NotFound("table")
+            }
+        val dto = info.toDto()
+        val atSnapshot = store.namespaceIdAt(catalog, ns.name, info.readSnapshotId, null)
+        if (atSnapshot != null && atSnapshot != ns.namespaceId) {
+            throw HoglakeException.NotFound("table")
+        }
+        return if (includeTotals) {
+            dto
+        } else {
+            dto.copy(recordCount = null, fileCount = null, fileSizeBytes = null, deleteCount = null)
+        }
+    }
+
+    internal fun readScan(
+        store: CatalogStore,
+        catalog: String,
+        namespace: String,
+        table: String,
+        snapshot: Long,
+        tableUuid: UUID,
+        caller: Caller,
+        grants: ReadSessionStorageGrants,
+        cfg: Config,
+    ): List<ScanFileDto> {
+        val allowedFields = allowedPredicateFields(cfg)
+        val ns = requireVisibleNamespace(store, catalog, namespace, caller, allowedFields, cfg, "table")
+        val atSnapshot = store.namespaceIdAt(catalog, ns.name, snapshot, null)
+        if (atSnapshot != null && atSnapshot != ns.namespaceId) {
+            throw HoglakeException.NotFound("table")
+        }
+        val files =
+            try {
+                store.planScan(
+                    catalog = catalog,
+                    namespace = ns.name,
+                    table = table,
+                    snapshot = snapshot,
+                    expectedTableUuid = tableUuid,
+                )
+            } catch (_: HoglakeException.NotFound) {
+                throw HoglakeException.NotFound("table")
+            } catch (_: HoglakeException.TableRecreated) {
+                throw HoglakeException.NotFound("table")
+            }
+        val dtos = files.map { it.toDto() }
+        for (file in dtos) {
+            if (!grants.allowsPrimaryCatalogObject(catalog, file.dataFile.path)) {
+                throw HoglakeException.Forbidden("access denied")
+            }
+            val dv = file.deleteFile
+            if (dv != null && !grants.allowsPrimaryCatalogObject(catalog, dv.path)) {
+                throw HoglakeException.Forbidden("access denied")
+            }
+        }
+        return dtos
+    }
+
+    internal fun execute(
+        store: CatalogStore,
+        alter: AlterBackend,
+        views: ViewBackend,
+        method: String,
+        target: ReadSessionTarget,
+        pattern: String,
+        query: String?,
+        validatedBody: ObjectNode?,
+        caller: Caller,
+        grants: ReadSessionStorageGrants,
+        cfg: Config,
+    ): LocalOnlyResult {
+        val allowedFields = allowedPredicateFields(cfg)
+        val catalog = target.catalog
+        return try {
+            when (method to pattern) {
+                "GET" to ReadSessionProfile.NAMESPACES_PATTERN ->
+                    listNamespaces(store, catalog, queryParam(query, "after"), caller, allowedFields, cfg)
+                "POST" to ReadSessionProfile.NAMESPACES_PATTERN ->
+                    createNamespace(store, catalog, checkNotNull(validatedBody), caller, allowedFields, cfg)
+                "DELETE" to ReadSessionProfile.NAMESPACE_PATTERN ->
+                    dropNamespace(
+                        store,
+                        catalog,
+                        checkNotNull(target.namespace),
+                        queryParam(query, "namespace_id")?.toLongOrNull(),
+                        caller,
+                        allowedFields,
+                        cfg,
+                    )
+                "GET" to ReadSessionProfile.TABLES_PATTERN ->
+                    listTables(
+                        store,
+                        catalog,
+                        checkNotNull(target.namespace),
+                        queryParam(query, "after"),
+                        caller,
+                        allowedFields,
+                        cfg,
+                    )
+                "POST" to ReadSessionProfile.TABLES_PATTERN ->
+                    createTable(
+                        store,
+                        alter,
+                        catalog,
+                        checkNotNull(target.namespace),
+                        checkNotNull(validatedBody),
+                        caller,
+                        grants,
+                        allowedFields,
+                        cfg,
+                    )
+                "DELETE" to ReadSessionProfile.TABLE_PATTERN ->
+                    dropTable(
+                        store,
+                        catalog,
+                        checkNotNull(target.namespace),
+                        checkNotNull(target.table),
+                        queryParam(query, "table_uuid")?.let(UUID::fromString),
+                        caller,
+                        allowedFields,
+                        cfg,
+                    )
+                "POST" to ReadSessionProfile.COMMIT_PATTERN ->
+                    commitTable(
+                        store,
+                        catalog,
+                        checkNotNull(target.namespace),
+                        checkNotNull(target.table),
+                        checkNotNull(validatedBody),
+                        caller,
+                        grants,
+                        allowedFields,
+                        cfg,
+                    )
+                "POST" to ReadSessionProfile.ALTER_PATTERN ->
+                    alterTable(
+                        store,
+                        alter,
+                        catalog,
+                        checkNotNull(target.namespace),
+                        checkNotNull(target.table),
+                        checkNotNull(validatedBody),
+                        caller,
+                        allowedFields,
+                        cfg,
+                    )
+                "POST" to ReadSessionProfile.TRUNCATE_PATTERN ->
+                    truncateTable(
+                        store,
+                        catalog,
+                        checkNotNull(target.namespace),
+                        checkNotNull(target.table),
+                        checkNotNull(validatedBody),
+                        caller,
+                        allowedFields,
+                        cfg,
+                    )
+                "GET" to ReadSessionProfile.VIEWS_PATTERN ->
+                    listViews(
+                        store,
+                        views,
+                        catalog,
+                        checkNotNull(target.namespace),
+                        queryParam(query, "after"),
+                        caller,
+                        allowedFields,
+                        cfg,
+                    )
+                "POST" to ReadSessionProfile.VIEWS_PATTERN ->
+                    createView(
+                        store,
+                        views,
+                        catalog,
+                        checkNotNull(target.namespace),
+                        checkNotNull(validatedBody),
+                        caller,
+                        allowedFields,
+                        cfg,
+                    )
+                "GET" to ReadSessionProfile.VIEW_PATTERN ->
+                    getView(
+                        store,
+                        views,
+                        catalog,
+                        checkNotNull(target.namespace),
+                        checkNotNull(target.table),
+                        caller,
+                        allowedFields,
+                        cfg,
+                    )
+                "DELETE" to ReadSessionProfile.VIEW_PATTERN ->
+                    dropView(
+                        store,
+                        views,
+                        catalog,
+                        checkNotNull(target.namespace),
+                        checkNotNull(target.table),
+                        queryParam(query, "view_uuid")?.let(UUID::fromString),
+                        caller,
+                        allowedFields,
+                        cfg,
+                    )
+                "POST" to ReadSessionProfile.VIEW_RENAME_PATTERN ->
+                    renameView(
+                        store,
+                        views,
+                        catalog,
+                        checkNotNull(target.namespace),
+                        checkNotNull(target.table),
+                        checkNotNull(validatedBody),
+                        caller,
+                        allowedFields,
+                        cfg,
+                    )
+                else -> LocalOnlyResult(404, "{}")
+            }
+        } catch (e: HoglakeException.NotFound) {
+            LocalOnlyResult(404, """{"code":"not_found"}""")
+        } catch (e: HoglakeException.Forbidden) {
+            LocalOnlyResult(403, """{"code":"forbidden"}""")
+        } catch (e: HoglakeException.AlreadyExists) {
+            LocalOnlyResult(409, """{"code":"conflict"}""")
+        } catch (e: HoglakeException.CommitConflict) {
+            LocalOnlyResult(409, """{"code":"conflict"}""")
+        } catch (e: HoglakeException.NamespaceNotEmpty) {
+            LocalOnlyResult(409, """{"code":"conflict"}""")
+        } catch (e: HoglakeException.Validation) {
+            LocalOnlyResult(400, """{"code":"bad_request"}""")
+        }
+    }
+
+    private fun queryParam(
+        query: String?,
+        key: String,
+    ): String? {
+        if (query.isNullOrEmpty()) return null
+        val prefix = "$key="
+        return if (query.startsWith(prefix)) query.substring(prefix.length) else null
+    }
+
+    private fun listNamespaces(
+        store: CatalogStore,
+        catalog: String,
+        after: String?,
+        caller: Caller,
+        allowedFields: Set<String>,
+        cfg: Config,
+    ): LocalOnlyResult {
+        val visible =
+            store.listNamespaces(catalog)
+                .filter { ns ->
+                    !isReservedLocalNamespace(ns.name, cfg) &&
+                        isContainmentAllowed(caller, catalog, ns.containment, allowedFields)
+                }
+                .sortedBy { it.name }
+                .let { list -> if (after != null) list.filter { it.name > after } else list }
+        val hasMore = visible.size > LIST_PAGE_LIMIT
+        val page = visible.take(LIST_PAGE_LIMIT)
+        val resp =
+            LocalNamespacesResp(
+                namespaces = page.map { it.toLocalDto() },
+                nextAfter = if (hasMore) page.lastOrNull()?.name else null,
+            )
+        return LocalOnlyResult(200, wireJson.writeValueAsString(resp))
+    }
+
+    private fun createNamespace(
+        store: CatalogStore,
+        catalog: String,
+        body: ObjectNode,
+        caller: Caller,
+        allowedFields: Set<String>,
+        cfg: Config,
+    ): LocalOnlyResult {
+        val name = body.get("name")?.textValue() ?: throw HoglakeException.Validation("invalid namespace name")
+        Identifiers.validate("namespace", name)
+        if (isProtectedSchemaLifecycle(name, cfg)) throw HoglakeException.Forbidden("access denied")
+        val existing = store.listNamespaces(catalog)
+        val colliding = existing.firstOrNull { Identifiers.foldEquals(it.name, name) }
+        if (colliding != null) {
+            if (isContainmentAllowed(caller, catalog, colliding.containment, allowedFields)) {
+                throw HoglakeException.AlreadyExists("namespace '$name' already exists")
+            }
+            throw HoglakeException.Forbidden("access denied")
+        }
+        val visibleCount =
+            existing.count { isContainmentAllowed(caller, catalog, it.containment, allowedFields) }
+        if (visibleCount >= MAX_LIVE_NAMESPACES_PER_TEAM) {
+            throw HoglakeException.Forbidden("live namespace limit reached")
+        }
+        val created = store.createNamespace(catalog, name, author = caller.subject, message = "create namespace")
+        return LocalOnlyResult(201, wireJson.writeValueAsString(created.toLocalDto()))
+    }
+
+    private fun dropNamespace(
+        store: CatalogStore,
+        catalog: String,
+        namespace: String,
+        expectedNamespaceId: Long?,
+        caller: Caller,
+        allowedFields: Set<String>,
+        cfg: Config,
+    ): LocalOnlyResult {
+        if (isProtectedSchemaLifecycle(namespace, cfg)) {
+            throw HoglakeException.Forbidden("access denied")
+        }
+        val ns = requireVisibleNamespace(store, catalog, namespace, caller, allowedFields, cfg, "namespace")
+        if (expectedNamespaceId != null && ns.namespaceId != expectedNamespaceId) {
+            throw HoglakeException.CommitConflict("namespace identity mismatch")
+        }
+        val res =
+            store.dropNamespace(
+                catalog = catalog,
+                namespace = ns.name,
+                expectedNamespaceId = expectedNamespaceId ?: ns.namespaceId,
+                author = caller.subject,
+                message = "drop namespace",
+                mayDropContained = true,
+            )
+        return LocalOnlyResult(200, wireJson.writeValueAsString(mapOf("dropped_snapshot" to res.snapshotId)))
+    }
+
+    private fun listTables(
+        store: CatalogStore,
+        catalog: String,
+        namespace: String,
+        after: String?,
+        caller: Caller,
+        allowedFields: Set<String>,
+        cfg: Config,
+    ): LocalOnlyResult {
+        val ns = requireVisibleNamespace(store, catalog, namespace, caller, allowedFields, cfg, "namespace")
+        val all =
+            store.listTables(catalog, ns.name)
+                .sortedBy { it.name }
+                .let { list -> if (after != null) list.filter { it.name > after } else list }
+        val hasMore = all.size > LIST_PAGE_LIMIT
+        val page = all.take(LIST_PAGE_LIMIT)
+        val resp =
+            LocalTablesResp(
+                namespaceId = ns.namespaceId,
+                namespace = ns.name,
+                tables = page.map { LocalTableEntryResp(it.tableId, it.tableUuid, it.name) },
+                nextAfter = if (hasMore) page.lastOrNull()?.name else null,
+            )
+        return LocalOnlyResult(200, wireJson.writeValueAsString(resp))
+    }
+
+    private fun createTable(
+        store: CatalogStore,
+        alter: AlterBackend,
+        catalog: String,
+        namespace: String,
+        body: ObjectNode,
+        caller: Caller,
+        grants: ReadSessionStorageGrants,
+        allowedFields: Set<String>,
+        cfg: Config,
+    ): LocalOnlyResult {
+        val ns = requireVisibleNamespace(store, catalog, namespace, caller, allowedFields, cfg, "namespace")
+        val name = body.get("name")?.textValue() ?: throw HoglakeException.Validation("invalid table name")
+        Identifiers.validate("table", name)
+        val colsNode =
+            body.get("columns") as? ArrayNode
+                ?: throw HoglakeException.Validation("columns required")
+        if (colsNode.isEmpty) throw HoglakeException.Validation("columns required")
+        val columnDefs = colsNode.map { parseColumnDef(it).toModel() }
+        val comment = body.get("comment")?.takeIf { !it.isNull }?.textValue()
+        val replace =
+            body.get("replace")?.takeIf { !it.isNull }?.let {
+                if (!it.isBoolean) throw HoglakeException.Validation("replace must be boolean")
+                it.booleanValue()
+            } ?: false
+        val expectedUuid =
+            body.get("expected_table_uuid")?.takeIf { !it.isNull }?.let {
+                val text = it.textValue() ?: throw HoglakeException.Validation("invalid expected_table_uuid")
+                runCatching { UUID.fromString(text) }.getOrNull()
+                    ?: throw HoglakeException.Validation("invalid expected_table_uuid")
+            }
+        val addFiles = parseAddFiles(body.get("add_files"), catalog, grants)
+        if (replace) {
+            val existing =
+                runCatching { store.getTable(catalog, ns.name, name, totals = false) }.getOrNull()
+            if (expectedUuid != null && existing?.tableUuid != expectedUuid) {
+                throw HoglakeException.CommitConflict("expected_table_uuid mismatch")
+            }
+            if (existing != null) {
+                store.dropTable(
+                    catalog = catalog,
+                    namespace = ns.name,
+                    table = existing.name,
+                    expectedTableUuid = existing.tableUuid,
+                    author = caller.subject,
+                    message = "replace table",
+                )
+            }
+        } else if (expectedUuid != null) {
+            throw HoglakeException.Validation("expected_table_uuid requires replace=true")
+        }
+        var created =
+            store.createTable(
+                catalog = catalog,
+                namespace = ns.name,
+                name = name,
+                columns = columnDefs,
+                author = caller.subject,
+                message = "create table",
+            )
+        if (!comment.isNullOrEmpty()) {
+            created =
+                alter.alterTable(
+                    catalog = catalog,
+                    namespace = ns.name,
+                    table = created.name,
+                    ops = listOf(AlterOp.SetTableComment(comment)),
+                    expectedTableUuid = created.tableUuid,
+                    author = caller.subject,
+                    message = "set table comment",
+                )
+        }
+        if (addFiles.isNotEmpty()) {
+            store.commit(
+                catalog = catalog,
+                request =
+                    CommitRequest(
+                        appends =
+                            listOf(
+                                TableAppend(
+                                    namespace = ns.name,
+                                    table = created.name,
+                                    files = addFiles,
+                                    expectedTableUuid = created.tableUuid,
+                                ),
+                            ),
+                        author = caller.subject,
+                        message = "create table as select",
+                    ),
+            )
+            created = store.getTable(catalog, ns.name, created.name, totals = false)
+        }
+        return LocalOnlyResult(201, wireJson.writeValueAsString(created.toLocalTableResp(ns)))
+    }
+
+    private fun dropTable(
+        store: CatalogStore,
+        catalog: String,
+        namespace: String,
+        table: String,
+        expectedTableUuid: UUID?,
+        caller: Caller,
+        allowedFields: Set<String>,
+        cfg: Config,
+    ): LocalOnlyResult {
+        val ns = requireVisibleNamespace(store, catalog, namespace, caller, allowedFields, cfg, "table")
+        val existing = store.getTable(catalog, ns.name, table, totals = false)
+        if (expectedTableUuid != null && existing.tableUuid != expectedTableUuid) {
+            throw HoglakeException.CommitConflict("table_uuid mismatch")
+        }
+        val res =
+            store.dropTable(
+                catalog = catalog,
+                namespace = ns.name,
+                table = existing.name,
+                expectedTableUuid = expectedTableUuid ?: existing.tableUuid,
+                author = caller.subject,
+                message = "drop table",
+            )
+        return LocalOnlyResult(
+            200,
+            wireJson.writeValueAsString(
+                mapOf(
+                    "dropped_snapshot" to res.snapshotId,
+                    "table_uuid" to existing.tableUuid.toString(),
+                ),
+            ),
+        )
+    }
+
+    private fun commitTable(
+        store: CatalogStore,
+        catalog: String,
+        namespace: String,
+        table: String,
+        body: ObjectNode,
+        caller: Caller,
+        grants: ReadSessionStorageGrants,
+        allowedFields: Set<String>,
+        cfg: Config,
+    ): LocalOnlyResult {
+        val ns = requireVisibleNamespace(store, catalog, namespace, caller, allowedFields, cfg, "table")
+        val tableUuid =
+            body.get("table_uuid")?.textValue()?.let { runCatching { UUID.fromString(it) }.getOrNull() }
+                ?: throw HoglakeException.Validation("table_uuid required")
+        val baseSnapshotNode = body.get("base_snapshot_id")
+        if (baseSnapshotNode == null || !baseSnapshotNode.isIntegralNumber) {
+            throw HoglakeException.Validation("base_snapshot_id required")
+        }
+        val baseSnapshotId = baseSnapshotNode.asLong()
+        if (baseSnapshotId < 0) throw HoglakeException.Validation("base_snapshot_id must be non-negative")
+        val addFiles = parseAddFiles(body.get("add_files"), catalog, grants)
+        val addDeletes = parseAddDeleteFiles(body.get("add_delete_files"), catalog, grants)
+        if (addFiles.isEmpty() && addDeletes.isEmpty()) {
+            throw HoglakeException.Validation("commit must include add_files or add_delete_files")
+        }
+        val req =
+            CommitRequest(
+                readSnapshot = baseSnapshotId,
+                appends =
+                    if (addFiles.isNotEmpty()) {
+                        listOf(TableAppend(ns.name, table, addFiles, expectedTableUuid = tableUuid))
+                    } else {
+                        emptyList()
+                    },
+                deletes =
+                    if (addDeletes.isNotEmpty()) {
+                        listOf(TableDeletes(ns.name, table, addDeletes, expectedTableUuid = tableUuid))
+                    } else {
+                        emptyList()
+                    },
+                author = caller.subject,
+                message = "local commit",
+                requireUnchangedTables = addDeletes.isNotEmpty(),
+            )
+        val res = store.commit(catalog, req)
+        return LocalOnlyResult(
+            200,
+            wireJson.writeValueAsString(
+                mapOf(
+                    "snapshot_id" to res.snapshotId,
+                    "table_uuid" to tableUuid.toString(),
+                    "files_added" to addFiles.size,
+                    "deletes_added" to addDeletes.size,
+                ),
+            ),
+        )
+    }
+
+    private fun alterTable(
+        store: CatalogStore,
+        alter: AlterBackend,
+        catalog: String,
+        namespace: String,
+        table: String,
+        body: ObjectNode,
+        caller: Caller,
+        allowedFields: Set<String>,
+        cfg: Config,
+    ): LocalOnlyResult {
+        val ns = requireVisibleNamespace(store, catalog, namespace, caller, allowedFields, cfg, "table")
+        val tableUuid =
+            body.get("table_uuid")?.textValue()?.let { runCatching { UUID.fromString(it) }.getOrNull() }
+                ?: throw HoglakeException.Validation("table_uuid required")
+        val baseSnapshot =
+            body.get("base_snapshot_id")?.takeIf { !it.isNull }?.let {
+                if (!it.isIntegralNumber || it.asLong() < 0) {
+                    throw HoglakeException.Validation("invalid base_snapshot_id")
+                }
+                it.asLong()
+            }
+        val opName = body.get("op")?.textValue() ?: throw HoglakeException.Validation("op required")
+        val op: AlterOp =
+            when (opName) {
+                "add_column" -> {
+                    val colNode = body.get("column") ?: throw HoglakeException.Validation("column required")
+                    AlterOp.AddColumn(parseColumnDef(colNode).toModel())
+                }
+                "drop_column" -> {
+                    val colName = body.get("name")?.textValue() ?: throw HoglakeException.Validation("name required")
+                    AlterOp.DropColumn(colName)
+                }
+                "rename_column" -> {
+                    val from = body.get("from")?.textValue() ?: throw HoglakeException.Validation("from required")
+                    val to = body.get("to")?.textValue() ?: throw HoglakeException.Validation("to required")
+                    AlterOp.RenameColumn(from, to)
+                }
+                "set_column_type" -> {
+                    val colName = body.get("name")?.textValue() ?: throw HoglakeException.Validation("name required")
+                    val typeName = body.get("type")?.textValue() ?: throw HoglakeException.Validation("type required")
+                    val targetType = ColType.parseWire(typeName) { "unknown column type '$typeName'" }
+                    AlterOp.PromoteColumn(colName, targetType)
+                }
+                "rename_table" -> {
+                    val newName =
+                        body.get("new_name")?.textValue() ?: throw HoglakeException.Validation("new_name required")
+                    Identifiers.validate("table", newName)
+                    AlterOp.RenameTable(newName)
+                }
+                else -> throw HoglakeException.Validation("unsupported alter op '$opName'")
+            }
+        val altered =
+            alter.alterTable(
+                catalog = catalog,
+                namespace = ns.name,
+                table = table,
+                ops = listOf(op),
+                expectedTableUuid = tableUuid,
+                readSnapshot = baseSnapshot,
+                author = caller.subject,
+                message = "local alter $opName",
+            )
+        return LocalOnlyResult(200, wireJson.writeValueAsString(altered.toLocalTableResp(ns)))
+    }
+
+    private fun truncateTable(
+        store: CatalogStore,
+        catalog: String,
+        namespace: String,
+        table: String,
+        body: ObjectNode,
+        caller: Caller,
+        allowedFields: Set<String>,
+        cfg: Config,
+    ): LocalOnlyResult {
+        val ns = requireVisibleNamespace(store, catalog, namespace, caller, allowedFields, cfg, "table")
+        val tableUuid =
+            body.get("table_uuid")?.textValue()?.let { runCatching { UUID.fromString(it) }.getOrNull() }
+                ?: throw HoglakeException.Validation("table_uuid required")
+        val res =
+            store.truncateTable(
+                catalog = catalog,
+                namespace = ns.name,
+                table = table,
+                expectedTableUuid = tableUuid,
+                author = caller.subject,
+                message = "local truncate",
+            )
+        return LocalOnlyResult(
+            200,
+            wireJson.writeValueAsString(
+                mapOf(
+                    "snapshot_id" to res.snapshotId,
+                    "table_uuid" to tableUuid.toString(),
+                ),
+            ),
+        )
+    }
+
+    private fun listViews(
+        store: CatalogStore,
+        views: ViewBackend,
+        catalog: String,
+        namespace: String,
+        after: String?,
+        caller: Caller,
+        allowedFields: Set<String>,
+        cfg: Config,
+    ): LocalOnlyResult {
+        val ns = requireVisibleNamespace(store, catalog, namespace, caller, allowedFields, cfg, "namespace")
+        val all =
+            views.list(catalog, ns.name)
+                .sortedBy { it.name }
+                .let { list -> if (after != null) list.filter { it.name > after } else list }
+        val hasMore = all.size > LIST_PAGE_LIMIT
+        val page = all.take(LIST_PAGE_LIMIT)
+        val resp =
+            LocalViewsResp(
+                namespaceId = ns.namespaceId,
+                namespace = ns.name,
+                views = page.map { it.toLocalViewResp() },
+                nextAfter = if (hasMore) page.lastOrNull()?.name else null,
+            )
+        return LocalOnlyResult(200, wireJson.writeValueAsString(resp))
+    }
+
+    private fun getView(
+        store: CatalogStore,
+        views: ViewBackend,
+        catalog: String,
+        namespace: String,
+        view: String,
+        caller: Caller,
+        allowedFields: Set<String>,
+        cfg: Config,
+    ): LocalOnlyResult {
+        val ns = requireVisibleNamespace(store, catalog, namespace, caller, allowedFields, cfg, "view")
+        val info = views.get(catalog, ns.name, view)
+        return LocalOnlyResult(200, wireJson.writeValueAsString(info.toLocalViewResp()))
+    }
+
+    private fun createView(
+        store: CatalogStore,
+        views: ViewBackend,
+        catalog: String,
+        namespace: String,
+        body: ObjectNode,
+        caller: Caller,
+        allowedFields: Set<String>,
+        cfg: Config,
+    ): LocalOnlyResult {
+        val ns = requireVisibleNamespace(store, catalog, namespace, caller, allowedFields, cfg, "namespace")
+        val name = body.get("name")?.textValue() ?: throw HoglakeException.Validation("invalid view name")
+        Identifiers.validate("view", name)
+        val dialect =
+            body.get("dialect")?.textValue()?.takeIf { it.isNotBlank() }
+                ?: throw HoglakeException.Validation("dialect required")
+        val sql =
+            body.get("sql")?.textValue()?.takeIf { it.isNotBlank() }
+                ?: throw HoglakeException.Validation("sql required")
+        val replace =
+            body.get("replace")?.takeIf { !it.isNull }?.let {
+                if (!it.isBoolean) throw HoglakeException.Validation("replace must be boolean")
+                it.booleanValue()
+            } ?: false
+        val expectedUuid =
+            body.get("expected_view_uuid")?.takeIf { !it.isNull }?.let {
+                val text = it.textValue() ?: throw HoglakeException.Validation("invalid expected_view_uuid")
+                runCatching { UUID.fromString(text) }.getOrNull()
+                    ?: throw HoglakeException.Validation("invalid expected_view_uuid")
+            }
+        val expectedDialect = body.get("expected_dialect")?.takeIf { !it.isNull }?.textValue()
+        val created =
+            views.create(
+                catalog = catalog,
+                namespace = ns.name,
+                name = name,
+                sql = sql,
+                dialect = dialect,
+                author = caller.subject,
+                message = if (replace) "replace view" else "create view",
+                replace = replace,
+                expectedViewUuid = expectedUuid,
+                expectedDialect = expectedDialect,
+            )
+        return LocalOnlyResult(201, wireJson.writeValueAsString(created.toLocalViewResp()))
+    }
+
+    private fun dropView(
+        store: CatalogStore,
+        views: ViewBackend,
+        catalog: String,
+        namespace: String,
+        view: String,
+        expectedViewUuid: UUID?,
+        caller: Caller,
+        allowedFields: Set<String>,
+        cfg: Config,
+    ): LocalOnlyResult {
+        val ns = requireVisibleNamespace(store, catalog, namespace, caller, allowedFields, cfg, "view")
+        val existing = views.get(catalog, ns.name, view)
+        if (expectedViewUuid != null && existing.viewUuid != expectedViewUuid) {
+            throw HoglakeException.CommitConflict("view_uuid mismatch")
+        }
+        val res =
+            views.drop(
+                catalog = catalog,
+                namespace = ns.name,
+                name = existing.name,
+                author = caller.subject,
+                message = "drop view",
+            )
+        return LocalOnlyResult(
+            200,
+            wireJson.writeValueAsString(
+                mapOf(
+                    "dropped_snapshot" to res.snapshotId,
+                    "view_uuid" to existing.viewUuid.toString(),
+                ),
+            ),
+        )
+    }
+
+    private fun renameView(
+        store: CatalogStore,
+        views: ViewBackend,
+        catalog: String,
+        namespace: String,
+        view: String,
+        body: ObjectNode,
+        caller: Caller,
+        allowedFields: Set<String>,
+        cfg: Config,
+    ): LocalOnlyResult {
+        val ns = requireVisibleNamespace(store, catalog, namespace, caller, allowedFields, cfg, "view")
+        val newName = body.get("new_name")?.textValue() ?: throw HoglakeException.Validation("invalid new_name")
+        Identifiers.validate("view", newName)
+        val renamed =
+            views.rename(
+                catalog = catalog,
+                namespace = ns.name,
+                name = view,
+                newName = newName,
+                author = caller.subject,
+                message = "rename view",
+            )
+        return LocalOnlyResult(200, wireJson.writeValueAsString(renamed.toLocalViewResp()))
+    }
+
+    private fun parseColumnDef(node: JsonNode): ColumnDefDto {
+        val obj = node as? ObjectNode ?: throw HoglakeException.Validation("invalid column definition")
+        val name = obj.get("name")?.textValue() ?: throw HoglakeException.Validation("column name required")
+        val type = obj.get("type")?.textValue() ?: throw HoglakeException.Validation("column type required")
+        val nullable =
+            obj.get("nullable")?.takeIf { !it.isNull }?.let {
+                if (!it.isBoolean) throw HoglakeException.Validation("nullable must be boolean")
+                it.booleanValue()
+            } ?: true
+        val comment = obj.get("comment")?.takeIf { !it.isNull }?.textValue()
+
+        @Suppress("UNCHECKED_CAST")
+        val typeParams =
+            obj.get("type_params")?.takeIf { !it.isNull }?.let { tp ->
+                if (!tp.isObject) throw HoglakeException.Validation("type_params must be an object")
+                wireJson.convertValue(tp, Map::class.java) as Map<String, Any?>
+            }
+        val children =
+            obj.get("children")?.takeIf { !it.isNull }?.let { ch ->
+                val arr = ch as? ArrayNode ?: throw HoglakeException.Validation("children must be an array")
+                arr.map { parseColumnDef(it) }
+            }
+        return ColumnDefDto(
+            name = name,
+            type = type,
+            typeParams = typeParams,
+            nullable = nullable,
+            children = children,
+            comment = comment,
+        )
+    }
+
+    private fun parseAddFiles(
+        node: JsonNode?,
+        catalog: String,
+        grants: ReadSessionStorageGrants,
+    ): List<FileRegistration> {
+        if (node == null || node.isNull) return emptyList()
+        val arr = node as? ArrayNode ?: throw HoglakeException.Validation("add_files must be an array")
+        return arr.map { item ->
+            val obj = item as? ObjectNode ?: throw HoglakeException.Validation("invalid add_files entry")
+            val path = obj.get("path")?.textValue() ?: throw HoglakeException.Validation("missing file path")
+            if (!grants.allowsPrimaryCatalogWrite(catalog, path)) {
+                throw HoglakeException.Forbidden("access denied")
+            }
+            val recordCount =
+                obj.get("record_count")?.takeIf { it.isIntegralNumber }?.asLong()
+                    ?: throw HoglakeException.Validation("record_count required")
+            val fileSizeBytes =
+                obj.get("file_size_bytes")?.takeIf { it.isIntegralNumber }?.asLong()
+                    ?: throw HoglakeException.Validation("file_size_bytes required")
+            val footerSize =
+                obj.get("footer_size")?.takeIf { !it.isNull }?.let {
+                    if (!it.isIntegralNumber) throw HoglakeException.Validation("invalid footer_size")
+                    it.asLong()
+                }
+            FileRegistration(
+                path = path,
+                recordCount = recordCount,
+                fileSizeBytes = fileSizeBytes,
+                footerSize = footerSize,
+            )
+        }
+    }
+
+    private fun parseAddDeleteFiles(
+        node: JsonNode?,
+        catalog: String,
+        grants: ReadSessionStorageGrants,
+    ): List<DeleteFileRegistration> {
+        if (node == null || node.isNull) return emptyList()
+        val arr = node as? ArrayNode ?: throw HoglakeException.Validation("add_delete_files must be an array")
+        return arr.map { item ->
+            val obj = item as? ObjectNode ?: throw HoglakeException.Validation("invalid add_delete_files entry")
+            val dataFileId =
+                obj.get("data_file_id")?.takeIf { it.isIntegralNumber }?.asLong()
+                    ?: throw HoglakeException.Validation("data_file_id required")
+            val path = obj.get("path")?.textValue() ?: throw HoglakeException.Validation("missing delete file path")
+            if (!grants.allowsPrimaryCatalogWrite(catalog, path)) {
+                throw HoglakeException.Forbidden("access denied")
+            }
+            val deleteCount =
+                obj.get("delete_count")?.takeIf { it.isIntegralNumber }?.asLong()
+                    ?: throw HoglakeException.Validation("delete_count required")
+            val fileSizeBytes =
+                obj.get("file_size_bytes")?.takeIf { it.isIntegralNumber }?.asLong()
+                    ?: throw HoglakeException.Validation("file_size_bytes required")
+            DeleteFileRegistration(
+                dataFileId = dataFileId,
+                path = path,
+                deleteCount = deleteCount,
+                fileSizeBytes = fileSizeBytes,
+            )
+        }
+    }
+
+    private fun NamespaceInfo.toLocalDto() =
+        LocalNamespaceResp(
+            namespaceId = namespaceId,
+            name = name,
+            containment = containment?.let { NamespaceContainmentDto(it.field, it.value, it.org) },
+        )
+
+    private fun TableInfo.toLocalTableResp(ns: NamespaceInfo) =
+        LocalTableResp(
+            namespaceId = ns.namespaceId,
+            namespace = ns.name,
+            containment = ns.containment?.let { NamespaceContainmentDto(it.field, it.value, it.org) },
+            tableId = tableId,
+            tableUuid = tableUuid,
+            name = name,
+            readSnapshotId = readSnapshotId,
+            columns = columns.map { it.toLocalColumnDto() },
+        )
+
+    private fun Column.toLocalColumnDto(): ColumnDto = toDto()
+
+    private fun ViewInfo.toLocalViewResp() =
+        LocalViewItemResp(
+            viewId = viewId,
+            viewUuid = viewUuid,
+            namespace = namespace,
+            name = name,
+            dialect = dialect,
+            sql = sql,
+        )
+
+    private data class LocalNamespaceResp(
+        val namespaceId: Long,
+        val name: String,
+        val containment: NamespaceContainmentDto?,
+    )
+
+    private data class LocalNamespacesResp(
+        val namespaces: List<LocalNamespaceResp>,
+        @get:JsonInclude(JsonInclude.Include.NON_NULL)
+        val nextAfter: String? = null,
+    )
+
+    private data class LocalTableEntryResp(
+        val tableId: Long,
+        val tableUuid: UUID,
+        val name: String,
+    )
+
+    private data class LocalTablesResp(
+        val namespaceId: Long,
+        val namespace: String,
+        val tables: List<LocalTableEntryResp>,
+        @get:JsonInclude(JsonInclude.Include.NON_NULL)
+        val nextAfter: String? = null,
+    )
+
+    private data class LocalTableResp(
+        val namespaceId: Long,
+        val namespace: String,
+        val containment: NamespaceContainmentDto?,
+        val tableId: Long,
+        val tableUuid: UUID,
+        val name: String,
+        val readSnapshotId: Long,
+        val columns: List<ColumnDto>,
+    )
+
+    private data class LocalViewItemResp(
+        val viewId: Long,
+        val viewUuid: UUID,
+        val namespace: String,
+        val name: String,
+        val dialect: String,
+        val sql: String,
+    )
+
+    private data class LocalViewsResp(
+        val namespaceId: Long,
+        val namespace: String,
+        val views: List<LocalViewItemResp>,
+        @get:JsonInclude(JsonInclude.Include.NON_NULL)
+        val nextAfter: String? = null,
+    )
+}

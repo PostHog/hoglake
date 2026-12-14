@@ -7,8 +7,6 @@ import com.fasterxml.jackson.databind.ObjectMapper
 import com.fasterxml.jackson.module.kotlin.readValue
 import com.fasterxml.jackson.module.kotlin.registerKotlinModule
 import com.posthog.hoglake.RequestAdmission
-import com.posthog.hoglake.api.NamespaceDto
-import com.posthog.hoglake.api.ScanFileDto
 import com.posthog.hoglake.auth.Jwt
 import com.posthog.hoglake.auth.JwtViolation
 import com.posthog.hoglake.model.HoglakeException
@@ -450,14 +448,6 @@ class HogliteClient(
 
     private val tenantRoutes: ConcurrentHashMap<String, Route> = shared?.tenantRoutes ?: ConcurrentHashMap()
 
-    /**
-     * The data_path the engine last served per tenant (class KDoc, "what
-     * known means"): one entry per tenant this process has talked to,
-     * the same population as [tenantRoutes].
-     */
-    private val knownDataPaths: ConcurrentHashMap<String, String> =
-        shared?.knownDataPaths ?: ConcurrentHashMap()
-
     private val breakers: Map<Pool, CircuitBreaker> =
         shared?.breakers ?: mapOf(
             Pool.STANDARD to CircuitBreaker(circuitFailureThreshold, circuitOpenMs),
@@ -513,7 +503,7 @@ class HogliteClient(
     internal val permitQueueLength: Int get() = bulkhead?.queueLength ?: 0
 
     /** Bind immutable request authority. Share transport, routing pins, breakers and the bulkhead. */
-    internal fun forRequest(token: String?): HogliteClient =
+    internal fun forRequest(token: String? = this.bearerToken): HogliteClient =
         HogliteClient(
             standardUrl, whaleUrl, ownerUrlPattern, whaleOwnerUrlPattern, connectTimeoutMs, readTimeoutMs,
             commitTimeoutMs, retryBudgetMs, circuitFailureThreshold, circuitOpenMs,
@@ -606,133 +596,6 @@ class HogliteClient(
     // ---- public API -------------------------------------------------------
 
     /**
-     * Read one namespace through the typed metadata protocol.
-     * The caller supplies verified request authority and a trusted local placement.
-     * Uses the per-tenant owner pin and re-routes on 421 hints inside [scopedRead].
-     */
-    internal fun readScopedNamespace(
-        tenant: String,
-        catalog: String,
-        namespace: String,
-    ): NamespaceDto? {
-        val token = bearerToken
-        if (shared == null || token == null) throw HogliteScopedNamespaceRead.unavailable()
-        return scopedRouted(
-            tenant = tenant,
-            what = "GET scoped namespace read",
-            capped = true,
-            retryOnStalePin = true,
-            onUnavailable = HogliteScopedNamespaceRead::unavailable,
-        ) { baseUrl, budgetMs ->
-            HogliteScopedNamespaceRead.read(
-                http,
-                baseUrl,
-                token,
-                tenant,
-                catalog,
-                namespace,
-                budgetMs,
-            ) { backendClock -> authorityRefusal(backendClock) }
-        }
-    }
-
-    /**
-     * Execute one typed scoped metadata call under [scopedRead], honoring
-     * [tenantRoutes] pins and bounded 421 owner re-routing.
-     *
-     * A 421 answer proves the non-owner replica never applied the request,
-     * so re-routing is safe for both reads and mutations. A failure on a
-     * pinned [Route.Owner] clears the stale pin; only safe reads
-     * ([retryOnStalePin]) retry once through [standardUrl].
-     */
-    private inline fun <T> scopedRouted(
-        tenant: String,
-        what: String,
-        capped: Boolean,
-        retryOnStalePin: Boolean,
-        noinline onUnavailable: () -> HoglakeException.BackendUnavailable,
-        block: (baseUrl: String, timeoutMs: Long) -> T,
-    ): T =
-        scopedRead(what, capped = capped) { budgetMs ->
-            // Enforce the single 5s scoped ceiling once across all re-routes and retries.
-            val totalBudgetMs = minOf(HogliteScopedNamespaceRead.BUDGET_MS, budgetMs)
-            val deadline = System.nanoTime() + totalBudgetMs * 1_000_000
-            var reroutes = 0
-            var retriedStalePin = false
-            while (true) {
-                if (Thread.currentThread().isInterrupted) throw onUnavailable()
-                val pin = tenantRoutes[tenant]
-                val (_, baseUrl) = routeFor(pin)
-                val remainingMs = (deadline - System.nanoTime()) / 1_000_000
-                if (remainingMs <= 0) throw onUnavailable()
-                try {
-                    return@scopedRead block(baseUrl, remainingMs)
-                } catch (e: HogliteScopedNamespaceRead.Misdirected) {
-                    repin(tenant, e.body)
-                    val (_, nextUrl) = routeFor(tenantRoutes[tenant])
-                    if (reroutes >= MAX_SCOPED_REROUTES || nextUrl == baseUrl) {
-                        throw onUnavailable()
-                    }
-                    reroutes++
-                } catch (e: HoglakeException.BackendUnavailable) {
-                    if (Thread.currentThread().isInterrupted) throw e
-                    if (pin is Route.Owner) {
-                        clearStaleOwnerPin(tenant, pin)
-                        if (retryOnStalePin && !retriedStalePin) {
-                            retriedStalePin = true
-                            continue
-                        }
-                    }
-                    throw e
-                }
-            }
-            @Suppress("UNREACHABLE_CODE")
-            throw onUnavailable()
-        }
-
-    private fun clearStaleOwnerPin(
-        tenant: String,
-        pin: Route.Owner,
-    ) {
-        if (pin.pool == Pool.WHALE) {
-            tenantRoutes.replace(tenant, pin, Route.Whale)
-        } else {
-            tenantRoutes.remove(tenant, pin)
-        }
-    }
-
-    /**
-     * Run one typed scoped read, [read] given its timeout: under a
-     * dispatched request it takes a bulkhead permit and its timeout is
-     * [readTimeoutMs] capped at the request's remaining budget, like
-     * every [call] (class KDoc, "Bulkhead"), less the permit wait, as a
-     * call's attempts are. The scoped table and scan
-     * handlers call these on the request dispatcher with no
-     * `NamespaceGate` lookup before them, so this is the only bound on
-     * the threads they hold. The refusal names [what], never the target.
-     * A local-only metadata mutation forwarded through here is not
-     * [capped]: it takes the permit, but keeps the full [readTimeoutMs]
-     * less the permit wait, since one cut short after it was sent is
-     * outcome-unknown, as a write `tx`'s attempt is (class KDoc).
-     */
-    private inline fun <T> scopedRead(
-        what: String,
-        capped: Boolean = true,
-        read: (Long) -> T,
-    ): T {
-        val admission = RequestAdmission.current()
-        val budgetMs =
-            admission?.remainingBudgetMs()?.takeIf { capped }?.let { minOf(readTimeoutMs, it) } ?: readTimeoutMs
-        val deadline = System.nanoTime() + budgetMs * 1_000_000
-        val held = takeRequestPermit(admission, deadline, what)
-        try {
-            return read(maxOf(1L, (deadline - System.nanoTime()) / 1_000_000))
-        } finally {
-            if (held) releaseRequestPermit(admission)
-        }
-    }
-
-    /**
      * Run [block] holding one bulkhead permit for the current request,
      * when there is one: the store's operation-level hold (class KDoc).
      * Every gated call inside runs under it, on this thread or on a
@@ -761,111 +624,14 @@ class HogliteClient(
         return System.nanoTime() + budgetMs * 1_000_000
     }
 
-    /**
-     * Read one table through the typed metadata protocol.
-     * Uses the per-tenant owner pin and re-routes on 421 hints inside [scopedRead].
-     */
-    internal fun readScopedTable(
+    private fun clearStaleOwnerPin(
         tenant: String,
-        catalog: String,
-        namespace: String,
-        table: String,
-        includeTotals: Boolean = false,
-    ): ScopedReadOutcome<ScopedTableResult> {
-        val token = bearerToken
-        if (shared == null || token == null) throw HogliteScopedNamespaceRead.tableUnavailable()
-        return scopedRouted(
-            tenant = tenant,
-            what = "GET scoped table read",
-            capped = true,
-            retryOnStalePin = true,
-            onUnavailable = HogliteScopedNamespaceRead::tableUnavailable,
-        ) { baseUrl, budgetMs ->
-            HogliteScopedNamespaceRead.readTable(
-                http,
-                baseUrl,
-                token,
-                tenant,
-                catalog,
-                namespace,
-                table,
-                budgetMs,
-                includeTotals,
-            ) { backendClock -> authorityRefusal(backendClock) }
-        }
-    }
-
-    /**
-     * Read one pinned scan through the typed metadata protocol.
-     * Uses the per-tenant owner pin and re-routes on 421 hints inside [scopedRead].
-     */
-    internal fun readScopedScan(
-        tenant: String,
-        catalog: String,
-        namespace: String,
-        table: String,
-        snapshot: Long,
-        tableUuid: UUID,
-    ): ScopedReadOutcome<List<ScanFileDto>> {
-        val token = bearerToken
-        if (shared == null || token == null) throw HogliteScopedNamespaceRead.scanUnavailable()
-        return scopedRouted(
-            tenant = tenant,
-            what = "GET scoped scan read",
-            capped = true,
-            retryOnStalePin = true,
-            onUnavailable = HogliteScopedNamespaceRead::scanUnavailable,
-        ) { baseUrl, budgetMs ->
-            HogliteScopedNamespaceRead.readScan(
-                http,
-                baseUrl,
-                token,
-                tenant,
-                catalog,
-                namespace,
-                table,
-                snapshot,
-                tableUuid,
-                budgetMs,
-            ) { backendClock -> authorityRefusal(backendClock) }
-        }
-    }
-
-    /**
-     * Forward one typed local-only metadata list or mutation to the Hoglite owner with the caller's token.
-     * It holds the request thread, so it runs under [scopedRead]: a list (GET) capped like the reads,
-     * a create, commit or delete under the permit but not the cap. Uses per-tenant owner pins and
-     * re-routes on 421 hints.
-     */
-    internal fun forwardScopedMetadata(
-        method: String,
-        tenant: String,
-        catalog: String,
-        subpath: String,
-        query: String?,
-        requestBody: ByteArray?,
-    ): ScopedForwardResult {
-        val token = bearerToken
-        if (shared == null || token == null) throw HogliteScopedNamespaceRead.metadataUnavailable()
-        return scopedRouted(
-            tenant = tenant,
-            what = "$method scoped metadata forward",
-            capped = method == "GET",
-            retryOnStalePin = method == "GET",
-            onUnavailable = HogliteScopedNamespaceRead::metadataUnavailable,
-        ) { baseUrl, budgetMs ->
-            HogliteScopedNamespaceRead.forwardMetadata(
-                http,
-                baseUrl,
-                token,
-                method,
-                tenant,
-                catalog,
-                subpath,
-                query,
-                requestBody,
-                budgetMs,
-            ) { backendClock -> authorityRefusal(backendClock) }
+        pin: Route.Owner,
+    ) {
+        if (pin.pool == Pool.WHALE) {
+            tenantRoutes.replace(tenant, pin, Route.Whale)
+        } else {
+            tenantRoutes.remove(tenant, pin)
         }
     }
 
@@ -1110,29 +876,13 @@ class HogliteClient(
                     check(results != null && results.size == reads.size) {
                         "hoglite answered ${results?.size} results for a ${reads.size}-read batch"
                     }
-                    results.mapIndexed { i, r ->
+                    results.mapIndexed { _, r ->
                         val itemStatus = (r["status"] as Number).toInt()
                         val itemBody = r["body"]
-                        // Per item, never the batch header: a batch may name
-                        // many tenants, and the header is set only when every
-                        // item agrees. The same per-tenant consistency rule as
-                        // a header (class KDoc); an anomaly fails the batch,
-                        // as a failed single read would fail its item.
-                        val itemDataPath =
-                            try {
-                                servedDataPath(
-                                    reads[i].tenant,
-                                    tenantScoped = true,
-                                    itemStatus,
-                                    (r["data_path"] as? String)?.takeIf { it.isNotEmpty() },
-                                )
-                            } catch (e: DataPathAnomaly) {
-                                throw HoglakeException.BackendUnavailable(e.message ?: "data_path anomaly")
-                            }
 
                         @Suppress("UNCHECKED_CAST")
                         val parsed =
-                            if (itemStatus == 200) (itemBody as Map<String, Any?>).toQueryResult(itemDataPath) else null
+                            if (itemStatus == 200) (itemBody as Map<String, Any?>).toQueryResult(null) else null
                         BatchAnswer(itemStatus, json.writeValueAsString(itemBody), parsed)
                     }
                 }
@@ -1169,47 +919,22 @@ class HogliteClient(
     )
 
     /**
-     * Create [tenant] with [dataPath] as its trusted prefix, idempotently:
-     * 200 is "the tenant exists now" (made by this call, or found holding
-     * this data_path), and a 409/422 from a racing or replayed create on
-     * an existing tenant is success too — the tenant exists either way.
-     * Returns what hoglite served as a [TenantCreate].
-     *
-     * Three 4xx answers are final, as [HogliteRejected]: a 409
-     * `data_path_mismatch` (the tenant exists and holds a DIFFERENT
-     * data_path, or none; the field is set at create or never, so the
-     * caller cannot proceed), a 409 `data_path_overlap` (the tenant does
-     * not exist, and another tenant of the backend owns a prefix that
-     * contains, equals or lies under this one; nothing was created), and
-     * a 400 `invalid_data_path` (hoglite's validation is CatalogService's,
-     * so this is a bug, not a request to retry). A 503 is hoglite's
-     * overlap scan not finishing (the tenant listing or a manifest read
-     * failed): retried within the budget like any other 503. Anything
-     * else is transient and retries within the budget.
+     * Create [tenant] idempotently: 200, 409, or 422 means the tenant exists.
      */
     fun createTenant(
         tenant: String,
-        dataPath: String,
+        @Suppress("UNUSED_PARAMETER") dataPath: String? = null,
     ): TenantCreate {
-        // Never `"data_path": null`: hoglite refuses a present non-string
-        // (400 invalid_data_path), and only the absent field makes no
-        // claim. The parameter is non-null, so the field is always a
-        // string here; the body is one JSON object, nothing after it, and
-        // no key but this one (hoglite answers 400 to a key it does not
-        // know, `class` and `data_path` being the only ones).
-        val body = json.writeValueAsBytes(mapOf("data_path" to dataPath))
+        val body = "{}".toByteArray()
         return call(
             tenant,
             "/v1/tenants/${tenantSegment(tenant)}",
             body,
             readTimeoutMs,
             method = "PUT",
-        ) { status, bytes, served ->
+        ) { status, bytes, _ ->
             when {
-                status == 200 -> TenantCreate(served)
-                status == 409 && errorCode(bytes) in setOf(CODE_DATA_PATH_MISMATCH, CODE_DATA_PATH_OVERLAP) ->
-                    throw HogliteRejected(status, String(bytes))
-                status == 409 || status == 422 -> TenantCreate(served)
+                status == 200 || status == 409 || status == 422 -> TenantCreate(null)
                 else -> throw HogliteRejected(status, String(bytes))
             }
         }
@@ -1254,9 +979,7 @@ class HogliteClient(
                 mayHaveLanded = mayHaveDeleted,
             ) { status, bytes, _ ->
                 when (status) {
-                    // Gone: whatever is created under this id next is a new
-                    // tenant, with its own data_path.
-                    200, 404 -> knownDataPaths.remove(tenant)
+                    200, 404 -> Unit
                     // A 500 or 502 from the engine or a proxy in front of it
                     // may have followed the delete, as on `/tx`: final, not
                     // retried, but not "nothing was deleted" either.
@@ -1569,30 +1292,7 @@ class HogliteClient(
                     tokenLapsed = true,
                 )
             }
-            // The tenant's own deletion uses no data_path (its parse forgets
-            // the tenant on a 200 or 404), so its answer's headers are never
-            // judged: an anomaly there must not hide a delete that applied
-            // (HogliteDeleteOutcomeUnknown is the parse's to raise).
-            if (method == "DELETE") return parse(status, resp.body(), null)
-            val served =
-                try {
-                    servedDataPath(tenant, path.startsWith(TENANT_ROUTE_PREFIX), status, dataPathOf(resp))
-                } catch (e: DataPathAnomaly) {
-                    // A 200 on a write tx APPLIED: the answer is the only
-                    // thing in doubt, so the caller learns "unknown", never
-                    // a 500 over a durable write. A read's next answer
-                    // settles it; so does a write's retry with its txid.
-                    if (txid != null && status == 200) {
-                        throw HoglakeException.CommitOutcomeUnknown(txid, e.message ?: "data_path anomaly")
-                    }
-                    // Any other answer of a tx is classified as the tx's parse
-                    // classifies it (a 500 or an unlabelled 422 may follow an
-                    // apply: unknown, never a retryable 503), with no
-                    // data_path: none of those arms reads one.
-                    if (txid != null) return parse(status, resp.body(), null)
-                    throw HoglakeException.BackendUnavailable(e.message ?: "data_path anomaly")
-                }
-            return parse(status, resp.body(), served)
+            return parse(status, resp.body(), null)
         }
         while (true) {
             val pin = tenantRoutes[tenant]
@@ -1978,69 +1678,6 @@ class HogliteClient(
         }
     }
 
-    /**
-     * A served data_path this client cannot take at its word (class KDoc,
-     * "what known means"): two differing header values on one answer, or
-     * none on a 200 for a tenant that served one before. Internal: the
-     * call loop maps it to the caller's outcome vocabulary.
-     */
-    private class DataPathAnomaly(message: String) : RuntimeException(message)
-
-    /**
-     * The tenant's served data_path on [resp] ([DATA_PATH_HEADER]), or
-     * null when absent. hoglite sends it exactly once and never empty;
-     * two differing values are a proxy or engine defect, a
-     * [DataPathAnomaly], and a prefix hoglake cannot trust is refused
-     * rather than guessed.
-     */
-    private fun dataPathOf(resp: HttpResponse<ByteArray>): String? {
-        val values = resp.headers().allValues(DATA_PATH_HEADER).distinct()
-        if (values.size > 1) {
-            throw DataPathAnomaly("hoglite answered with ${values.size} differing $DATA_PATH_HEADER values")
-        }
-        return values.singleOrNull()?.takeIf { it.isNotEmpty() }
-    }
-
-    /**
-     * [served], the data_path an answer of [status] for [tenant] carried
-     * (null when none), checked against and recorded in [knownDataPaths].
-     * A value is remembered from any route; a 404 forgets the tenant,
-     * whose id may be created again. Only a 200 on a TENANT-SCOPED route
-     * ([tenantScoped]: `/v1/t/{tid}/...`, or a batch item) is judged for
-     * absence: a refusal may legitimately carry no header (a 421, an
-     * authority refusal), and so may the answer to the tenant's own
-     * deletion (`DELETE /v1/tenants/{tid}`: nothing is left to serve it
-     * from). A value replaces a remembered one (a drop and a create
-     * under another prefix); an absence after a value is a
-     * [DataPathAnomaly]. The batch route key is no tenant and is not
-     * judged.
-     */
-    private fun servedDataPath(
-        tenant: String,
-        tenantScoped: Boolean,
-        status: Int,
-        served: String?,
-    ): String? {
-        if (tenant == BATCH_ROUTE_KEY) return served
-        if (status == 404) {
-            knownDataPaths.remove(tenant)
-            return served
-        }
-        if (served != null) {
-            knownDataPaths[tenant] = served
-            return served
-        }
-        if (status != 200 || !tenantScoped) return null
-        val known = knownDataPaths[tenant]
-        if (known != null) {
-            throw DataPathAnomaly(
-                "hoglite answered for tenant '$tenant' without $DATA_PATH_HEADER, which it served as '$known' " +
-                    "before; refusing to read the tenant as one without a data_path",
-            )
-        }
-        return null
-    }
-
     /** True when [e] proves the request never left: the connection itself failed. */
     private fun neverSent(e: Throwable): Boolean =
         generateSequence(e) { it.cause }.take(8).any {
@@ -2233,6 +1870,7 @@ class HogliteClient(
                 retryBudgetMs = backend.retryBudgetMs,
                 circuitFailureThreshold = backend.circuitFailureThreshold,
                 circuitOpenMs = backend.circuitOpenMs,
+                bearerToken = backend.bearerToken,
                 maxConcurrentCalls = backend.maxConcurrentCalls,
             )
 
@@ -2312,7 +1950,9 @@ class HogliteClient(
         /** hoglite's label on the 400 for a malformed data_path in a create. */
         const val CODE_INVALID_DATA_PATH = "invalid_data_path"
 
-        /** The `client` half of hoglite's (client, txid) dedup key. */
+        /**
+         * The `client` half of hoglite's (client, txid) dedup key.
+         */
         const val CLIENT_NAME = "hoglake"
 
         /** The routes a tenant answers for itself (`/v1/t/{tid}/...`), as opposed to its management (`/v1/tenants/{tid}`). */

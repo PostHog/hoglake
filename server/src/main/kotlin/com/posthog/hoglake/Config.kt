@@ -2555,6 +2555,7 @@ private fun readBackends(
                 "id", "kind", "url", "whale_url", "owner_url_pattern", "whale_owner_url_pattern",
                 "connect_timeout_ms", "read_timeout_ms", "commit_timeout_ms", "retry_budget_ms",
                 "circuit_failure_threshold", "circuit_open_ms", "max_concurrent_calls",
+                "auth", "bearer_token_env", "bearer_token_file",
             )
         require(entry.properties().all { it.key in keys }) { "backend entry has unknown fields" }
 
@@ -2613,6 +2614,38 @@ private fun readBackends(
         require(threshold <= Int.MAX_VALUE) { "circuit_failure_threshold is too large" }
         val concurrentCalls = positive("max_concurrent_calls", defaultMaxConcurrentCalls.toLong())
         require(concurrentCalls <= Int.MAX_VALUE) { "max_concurrent_calls is too large" }
+        val authMode = text("auth", "none")
+        require(authMode in setOf("none", "token")) { "backend auth must be 'none' or 'token'" }
+        val tokenEnv = text("bearer_token_env", "")
+        val tokenFile = text("bearer_token_file", "")
+        val bearerToken =
+            when (authMode) {
+                "none" -> {
+                    require(tokenEnv.isEmpty() && tokenFile.isEmpty()) {
+                        "backend bearer_token_env and bearer_token_file require auth='token'"
+                    }
+                    null
+                }
+                "token" -> {
+                    require((tokenEnv.isNotEmpty()) != (tokenFile.isNotEmpty())) {
+                        "backend auth='token' requires exactly one of bearer_token_env or bearer_token_file"
+                    }
+                    val raw =
+                        if (tokenEnv.isNotEmpty()) {
+                            System.getenv(tokenEnv)?.trim()
+                                ?: throw IllegalArgumentException(
+                                    "backend bearer_token_env '$tokenEnv' is not set",
+                                )
+                        } else {
+                            Files.readString(Path.of(tokenFile)).trim()
+                        }
+                    require(raw.isNotEmpty() && raw.none { it.isWhitespace() }) {
+                        "backend bearer token must be non-empty without whitespace"
+                    }
+                    raw
+                }
+                else -> error("unreachable")
+            }
         result[id] =
             HogliteBackend(
                 id = id,
@@ -2627,6 +2660,8 @@ private fun readBackends(
                 circuitFailureThreshold = threshold.toInt(),
                 circuitOpenMs = positive("circuit_open_ms", 5000),
                 maxConcurrentCalls = concurrentCalls.toInt(),
+                authMode = authMode,
+                bearerToken = bearerToken,
             )
     }
     return result
