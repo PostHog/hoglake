@@ -943,40 +943,56 @@ internal object LocalOnlyMetadataService {
                     namespaceFence = fence,
                     maxResponseBytes = SCOPED_TABLE_MAX_BYTES,
                 )
-            var kept = viewPage.views
-            var nextAfter = viewPage.nextAfter
-            var droppedTrailing = false
-            var encoded: String
-            while (true) {
-                val resp =
+            val envelopeBaseBytes =
+                wireJson.writeValueAsBytes(
                     LocalViewsResp(
                         namespaceId = ns.namespaceId,
                         namespace = ns.name,
-                        views = kept.map { it.toLocalViewResp() },
-                        nextAfter = nextAfter,
-                    )
-                val bytes = wireJson.writeValueAsBytes(resp)
-                if (bytes.size <= SCOPED_TABLE_MAX_BYTES) {
-                    encoded = String(bytes)
+                        views = emptyList(),
+                        nextAfter = null,
+                    ),
+                ).size
+            val kept = mutableListOf<LocalViewItemResp>()
+            var keptBytes = 0
+            var nextAfter = viewPage.nextAfter
+            for (i in viewPage.views.indices) {
+                val view = viewPage.views[i]
+                val item = view.toLocalViewResp()
+                val itemBytes = wireJson.writeValueAsBytes(item).size
+                val commaBytes = if (kept.isEmpty()) 0 else 1
+                val cursorAfter =
+                    if (viewPage.hasMore || i < viewPage.views.lastIndex) view.name else null
+                val cursorBytes =
+                    if (cursorAfter != null) {
+                        // Exact serialized size of `,"next_after":<json string>`.
+                        14 + wireJson.writeValueAsBytes(cursorAfter).size
+                    } else {
+                        0
+                    }
+                val candidateSize = envelopeBaseBytes + keptBytes + commaBytes + itemBytes + cursorBytes
+                if (candidateSize <= SCOPED_TABLE_MAX_BYTES) {
+                    kept += item
+                    keptBytes += commaBytes + itemBytes
+                    nextAfter = cursorAfter
+                } else {
+                    nextAfter =
+                        if (kept.isEmpty()) {
+                            if (viewPage.hasMore || viewPage.views.size > 1) view.name else null
+                        } else {
+                            kept.last().name
+                        }
                     break
                 }
-                if (kept.size <= 1) {
-                    val skippedCursor =
-                        if (viewPage.hasMore || droppedTrailing) kept.firstOrNull()?.name else null
-                    val skippedResp =
-                        LocalViewsResp(
-                            namespaceId = ns.namespaceId,
-                            namespace = ns.name,
-                            views = emptyList(),
-                            nextAfter = skippedCursor,
-                        )
-                    encoded = wireJson.writeValueAsString(skippedResp)
-                    break
-                }
-                kept = kept.dropLast(1)
-                droppedTrailing = true
-                nextAfter = kept.lastOrNull()?.name
             }
+            val encoded =
+                wireJson.writeValueAsString(
+                    LocalViewsResp(
+                        namespaceId = ns.namespaceId,
+                        namespace = ns.name,
+                        views = kept,
+                        nextAfter = nextAfter,
+                    ),
+                )
             LocalOnlyResult(200, encoded)
         }
 

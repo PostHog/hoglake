@@ -1115,13 +1115,32 @@ class HogliteCatalogStoreTest {
         val created = noTemplateStore.createCatalog("legacy_ok", "s3://bucket/legacy_ok", null, null)
         assertThat(created.dataPath).isEqualTo("s3://bucket/legacy_ok")
 
-        // Dumb-DB engine serves no X-Hoglite-Data-Path: refused 503 before bootstrap and deletes the empty tenant.
+        // Dumb-DB engine serves no X-Hoglite-Data-Path: refused 503 before bootstrap without deleting the tenant.
         echoHeader = false
         val refused = catchThrowable { noTemplateStore.createCatalog("no_anchor", "s3://bucket/no_anchor", null, null) }
         assertThat(refused)
             .isInstanceOf(HoglakeException.BackendUnavailable::class.java)
             .hasMessageContaining("HOGLAKE_HOGLITE_DATA_PATH_TEMPLATE")
-        assertThat(tenants).doesNotContainKey("t-no_anchor-1")
+        assertThat(tenants["t-no_anchor-1"]?.name).isNull()
+        assertThat(requests.none { it.startsWith("DELETE /v1/tenants/t-no_anchor-1") }).isTrue()
+    }
+
+    @Test
+    fun `unanchored createCatalog refusal never deletes a tenant concurrently bootstrapped by another replica`() {
+        val noTemplateStore = HogliteCatalogStore(client, { "t-$it-1" }, dataPathTemplate = null)
+        echoHeader = false
+        // Simulate another replica (with HOGLAKE_HOGLITE_DATA_PATH_TEMPLATE set) creating and bootstrapping the
+        // tenant between this replica's 404 probe and its idempotent tenant PUT.
+        beforePut = {
+            seed("t-raced-1", "raced", "s3://bucket/raced")
+            tenants["t-raced-1"]!!.manifestDataPath = null
+        }
+        val refused = catchThrowable { noTemplateStore.createCatalog("raced", "s3://bucket/raced", null, null) }
+        assertThat(refused)
+            .isInstanceOf(HoglakeException.BackendUnavailable::class.java)
+            .hasMessageContaining("HOGLAKE_HOGLITE_DATA_PATH_TEMPLATE")
+        assertThat(tenants["t-raced-1"]?.name).isEqualTo("raced")
+        assertThat(requests.none { it.startsWith("DELETE /v1/tenants/t-raced-1") }).isTrue()
     }
 
     @Test

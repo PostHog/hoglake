@@ -1555,6 +1555,40 @@ class ScopedNamespaceDispatchTest {
             assertThat(page1Json["views"].map { it["name"].asText() }).containsExactly("v_a", "v_b")
             assertThat(page1Json["next_after"].asText()).isEqualTo("v_b")
 
+            // Escaped SQL views that fit raw backend byte caps but double in JSON size paginate cleanly
+            // within the 256 KiB cap with exact continuation cursors.
+            fake.views.entries.removeIf { it.key.first == "reports" }
+            val escapedChunkSql = "\"".repeat(45 * 1024)
+            for (i in 1..6) {
+                val vName = "ev_${i.toString().padStart(2, '0')}"
+                fake.views["reports" to vName] =
+                    ViewInfo(920L + i, UUID.randomUUID(), "reports", vName, "trino", escapedChunkSql)
+            }
+            val escapedSeen = mutableListOf<String>()
+            var escapedCursor: String? = null
+            var pages = 0
+            do {
+                pages++
+                val url =
+                    if (escapedCursor == null) {
+                        "$base/namespaces/reports/views"
+                    } else {
+                        "$base/namespaces/reports/views?after=$escapedCursor"
+                    }
+                val resp =
+                    client.get(url) {
+                        header(HttpHeaders.Authorization, "Bearer $rwTok")
+                    }
+                assertThat(resp.status).isEqualTo(HttpStatusCode.OK)
+                val body = resp.bodyAsText()
+                assertThat(body.toByteArray().size).isLessThanOrEqualTo(256 * 1024)
+                val node = mapper.readTree(body)
+                escapedSeen += node["views"].map { it["name"].asText() }
+                escapedCursor = node.get("next_after")?.asText()
+            } while (escapedCursor != null && pages < 10)
+            assertThat(escapedSeen).containsExactly("ev_01", "ev_02", "ev_03", "ev_04", "ev_05", "ev_06")
+            assertThat(pages).isEqualTo(3)
+
             // Single-view GET enforces the 256 KiB dedicated read budget, while view listing advances past an
             // oversized view so small views on both sides remain reachable.
             fake.views.entries.removeIf { it.key.first == "reports" }

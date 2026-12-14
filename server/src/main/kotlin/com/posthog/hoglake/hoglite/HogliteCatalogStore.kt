@@ -408,15 +408,11 @@ class HogliteCatalogStore(
                     )
                 }
                 if (dataPathTemplate == null && servedPath == null) {
-                    if (before is TenantProbe.Absent) {
-                        runCatching { backendCall(name) { client.deleteTenant(tenantId) } }
-                            .onFailure { err ->
-                                log.warn(err) {
-                                    "failed to clean up unbootstrapped tenant '$tenantId' after missing " +
-                                        "data_path anchor"
-                                }
-                            }
-                    }
+                    // Never delete the tenant here: `before is TenantProbe.Absent` only observed state before
+                    // PUT, and another replica with a placement template configured may concurrently create and
+                    // bootstrap the same tenant before this replica reaches a DELETE. Leave the tenant
+                    // unbootstrapped so a subsequent retry (once HOGLAKE_HOGLITE_DATA_PATH_TEMPLATE is set)
+                    // finds TenantProbe.Unbootstrapped and bootstraps it safely.
                     throw HoglakeException.BackendUnavailable(
                         "cannot create Hoglite catalog '$name' without HOGLAKE_HOGLITE_DATA_PATH_TEMPLATE: " +
                             "the engine returned no ${HogliteClient.DATA_PATH_HEADER} and no placement template " +
