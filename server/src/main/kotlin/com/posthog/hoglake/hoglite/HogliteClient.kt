@@ -969,9 +969,9 @@ class HogliteClient(
             body,
             readTimeoutMs,
             method = "PUT",
-        ) { status, bytes, _ ->
+        ) { status, bytes, servedDataPath ->
             when {
-                status == 200 || status == 409 || status == 422 -> TenantCreate(null)
+                status == 200 || status == 409 || status == 422 -> TenantCreate(servedDataPath)
                 else -> throw HogliteRejected(status, String(bytes))
             }
         }

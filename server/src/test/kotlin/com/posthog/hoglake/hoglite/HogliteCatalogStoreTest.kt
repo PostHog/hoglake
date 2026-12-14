@@ -1064,6 +1064,21 @@ class HogliteCatalogStoreTest {
     }
 
     @Test
+    fun `createCatalog refuses an unbootstrapped partial tenant whose legacy manifest data_path differs`() {
+        // An unbootstrapped tenant left behind by an older create holding a mismatched legacy manifest data_path.
+        tenants["t-partial-1"] = Tenant().apply { manifestDataPath = "s3://bucket/other-prefix" }
+        val placedStore = HogliteCatalogStore(client, { "t-$it-1" }, dataPathTemplate = "s3://bucket/{catalog}")
+
+        val failure = catchThrowable { placedStore.createCatalog("partial", "s3://bucket/partial", null, null) }
+
+        assertThat(failure)
+            .isInstanceOf(HoglakeException.Validation::class.java)
+            .hasMessageContaining("legacy manifest data_path")
+        // Refused before bootstrap: tenant still has no catalog name.
+        assertThat(tenants["t-partial-1"]!!.name).isNull()
+    }
+
+    @Test
     fun `createOrReplaceTable rejects initial files whose totals overflow 64-bit integer`() {
         seed("t-ov-1", "ov")
         tenants["t-ov-1"]!!.namespaces += Ns(1L, "ns")

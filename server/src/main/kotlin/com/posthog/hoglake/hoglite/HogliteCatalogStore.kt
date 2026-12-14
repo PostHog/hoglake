@@ -397,10 +397,19 @@ class HogliteCatalogStore(
                             "new catalogs require a configured placement template as their data_path trust anchor",
                     )
                 }
-                try {
-                    backendCall(name) { client.createTenant(tenantId) }
-                } catch (r: HogliteRejected) {
-                    throw createRefusal(name, dataPath, r)
+                val createdTenant =
+                    try {
+                        backendCall(name) { client.createTenant(tenantId) }
+                    } catch (r: HogliteRejected) {
+                        throw createRefusal(name, dataPath, r)
+                    }
+                val servedPath = createdTenant.dataPath
+                if (servedPath != null && servedPath.trimEnd('/') != dataPath.trimEnd('/')) {
+                    throw HoglakeException.Validation(
+                        "tenant '$tenantId' already holds legacy manifest data_path " +
+                            "'${Identifiers.cap(servedPath)}', which does not match requested " +
+                            "data_path '${Identifiers.cap(dataPath)}'",
+                    )
                 }
                 probeForeignKeys(name, tenantId)
                 // The answer is the meta row read IN the bootstrap's
@@ -2192,12 +2201,20 @@ class HogliteCatalogStore(
             if (expectedTableUuid != null && existing?.tableUuid != expectedTableUuid) {
                 throw HoglakeException.CommitConflict("expected_table_uuid mismatch")
             }
-            if (existing != null && liveLayouts(catalog).containsKey(existing.tableId)) {
-                throw HoglakeException.Validation(
-                    "cannot replace table '${ns.name}.${existing.name}': it has the " +
-                        "object-prefix layout (object_prefix_field), which a replacement would not carry " +
-                        "over; drop the table and create it instead",
-                )
+            if (existing != null) {
+                val hasLayout =
+                    queryCatalog(
+                        catalog,
+                        "SELECT COUNT(*) FROM table_layouts WHERE table_id = ? AND end_snapshot IS NULL",
+                        existing.tableId,
+                    ).firstRow()?.get(0)?.asLong() ?: 0L
+                if (hasLayout > 0L) {
+                    throw HoglakeException.Validation(
+                        "cannot replace table '${ns.name}.${existing.name}': it has the " +
+                            "object-prefix layout (object_prefix_field), which a replacement would not carry " +
+                            "over; drop the table and create it instead",
+                    )
+                }
             }
 
             val tx = HogliteTx()

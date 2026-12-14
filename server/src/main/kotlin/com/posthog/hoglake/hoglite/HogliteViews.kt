@@ -412,20 +412,23 @@ internal class HogliteViews(
                             if (maxResponseBytes != null) {
                                 val budget = (maxResponseBytes - 256).coerceAtLeast(1).toLong()
                                 HogliteStatement(
-                                    "SELECT id, view_uuid, name, dialect, " +
-                                        "CASE WHEN rn = 1 AND cum_bytes > ? THEN NULL ELSE sql_text END " +
+                                    "SELECT s.id, v.view_uuid, s.name, v.dialect, " +
+                                        "CASE WHEN s.rn = 1 AND s.cum_bytes > ? THEN NULL ELSE v.sql_text END " +
                                         "FROM (" +
-                                        "SELECT id, view_uuid, name, dialect, sql_text, " +
+                                        "SELECT id, name, " +
                                         "ROW_NUMBER() OVER (ORDER BY name) AS rn, " +
-                                        "SUM(length(CAST(name AS BLOB)) + length(CAST(dialect AS BLOB)) + " +
-                                        "length(CAST(sql_text AS BLOB)) + 160) " +
-                                        "OVER (ORDER BY name ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) " +
-                                        "AS cum_bytes " +
+                                        "SUM(row_bytes) OVER (" +
+                                        "ORDER BY name ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW" +
+                                        ") AS cum_bytes " +
                                         "FROM (" +
-                                        "SELECT id, view_uuid, name, dialect, sql_text FROM views " +
-                                        "INDEXED BY views_live $whereClause ORDER BY name LIMIT $pageSize" +
+                                        "SELECT id, name, " +
+                                        "length(CAST(name AS BLOB)) + length(CAST(dialect AS BLOB)) + " +
+                                        "length(CAST(sql_text AS BLOB)) + 160 AS row_bytes " +
+                                        "FROM views INDEXED BY views_live $whereClause ORDER BY name LIMIT $pageSize" +
                                         ")" +
-                                        ") WHERE cum_bytes <= ? OR rn = 1 ORDER BY rn",
+                                        ") s " +
+                                        "JOIN views v ON v.id = s.id " +
+                                        "WHERE s.cum_bytes <= ? OR s.rn = 1 ORDER BY s.rn",
                                     buildList {
                                         add(budget)
                                         addAll(filterArgs)
