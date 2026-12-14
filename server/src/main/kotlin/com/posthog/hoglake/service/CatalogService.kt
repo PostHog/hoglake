@@ -1587,6 +1587,7 @@ class CatalogService(
         snapshot: Long? = null,
         atTimestamp: Instant? = null,
         totals: Boolean = true,
+        namespaceFence: NamespaceFence? = null,
     ): TableInfo =
         jdbi.withHandleUnchecked { h ->
             val cat = requireCatalog(h, catalog)
@@ -1600,6 +1601,16 @@ class CatalogService(
             val timeTravel = snapshot != null || atTimestamp != null
             retainedPinnedRead(h, cat, at, timeTravel) {
                 val ns = NamespaceRepo.requireForRead(h, cat, namespace, at, pinned = timeTravel)
+                if (namespaceFence != null &&
+                    (
+                        ns.namespaceId != namespaceFence.expectedNamespaceId ||
+                            ns.containment != namespaceFence.expectedContainment
+                    )
+                ) {
+                    throw HoglakeException.NotFound(
+                        "table '$namespace.$table' in catalog '$catalog' at snapshot $at",
+                    )
+                }
                 val t =
                     TableRepo.findAt(h, cat.catalogId, ns.namespaceId, table, at)
                         ?: throw HoglakeException.NotFound(

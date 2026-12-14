@@ -147,17 +147,14 @@ internal object LocalOnlyMetadataService {
     ): TableDto {
         val allowedFields = allowedPredicateFields(cfg)
         val ns = requireVisibleNamespace(store, catalog, namespace, caller, allowedFields, cfg, "table")
+        val fence = NamespaceFence(ns.namespaceId, ns.containment)
         val info =
             try {
-                store.getTable(catalog, ns.name, table, totals = includeTotals)
+                store.getTable(catalog, ns.name, table, totals = includeTotals, namespaceFence = fence)
             } catch (_: HoglakeException.NotFound) {
                 throw HoglakeException.NotFound("table")
             }
         val dto = info.toDto()
-        val atSnapshot = store.namespaceIdAt(catalog, ns.name, info.readSnapshotId, null)
-        if (atSnapshot != null && atSnapshot != ns.namespaceId) {
-            throw HoglakeException.NotFound("table")
-        }
         return if (includeTotals) {
             dto
         } else {

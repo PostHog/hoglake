@@ -229,9 +229,10 @@ internal class BoundCatalogStore(
         snapshot: Long?,
         atTimestamp: Instant?,
         totals: Boolean,
+        namespaceFence: NamespaceFence?,
     ): TableInfo {
         val stored = grant.readAt(catalog, namespace, snapshot, atTimestamp)
-        return inner.getTable(catalog, stored, table, snapshot, atTimestamp, totals)
+        return inner.getTable(catalog, stored, table, snapshot, atTimestamp, totals, namespaceFence)
     }
 
     override fun listTables(

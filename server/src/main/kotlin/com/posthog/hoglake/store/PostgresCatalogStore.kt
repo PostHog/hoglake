@@ -198,7 +198,8 @@ class PostgresCatalogStore(
         snapshot: Long?,
         atTimestamp: Instant?,
         totals: Boolean,
-    ): TableInfo = catalogs.getTable(catalog, namespace, table, snapshot, atTimestamp, totals)
+        namespaceFence: NamespaceFence?,
+    ): TableInfo = catalogs.getTable(catalog, namespace, table, snapshot, atTimestamp, totals, namespaceFence)
 
     override fun listTables(
         catalog: String,

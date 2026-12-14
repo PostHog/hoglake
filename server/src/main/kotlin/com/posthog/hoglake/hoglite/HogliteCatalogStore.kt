@@ -2182,12 +2182,23 @@ class HogliteCatalogStore(
 
             val existing =
                 if (replace) {
-                    runCatching { liveTable(catalog, ns.name, name) }.getOrNull()
+                    try {
+                        liveTable(catalog, ns.name, name)
+                    } catch (_: HoglakeException.NotFound) {
+                        null
+                    }
                 } else {
                     null
                 }
             if (expectedTableUuid != null && existing?.tableUuid != expectedTableUuid) {
                 throw HoglakeException.CommitConflict("expected_table_uuid mismatch")
+            }
+            if (existing != null && liveLayouts(catalog).containsKey(existing.tableId)) {
+                throw HoglakeException.Validation(
+                    "cannot replace table '${ns.name}.${existing.name}': it has the " +
+                        "object-prefix layout (object_prefix_field), which a replacement would not carry " +
+                        "over; drop the table and create it instead",
+                )
             }
 
             val tx = HogliteTx()
@@ -2211,9 +2222,14 @@ class HogliteCatalogStore(
                         "AND dropped_snapshot IS NULL AND table_uuid = ?",
                     existing.tableId,
                     ns.namespaceId,
-                    name,
+                    existing.name,
                     existing.tableUuid.toString(),
-                ) { HoglakeException.CommitConflict("table '${ns.name}.$name' changed concurrently") }
+                ) { HoglakeException.CommitConflict("table '${ns.name}.${existing.name}' changed concurrently") }
+                tx.expectScalar(
+                    existing.schemaVersion,
+                    "SELECT schema_version FROM tables WHERE id = ?",
+                    existing.tableId,
+                ) { HoglakeException.CommitConflict("table '${ns.name}.${existing.name}' changed concurrently") }
             } else {
                 tx.expectZero(
                     "SELECT COUNT(*) FROM tables WHERE namespace_id = ? AND name = ? AND dropped_snapshot IS NULL",
@@ -2287,6 +2303,7 @@ class HogliteCatalogStore(
             tx.allocateDdlSnapshot()
             tx.insertSnapshotRow(author, message)
             if (retired != null) {
+                val retiredName = checkNotNull(existing).name
                 tx.add(
                     "INSERT INTO changes(snapshot_id, kind, object_id) " +
                         "VALUES (${HogliteSchema.HEAD_SQL}, 'table_dropped', ?)",
@@ -2297,8 +2314,8 @@ class HogliteCatalogStore(
                         "WHERE id = ? AND namespace_id = ? AND name = ? AND dropped_snapshot IS NULL",
                     retired,
                     ns.namespaceId,
-                    name,
-                ) { HoglakeException.CommitConflict("table '${ns.name}.$name' changed concurrently") }
+                    retiredName,
+                ) { HoglakeException.CommitConflict("table '${ns.name}.$retiredName' changed concurrently") }
                 tx.affectOne(
                     "UPDATE table_versions SET end_snapshot = ${HogliteSchema.HEAD_SQL} " +
                         "WHERE table_id = ? AND end_snapshot IS NULL",
@@ -2419,14 +2436,25 @@ class HogliteCatalogStore(
         snapshot: Long?,
         atTimestamp: Instant?,
         totals: Boolean,
+        namespaceFence: NamespaceFence?,
     ): TableInfo =
         catalogOperation(catalog) {
-            if (snapshot == null && atTimestamp == null) return headTable(catalog, namespace, table, totals)
+            if (snapshot == null && atTimestamp == null) {
+                return headTable(catalog, namespace, table, totals, namespaceFence)
+            }
             val m = meta(catalog)
             val at = resolveRead(catalog, m, snapshot, atTimestamp)
             return retainedRead(catalog, at) {
                 // A pinned read resolves the namespace incarnation at its snapshot, as listTables does.
                 val ns = namespaceAt(catalog, namespace, at)
+                if (namespaceFence != null &&
+                    (
+                        ns.namespaceId != namespaceFence.expectedNamespaceId ||
+                            ns.containment != namespaceFence.expectedContainment
+                    )
+                ) {
+                    throw HoglakeException.NotFound("table")
+                }
                 val t = tableAt(catalog, ns.namespaceId, namespace, table, at, ns.name)
                 // table_totals is exact at head only, so a pinned read
                 // aggregates the files visible at `at`.
@@ -2487,22 +2515,41 @@ class HogliteCatalogStore(
         namespace: String,
         table: String,
         totals: Boolean,
+        namespaceFence: NamespaceFence? = null,
     ): TableInfo {
-        val (metaResult, nsResult, tableResult) =
-            readCatalog(
-                catalog,
-                listOf(
-                    HogliteStatement(metaSql),
-                    HogliteStatement(HogliteNames.LIVE_NAMESPACE_CANDIDATES, HogliteNames.nameArgs(namespace)),
-                    // Column 9 is the head the statement saw; the totals follow it.
-                    HogliteStatement(headTableSql(totals), HogliteNames.tableArgs(namespace, table)),
-                ),
-            )
+        if (namespaceFence?.expectedContainment?.org != null) {
+            throw HoglakeException.Validation("org-marked containment needs the Postgres backend")
+        }
+        val stmts =
+            buildList {
+                add(HogliteStatement(metaSql))
+                add(HogliteStatement(HogliteNames.LIVE_NAMESPACE_CANDIDATES, HogliteNames.nameArgs(namespace)))
+                // Column 9 is the head the statement saw; the totals follow it.
+                add(HogliteStatement(headTableSql(totals), HogliteNames.tableArgs(namespace, table)))
+                if (namespaceFence != null) {
+                    add(HogliteStatement("SELECT dropping FROM meta WHERE id = 1"))
+                }
+            }
+        val results = readCatalog(catalog, stmts)
+        val metaResult = results[0]
+        val nsResult = results[1]
+        val tableResult = results[2]
         val m = metaRow(catalog, metaResult)
+        if (namespaceFence != null && (results[3].firstRow()?.get(0)?.asLong() ?: 1L) != 0L) {
+            throw HoglakeException.NotFound("table")
+        }
         val at = resolveRead(catalog, m, null, null)
         val ns =
             resolveNamespace(namespace, nsResult.rows)
                 ?: throw HoglakeException.NotFound("namespace '$namespace' in catalog '$catalog'")
+        if (namespaceFence != null &&
+            (
+                ns.namespaceId != namespaceFence.expectedNamespaceId ||
+                    ns.containment != namespaceFence.expectedContainment
+            )
+        ) {
+            throw HoglakeException.NotFound("table")
+        }
         val row =
             resolveTable(ns.name, table, tableResult.rows)
                 ?: throw HoglakeException.NotFound("table '$namespace.$table' in catalog '$catalog' at snapshot $at")
@@ -4725,8 +4772,10 @@ class HogliteCatalogStore(
                 served != null -> servedDataPath(catalog, rowDataPath, served) to true
                 else -> rowDataPath to false
             }
-        operationBindings.get()?.get(catalog)?.tenant?.let { tid ->
-            client.liveDataPaths.putIfAbsent(tid, effectiveDataPath.trimEnd('/'))
+        if (trusted) {
+            operationBindings.get()?.get(catalog)?.tenant?.let { tid ->
+                client.liveDataPaths[tid] = effectiveDataPath.trimEnd('/')
+            }
         }
         return MetaRow(
             name = name,

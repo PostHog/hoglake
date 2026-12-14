@@ -262,6 +262,7 @@ interface CatalogStore {
         snapshot: Long? = null,
         atTimestamp: Instant? = null,
         totals: Boolean = true,
+        namespaceFence: NamespaceFence? = null,
     ): TableInfo
 
     fun listTables(
