@@ -19,7 +19,10 @@ enum class MaintenanceService(
         { service.runOnceAllCatalogs(cfg.cleanupBatchSize) }
     }),
     COMPACTION(Config::compactionIntervalMs),
-    RETIREMENT(Config::retirementIntervalMs),
+    RETIREMENT(Config::retirementIntervalMs, {
+        val service = retirementService
+        { service.runOnceAllCatalogs() }
+    }),
     REINDEX(Config::reindexIntervalMs),
     METRICS(Config::metricsIntervalMs),
     ;

@@ -270,7 +270,7 @@ class App private constructor(
      * maintenance workload alone, because a batch takes the per-catalog
      * commit lock.
      */
-    private val retirementService by lazy {
+    internal val retirementService by lazy {
         RetirementService(
             jdbi,
             batchSize = cfg.retirementBatch,
@@ -423,7 +423,7 @@ class App private constructor(
             MaintenanceService.EXPIRY -> Unit
             MaintenanceService.CLEANUP -> Unit
             MaintenanceService.HYDRATOR -> Unit
-            MaintenanceService.RETIREMENT -> retirementService
+            MaintenanceService.RETIREMENT -> Unit
             MaintenanceService.REINDEX -> reindexService
             MaintenanceService.MAINTENANCE_SUMMARY -> maintenanceSummarySampler
             MaintenanceService.METRICS -> catalogMetrics
@@ -808,13 +808,6 @@ class App private constructor(
             ),
         ) {
             compactionService.runOnceAllCatalogs()
-        }
-        // Default 0 = off, like compaction, and for a sharper reason: a retirement batch TAKES THE PER-CATALOG
-        // COMMIT LOCK, hundreds of times per run. On an API replica that
-        // is the commit tail taxing itself. The chart turns it on for the
-        // maintenance Deployment, where the drain it feeds also runs.
-        loops.register("retirement", cfg.retirementIntervalMs) {
-            retirementService.runOnceAllCatalogs()
         }
         // Default 0 = off, like retirement: ONE workload rebuilds indexes.
         // The interval is a POLL; the run is due at the top of each UTC hour,
