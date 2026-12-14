@@ -1273,7 +1273,30 @@ class HogliteCatalogStore(
                     throw HoglakeException.Validation("org-marked containment needs the Postgres backend")
                 }
             }
-            meta(catalog) // 404 first, as on the Postgres path
+            val m =
+                if (containment != null) {
+                    val pre =
+                        readCatalog(
+                            catalog,
+                            listOf(
+                                HogliteStatement(metaSql),
+                                HogliteStatement(
+                                    "SELECT (SELECT next_file_id FROM meta WHERE id = 1), " +
+                                        "(SELECT COALESCE(MAX(id), 0) FROM removals)",
+                                ),
+                                HogliteStatement(
+                                    "SELECT COUNT(*) FROM namespaces WHERE name = ? COLLATE NOCASE",
+                                    listOf(name),
+                                ),
+                            ),
+                        )
+                    val metaRow = metaRow(catalog, pre[0])
+                    if (pre[2].firstRow()!![0].asLong() > 0) throw nameReusedRefusal(name)
+                    foreignPathUnderPrefix(catalog, metaRow.dataPath, name)?.let { throw prefixTaken(name, it) }
+                    Triple(metaRow, pre[1].firstRow()!![0].asLong(), pre[1].firstRow()!![1].asLong())
+                } else {
+                    Triple(meta(catalog), 0L, 0L)
+                }
             if (containment != null) {
                 ensureMultiContainmentIndex(catalog)
             }
@@ -1284,6 +1307,43 @@ class HogliteCatalogStore(
                 "SELECT COUNT(*) FROM namespaces WHERE name = ? AND dropped_snapshot IS NULL",
                 name,
             ) { CollidingNames.namespaceExists(name) }
+            if (containment != null) {
+                tx.expectZero(
+                    "SELECT COUNT(*) FROM namespaces WHERE name = ? COLLATE NOCASE",
+                    name,
+                ) { nameReusedRefusal(name) }
+                val root = m.first.dataPath.trimEnd('/') + "/"
+                val prefix = root + "data/" + name + "/"
+                val arms =
+                    prefixRaceArms(
+                        m.first.dataPath,
+                        name,
+                        fromFileId = m.second,
+                        fromRemovalId = m.third,
+                    ) + (
+                        "uploads WHERE state = 'active' AND path >= ? AND path < ?" to
+                            listOf(prefix, pastPrefix(prefix))
+                    )
+                tx.expectZero(
+                    "SELECT " + arms.joinToString(" + ") { "(SELECT COUNT(*) FROM ${it.first})" },
+                    *arms.flatMap { it.second }.toTypedArray(),
+                ) {
+                    val hit =
+                        queryCatalog(
+                            catalog,
+                            arms.joinToString(" UNION ALL ") { "SELECT path FROM ${it.first}" } + " LIMIT 1",
+                            *arms.flatMap { it.second }.toTypedArray(),
+                        ).firstRow()?.get(0)?.asString()
+                    if (hit != null) {
+                        prefixTaken(name, hit)
+                    } else {
+                        HoglakeException.CommitConflict(
+                            "cannot create contained namespace '$name': a file or upload was registered under its " +
+                                "prefix while it was being created",
+                        )
+                    }
+                }
+            }
             if (containment != null && maxLiveForContainment != null) {
                 tx.expectZero(
                     "SELECT CASE WHEN COUNT(*) >= ? THEN 1 ELSE 0 END FROM namespaces " +
@@ -2147,8 +2207,11 @@ class HogliteCatalogStore(
                 ) { CollidingNames.tableExists(name, ns.name) }
             } else if (existing != null) {
                 tx.expectOne(
-                    "SELECT COUNT(*) FROM tables WHERE id = ? AND dropped_snapshot IS NULL AND table_uuid = ?",
+                    "SELECT COUNT(*) FROM tables WHERE id = ? AND namespace_id = ? AND name = ? " +
+                        "AND dropped_snapshot IS NULL AND table_uuid = ?",
                     existing.tableId,
+                    ns.namespaceId,
+                    name,
                     existing.tableUuid.toString(),
                 ) { HoglakeException.CommitConflict("table '${ns.name}.$name' changed concurrently") }
             } else {
@@ -2230,8 +2293,11 @@ class HogliteCatalogStore(
                     retired,
                 )
                 tx.affectOne(
-                    "UPDATE tables SET dropped_snapshot = ${HogliteSchema.HEAD_SQL} WHERE id = ?",
+                    "UPDATE tables SET dropped_snapshot = ${HogliteSchema.HEAD_SQL} " +
+                        "WHERE id = ? AND namespace_id = ? AND name = ? AND dropped_snapshot IS NULL",
                     retired,
+                    ns.namespaceId,
+                    name,
                 ) { HoglakeException.CommitConflict("table '${ns.name}.$name' changed concurrently") }
                 tx.affectOne(
                     "UPDATE table_versions SET end_snapshot = ${HogliteSchema.HEAD_SQL} " +

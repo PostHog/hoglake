@@ -436,6 +436,32 @@ class HogliteJwtIntegrationTest {
                         }.status,
                     ).isEqualTo(HttpStatusCode.OK)
 
+                    // Contained namespace creation refuses a prefix already occupied by another table's file (409).
+                    val occupantTbl =
+                        client.post("/v1/catalogs/lake/namespaces/analytics/tables") {
+                            header(HttpHeaders.Authorization, "Bearer $writer")
+                            contentType(ContentType.Application.Json)
+                            setBody("""{"name":"occupant","columns":[{"name":"id","type":"long"}]}""")
+                        }
+                    assertThat(occupantTbl.status).isEqualTo(HttpStatusCode.Created)
+                    val occupantCommit =
+                        client.post("/v1/catalogs/lake/commit") {
+                            header(HttpHeaders.Authorization, "Bearer $writer")
+                            contentType(ContentType.Application.Json)
+                            setBody(
+                                """{"appends":[{"namespace":"analytics","table":"occupant",""" +
+                                    """"files":[{"path":"s3://example-customer/lake/data/occupied_ns/f.parquet",""" +
+                                    """"record_count":1,"file_size_bytes":64}]}]}""",
+                            )
+                        }
+                    assertThat(occupantCommit.status).isEqualTo(HttpStatusCode.OK)
+                    assertThat(
+                        client.post("$base/namespaces") {
+                            header(HttpHeaders.Authorization, "Bearer $rwSession")
+                            setBody("""{"name":"occupied_ns"}""")
+                        }.status,
+                    ).isEqualTo(HttpStatusCode.Conflict)
+
                     // 3. Incarnation isolation: a token pointing at another tenant ID (e.g. a dropped incarnation) gets 404.
                     val staleIncarnation = readSessionToken("opaque_999", writable = false)
                     assertThat(

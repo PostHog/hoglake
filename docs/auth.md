@@ -474,8 +474,8 @@ A dedicated client accesses local objects through local-only routes under `/v1/l
 
 List routes return paginated objects (`{"namespaces": [...], "next_after": "..."}` and `{"namespace_id": ..., "namespace": ..., "tables": [...], "next_after": "..."}`), with reserved namespaces filtered out before responding.
 Drop routes accept optional identity-fencing queries (`?namespace_id=` on namespace drop and `?table_uuid=` on table drop).
-A request on these routes always uses the dedicated verifier and forwards directly to the configured Hoglite owner named in the signed JWT (requiring a Hoglite owner build that implements the companion typed list and mutation routes).
-It never reaches a remote schema relay, a mount, or a legacy store.
+A request on these routes always uses the dedicated verifier and executes inside hoglake over the routed Hoglite backend's generic SQL API (`/query` and `/tx`), using the backend's configured database credential (`auth: "token"` or `auth: "none"`; `auth: "caller_jwt"` is rejected at startup when `HOGLAKE_READ_SESSION_PROFILE` is set).
+It never forwards the caller JWT to Hoglite, and never reaches a remote schema relay, a mount, or a legacy store.
 The server never redirects or rewrites it to an ordinary route.
 
 The routes answer as follows:
@@ -484,9 +484,9 @@ The routes answer as follows:
 - Another path under `/v1/local-only` answers `422`.
 - A disallowed method on a valid route answers `405` with the route's `Allow` header.
 - A missing or refused token answers `401`.
-- The owner's `401` for a token hoglake accepted maps as in [Backends that verify the token themselves](#backends-that-verify-the-token-themselves): `401` `token_expired`, `503` `backend_unavailable` with `Retry-After`, or `403` `backend_refused_authority`.
-- A verified session that names an unentitled catalog, a reserved mount, or a reserved namespace (including a remote schema) answers `404`. The server does not call the owner.
-- An eligible local namespace, table, or scan answers as the owner answers. An absent object is `404`.
+- A backend database credential failure (`401`/`403` from Hoglite under `auth: "token"` or `auth: "none"`) maps to `503` `backend_unavailable` rather than leaking backend auth state to the caller.
+- A verified session that names an unentitled catalog, a reserved mount, or a reserved namespace (including a remote schema) answers `404`. The server does not query Hoglite.
+- An eligible local namespace, table, view, or scan is authorized against persisted namespace containment in the same read snapshot or atomic write transaction. An absent or unauthorized object is `404`.
 
 The `501`, `422`, and `405` answers do not carry a marker.
 Every other answer carries the response header `X-Hoglake-Local-Only: true`.
@@ -496,12 +496,10 @@ Its answer does not carry the marker.
 A client reads a `404` as absence only when the marker is present.
 It must refuse every other answer without the marker.
 
-Hoglake sends the original token to the configured Hoglite owner.
-It does not retry with another token after a refusal.
-It does not fall back to legacy SQL after a refusal.
+Hoglake enforces all caller-session authorization, containment, writable-session admission, and primary-catalog storage prefix checks itself before issuing generic SQL to Hoglite.
+It does not fall back to another backend after a refusal.
 The public listener never selects the dedicated verifier, except on the four routes of a served namespace ("Read sessions on a remote schema").
 PostgreSQL catalogs do not support this path.
-The Hoglite owner must accept the dedicated profile on its typed reads.
 
 Table GET allows omitted `totals` or `totals=false`, sets `Cache-Control: no-store`, and omits totals.
 Scan GET requires canonical `snapshot` and `table_uuid` query parameters.

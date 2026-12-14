@@ -269,9 +269,10 @@ internal class HogliteViews(
                                 listOf(namespaceFence.expectedNamespaceId),
                             ),
                             HogliteStatement(
-                                "SELECT id, view_uuid, name, dialect, sql_text FROM views " +
+                                "SELECT id, view_uuid, dialect, sql_text, name FROM views " +
                                     "WHERE namespace = ? AND namespace_id = ? AND name = ? COLLATE NOCASE " +
-                                    "AND dropped_snapshot IS NULL ORDER BY name = ? DESC, name LIMIT 1",
+                                    "AND dropped_snapshot IS NULL ORDER BY name = ? DESC, name " +
+                                    "LIMIT ${NameResolution.CANDIDATE_LIMIT}",
                                 listOf(namespace, namespaceFence.expectedNamespaceId, name, name),
                             ),
                         ),
@@ -284,14 +285,21 @@ internal class HogliteViews(
                 if (liveNs.name != namespace || liveNs.containment != namespaceFence.expectedContainment) {
                     throw HoglakeException.NotFound("view")
                 }
-                val row = results[2].firstRow() ?: throw HoglakeException.NotFound("view")
+                val row =
+                    NameResolution.resolve(
+                        "view",
+                        name,
+                        results[2].rows,
+                        NameResolution.inNamespace(liveNs.name),
+                    ) { it[4].asString() }
+                        ?: throw HoglakeException.NotFound("view")
                 return@catalogOperation ViewInfo(
                     viewId = row[0].asLong(),
                     viewUuid = UUID.fromString(row[1].asString()),
                     namespace = liveNs.name,
-                    name = row[2].asString(),
-                    dialect = row[3].asString(),
-                    sql = row[4].asString(),
+                    name = row[4].asString(),
+                    dialect = row[2].asString(),
+                    sql = row[3].asString(),
                 )
             }
             // liveNamespace reads the meta row too: the catalog 404 first, as on the Postgres path.
