@@ -836,6 +836,70 @@ class UploadServiceIntegrationTest {
         }
     }
 
+    @Test
+    fun `upload claim namespace fence locks against concurrent containment updates through the insert`() {
+        val catalog = catalog()
+        val ns =
+            catalogs.createNamespace(
+                catalog,
+                "team_42",
+                "op",
+                "init",
+                com.posthog.hoglake.model.NamespaceContainment("team_id", 42L),
+            )
+        val fence = com.posthog.hoglake.store.NamespaceFence(ns.namespaceId, ns.containment)
+        val catId =
+            db.jdbi.withHandleUnchecked { h ->
+                h.createQuery("SELECT catalog_id FROM hog_catalog WHERE name = :name")
+                    .bind("name", catalog).mapTo(Long::class.java).one()
+            }
+        val pool = java.util.concurrent.Executors.newSingleThreadExecutor()
+        val holder = db.jdbi.open()
+        var claiming: java.util.concurrent.Future<*>? = null
+        try {
+            holder.begin()
+            val holderPid = holder.createQuery("SELECT pg_backend_pid()").mapTo(Int::class.java).one()
+            holder.createUpdate(
+                "UPDATE hog_namespace SET contained_value = 99 WHERE catalog_id = :cat AND namespace_id = :ns",
+            ).bind("cat", catId).bind("ns", ns.namespaceId).execute()
+
+            val uploadId = UUID.randomUUID()
+            claiming =
+                pool.submit {
+                    uploads.claim(
+                        catalog,
+                        uploadId,
+                        UUID.randomUUID(),
+                        "s3://bucket/$catalog/data/team_42",
+                        "data",
+                        namespaceFence = fence,
+                    )
+                }
+            awaitBlockedBy(holderPid, claiming)
+            holder.commit()
+
+            assertThatThrownBy {
+                try {
+                    claiming.get(10, java.util.concurrent.TimeUnit.SECONDS)
+                } catch (e: java.util.concurrent.ExecutionException) {
+                    throw e.cause ?: e
+                }
+            }.isInstanceOf(HoglakeException.Forbidden::class.java)
+
+            val inserted =
+                db.jdbi.withHandleUnchecked { h ->
+                    h.createQuery("SELECT count(*) FROM hog_upload WHERE catalog_id = :cat AND upload_id = :id")
+                        .bind("cat", catId).bind("id", uploadId).mapTo(Long::class.java).one()
+                }
+            assertThat(inserted).isZero()
+        } finally {
+            if (holder.isInTransaction) holder.rollback()
+            holder.close()
+            runCatching { claiming?.get(10, java.util.concurrent.TimeUnit.SECONDS) }
+            pool.shutdownNow()
+        }
+    }
+
     /** Waits until a session waits on a lock that the session [holderPid] holds, failing if [running] ends first. */
     private fun awaitBlockedBy(
         holderPid: Int,

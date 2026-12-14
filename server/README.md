@@ -1218,9 +1218,13 @@ It uses the server's object-store configuration, as PostgreSQL cleanup does.
 Per-call AWS identity remains separate work. Hoglite has no cleanup loop,
 catalog registry, or loop lease.
 Cleanup acts only on the catalog's trusted `data_path`. New catalog creation
-requires `HOGLAKE_HOGLITE_DATA_PATH_TEMPLATE` and sends an empty tenant PUT,
-so the template placement verifies `meta.data_path` without storing placement
-in Hoglite's manifest. Legacy tenants whose manifests still carry `data_path`
+sends `data_path` in the tenant PUT body: legacy engines persist it in the
+tenant manifest, enforce cross-tenant prefix overlap, and echo it in
+`X-Hoglite-Data-Path`, whereas dumb-DB engines ignore the field and rely on
+`HOGLAKE_HOGLITE_DATA_PATH_TEMPLATE` to anchor placement without storing it in
+Hoglite's manifest. When neither a placement template nor an engine-served
+`X-Hoglite-Data-Path` is available, creation is refused (`503`) before
+bootstrapping. Legacy tenants whose manifests still carry `data_path`
 serve it in `X-Hoglite-Data-Path`, which takes precedence over `meta.data_path`
 and must still match the template placement when a template is configured.
 Without `HOGLAKE_HOGLITE_DATA_PATH_TEMPLATE`, a tenant that serves no

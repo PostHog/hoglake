@@ -85,6 +85,7 @@ class UploadService(
                         SELECT namespace_id, name, contained_field, contained_value, contained_org
                         FROM hog_namespace
                         WHERE catalog_id = :catalogId AND namespace_id = :namespaceId AND NOT dropped
+                        FOR SHARE
                         """,
                     )
                         .bind("catalogId", catalogId)

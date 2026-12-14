@@ -393,12 +393,6 @@ class HogliteCatalogStore(
                 }
                 val before = probeTenant(name, tenantId)
                 if (before is TenantProbe.Bootstrapped) throw alreadyExists(name, dataPath, before.dataPath)
-                if (dataPathTemplate == null) {
-                    throw HoglakeException.BackendUnavailable(
-                        "cannot create Hoglite catalog '$name' without HOGLAKE_HOGLITE_DATA_PATH_TEMPLATE: " +
-                            "new catalogs require a configured placement template as their data_path trust anchor",
-                    )
-                }
                 val createdTenant =
                     try {
                         backendCall(name) { client.createTenant(tenantId, dataPath) }
@@ -411,6 +405,13 @@ class HogliteCatalogStore(
                         "tenant '$tenantId' already holds legacy manifest data_path " +
                             "'${Identifiers.cap(servedPath)}', which does not match requested " +
                             "data_path '${Identifiers.cap(dataPath)}'",
+                    )
+                }
+                if (dataPathTemplate == null && servedPath == null) {
+                    throw HoglakeException.BackendUnavailable(
+                        "cannot create Hoglite catalog '$name' without HOGLAKE_HOGLITE_DATA_PATH_TEMPLATE: " +
+                            "the engine returned no ${HogliteClient.DATA_PATH_HEADER} and no placement template " +
+                            "is configured",
                     )
                 }
                 probeForeignKeys(name, tenantId)

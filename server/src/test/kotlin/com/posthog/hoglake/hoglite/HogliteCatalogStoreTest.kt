@@ -1107,6 +1107,24 @@ class HogliteCatalogStoreTest {
     }
 
     @Test
+    fun `createCatalog without template accepts engine-served data_path and refuses when none is served`() {
+        val noTemplateStore = HogliteCatalogStore(client, { "t-$it-1" }, dataPathTemplate = null)
+
+        // Legacy engine echoes X-Hoglite-Data-Path: provisioning succeeds without a template.
+        echoHeader = true
+        val created = noTemplateStore.createCatalog("legacy_ok", "s3://bucket/legacy_ok", null, null)
+        assertThat(created.dataPath).isEqualTo("s3://bucket/legacy_ok")
+
+        // Dumb-DB engine serves no X-Hoglite-Data-Path: refused 503 before bootstrap when template is unset.
+        echoHeader = false
+        val refused = catchThrowable { noTemplateStore.createCatalog("no_anchor", "s3://bucket/no_anchor", null, null) }
+        assertThat(refused)
+            .isInstanceOf(HoglakeException.BackendUnavailable::class.java)
+            .hasMessageContaining("HOGLAKE_HOGLITE_DATA_PATH_TEMPLATE")
+        assertThat(tenants["t-no_anchor-1"]?.name).isNull()
+    }
+
+    @Test
     fun `createOrReplaceTable rejects initial files whose totals overflow 64-bit integer`() {
         seed("t-ov-1", "ov")
         tenants["t-ov-1"]!!.namespaces += Ns(1L, "ns")
