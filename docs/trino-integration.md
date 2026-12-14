@@ -95,6 +95,17 @@ too. The connector's unfiltered `count(*)` above has this gap today.
   the Parquet footer and the counts matched, or it wrote the object.
   Absent means false, so a reader that sees an older server falls back
   to reading the files.
+- A footer read verifies only under two conditions that today's
+  hydration does not check. The row-group counts are each non-negative
+  and summed with overflow detection; `FooterHydration` sums them with
+  an unchecked `sumOf`, so huge row groups can wrap to a small total
+  that matches `record_count`. And the object's actual length, taken
+  from the same read's response, equals the registered
+  `file_size_bytes`; `FooterFetch` hands the parser the registered
+  length on the ranged path, so an understated registration can land on
+  a parseable earlier footer inside a longer object. Either check
+  failing leaves the flag false (the hydration outcome itself is a
+  separate decision).
 - The server sets it in statements that already record those facts.
   The hydrator's flip to `provided`, on PostgreSQL and on Hoglite, sets
   it true. A compaction output also gets true, because
@@ -102,15 +113,20 @@ too. The connector's unfiltered `count(*)` above has this gap today.
   the survivor count it registers, and both backends use that executor.
   That holds when the writer returned no footer and the output registers
   `pending`: the server wrote the object, so its compaction insert sets
-  true regardless of `stats_state`, and the hydrator's later read does
-  not clear it. The field is false on a writer's registration, with or
-  without stats, on a hydration that ends `failed`, and on every row
+  true regardless of `stats_state`. A later hydration that ends
+  `failed` clears it: `markFailed` sets the flag false in the same
+  update, compaction output or not, because a failed read is evidence
+  against the count. The field is false on a writer's registration,
+  with or without stats, after any `failed` outcome, and on every row
   that exists before the column does.
-- Storage is one `NOT NULL DEFAULT false` column on `hog_data_file` and
-  on Hoglite's `files`. The migration adds it with no backfill, so every
-  existing file starts unverified. That is correct but means no file
-  written before the change is verified until something reads its
-  footer (see the open questions).
+- Storage is one `NOT NULL DEFAULT false` column on `hog_data_file`,
+  added by a migration with no backfill, so every existing file starts
+  unverified until something reads its footer (see the open questions).
+- Hoglite has no tenant migrations (`HogliteSchema`: the first schema
+  change after release must upgrade existing tenants first). Hoglite
+  therefore omits the field, which readers treat as false, until that
+  upgrade path exists; then its `files` table gains the same column
+  through it.
 - Neither the commit routes nor any request body changes. A writer
   cannot set the field; only the server's own footer read or its own
   compaction write sets it.
@@ -126,6 +142,14 @@ or deletes). Otherwise read the files.
   stats rows, and a deletion vector can remove the row that supplied an
   extremum. `MIN` and `MAX` stay on the file read until a separate
   proof of exact bounds for the surviving rows exists.
+- The flag describes the object the server read or wrote. Scans name
+  objects by path, without a version, so a reader may use the flag only
+  where storage guarantees that the object at that path cannot change
+  for the life of the snapshot (for example, writers cannot overwrite
+  or the bucket enforces object lock), or where the scan pins an object
+  version. Where neither holds, such as writers that hold their own
+  storage credentials and can replace a key, the reader keeps reading
+  the files.
 - The server establishes the count with its own storage access, not
   the caller's. A reader that relies on opening each object to enforce
   the caller's storage permissions must apply an equivalent check to
@@ -134,11 +158,11 @@ or deletes). Otherwise read the files.
   caller may not open. The served read-session scan already checks
   each returned path against the caller's verified grants.
 
-**Hoglite.** The same column and the same rule. Hoglite has no
-background hydrator loop, so its files are verified only by the bounded
-sweep that `/maintenance/rehydrate` runs and by compaction outputs.
-Until that changes, most Hoglite files stay unverified and readers keep
-reading them.
+**Hoglite.** No field until the tenant upgrade path exists (above).
+After that, the same column and rule apply. Hoglite has no background
+hydrator loop, so its files are verified only by the bounded sweep that
+`/maintenance/rehydrate` runs and by compaction outputs; most Hoglite
+files stay unverified and readers keep reading them.
 
 **Scale.** The field is written inside statements that already update
 the file row: no extra statement, lock, or object read on the commit
@@ -146,17 +170,24 @@ path. Scans read one more column from rows they already fetch.
 
 **Checklist.**
 
-- [ ] Migration on PostgreSQL and on Hoglite; the column in the scan
-  queries of both stores and of the mount relay.
-- [ ] Set it in the hydrator's `provided` flip (both stores) and in the
-  compaction output's insert (both stores).
+- [ ] Migration on PostgreSQL; the column in its scan queries and in
+  the mount relay.
+- [ ] Hoglite: a tenant upgrade path first, then the column through it.
+- [ ] Footer verification: overflow-checked, non-negative row-group sum;
+  the object's actual length from the read response equals
+  `file_size_bytes`.
+- [ ] Set it in the hydrator's `provided` flip and in the compaction
+  output's insert; clear it in `markFailed`.
 - [ ] `DataFile.record_count_verified` in `openapi/hoglake.yaml`, the
   pyhoglake model, and the DuckDB client's wire struct.
 - [ ] Stored-value tests: a client-stats registration scans `false`;
   a hydrated `pending` file scans `true`; a footer-count mismatch scans
   `false` (`failed`); a compaction output scans `true`, both when it
   registers `provided` and when it registers `pending`; an older row
-  scans `false`; the same answers on Hoglite.
+  scans `false`; a pending compaction output whose hydration fails
+  scans `false`; an understated `file_size_bytes` that lands on a
+  parseable earlier footer scans `false`; row groups whose counts
+  overflow to `record_count` scan `false`.
 - [ ] Wire tests: the field on `.../scan`, `.../scan/pages` and the
   served read-session scan; a mount relaying to a new host passes it
   through, and a relay to an old host omits it. A reader given the
@@ -174,6 +205,9 @@ path. Scans read one more column from rows they already fetch.
   deletion vector on the files that supply the extremum.
 - Should a `failed` file that `/maintenance/rehydrate` requeues keep
   `false` until its next successful read? This proposal says yes.
+- Should the server record the object version or ETag it verified and
+  return it with the flag, so a reader on mutable storage can pin the
+  read to the verified object instead of falling back?
 
 ## 1. Reads: everything rides the Iceberg connector
 
