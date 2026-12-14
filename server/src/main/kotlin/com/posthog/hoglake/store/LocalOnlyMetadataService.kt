@@ -435,6 +435,41 @@ internal object LocalOnlyMetadataService {
         return if (query.startsWith(prefix)) query.substring(prefix.length) else null
     }
 
+    private fun readContainmentFilter(
+        caller: Caller,
+        catalog: String,
+        allowedFields: Set<String>,
+    ): NamespaceContainmentFilter {
+        if (caller.kind != Caller.Kind.SCOPED) {
+            return NamespaceContainmentFilter(includeUncontained = true)
+        }
+        val hasCatalogRead = caller.catalogScopes[catalog]?.any { it.satisfies(Scope.READ) } == true
+        if (!hasCatalogRead) {
+            return NamespaceContainmentFilter(includeUncontained = true)
+        }
+        val allValueFields = mutableSetOf<String>()
+        val fieldValues = mutableMapOf<String, Set<Long>>()
+        for (field in allowedFields) {
+            when (val grant = caller.predicates[field]) {
+                is PredicateGrant.All -> if (grant.scope.satisfies(Scope.READ)) allValueFields += field
+                is PredicateGrant.Values -> {
+                    val vals =
+                        grant.values.entries
+                            .filter { (v, s) -> v > 0L && s.satisfies(Scope.READ) }
+                            .map { it.key }
+                            .toSet()
+                    if (vals.isNotEmpty()) fieldValues[field] = vals
+                }
+                null -> Unit
+            }
+        }
+        return NamespaceContainmentFilter(
+            includeUncontained = true,
+            allowedAllValueFields = allValueFields,
+            allowedFieldValues = fieldValues,
+        )
+    }
+
     private fun listNamespaces(
         store: CatalogStore,
         catalog: String,
@@ -444,6 +479,7 @@ internal object LocalOnlyMetadataService {
         cfg: Config,
     ): LocalOnlyResult =
         withScopedReadDeadline { deadline ->
+            val containmentFilter = readContainmentFilter(caller, catalog, allowedFields)
             val visible = mutableListOf<NamespaceInfo>()
             var cursor = after
             var hasMore = false
@@ -451,7 +487,8 @@ internal object LocalOnlyMetadataService {
                 if (System.nanoTime() - deadline >= 0L) {
                     throw HoglakeException.BackendUnavailable("scoped namespace listing timed out")
                 }
-                val (rawPage, backendMore) = store.listNamespacesPage(catalog, cursor, LIST_PAGE_LIMIT)
+                val (rawPage, backendMore) =
+                    store.listNamespacesPage(catalog, cursor, LIST_PAGE_LIMIT, containmentFilter)
                 for (ns in rawPage) {
                     if (!isReservedLocalNamespace(ns.name, cfg) &&
                         isContainmentAllowed(caller, catalog, ns.containment, allowedFields)

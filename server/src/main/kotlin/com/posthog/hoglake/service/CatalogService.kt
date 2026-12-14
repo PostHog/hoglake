@@ -1022,10 +1022,55 @@ class CatalogService(
         catalog: String,
         after: String? = null,
         limit: Int = 100,
+        containmentFilter: com.posthog.hoglake.store.NamespaceContainmentFilter? = null,
     ): Pair<List<NamespaceInfo>, Boolean> =
         jdbi.withHandleUnchecked { h ->
             val cat = requireCatalog(h, catalog)
+            if (containmentFilter != null && containmentFilter.isEmpty()) {
+                return@withHandleUnchecked emptyList<NamespaceInfo>() to false
+            }
             val bounded = limit.coerceIn(1, 1000)
+            val filterClause = StringBuilder()
+            val filterBinds = mutableListOf<Pair<String, Any>>()
+            if (containmentFilter != null) {
+                val disjuncts = mutableListOf<String>()
+                if (containmentFilter.includeUncontained) {
+                    disjuncts += "contained_field IS NULL"
+                }
+                val totalValueBinds = containmentFilter.allowedFieldValues.values.sumOf { it.size }
+                val allFields =
+                    if (totalValueBinds > 500) {
+                        (containmentFilter.allowedAllValueFields + containmentFilter.allowedFieldValues.keys).sorted()
+                    } else {
+                        containmentFilter.allowedAllValueFields.sorted()
+                    }
+                allFields.forEachIndexed { idx, field ->
+                    val name = "cf_all_$idx"
+                    disjuncts += "(contained_org IS NULL AND contained_field = :$name AND contained_value > 0)"
+                    filterBinds += name to field
+                }
+                if (totalValueBinds <= 500) {
+                    containmentFilter.allowedFieldValues.entries
+                        .filter { it.key !in containmentFilter.allowedAllValueFields && it.value.isNotEmpty() }
+                        .sortedBy { it.key }
+                        .forEachIndexed { fIdx, (field, values) ->
+                            val fName = "cf_val_$fIdx"
+                            filterBinds += fName to field
+                            val placeholders =
+                                values.sorted().mapIndexed { vIdx, v ->
+                                    val vName = "cv_${fIdx}_$vIdx"
+                                    filterBinds += vName to v
+                                    ":$vName"
+                                }.joinToString(", ")
+                            disjuncts +=
+                                "(contained_org IS NULL AND contained_field = :$fName " +
+                                "AND contained_value IN ($placeholders))"
+                        }
+                }
+                if (disjuncts.isNotEmpty()) {
+                    filterClause.append(" AND (").append(disjuncts.joinToString(" OR ")).append(")")
+                }
+            }
             val rows =
                 h.createQuery(
                     """
@@ -1033,12 +1078,16 @@ class CatalogService(
                     FROM hog_namespace
                     WHERE catalog_id = :catalogId AND NOT dropped
                       ${if (after != null) "AND name > :after" else ""}
+                      $filterClause
                     ORDER BY name ASC
                     LIMIT :limit
                     """,
                 )
                     .bind("catalogId", cat.catalogId)
-                    .also { if (after != null) it.bind("after", after) }
+                    .also { q ->
+                        if (after != null) q.bind("after", after)
+                        filterBinds.forEach { (k, v) -> q.bind(k, v) }
+                    }
                     .bind("limit", bounded + 1)
                     .map { rs, _ ->
                         val field = rs.getString("contained_field")

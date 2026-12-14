@@ -248,6 +248,7 @@ class ScopedNamespaceDispatchTest {
         var onBeforeDropTable: (() -> Unit)? = null
         var getTableCalls = 0
         var getViewCalls = 0
+        var listNamespacesPageCalls = 0
 
         val store: CatalogStore =
             Proxy.newProxyInstance(
@@ -259,12 +260,16 @@ class ScopedNamespaceDispatchTest {
                     "listNamespaces" -> namespaces.values.toList()
                     "listNamespacesPage" -> {
                         usedKeysetListing = true
+                        listNamespacesPageCalls++
                         lastReadDeadlineNanos = com.posthog.hoglake.hoglite.HogliteClient.activeDeadlineNanos()
                         val after = args!![1] as String?
                         val limit = args[2] as Int
+                        val filter =
+                            args.getOrNull(3) as? com.posthog.hoglake.store.NamespaceContainmentFilter
                         val filtered =
                             namespaces.values.sortedBy { it.name }
                                 .let { l -> if (after != null) l.filter { it.name > after } else l }
+                                .let { l -> if (filter != null) l.filter { filter.matches(it.containment) } else l }
                         filtered.take(limit) to (filtered.size > limit)
                     }
                     "getNamespace" -> findNs(args!![1] as String)
@@ -1749,5 +1754,25 @@ class ScopedNamespaceDispatchTest {
             assertThat(fake.getViewCalls).isEqualTo(getViewBeforeDrop)
             assertThat(mapper.readTree(dropHugeView.bodyAsText())["view_uuid"].asText()).isEqualTo(hugeUuid.toString())
             assertThat(fake.views).doesNotContainKey("reports" to "b_huge")
+
+            // Sparse namespace listing pushes containment filtering into the backend so hundreds of other
+            // teams' namespaces do not require multi-page scanning or hit the scoped read deadline.
+            for (i in 1..500) {
+                val otherName = "other_team_${i.toString().padStart(4, '0')}"
+                fake.namespaces[otherName] =
+                    NamespaceInfo(10_000L + i, otherName, NamespaceContainment("team_id", 9000L + i))
+            }
+            fake.namespaces["z_team42_sparse"] =
+                NamespaceInfo(20_001L, "z_team42_sparse", NamespaceContainment("team_id", 42L))
+            val callsBeforeSparse = fake.listNamespacesPageCalls
+            val sparseResp =
+                client.get("$base/namespaces") {
+                    header(HttpHeaders.Authorization, "Bearer $rwTok")
+                }
+            assertThat(sparseResp.status).isEqualTo(HttpStatusCode.OK)
+            val sparseNames = mapper.readTree(sparseResp.bodyAsText())["namespaces"].map { it["name"].asText() }
+            assertThat(sparseNames).contains("reports", "z_team42_sparse")
+            assertThat(sparseNames.none { it.startsWith("other_team_") }).isTrue()
+            assertThat(fake.listNamespacesPageCalls - callsBeforeSparse).isEqualTo(1)
         }
 }

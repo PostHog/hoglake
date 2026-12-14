@@ -58,6 +58,30 @@ data class NamespaceFence(
 }
 
 /**
+ * Optional backend-side containment predicate for [CatalogStore.listNamespacesPage].
+ * Matches namespaces whose containment is either absent (when [includeUncontained] is true)
+ * or has `contained_org IS NULL`, `contained_value > 0`, and either `contained_field` in
+ * [allowedAllValueFields] or `(contained_field, contained_value)` in [allowedFieldValues].
+ */
+data class NamespaceContainmentFilter(
+    val includeUncontained: Boolean,
+    val allowedAllValueFields: Set<String> = emptySet(),
+    val allowedFieldValues: Map<String, Set<Long>> = emptyMap(),
+) {
+    fun matches(containment: NamespaceContainment?): Boolean {
+        if (containment == null) return includeUncontained
+        if (containment.org != null || containment.value <= 0L) return false
+        if (containment.field in allowedAllValueFields) return true
+        return allowedFieldValues[containment.field]?.contains(containment.value) == true
+    }
+
+    fun isEmpty(): Boolean =
+        !includeUncontained &&
+            allowedAllValueFields.isEmpty() &&
+            allowedFieldValues.values.all { it.isEmpty() }
+}
+
+/**
  * The catalog persistence seam. The core `/v1` catalog routes and the
  * scan route call these operations and nothing else.
  *
@@ -132,11 +156,16 @@ interface CatalogStore {
         catalog: String,
         after: String? = null,
         limit: Int = 100,
+        containmentFilter: NamespaceContainmentFilter? = null,
     ): Pair<List<NamespaceInfo>, Boolean> {
+        if (containmentFilter != null && containmentFilter.isEmpty()) return emptyList<NamespaceInfo>() to false
         val filtered =
             listNamespaces(catalog)
                 .sortedBy { it.name }
                 .let { list -> if (after != null) list.filter { it.name > after } else list }
+                .let { list ->
+                    if (containmentFilter != null) list.filter { containmentFilter.matches(it.containment) } else list
+                }
         val hasMore = filtered.size > limit
         return filtered.take(limit) to hasMore
     }

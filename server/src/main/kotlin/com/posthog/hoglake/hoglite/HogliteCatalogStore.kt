@@ -62,6 +62,7 @@ import com.posthog.hoglake.service.columnsByFieldId
 import com.posthog.hoglake.service.requireOperationMetadata
 import com.posthog.hoglake.storage.StoragePrefix
 import com.posthog.hoglake.store.CatalogStore
+import com.posthog.hoglake.store.NamespaceContainmentFilter
 import com.posthog.hoglake.store.NamespaceFence
 import java.time.Instant
 import java.util.UUID
@@ -1501,19 +1502,59 @@ class HogliteCatalogStore(
         catalog: String,
         after: String?,
         limit: Int,
+        containmentFilter: NamespaceContainmentFilter?,
     ): Pair<List<NamespaceInfo>, Boolean> =
         catalogOperation(catalog) {
             val bounded = limit.coerceIn(1, LISTING_PAGE_SIZE)
             meta(catalog)
-            val rows =
-                queryCatalog(
-                    catalog,
+            if (containmentFilter != null && containmentFilter.isEmpty()) {
+                return emptyList<NamespaceInfo>() to false
+            }
+            val sql =
+                StringBuilder(
                     "SELECT $NAMESPACE_COLUMNS FROM namespaces INDEXED BY namespaces_live " +
-                        "WHERE dropped_snapshot IS NULL" +
-                        (if (after == null) "" else " AND name > ?") +
-                        " ORDER BY name LIMIT ${bounded + 1}",
-                    *(if (after == null) emptyArray() else arrayOf(after)),
-                ).rows
+                        "WHERE dropped_snapshot IS NULL",
+                )
+            val args = mutableListOf<Any?>()
+            if (after != null) {
+                sql.append(" AND name > ?")
+                args += after
+            }
+            if (containmentFilter != null) {
+                val disjuncts = mutableListOf<String>()
+                if (containmentFilter.includeUncontained) {
+                    disjuncts += "contained_field IS NULL"
+                }
+                val totalValueBinds = containmentFilter.allowedFieldValues.values.sumOf { it.size }
+                val allFields =
+                    if (totalValueBinds > 500) {
+                        (containmentFilter.allowedAllValueFields + containmentFilter.allowedFieldValues.keys).sorted()
+                    } else {
+                        containmentFilter.allowedAllValueFields.sorted()
+                    }
+                for (field in allFields) {
+                    disjuncts += "(contained_field = ? AND contained_value > 0)"
+                    args += field
+                }
+                if (totalValueBinds <= 500) {
+                    for (
+                    (field, values) in containmentFilter.allowedFieldValues.entries
+                        .filter { it.key !in containmentFilter.allowedAllValueFields && it.value.isNotEmpty() }
+                        .sortedBy { it.key }
+                    ) {
+                        val sortedValues = values.sorted()
+                        val placeholders = List(sortedValues.size) { "?" }.joinToString(", ")
+                        disjuncts += "(contained_field = ? AND contained_value IN ($placeholders))"
+                        args += field
+                        args.addAll(sortedValues)
+                    }
+                }
+                if (disjuncts.isNotEmpty()) {
+                    sql.append(" AND (").append(disjuncts.joinToString(" OR ")).append(")")
+                }
+            }
+            sql.append(" ORDER BY name LIMIT ${bounded + 1}")
+            val rows = queryCatalog(catalog, sql.toString(), *args.toTypedArray()).rows
             val hasMore = rows.size > bounded
             return rows.take(bounded).map { namespaceInfo(it) } to hasMore
         }
@@ -3391,6 +3432,15 @@ class HogliteCatalogStore(
                     currentTableUuid = t.tableUuid,
                 )
             }
+            // Guard resolved namespace and stored table name in-tx so a concurrent rename
+            // (which preserves table_id and table_uuid) cannot truncate the renamed table.
+            tx.expectOne(
+                "SELECT COUNT(*) FROM tables WHERE id = ? AND namespace_id = ? AND name = ? " +
+                    "AND dropped_snapshot IS NULL",
+                t.tableId,
+                t.namespaceId,
+                t.name,
+            ) { HoglakeException.NotFound("table '$namespace.$table' in catalog '$catalog'") }
             tx.allocateDdlSnapshot()
             tx.insertSnapshotRow(author, message)
             // End every live file and DV at the new snapshot and zero the

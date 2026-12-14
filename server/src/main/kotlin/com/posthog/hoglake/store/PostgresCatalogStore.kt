@@ -97,7 +97,8 @@ class PostgresCatalogStore(
         catalog: String,
         after: String?,
         limit: Int,
-    ): Pair<List<NamespaceInfo>, Boolean> = catalogs.listNamespacesPage(catalog, after, limit)
+        containmentFilter: NamespaceContainmentFilter?,
+    ): Pair<List<NamespaceInfo>, Boolean> = catalogs.listNamespacesPage(catalog, after, limit, containmentFilter)
 
     override fun getNamespace(
         catalog: String,

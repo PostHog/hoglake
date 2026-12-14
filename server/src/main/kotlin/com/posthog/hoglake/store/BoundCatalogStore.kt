@@ -106,9 +106,10 @@ internal class BoundCatalogStore(
         catalog: String,
         after: String?,
         limit: Int,
+        containmentFilter: NamespaceContainmentFilter?,
     ): Pair<List<NamespaceInfo>, Boolean> {
         grant.open(catalog)
-        val (page, more) = inner.listNamespacesPage(catalog, after, limit)
+        val (page, more) = inner.listNamespacesPage(catalog, after, limit, containmentFilter)
         return grant.readable(catalog, page) { it.containment } to more
     }
 

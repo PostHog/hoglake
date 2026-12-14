@@ -770,6 +770,140 @@ class HogliteJwtIntegrationTest {
                             )
                         },
                     ).isInstanceOf(HoglakeException.NotFound::class.java)
+
+                    // Backend containment filtering on listNamespacesPage skips hidden teams' namespaces in SQL.
+                    for (i in 1..5) {
+                        store.createNamespace(
+                            "lake",
+                            "hidden_team_$i",
+                            "op",
+                            "seed",
+                            containment = com.posthog.hoglake.model.NamespaceContainment("team_id", 1000L + i),
+                        )
+                    }
+                    val (filteredNs, filteredMore) =
+                        store.listNamespacesPage(
+                            "lake",
+                            null,
+                            10,
+                            com.posthog.hoglake.store.NamespaceContainmentFilter(
+                                includeUncontained = false,
+                                allowedFieldValues = mapOf("team_id" to setOf(99L)),
+                            ),
+                        )
+                    assertThat(filteredNs.map { it.name }).containsExactly("team_42")
+                    assertThat(filteredMore).isFalse()
+
+                    // Truncate table fences the resolved stored table name in-tx: if the table is renamed between
+                    // lookup and the truncate /tx, truncate fails with NotFound and leaves the renamed table's
+                    // live files intact.
+                    val truncTbl =
+                        store.createTable(
+                            "lake",
+                            "team_42",
+                            "trunc_old",
+                            listOf(com.posthog.hoglake.model.ColumnDef("id", com.posthog.hoglake.model.ColType.LONG)),
+                            "op",
+                            "init",
+                        )
+                    store.commit(
+                        "lake",
+                        com.posthog.hoglake.model.CommitRequest(
+                            readSnapshot = truncTbl.readSnapshotId,
+                            author = "op",
+                            message = "add file",
+                            appends =
+                                listOf(
+                                    com.posthog.hoglake.model.TableAppend(
+                                        namespace = "team_42",
+                                        table = "trunc_old",
+                                        files =
+                                            listOf(
+                                                com.posthog.hoglake.model.FileRegistration(
+                                                    path =
+                                                        "s3://example-customer/lake/data/team_42/trunc_old/f1.parquet",
+                                                    recordCount = 5L,
+                                                    fileSizeBytes = 100L,
+                                                ),
+                                            ),
+                                    ),
+                                ),
+                        ),
+                    )
+                    val upstream = HttpClient.newHttpClient()
+                    val renamedOnTx = java.util.concurrent.atomic.AtomicBoolean(false)
+                    val proxy = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress(0), 0)
+                    proxy.createContext("/") { ex ->
+                        val bodyBytes = ex.requestBody.readAllBytes()
+                        if (ex.requestURI.path.endsWith("/tx") &&
+                            String(bodyBytes).contains("\"txid\":\"truncate-") &&
+                            renamedOnTx.compareAndSet(false, true)
+                        ) {
+                            store.alters.alterTable(
+                                "lake",
+                                "team_42",
+                                "trunc_old",
+                                listOf(com.posthog.hoglake.model.AlterOp.RenameTable("trunc_new")),
+                                author = "op",
+                                message = "concurrent rename",
+                            )
+                        }
+                        val req =
+                            HttpRequest.newBuilder(URI.create(engine.url() + ex.requestURI.rawPath))
+                                .method(
+                                    ex.requestMethod,
+                                    if (bodyBytes.isEmpty()) {
+                                        HttpRequest.BodyPublishers.noBody()
+                                    } else {
+                                        HttpRequest.BodyPublishers.ofByteArray(bodyBytes)
+                                    },
+                                )
+                                .apply {
+                                    ex.requestHeaders.getFirst("Authorization")?.let { header("Authorization", it) }
+                                    ex.requestHeaders.getFirst("Content-Type")?.let { header("Content-Type", it) }
+                                }
+                                .build()
+                        val res = upstream.send(req, HttpResponse.BodyHandlers.ofByteArray())
+                        res.headers().firstValue("Content-Type").ifPresent {
+                            ex.responseHeaders.add("Content-Type", it)
+                        }
+                        res.headers().firstValue(HogliteClient.DATA_PATH_HEADER).ifPresent {
+                            ex.responseHeaders.add(HogliteClient.DATA_PATH_HEADER, it)
+                        }
+                        ex.sendResponseHeaders(res.statusCode(), res.body().size.toLong())
+                        ex.responseBody.use { it.write(res.body()) }
+                    }
+                    proxy.start()
+                    try {
+                        val proxyStore =
+                            HogliteCatalogStore(
+                                HogliteClient.fromConfig(
+                                    HogliteBackend(
+                                        id = UUID.fromString(backendId),
+                                        url = "http://127.0.0.1:${proxy.address.port}",
+                                        authMode = "token",
+                                        bearerToken = dbSecret,
+                                    ),
+                                ),
+                                { "opaque_warn" },
+                            )
+                        val racedTruncate =
+                            org.assertj.core.api.Assertions.catchThrowable {
+                                proxyStore.truncateTable(
+                                    "lake",
+                                    "team_42",
+                                    "trunc_old",
+                                    truncTbl.tableUuid,
+                                    "op",
+                                    "raced truncate",
+                                )
+                            }
+                        assertThat(racedTruncate).isInstanceOf(HoglakeException.NotFound::class.java)
+                        assertThat(renamedOnTx.get()).isTrue()
+                        assertThat(store.listFiles("lake", "team_42", "trunc_new")).hasSize(1)
+                    } finally {
+                        proxy.stop(0)
+                    }
                 }
             }
         }
