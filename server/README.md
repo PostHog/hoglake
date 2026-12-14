@@ -3402,8 +3402,8 @@ transaction (`observability/`):
   and is never read from its own manifest for them.
   The six EXTENDED groups — the gauges that replaced the DuckLake
   catalog-metrics cron's (millpond `tools/ducklake_metrics.py`) — run
-  ONLY where `HOGLAKE_MAINTENANCE_SUMMARY_INTERVAL_MS > 0`, i.e. on the
-  maintenance pod, so API replicas do not each publish the same
+  on the dedicated `metrics` worker or, in combined mode, where
+  `HOGLAKE_MAINTENANCE_SUMMARY_INTERVAL_MS > 0`, so API replicas do not each publish the same
   instance-wide series (a `sum by (table)` would otherwise multiply by
   the replica count):
   - Per table, `{catalog, namespace, table}` (separate labels, as on
@@ -3652,6 +3652,53 @@ running), and structured, bounded shutdown (cancel + join, 5s cap).
 `Main.kt` = migrate (under an advisory lock, so replicas don't race
 DDL) → assemble → start loops → start the metrics listener (when
 `HOGLAKE_METRICS_PORT` > 0) → serve.
+
+#### One maintenance service per Deployment
+
+Run the same server image once per role. For example, set
+`HOGLAKE_MAINTENANCE_SERVICE=cleanup` and `HOGLAKE_CLEANUP_INTERVAL_MS=60000`.
+The process starts one loop, with the usual immediate first tick, and exposes
+only probes and metrics. It masks every other PostgreSQL loop interval **before**
+pool sizing and constructs the selected service before readiness. Other config
+validation still applies. Leave the selector **unset** for existing servers,
+including API replicas. A blank, unknown or comma-separated selector fails boot,
+as do a nonpositive selected interval, `HOGLAKE_API_ENABLED=true`, a public
+listener or `HOGLAKE_DEFAULT_BACKEND=none`. These workers drive PostgreSQL;
+Hoglite has no background maintenance driver here. Its health sampler stays
+on the existing servers, as do manual maintenance endpoints.
+
+| Selector | Interval variable (prefix `HOGLAKE_`) | Initial scaling policy |
+|---|---|---|
+| `compaction` | `COMPACTION_INTERVAL_MS` (required) | Scale on sustained small-file growth. Claims share work; use unique pod names and private spill volumes. |
+| `cleanup` | `CLEANUP_INTERVAL_MS` | Scale on undrained paths. Replicas and `CLEANUP_WORKERS` multiply concurrent claims. |
+| `hydrator` | `HYDRATOR_INTERVAL_MS` | Scale on pending files. Watch database and object-store saturation. |
+| `expiry` | `EXPIRY_INTERVAL_MS` | Start with one. Extra sweeps contend for each catalog's commit lock. |
+| `retirement` | `RETIREMENT_INTERVAL_MS` (required) | Start with one. Single-flight per catalog; cleanup throughput limits progress. |
+| `reindex` | `REINDEX_INTERVAL_MS` (required) | One per database. The hourly gate remains. Bloat gauges refresh after each poll, so a long rebuild delays refresh. |
+| `maintenance_summary` | `MAINTENANCE_SUMMARY_INTERVAL_MS` | Start with one. Extra replicas can work on different catalogs. Keep compaction policy identical to the API and compactor. |
+| `metrics` | `METRICS_INTERVAL_MS` | Keep one running independently of the workers it measures. Publishes core and extended groups. |
+
+Change the Deployments and KEDA ScaledObjects in `PostHog/charts`. Disable each
+moved interval on the old maintenance Deployment before enabling its replacement.
+Keep core metrics on API replicas for `/v1/info` and catalog totals. Stop the old
+extended publisher when switching to `metrics`. Roll back by stopping the new
+worker before restoring its old interval. Never roll a dedicated Deployment
+back to an image that ignores the selector: it can run every inherited loop.
+
+For KEDA's Prometheus scaler, scope to one database and the dedicated metrics
+Deployment. For example, with `job="hoglake-metrics"` unique to that Deployment,
+use `sum(max by (catalog) (hoglake_removal_queue_depth{job="hoglake-metrics"}))`
+with `AverageValue` and a threshold in paths per replica. Use the same pattern
+for `hoglake_stats_pending_files`. Deduplicate before summing during rollouts.
+`hoglake_table_small_files` is sampled, capped per catalog and includes files
+that cannot yet form a group. Track `hoglake_table_series_truncated` and
+`hoglake_live_totals_age_seconds` before using it as a compaction signal.
+Alert on stale `hoglake_metrics_last_sample_epoch` and absent scrapes. Start
+with at least one replica per enabled service: cleanup also purges receipts
+and ledgers when the path queue is empty. Set scale-down stabilization to
+cover a sweep and cap replicas against the database connection budget:
+sum `(HOGLAKE_DB_POOL_SIZE + 1 probe) × peak replicas` across workers and API,
+including rollout surge. The existing four-connection reserve still applies.
 
 **Every route handler's blocking work runs off the Netty event loop**
 (`api/BlockingDispatch.kt`, #218): one interceptor in its own phase,
