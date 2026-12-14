@@ -43,7 +43,6 @@ internal data class CleanupSettleOutcome(
     val removed: Long,
     val missing: Long,
     val missedSettleCount: Long,
-    val missedRows: List<CleanupMissedRow>,
     val trueViolationIds: Set<Long>,
     val bumpedFailedIds: Set<Long>,
 )
@@ -75,6 +74,7 @@ internal interface CleanupStorage {
         drainedByOutcome: Map<String, List<Long>>,
         violations: List<CleanupEntry>,
         failed: List<CleanupEntry>,
+        onMissedRows: (List<CleanupMissedRow>) -> Unit,
     ): CleanupSettleOutcome
 
     /** Optional hook invoked when a single-path object delete throws (e.g. to escalate fatal/poison errors). */
@@ -227,39 +227,55 @@ internal object CleanupDrainExecutor {
             }
         }
 
-        val settled = storage.settleSubBatch(worker, drainedByOutcome, violations, failed)
         val events = mutableListOf<PathEvent>()
+        val missedViolationEvents = mutableListOf<PathEvent>()
         var registeredAfterDelete = 0L
 
-        for (row in settled.missedRows) {
-            if (row.drainedOutcome == "registered" && row.path in removedPaths) {
-                log.error {
-                    "cleanup: removal_id ${row.removalId} path '${row.path}' was " +
-                        "settled 'registered' by a compaction group AFTER this " +
-                        "sub-batch deleted the object — invariant violation"
-                }
-                events +=
-                    PathEvent(
-                        "cleanup_violation",
-                        row.path,
-                        "invariant_violation",
-                        "removal_id=${row.removalId} registered after this drain deleted the object",
-                    )
-                registeredAfterDelete++
-            } else if (row.claimedBy != null && row.claimedBy != worker) {
-                log.warn {
-                    "cleanup: removal_id ${row.removalId} is now claimed by " +
-                        "'${row.claimedBy}' rather than '$worker' — this worker's " +
-                        "lease lapsed while it was working; the new claimant settles it"
-                }
-            } else {
-                log.warn {
-                    "cleanup: removal_id ${row.removalId} was settled by another " +
-                        "writer ('${row.drainedOutcome}') before this sub-batch " +
-                        "could; leaving it alone and not counting it as '${row.attemptedOutcome}'"
+        fun classifyMissed(rows: List<CleanupMissedRow>) {
+            for (row in rows) {
+                if (row.drainedOutcome == "registered" && row.path in removedPaths) {
+                    log.error {
+                        "cleanup: removal_id ${row.removalId} path '${row.path}' was " +
+                            "settled 'registered' by a compaction group AFTER this " +
+                            "sub-batch deleted the object — invariant violation"
+                    }
+                    val ev =
+                        PathEvent(
+                            "cleanup_violation",
+                            row.path,
+                            "invariant_violation",
+                            "removal_id=${row.removalId} registered after this drain deleted the object",
+                        )
+                    events += ev
+                    missedViolationEvents += ev
+                    registeredAfterDelete++
+                } else if (row.claimedBy != null && row.claimedBy != worker) {
+                    log.warn {
+                        "cleanup: removal_id ${row.removalId} is now claimed by " +
+                            "'${row.claimedBy}' rather than '$worker' — this worker's " +
+                            "lease lapsed while it was working; the new claimant settles it"
+                    }
+                } else {
+                    log.warn {
+                        "cleanup: removal_id ${row.removalId} was settled by another " +
+                            "writer ('${row.drainedOutcome}') before this sub-batch " +
+                            "could; leaving it alone and not counting it as '${row.attemptedOutcome}'"
+                    }
                 }
             }
         }
+
+        val settled =
+            try {
+                storage.settleSubBatch(worker, drainedByOutcome, violations, failed, ::classifyMissed)
+            } catch (e: Throwable) {
+                // Flush confirmed registered-after-delete audit events even if later attempt
+                // bookkeeping fails, since the S3 delete and the competing registration already happened.
+                for (ev in missedViolationEvents) {
+                    runCatching { Audit.event(ev.action, catalog, ev.path, outcome = ev.outcome, detail = ev.detail) }
+                }
+                throw e
+            }
 
         for (entry in violations) {
             if (entry.removalId in settled.trueViolationIds) {

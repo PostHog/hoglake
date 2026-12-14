@@ -19,6 +19,7 @@ internal class HogliteMaintenanceStatusStorage(
     private val store: HogliteCatalogStore,
 ) : MaintenanceStatusStorage {
     override val looplessTasks: Set<MaintenanceTask> = LOOPLESS
+    override val fractionalCleanupAge: Boolean = true
 
     override fun readCatalogStatus(
         catalog: String,

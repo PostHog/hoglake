@@ -166,7 +166,8 @@ class MaintenanceAdaptersUnificationTest {
             )
         val deletedBulk = mutableListOf<String>()
         val deletedStaging = mutableListOf<String>()
-        val seenAfterIds = mutableListOf<Long>()
+        val seenBulkAfterIds = mutableListOf<Long>()
+        val seenStagingAfterIds = mutableListOf<Long>()
 
         val objects =
             object : RemovalStore(
@@ -195,7 +196,7 @@ class MaintenanceAdaptersUnificationTest {
                     staging: Boolean,
                     afterId: Long,
                 ): List<CleanupEntry> {
-                    seenAfterIds += afterId
+                    if (staging) seenStagingAfterIds += afterId else seenBulkAfterIds += afterId
                     val src = if (staging) stagingRows else bulkRows
                     val taken = src.filter { it.removalId > afterId }.take(want)
                     src.removeAll(taken.toSet())
@@ -215,6 +216,7 @@ class MaintenanceAdaptersUnificationTest {
                     drainedByOutcome: Map<String, List<Long>>,
                     violations: List<CleanupEntry>,
                     failed: List<CleanupEntry>,
+                    onMissedRows: (List<CleanupMissedRow>) -> Unit,
                 ): CleanupSettleOutcome {
                     val deletedIds = drainedByOutcome["deleted"].orEmpty()
                     val absentIds = drainedByOutcome["absent"].orEmpty()
@@ -232,11 +234,11 @@ class MaintenanceAdaptersUnificationTest {
                         } else {
                             emptyList()
                         }
+                    if (missed.isNotEmpty()) onMissedRows(missed)
                     return CleanupSettleOutcome(
                         removed = (deletedIds.size - missed.size).toLong(),
                         missing = absentIds.size.toLong(),
                         missedSettleCount = missed.size.toLong(),
-                        missedRows = missed,
                         trueViolationIds = violations.map { it.removalId }.toSet(),
                         bumpedFailedIds = failed.map { it.removalId }.toSet(),
                     )
@@ -250,7 +252,7 @@ class MaintenanceAdaptersUnificationTest {
                 objects = objects,
                 worker = "w1",
                 batchSize = 10,
-                subBatchSize = 10,
+                subBatchSize = 2,
                 stagingSubBatch = 10,
                 handled = mutableSetOf(),
                 dataPathPrefix = "s3://bucket/cat/",
@@ -268,6 +270,8 @@ class MaintenanceAdaptersUnificationTest {
         assertThat(tally.stillReferenced).isEqualTo(2L)
         assertThat(tally.objectsRemoved).isEqualTo(2L)
         assertThat(tally.settledElsewhere).isEqualTo(1L)
-        assertThat(seenAfterIds).contains(0L)
+        // Both bulk and staging cursors advanced past each claimed sub-batch.
+        assertThat(seenBulkAfterIds).containsExactly(0L, 2L, 4L)
+        assertThat(seenStagingAfterIds).containsExactly(0L, 5L)
     }
 }

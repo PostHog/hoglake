@@ -215,13 +215,13 @@ internal class HogliteCleanup(
             drainedByOutcome: Map<String, List<Long>>,
             violations: List<CleanupEntry>,
             failed: List<CleanupEntry>,
+            onMissedRows: (List<CleanupMissedRow>) -> Unit,
         ): CleanupSettleOutcome {
             val tx = HogliteTx()
             val now = HogliteSchema.now()
             var removed = 0L
             var missing = 0L
             var missedSettleCount = 0L
-            val missedRows = mutableListOf<CleanupMissedRow>()
             val settleStmts = LinkedHashMap<String, Pair<List<Long>, Int>>()
             for ((outcome, ids) in drainedByOutcome) {
                 if (ids.isEmpty()) continue
@@ -251,7 +251,7 @@ internal class HogliteCleanup(
                 missedSettleCount += missedCount
                 if (outcome == "deleted") removed = settled else missing = settled
                 if (missedCount > 0) {
-                    missedRows +=
+                    val batchMissed =
                         store.queryCatalog(
                             catalog,
                             "SELECT id, path, drained_outcome, claimed_by FROM removals " +
@@ -268,6 +268,9 @@ internal class HogliteCleanup(
                                     attemptedOutcome = outcome,
                                 )
                             }
+                    // Log/record confirmed missed settles immediately before subsequent bump
+                    // transactions so a bump failure can never hide a registered-after-delete diagnostic.
+                    onMissedRows(batchMissed)
                 }
             }
             val trueViolationIds = bumpAttempts(catalog, worker, violations.map { it.removalId })
@@ -276,7 +279,6 @@ internal class HogliteCleanup(
                 removed = removed,
                 missing = missing,
                 missedSettleCount = missedSettleCount,
-                missedRows = missedRows,
                 trueViolationIds = trueViolationIds,
                 bumpedFailedIds = bumpedFailedIds,
             )

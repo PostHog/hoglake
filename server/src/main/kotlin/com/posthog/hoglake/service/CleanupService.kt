@@ -1149,12 +1149,12 @@ class CleanupService(
             drainedByOutcome: Map<String, List<Long>>,
             violations: List<CleanupEntry>,
             failed: List<CleanupEntry>,
+            onMissedRows: (List<CleanupMissedRow>) -> Unit,
         ): CleanupSettleOutcome =
             jdbi.inTransactionUnchecked { h ->
                 var removed = 0L
                 var missing = 0L
                 var missedSettleCount = 0L
-                val missedRows = mutableListOf<CleanupMissedRow>()
                 for ((outcome, ids) in drainedByOutcome) {
                     if (ids.isEmpty()) continue
                     val settled =
@@ -1167,7 +1167,7 @@ class CleanupService(
                             .list()
                     val missed = ids - settled.toSet()
                     if (missed.isNotEmpty()) {
-                        missedRows += missedRows(h, catalogId, missed, outcome)
+                        onMissedRows(missedRows(h, catalogId, missed, outcome))
                     }
                     missedSettleCount += missed.size
                     when (outcome) {
@@ -1181,7 +1181,6 @@ class CleanupService(
                     removed = removed,
                     missing = missing,
                     missedSettleCount = missedSettleCount,
-                    missedRows = missedRows,
                     trueViolationIds = trueViolationIds,
                     bumpedFailedIds = bumpedFailedIds,
                 )
