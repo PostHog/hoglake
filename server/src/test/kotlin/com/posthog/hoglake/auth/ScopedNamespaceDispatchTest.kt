@@ -1851,7 +1851,8 @@ class ScopedNamespaceDispatchTest {
                 }
             assertThat(badGrantCtas.status).isEqualTo(HttpStatusCode.Forbidden)
 
-            // Writable session forwards in-grant CTAS, alter, truncate, and view CRUD/rename.
+            // Writable session forwards in-grant CTAS (including nested list/map/struct children),
+            // alter, truncate, and view CRUD/rename.
             body = tableSuccess
             assertThat(
                 client.post("$localBase/tables") {
@@ -1861,13 +1862,62 @@ class ScopedNamespaceDispatchTest {
                         """
                         {
                           "name": "ctas_ok",
-                          "columns": [{"name": "id", "type": "long", "nullable": true}],
+                          "columns": [
+                            {"name": "id", "type": "long", "type_params": null, "nullable": true},
+                            {
+                              "name": "tags",
+                              "type": "list",
+                              "type_params": null,
+                              "nullable": true,
+                              "children": [
+                                {"name": "element", "type": "string", "type_params": null, "nullable": true}
+                              ]
+                            }
+                          ],
                           "add_files": [{"path": "s3://example-customer/data/team_42/part-1.parquet", "record_count": 3, "file_size_bytes": 1024}]
                         }
                         """.trimIndent(),
                     )
                 }.status,
             ).isEqualTo(HttpStatusCode.OK)
+            // Nested add_column forwards cleanly; invalid nested children are rejected before forwarding.
+            assertThat(
+                client.post("$tableItem/alter") {
+                    header(HttpHeaders.Authorization, "Bearer $writeJwt")
+                    header(HttpHeaders.ContentType, "application/json")
+                    setBody(
+                        """
+                        {
+                          "table_uuid": "$tableUuid",
+                          "base_snapshot_id": 5,
+                          "op": "add_column",
+                          "column": {
+                            "name": "extra_tags",
+                            "type": "list",
+                            "type_params": null,
+                            "nullable": true,
+                            "children": [{"name": "element", "type": "string", "nullable": true}]
+                          }
+                        }
+                        """.trimIndent(),
+                    )
+                }.status,
+            ).isEqualTo(HttpStatusCode.OK)
+            for (badNested in listOf(
+                """{"name":"bad1","columns":[{"name":"s","type":"struct",""" +
+                    """"children":[{"name":"_hog_id","type":"int"}]}]}""",
+                """{"name":"bad2","columns":[{"name":"s","type":"list",""" +
+                    """"children":[{"name":"element","type":"string","evil":1}]}]}""",
+                """{"name":"bad3","columns":[{"name":"s","type":"list","children":"not_an_array"}]}""",
+            )) {
+                assertThat(
+                    client.post("$localBase/tables") {
+                        header(HttpHeaders.Authorization, "Bearer $writeJwt")
+                        header(HttpHeaders.ContentType, "application/json")
+                        setBody(badNested)
+                    }.status,
+                ).isEqualTo(HttpStatusCode.UnprocessableEntity)
+            }
             assertThat(
                 client.post("$tableItem/alter") {
                     header(HttpHeaders.Authorization, "Bearer $writeJwt")
@@ -1925,6 +1975,7 @@ class ScopedNamespaceDispatchTest {
             assertThat(requests.map { it.first }).containsExactly(
                 "GET $metaPrefix/tables/metrics?totals=true",
                 "POST $metaPrefix/tables",
+                "POST $metaPrefix/tables/metrics/alter",
                 "POST $metaPrefix/tables/metrics/alter",
                 "POST $metaPrefix/tables/metrics/truncate",
                 "GET $metaPrefix/views?after=v0",

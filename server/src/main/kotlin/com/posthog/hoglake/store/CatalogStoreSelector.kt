@@ -374,6 +374,36 @@ class CatalogStoreSelector(
         return scopedJson.writeValueAsBytes(node)
     }
 
+    private fun validateLocalColumn(
+        col: com.fasterxml.jackson.databind.JsonNode,
+        errorMessage: String,
+        depth: Int,
+        nodes: IntArray,
+    ) {
+        if (depth > LOCAL_COLUMN_MAX_DEPTH) {
+            throw HoglakeException.Validation(errorMessage)
+        }
+        nodes[0] += 1
+        if (nodes[0] > LOCAL_COLUMN_MAX_NODES) {
+            throw HoglakeException.Validation(errorMessage)
+        }
+        val colObj = col as? ObjectNode ?: throw HoglakeException.Validation(errorMessage)
+        if (colObj.fieldNames().asSequence().any { it !in LOCAL_COLUMN_KEYS }) {
+            throw HoglakeException.Validation(errorMessage)
+        }
+        val colName = colObj.get("name")?.textValue() ?: throw HoglakeException.Validation("invalid column name")
+        if (colName.lowercase(java.util.Locale.ROOT).startsWith("_hog")) {
+            throw HoglakeException.Validation("column name '$colName' uses reserved prefix '_hog'")
+        }
+        val childrenNode = colObj.get("children")
+        if (childrenNode != null && !childrenNode.isNull) {
+            val children = childrenNode as? ArrayNode ?: throw HoglakeException.Validation(errorMessage)
+            for (child in children) {
+                validateLocalColumn(child, errorMessage, depth + 1, nodes)
+            }
+        }
+    }
+
     private fun validateAndCanonicalizeCreateTable(
         requestBody: ByteArray?,
         catalog: String,
@@ -388,16 +418,9 @@ class CatalogStoreSelector(
         val columns =
             node.get("columns") as? ArrayNode
                 ?: throw HoglakeException.Validation("invalid create table body")
-        val allowedColKeys = setOf("name", "type", "type_params", "nullable", "comment")
+        val nodes = intArrayOf(0)
         for (col in columns) {
-            val colObj = col as? ObjectNode ?: throw HoglakeException.Validation("invalid create table body")
-            if (colObj.fieldNames().asSequence().any { it !in allowedColKeys }) {
-                throw HoglakeException.Validation("invalid create table body")
-            }
-            val colName = colObj.get("name")?.textValue() ?: throw HoglakeException.Validation("invalid column name")
-            if (colName.lowercase(java.util.Locale.ROOT).startsWith("_hog")) {
-                throw HoglakeException.Validation("column name '$colName' uses reserved prefix '_hog'")
-            }
+            validateLocalColumn(col, "invalid create table body", depth = 0, nodes = nodes)
         }
         node.get("add_files")?.let { arr ->
             if (!arr.isArray) throw HoglakeException.Validation("invalid create table body")
@@ -435,15 +458,7 @@ class CatalogStoreSelector(
                 "invalid alter table body",
             )
         node.get("column")?.let { col ->
-            val colObj = col as? ObjectNode ?: throw HoglakeException.Validation("invalid alter table body")
-            val allowedColKeys = setOf("name", "type", "type_params", "nullable", "comment")
-            if (colObj.fieldNames().asSequence().any { it !in allowedColKeys }) {
-                throw HoglakeException.Validation("invalid alter table body")
-            }
-            val colName = colObj.get("name")?.textValue() ?: throw HoglakeException.Validation("invalid column name")
-            if (colName.lowercase(java.util.Locale.ROOT).startsWith("_hog")) {
-                throw HoglakeException.Validation("column name '$colName' uses reserved prefix '_hog'")
-            }
+            validateLocalColumn(col, "invalid alter table body", depth = 0, nodes = intArrayOf(0))
         }
         node.get("to")?.textValue()?.let { toName ->
             if (toName.lowercase(java.util.Locale.ROOT).startsWith("_hog")) {
@@ -1411,6 +1426,10 @@ class CatalogStoreSelector(
          * reject after it), but a fixed few, on a short request; a token
          * that lapses between them still answers `commit_outcome_unknown`.
          */
+        private val LOCAL_COLUMN_KEYS = setOf("name", "type", "type_params", "nullable", "children", "comment")
+        private const val LOCAL_COLUMN_MAX_DEPTH = 64
+        private const val LOCAL_COLUMN_MAX_NODES = 1024
+
         val LONG_RUNNING_ROUTES =
             setOf(
                 HttpMethod.Post to "/v1/catalogs/{catalog}/maintenance/expire",
