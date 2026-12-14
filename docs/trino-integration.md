@@ -104,19 +104,24 @@ too. The connector's unfiltered `count(*)` above has this gap today.
   `file_size_bytes`; `FooterFetch` hands the parser the registered
   length on the ranged path, so an understated registration can land on
   a parseable earlier footer inside a longer object. Either check
-  failing leaves the flag false (the hydration outcome itself is a
-  separate decision).
+  failing leaves the flag false even when the hydration itself
+  succeeds: the `provided` flip writes the flag as the result of these
+  checks, so a file can be `provided` with `record_count_verified:
+  false`.
 - A footer read proves that the registration agrees with the object's
   Parquet metadata, not that its data pages decode. The writer supplies
   both, so a matching footer over unreadable pages still verifies. The
   reader rule therefore assumes trustworthy Parquet metadata: a
-  metadata answer can report rows that a full read would fail on. Only
-  a compaction output, whose rows the server wrote, certifies readable
-  rows; a reader that needs that guarantee must require it, or validate
-  the data.
+  metadata answer can report rows that a full read would fail on.
+  Compaction outputs carry the same caveat: `ParquetRewriter` and
+  `ExternalMergeSort` can append an input's row groups byte for byte
+  without decoding them, counting those rows from the input footers. So
+  the flag certifies the count, never readable rows; a reader that needs
+  readable rows must validate the pages itself.
 - The server sets it in statements that already record those facts.
-  The hydrator's flip to `provided`, on PostgreSQL and on Hoglite, sets
-  it true. A compaction output also gets true, because
+  The hydrator's flip to `provided`, on PostgreSQL and on Hoglite,
+  writes it true only when the footer checks above pass, and false
+  otherwise. A compaction output also gets true, because
   `CompactionExecutor` refuses to commit unless the rows it wrote equal
   the survivor count it registers, and both backends use that executor.
   That holds when the writer returned no footer and the output registers
@@ -186,8 +191,9 @@ path. Scans read one more column from rows they already fetch.
 - [ ] Footer verification: overflow-checked, non-negative row-group sum;
   the object's actual length from the read response equals
   `file_size_bytes`.
-- [ ] Set it in the hydrator's `provided` flip and in the compaction
-  output's insert; clear it in `markFailed`.
+- [ ] Set it in the hydrator's `provided` flip from the footer checks'
+  result and in the compaction output's insert; clear it in
+  `markFailed`.
 - [ ] `DataFile.record_count_verified` in `openapi/hoglake.yaml`, the
   pyhoglake model, and the DuckDB client's wire struct.
 - [ ] Stored-value tests: a client-stats registration scans `false`;
@@ -197,7 +203,9 @@ path. Scans read one more column from rows they already fetch.
   scans `false`; a pending compaction output whose hydration fails
   scans `false`; an understated `file_size_bytes` that lands on a
   parseable earlier footer scans `false`; row groups whose counts
-  overflow to `record_count` scan `false`.
+  overflow to `record_count` scan `false`; in both of those cases a
+  hydration that otherwise succeeds scans `provided` with the flag
+  `false`.
 - [ ] Wire tests: the field on `.../scan`, `.../scan/pages` and the
   served read-session scan; a mount relaying to a new host passes it
   through, and a relay to an old host omits it. A reader given the
