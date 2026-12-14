@@ -24,13 +24,17 @@ internal interface CompactionStorage {
             cfg: CompactionConfig,
         ): CandidateFetch
 
-        /** Fetch candidates sized to the run's remaining [maxGroups] room. */
+        /**
+         * Fetch candidates, optionally bounded to a free-group budget sized to
+         * the run's remaining [maxGroups] room. Null leaves the fetch unbounded
+         * by group count (metadata-only previews / debt parity).
+         */
         fun fetch(
             catalog: String,
             namespace: String,
             table: String,
             cfg: CompactionConfig,
-            maxGroups: Int,
+            maxGroups: Int?,
         ): CandidateFetch = fetch(catalog, namespace, table, cfg)
 
         /** Read sibling claims after packing. */

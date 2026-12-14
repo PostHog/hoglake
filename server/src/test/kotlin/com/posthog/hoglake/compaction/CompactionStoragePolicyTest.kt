@@ -27,6 +27,7 @@ class CompactionStoragePolicyTest {
         val failure = HoglakeException.NotFound("lost catalog")
         var brokenPlan = false
         var fetches = 0
+        val requestedMaxGroups = mutableListOf<Int?>()
         var useClaims = false
         var releases = 0
         val context =
@@ -44,6 +45,17 @@ class CompactionStoragePolicyTest {
         override fun <T> withPlanningSession(body: (CompactionStorage.PlanningSession) -> T): T =
             body(
                 object : CompactionStorage.PlanningSession {
+                    override fun fetch(
+                        catalog: String,
+                        namespace: String,
+                        table: String,
+                        cfg: CompactionConfig,
+                        maxGroups: Int?,
+                    ): CandidateFetch {
+                        requestedMaxGroups += maxGroups
+                        return fetch(catalog, namespace, table, cfg)
+                    }
+
                     override fun fetch(
                         catalog: String,
                         namespace: String,
@@ -225,6 +237,19 @@ class CompactionStoragePolicyTest {
             assertThat(result.failedGroups).isEqualTo(1)
             assertThat(result.unconvertibleSchema).isEqualTo(1)
             assertThat(storage.fetches).isEqualTo(2)
+        }
+    }
+
+    @Test
+    fun `planTable leaves fetch unbounded by maxGroups while runOnce bounds it to remaining room`() {
+        val storage = Storage()
+        val multi = cfg.copy(maxGroupsPerRun = 5)
+        objects().use { objects ->
+            val executor = CompactionExecutor(storage, objects)
+            executor.planTable("cat", "ns", "a", multi)
+            executor.beforeRewrite = { throw UnconvertibleSchemaException("stop") }
+            executor.runOnce("cat", multi, MaintenanceTrigger.MANUAL)
+            assertThat(storage.requestedMaxGroups).containsExactly(null, 5, 4)
         }
     }
 }

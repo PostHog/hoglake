@@ -213,11 +213,14 @@ internal object CompactionClaimRepo {
      * Every file id under a LIVE claim for this table — the planner's
      * skip set.
      *
-     * Read twice by an execution plan: after packing, unlocked (phase
-     * (c), an early drop), and again inside the claim transaction under
+     * On execution sweeps, phase (a) also reads claimed file ids together with
+     * bucket keys in [liveTableClaims] to discount already-claimed groups when
+     * bounding bucket probes. This method then runs after packing, unlocked
+     * (phase (c), an early drop), and again inside the claim transaction under
      * the catalog planning lock, where it is exact because every sibling
-     * commits its claims before releasing that lock. Metadata-only
-     * previews read it once and take no lock and no claim.
+     * commits its claims before releasing that lock. Metadata-only previews
+     * skip the phase (a) file-id read, read here once, and take no lock and no
+     * claim.
      */
     fun liveClaimedFileIds(
         h: Handle,

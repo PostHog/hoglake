@@ -430,6 +430,18 @@ internal class HogliteCompaction(
                         cfg: CompactionConfig,
                     ): CandidateFetch = this@HogliteCompaction.fetch(catalog, namespace, table, cfg)
 
+                    // Hoglite pages SQLite's `files_compaction_bucket` index via
+                    // a single per-tenant cursor bounded by `candidateBudget`
+                    // (no published bucket sample and no multi-pod bucket
+                    // rotation), so `maxGroups` does not apply here.
+                    override fun fetch(
+                        catalog: String,
+                        namespace: String,
+                        table: String,
+                        cfg: CompactionConfig,
+                        maxGroups: Int?,
+                    ): CandidateFetch = fetch(catalog, namespace, table, cfg)
+
                     override fun liveClaimedFileIds(ctx: TableContext): Set<Long> {
                         val result = hashSetOf<Long>()
                         val now = HogliteSchema.now()
