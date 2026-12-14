@@ -230,11 +230,23 @@ class ViewService(
     override fun list(
         catalog: String,
         namespace: String,
+        namespaceFence: NamespaceFence?,
     ): List<ViewInfo> =
-        jdbi.withHandleUnchecked { h ->
-            val cat = requireCatalog(h, catalog)
-            val ns = requireNamespace(h, cat.catalogId, catalog, namespace)
-            ViewRepo.listLive(h, cat.catalogId, ns.namespaceId, ns.name)
+        if (namespaceFence != null) {
+            jdbi.inTransactionUnchecked(TransactionIsolationLevel.REPEATABLE_READ) { h ->
+                val cat = requireCatalog(h, catalog)
+                val ns = requireNamespace(h, cat.catalogId, catalog, namespace)
+                namespaceFence.checkRead(ns) {
+                    HoglakeException.NotFound("namespace '$namespace' in catalog '$catalog'")
+                }
+                ViewRepo.listLive(h, cat.catalogId, ns.namespaceId, ns.name)
+            }
+        } else {
+            jdbi.withHandleUnchecked { h ->
+                val cat = requireCatalog(h, catalog)
+                val ns = requireNamespace(h, cat.catalogId, catalog, namespace)
+                ViewRepo.listLive(h, cat.catalogId, ns.namespaceId, ns.name)
+            }
         }
 
     override fun listPage(

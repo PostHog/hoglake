@@ -326,9 +326,18 @@ internal class HogliteViews(
     override fun list(
         catalog: String,
         namespace: String,
+        namespaceFence: NamespaceFence?,
     ): List<ViewInfo> =
         store.catalogOperation(catalog) {
-            val ns = store.liveNamespace(catalog, namespace)
+            val missing = { HoglakeException.NotFound("namespace '$namespace' in catalog '$catalog'") }
+            val ns =
+                if (namespaceFence != null) {
+                    val nsRow = store.liveNamespace(catalog, namespace)
+                    namespaceFence.checkRead(nsRow, missing)
+                    nsRow
+                } else {
+                    store.liveNamespace(catalog, namespace)
+                }
             // Keyset pages under hoglited's row and byte caps (#686), on
             // the name, which views_live keeps unique among live views:
             // each page seeks views_live, never scans every view. A page
@@ -342,18 +351,32 @@ internal class HogliteViews(
             // the next page, rather than hold a namespace's SQL at once.
             var held = 0L
             return store.narrowingPages(VIEW_PAGE_SIZE) { last, size ->
+                val pageSql =
+                    "SELECT id, view_uuid, name, dialect, sql_text FROM views INDEXED BY views_live " +
+                        "WHERE namespace = ? AND namespace_id = ? AND dropped_snapshot IS NULL" +
+                        (if (last == null) "" else " AND name > ?") +
+                        " ORDER BY name LIMIT $size"
+                val pageArgs =
+                    buildList<Any?> {
+                        add(ns.name)
+                        add(ns.namespaceId)
+                        if (last != null) add(last[2])
+                    }
                 val rows =
-                    store.queryCatalog(
-                        catalog,
-                        "SELECT id, view_uuid, name, dialect, sql_text FROM views INDEXED BY views_live " +
-                            "WHERE namespace = ? AND namespace_id = ? AND dropped_snapshot IS NULL" +
-                            (if (last == null) "" else " AND name > ?") +
-                            " ORDER BY name LIMIT $size",
-                        // views_live leads with the STORED namespace name.
-                        ns.name,
-                        ns.namespaceId,
-                        *(last?.let { arrayOf(it[2]) } ?: emptyArray()),
-                    ).rows
+                    if (namespaceFence != null) {
+                        val res =
+                            store.readCatalog(
+                                catalog,
+                                listOf(
+                                    store.readFencedNamespaceStmt(namespaceFence),
+                                    HogliteStatement(pageSql, pageArgs),
+                                ),
+                            )
+                        store.checkFencedNamespaceRow(res[0].firstRow(), ns.name, namespaceFence, missing)
+                        res[1].rows
+                    } else {
+                        store.queryCatalog(catalog, pageSql, *pageArgs.toTypedArray()).rows
+                    }
                 held += rows.sumOf { it[4].asString().length.toLong() }
                 if (held > listSqlChars) {
                     throw HoglakeException.Validation(

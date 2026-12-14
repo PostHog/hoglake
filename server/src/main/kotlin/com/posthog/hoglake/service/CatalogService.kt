@@ -1000,10 +1000,13 @@ class CatalogService(
     fun getNamespace(
         catalog: String,
         namespace: String,
+        namespaceFence: NamespaceFence? = null,
     ): NamespaceInfo =
         jdbi.withHandleUnchecked { h ->
             val cat = requireCatalog(h, catalog)
-            requireNamespace(h, cat, namespace)
+            val ns = requireNamespace(h, cat, namespace)
+            namespaceFence?.checkRead(ns) { HoglakeException.NotFound("namespace '$namespace' in catalog '$catalog'") }
+            ns
         }
 
     /**
@@ -1687,11 +1690,15 @@ class CatalogService(
         namespace: String,
         snapshot: Long? = null,
         atTimestamp: Instant? = null,
-    ): List<TableSummaryInfo> =
-        jdbi.withHandleUnchecked { h ->
+        namespaceFence: NamespaceFence? = null,
+    ): List<TableSummaryInfo> {
+        fun run(h: Handle): List<TableSummaryInfo> {
             val cat = requireCatalog(h, catalog)
-            if (snapshot == null && atTimestamp == null) {
+            return if (snapshot == null && atTimestamp == null) {
                 val ns = requireNamespace(h, cat, namespace)
+                namespaceFence?.checkRead(ns) {
+                    HoglakeException.NotFound("namespace '$namespace' in catalog '$catalog'")
+                }
                 // No head argument: the statement reads the catalog's head and
                 // expiry floor itself, so every number in every row comes off
                 // ONE MVCC snapshot without a transaction, an isolation level,
@@ -1701,10 +1708,19 @@ class CatalogService(
                 val at = resolveReadSnapshot(h, cat, snapshot, atTimestamp)
                 retainedPinnedRead(h, cat, at, pinned = true) {
                     val ns = NamespaceRepo.requireForRead(h, cat, namespace, at, pinned = true)
+                    namespaceFence?.checkRead(ns) {
+                        HoglakeException.NotFound("namespace '$namespace' in catalog '$catalog'")
+                    }
                     TableRepo.listLiveSummaries(h, cat.catalogId, ns.namespaceId, at)
                 }
             }
         }
+        return if (namespaceFence != null) {
+            jdbi.inTransactionUnchecked(TransactionIsolationLevel.REPEATABLE_READ, ::run)
+        } else {
+            jdbi.withHandleUnchecked(::run)
+        }
+    }
 
     fun listTablesPage(
         catalog: String,
@@ -1775,12 +1791,16 @@ class CatalogService(
         limit: Int? = null,
         offset: Int = 0,
         partitionFilter: Map<Int, String> = emptyMap(),
-    ): List<DataFile> =
-        jdbi.withHandleUnchecked { h ->
+        namespaceFence: NamespaceFence? = null,
+    ): List<DataFile> {
+        fun run(h: Handle): List<DataFile> {
             val cat = requireCatalog(h, catalog)
             val at = resolveReadSnapshot(h, cat, snapshot, atTimestamp)
             val pinned = snapshot != null || atTimestamp != null
             val ns = NamespaceRepo.requireForRead(h, cat, namespace, at, pinned)
+            namespaceFence?.checkRead(ns) {
+                HoglakeException.NotFound("table '$namespace.$table' in catalog '$catalog' at snapshot $at")
+            }
             val t =
                 TableRepo.findAt(h, cat.catalogId, ns.namespaceId, table, at)
                     ?: throw HoglakeException.NotFound(
@@ -1803,7 +1823,7 @@ class CatalogService(
             // Ordering bounds are attached to the RETURNED page only, so a
             // paged request pays the bound decode for its page, not the
             // whole manifest.
-            withOrderingBounds(
+            return withOrderingBounds(
                 h,
                 cat.catalogId,
                 t.tableId,
@@ -1811,6 +1831,12 @@ class CatalogService(
                 FileRepo.listAt(h, cat.catalogId, t.tableId, at, sort, desc, limit, offset, partitionFilter),
             )
         }
+        return if (namespaceFence != null) {
+            jdbi.inTransactionUnchecked(TransactionIsolationLevel.REPEATABLE_READ, ::run)
+        } else {
+            jdbi.withHandleUnchecked(::run)
+        }
+    }
 
     /**
      * The partition fields of the table at the read snapshot, each with
@@ -1826,44 +1852,56 @@ class CatalogService(
         table: String,
         snapshot: Long? = null,
         atTimestamp: Instant? = null,
-    ): PartitionValues =
-        jdbi.withHandleUnchecked { h ->
+        namespaceFence: NamespaceFence? = null,
+    ): PartitionValues {
+        val exec: (Handle) -> PartitionValues = { h ->
             val cat = requireCatalog(h, catalog)
             val at = resolveReadSnapshot(h, cat, snapshot, atTimestamp)
             val pinned = snapshot != null || atTimestamp != null
             val ns = NamespaceRepo.requireForRead(h, cat, namespace, at, pinned)
+            namespaceFence?.checkRead(ns) {
+                HoglakeException.NotFound("table '$namespace.$table' in catalog '$catalog' at snapshot $at")
+            }
             val t =
                 TableRepo.findAt(h, cat.catalogId, ns.namespaceId, table, at)
                     ?: throw HoglakeException.NotFound(
                         "table '$namespace.$table' in catalog '$catalog' at snapshot $at",
                     )
-            val spec =
-                SpecRepo.specAt(h, cat.catalogId, t.tableId, at)
-                    ?: return@withHandleUnchecked PartitionValues(-1, emptyList())
-            val fields =
-                spec.fields.mapIndexed { keyIndex, field ->
-                    val cap = PartitionValues.PARTITION_VALUES_CAP
-                    val values =
-                        FileRepo.distinctPartitionValues(
-                            h,
-                            cat.catalogId,
-                            t.tableId,
-                            at,
-                            keyIndex,
-                            // One past the cap, so "there are more" is
-                            // distinguishable from "exactly cap values".
-                            cap + 1,
+            val spec = SpecRepo.specAt(h, cat.catalogId, t.tableId, at)
+            if (spec == null) {
+                PartitionValues(-1, emptyList())
+            } else {
+                val fields =
+                    spec.fields.mapIndexed { keyIndex, field ->
+                        val cap = PartitionValues.PARTITION_VALUES_CAP
+                        val values =
+                            FileRepo.distinctPartitionValues(
+                                h,
+                                cat.catalogId,
+                                t.tableId,
+                                at,
+                                keyIndex,
+                                // One past the cap, so "there are more" is
+                                // distinguishable from "exactly cap values".
+                                cap + 1,
+                            )
+                        PartitionFieldValues(
+                            sourceFieldId = field.sourceFieldId,
+                            transform = field.transform,
+                            transformParam = field.transformParam,
+                            values = values.take(cap),
+                            truncated = values.size > cap,
                         )
-                    PartitionFieldValues(
-                        sourceFieldId = field.sourceFieldId,
-                        transform = field.transform,
-                        transformParam = field.transformParam,
-                        values = values.take(cap),
-                        truncated = values.size > cap,
-                    )
-                }
-            PartitionValues(spec.specId, fields)
+                    }
+                PartitionValues(spec.specId, fields)
+            }
         }
+        return if (namespaceFence != null) {
+            jdbi.inTransactionUnchecked(TransactionIsolationLevel.REPEATABLE_READ, exec)
+        } else {
+            jdbi.withHandleUnchecked(exec)
+        }
+    }
 
     /**
      * Attach each file's ordering-key range — the bounds of the column
@@ -1971,12 +2009,16 @@ class CatalogService(
         fileId: Long,
         snapshot: Long? = null,
         atTimestamp: Instant? = null,
-    ): FileStats =
-        jdbi.withHandleUnchecked { h ->
+        namespaceFence: NamespaceFence? = null,
+    ): FileStats {
+        fun run(h: Handle): FileStats {
             val cat = requireCatalog(h, catalog)
             val at = resolveReadSnapshot(h, cat, snapshot, atTimestamp)
             val pinned = snapshot != null || atTimestamp != null
             val ns = NamespaceRepo.requireForRead(h, cat, namespace, at, pinned)
+            namespaceFence?.checkRead(ns) {
+                HoglakeException.NotFound("table '$namespace.$table' in catalog '$catalog' at snapshot $at")
+            }
             val t =
                 TableRepo.findAt(h, cat.catalogId, ns.namespaceId, table, at)
                     ?: throw HoglakeException.NotFound(
@@ -1992,15 +2034,21 @@ class CatalogService(
             // answer the explicit empty shape without querying for rows
             // that cannot exist.
             if (file.statsState != StatsState.PROVIDED) {
-                return@withHandleUnchecked FileStats(fileId, file.statsState, emptyList())
+                return FileStats(fileId, file.statsState, emptyList())
             }
             val byFieldId = columnsByFieldId(TableRepo.columnsAt(h, cat.catalogId, t.tableId, at))
-            FileStats(
+            return FileStats(
                 fileId,
                 file.statsState,
                 resolveColumnStats(FileRepo.columnStats(h, cat.catalogId, fileId), byFieldId),
             )
         }
+        return if (namespaceFence != null) {
+            jdbi.inTransactionUnchecked(TransactionIsolationLevel.REPEATABLE_READ, ::run)
+        } else {
+            jdbi.withHandleUnchecked(::run)
+        }
+    }
 
     /**
      * Changefeed plan for (fromSnapshot, toSnapshot]: the table's
@@ -2022,6 +2070,7 @@ class CatalogService(
         table: String,
         fromSnapshot: Long,
         toSnapshot: Long? = null,
+        namespaceFence: NamespaceFence? = null,
     ): ChangesPlan =
         jdbi.inTransactionUnchecked { h ->
             // Keep the retention floor, truncate barriers and file plan on one MVCC snapshot.
@@ -2049,6 +2098,9 @@ class CatalogService(
             // An explicit to_snapshot pins the feed: its table and namespace
             // are the ones alive at `to`, as for every other pinned read.
             val ns = NamespaceRepo.requireForRead(h, cat, namespace, to, pinned = toSnapshot != null)
+            namespaceFence?.checkRead(ns) {
+                HoglakeException.NotFound("table '$namespace.$table' in catalog '$catalog' at snapshot $to")
+            }
             val t =
                 TableRepo.findAt(h, cat.catalogId, ns.namespaceId, table, to)
                     ?: throw HoglakeException.NotFound(

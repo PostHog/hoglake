@@ -56,6 +56,8 @@ internal class StoreGrant private constructor(
     /** The store itself, for the lookups only. */
     private val store: CatalogStore,
     private val caller: Caller?,
+    /** Static-credential backends never forward the caller JWT, so store refusals enforce even in `warn`. */
+    private val alwaysEnforce: Boolean = false,
 ) {
     private val scoped = caller?.takeIf { it.kind == Caller.Kind.SCOPED }
     private val readOnlyOperator = caller?.kind == Caller.Kind.OPERATOR_READ_ONLY
@@ -384,7 +386,7 @@ internal class StoreGrant private constructor(
         answer: HoglakeException = refusal,
     ) {
         val service = call.application.attributes[AuthServiceKey]
-        val enforced = service.mode.isEnforcing || caller?.requiresEnforcement() == true
+        val enforced = alwaysEnforce || service.mode.isEnforcing || caller?.requiresEnforcement() == true
         if (!call.attributes.contains(RefusalCountedKey)) {
             call.attributes.put(RefusalCountedKey, Unit)
             val match = call.attributes.getOrNull(RouteMatchKey)
@@ -399,9 +401,14 @@ internal class StoreGrant private constructor(
             call: ApplicationCall,
             catalog: String?,
             store: CatalogStore,
+            alwaysEnforce: Boolean = false,
         ): StoreGrant? {
             val auth = call.hoglakeAuth
-            return if (auth is AuthState.Off) null else StoreGrant(call, catalog, store, auth.callerOrNull)
+            return if (auth is AuthState.Off) {
+                null
+            } else {
+                StoreGrant(call, catalog, store, auth.callerOrNull, alwaysEnforce = alwaysEnforce)
+            }
         }
     }
 }

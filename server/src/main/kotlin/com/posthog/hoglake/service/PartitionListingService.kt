@@ -13,6 +13,7 @@ import com.posthog.hoglake.persistence.NamespaceRepo
 import com.posthog.hoglake.persistence.SpecRepo
 import com.posthog.hoglake.persistence.TableRepo
 import com.posthog.hoglake.persistence.TierTotalsRepo
+import com.posthog.hoglake.store.NamespaceFence
 import org.jdbi.v3.core.Handle
 import org.jdbi.v3.core.Jdbi
 import org.jdbi.v3.core.kotlin.inTransactionUnchecked
@@ -117,6 +118,7 @@ class PartitionListingService(
         offset: Int,
         filters: List<Filter>,
         allowedTableUuids: Set<String>?,
+        namespaceFence: NamespaceFence?,
     ): PartitionListing {
         if (limit <= 0) throw HoglakeException.Validation("limit must be positive (got $limit)")
         if (offset < 0) throw HoglakeException.Validation("offset must be >= 0 (got $offset)")
@@ -128,7 +130,10 @@ class PartitionListingService(
         // pool connection held across them is a connection no commit
         // can have — at the cap below that is tens of milliseconds of
         // pinned pool per request for work the database is not doing.
-        val read = jdbi.inTransactionUnchecked { h -> read(h, catalog, namespace, table, filters, allowedTableUuids) }
+        val read =
+            jdbi.inTransactionUnchecked { h ->
+                read(h, catalog, namespace, table, filters, allowedTableUuids, namespaceFence)
+            }
 
         val groups = read.rows.map { it.decode(read.tableId, read.labels, read.measured) }
         val matching = groups.filter { it.matches(filters) }
@@ -176,6 +181,7 @@ class PartitionListingService(
         table: String,
         filters: List<Filter>,
         allowedTableUuids: Set<String>?,
+        namespaceFence: NamespaceFence?,
     ): Read {
         // First statement of the transaction: one consistent read-only
         // MVCC snapshot for every query below.
@@ -184,6 +190,7 @@ class PartitionListingService(
         val ns =
             NamespaceRepo.findLiveByName(h, cat.catalogId, namespace)
                 ?: throw HoglakeException.NotFound("namespace '$namespace' in catalog '$catalog'")
+        namespaceFence?.checkRead(ns) { HoglakeException.NotFound("namespace '$namespace' in catalog '$catalog'") }
         val t =
             TableRepo.findLive(h, cat.catalogId, ns.namespaceId, table)
                 ?: throw HoglakeException.NotFound("table '$namespace.$table' in catalog '$catalog'")

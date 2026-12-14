@@ -18,7 +18,9 @@ import com.posthog.hoglake.persistence.getBigintListOrNull
 import com.posthog.hoglake.store.NamespaceFence
 import org.jdbi.v3.core.Handle
 import org.jdbi.v3.core.Jdbi
+import org.jdbi.v3.core.kotlin.inTransactionUnchecked
 import org.jdbi.v3.core.kotlin.withHandleUnchecked
+import org.jdbi.v3.core.transaction.TransactionIsolationLevel
 import java.sql.ResultSet
 import java.time.Instant
 import java.util.UUID
@@ -416,15 +418,16 @@ class ScanService(
         columnStats: ColumnStatsRequest?,
         splitOffsets: Boolean,
         paging: ScanPaging,
-    ): ScanPage =
-        jdbi.withHandleUnchecked { h ->
+        namespaceFence: NamespaceFence? = null,
+    ): ScanPage {
+        fun run(h: Handle): ScanPage {
             val (cat, at) = paging.resolving { resolveAt(h, catalog, snapshot, atTimestamp) }
             // The floor is read last whatever the page ends in: a table resolved at
             // a snapshot expiry has since passed can be missing (its version row
             // purged), and that is the 410, not a 404.
             try {
-                val t = resolveTable(h, catalog, cat, namespace, table, at, snapshot, atTimestamp)
-                page(h, cat, at, t, columnStats, splitOffsets, paging)
+                val t = resolveTable(h, catalog, cat, namespace, table, at, snapshot, atTimestamp, namespaceFence)
+                return page(h, cat, at, t, columnStats, splitOffsets, paging)
             } finally {
                 val floor = TimeTravelRepo.expiryFloor(h, cat.catalogId)
                 if (at < floor.earliestSnapshotId) {
@@ -436,6 +439,12 @@ class ScanService(
                 }
             }
         }
+        return if (namespaceFence != null) {
+            jdbi.inTransactionUnchecked(TransactionIsolationLevel.REPEATABLE_READ, ::run)
+        } else {
+            jdbi.withHandleUnchecked(::run)
+        }
+    }
 
     /** [planScanPage]'s page of [t] at [at], before the floor is read. */
     private fun page(

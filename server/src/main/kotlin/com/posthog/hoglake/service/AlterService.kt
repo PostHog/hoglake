@@ -76,6 +76,7 @@ class AlterService(
         author: String?,
         message: String?,
         namespaceFence: NamespaceFence?,
+        maxResponseBytes: Int?,
     ): TableInfo =
         Audit.audited(
             "table_alter",
@@ -168,7 +169,19 @@ class AlterService(
                 // Each op is still resolved and validated, so a bad one is
                 // the same 422 it would be in a request that commits.
                 if (ops.all { it is AlterOp.SetVariantShredding && unchangedVariantShredding(state, it) }) {
-                    return@inTransactionUnchecked receipt(h, cat.catalogId, t, ns.name, state, head, exact = false)
+                    val noop = receipt(h, cat.catalogId, t, ns.name, state, head, exact = false)
+                    if (maxResponseBytes != null) {
+                        TableResponseBudget.checkLocalTable(
+                            maxResponseBytes,
+                            ns,
+                            noop.name,
+                            noop.columns,
+                            tableId = noop.tableId,
+                            tableUuid = noop.tableUuid,
+                            readSnapshotId = noop.readSnapshotId,
+                        )
+                    }
+                    return@inTransactionUnchecked noop
                 }
 
                 val alloc = CatalogRepo.allocateSnapshot(h, cat.catalogId)
@@ -184,7 +197,19 @@ class AlterService(
                 for (op in ops) {
                     applyOp(h, cat.catalogId, t.tableId, ns.namespaceId, alloc.snapshotId, state, op)
                 }
-                receipt(h, cat.catalogId, t, ns.name, state, alloc.snapshotId, exact = true)
+                val result = receipt(h, cat.catalogId, t, ns.name, state, alloc.snapshotId, exact = true)
+                if (maxResponseBytes != null) {
+                    TableResponseBudget.checkLocalTable(
+                        maxResponseBytes,
+                        ns,
+                        result.name,
+                        result.columns,
+                        tableId = result.tableId,
+                        tableUuid = result.tableUuid,
+                        readSnapshotId = result.readSnapshotId,
+                    )
+                }
+                result
             }
         }
 

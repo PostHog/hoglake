@@ -12,6 +12,7 @@ import com.posthog.hoglake.api.NamespaceDto
 import com.posthog.hoglake.api.ScanFileDto
 import com.posthog.hoglake.api.TableDto
 import com.posthog.hoglake.auth.AuthPolicy
+import com.posthog.hoglake.auth.AuthState
 import com.posthog.hoglake.auth.Caller
 import com.posthog.hoglake.auth.Jwt
 import com.posthog.hoglake.auth.JwtViolation
@@ -23,6 +24,7 @@ import com.posthog.hoglake.auth.Routing
 import com.posthog.hoglake.auth.Scope
 import com.posthog.hoglake.auth.StoreGrant
 import com.posthog.hoglake.auth.VerifiedBackendAuthority
+import com.posthog.hoglake.auth.WarnRefusalKey
 import com.posthog.hoglake.auth.hoglakeAuth
 import com.posthog.hoglake.auth.refuseIgnoredRouting
 import com.posthog.hoglake.auth.refuseTokenAtStore
@@ -189,6 +191,7 @@ class CatalogStoreSelector(
                     "or auth='none', not 'caller_jwt'",
             )
         }
+        call.attributes.getOrNull(WarnRefusalKey)?.let { throw it }
         val store =
             call.attributes.computeIfAbsent(requestStore) {
                 hogliteStore(
@@ -1125,7 +1128,10 @@ class CatalogStoreSelector(
         binding: CatalogBinding,
     ): Handed {
         if (binding !is CatalogBinding.Local) return Handed(binding)
-        val grant = StoreGrant.of(call, catalog, binding.store) ?: return Handed(binding, binding.store)
+        val alwaysEnforce = (binding.store as? HogliteCatalogStore)?.usesStaticAuth == true
+        val grant =
+            StoreGrant.of(call, catalog, binding.store, alwaysEnforce = alwaysEnforce)
+                ?: return Handed(binding, binding.store)
         return Handed(CatalogBinding.Local(BoundCatalogStore(grant, binding.store)), binding.store, grant)
     }
 
@@ -1160,7 +1166,12 @@ class CatalogStoreSelector(
     private fun listed(
         call: ApplicationCall,
         store: CatalogStore?,
-    ): CatalogStore? = store?.let { StoreGrant.of(call, null, it)?.let { grant -> BoundCatalogStore(grant, it) } ?: it }
+    ): CatalogStore? =
+        store?.let {
+            val alwaysEnforce = (it as? HogliteCatalogStore)?.usesStaticAuth == true
+            StoreGrant.of(call, null, it, alwaysEnforce = alwaysEnforce)?.let { grant -> BoundCatalogStore(grant, it) }
+                ?: it
+        }
 
     /**
      * One bounded probe of a configured hoglite backend's standard pool,
@@ -1227,6 +1238,15 @@ class CatalogStoreSelector(
                     val baseClient = client(routing.backendId)
                     val requestClient =
                         if (baseClient.usesStaticAuth) {
+                            // Database credentials do not forward the caller JWT, so enforce any
+                            // auth refusal that `warn` mode recorded before touching the backend.
+                            call.attributes.getOrNull(WarnRefusalKey)?.let { throw it }
+                            if (call.hoglakeAuth !is AuthState.Off && call.hoglakeAuth.callerOrNull == null) {
+                                throw HoglakeException.Unauthenticated(
+                                    JwtViolation.NO_TOKEN,
+                                    "a bearer token is required",
+                                )
+                            }
                             baseClient.forRequest()
                         } else {
                             // Before the store exists, so before any backend call in caller_jwt mode.

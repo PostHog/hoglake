@@ -524,6 +524,7 @@ val HoglakeAuth =
             // verified) is already attached, so the burn-in period produces the
             // attribution `enforce` will rely on.
             call.attributes.put(RefusalCountedKey, Unit)
+            call.attributes.put(WarnRefusalKey, refusal)
         }
     }
 
@@ -904,6 +905,13 @@ internal fun insufficientScope(
  * one.
  */
 internal val RefusalCountedKey = AttributeKey<Unit>("HoglakeAuthRefusalCounted")
+
+/**
+ * The refusal recorded and allowed through under `warn` mode, so static-credential
+ * backend paths (which do not forward the caller JWT to the database) can still
+ * enforce the caller's scope before issuing a database-authority request.
+ */
+internal val WarnRefusalKey = AttributeKey<HoglakeException>("HoglakeAuthWarnRefusal")
 
 /** The route table's match for this request's path, as the plugin decided on it. Absent for an unlisted path. */
 internal val RouteMatchKey = AttributeKey<RouteMatch>("HoglakeAuthRouteMatch")

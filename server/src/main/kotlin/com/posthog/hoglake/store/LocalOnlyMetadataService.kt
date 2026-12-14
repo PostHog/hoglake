@@ -34,6 +34,7 @@ import com.posthog.hoglake.model.TableInfo
 import com.posthog.hoglake.model.ViewInfo
 import com.posthog.hoglake.service.AlterBackend
 import com.posthog.hoglake.service.Identifiers
+import com.posthog.hoglake.service.TableResponseBudget
 import com.posthog.hoglake.service.TeamNamespaces
 import com.posthog.hoglake.service.ViewBackend
 import com.posthog.hoglake.service.ViewResponseBudget
@@ -639,6 +640,7 @@ internal object LocalOnlyMetadataService {
         if (!replace && expectedUuid != null) {
             throw HoglakeException.Validation("expected_table_uuid requires replace=true")
         }
+        TableResponseBudget.checkCreate(SCOPED_TABLE_MAX_BYTES, ns, name, columnDefs)
         val created =
             store.createOrReplaceTable(
                 catalog = catalog,
@@ -658,7 +660,13 @@ internal object LocalOnlyMetadataService {
                     },
                 namespaceFence = fence,
             )
-        return LocalOnlyResult(201, wireJson.writeValueAsString(created.toLocalTableResp(ns)))
+        val bytes = wireJson.writeValueAsBytes(created.toLocalTableResp(ns))
+        if (bytes.size > SCOPED_TABLE_MAX_BYTES) {
+            throw HoglakeException.BackendResultTooLarge(
+                "table metadata exceeds the dedicated read budget ($SCOPED_TABLE_MAX_BYTES bytes)",
+            )
+        }
+        return LocalOnlyResult(201, String(bytes))
     }
 
     private fun dropTable(
@@ -855,8 +863,15 @@ internal object LocalOnlyMetadataService {
                 author = caller.subject,
                 message = "local alter $opName",
                 namespaceFence = fence,
+                maxResponseBytes = SCOPED_TABLE_MAX_BYTES,
             )
-        return LocalOnlyResult(200, wireJson.writeValueAsString(altered.toLocalTableResp(ns)))
+        val bytes = wireJson.writeValueAsBytes(altered.toLocalTableResp(ns))
+        if (bytes.size > SCOPED_TABLE_MAX_BYTES) {
+            throw HoglakeException.BackendResultTooLarge(
+                "table metadata exceeds the dedicated read budget ($SCOPED_TABLE_MAX_BYTES bytes)",
+            )
+        }
+        return LocalOnlyResult(200, String(bytes))
     }
 
     private fun truncateTable(
@@ -1040,6 +1055,11 @@ internal object LocalOnlyMetadataService {
                 it.textValue()?.takeIf { s -> s.isNotBlank() }
                     ?: throw HoglakeException.Validation("invalid expected_dialect")
             }
+        ViewResponseBudget.checkRenamed(
+            SCOPED_TABLE_MAX_BYTES,
+            ViewInfo(Long.MAX_VALUE, UUID(0L, 0L), ns.name, name, dialect, sql),
+            name,
+        )
         val created =
             views.create(
                 catalog = catalog,
@@ -1054,7 +1074,13 @@ internal object LocalOnlyMetadataService {
                 expectedDialect = expectedDialect,
                 namespaceFence = fence,
             )
-        return LocalOnlyResult(201, wireJson.writeValueAsString(created.toLocalViewResp()))
+        val bytes = wireJson.writeValueAsBytes(created.toLocalViewResp())
+        if (bytes.size > SCOPED_TABLE_MAX_BYTES) {
+            throw HoglakeException.BackendResultTooLarge(
+                "view metadata exceeds the dedicated read budget ($SCOPED_TABLE_MAX_BYTES bytes)",
+            )
+        }
+        return LocalOnlyResult(201, String(bytes))
     }
 
     private fun dropView(
@@ -1130,15 +1156,6 @@ internal object LocalOnlyMetadataService {
         val fence = NamespaceFence(ns.namespaceId, ns.containment)
         val newName = body.get("new_name")?.textValue() ?: throw HoglakeException.Validation("invalid new_name")
         Identifiers.validate("view", newName)
-        val existing =
-            views.get(
-                catalog = catalog,
-                namespace = ns.name,
-                name = view,
-                namespaceFence = fence,
-                maxResponseBytes = SCOPED_TABLE_MAX_BYTES,
-            )
-        ViewResponseBudget.checkRenamed(SCOPED_TABLE_MAX_BYTES, existing, newName)
         val renamed =
             views.rename(
                 catalog = catalog,

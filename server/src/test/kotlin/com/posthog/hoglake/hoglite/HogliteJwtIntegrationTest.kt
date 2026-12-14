@@ -12,6 +12,7 @@ import com.posthog.hoglake.auth.ReadSessionProfile
 import com.posthog.hoglake.auth.ReadSessionProfile.Companion.LOCAL_ONLY_PREFIX
 import com.posthog.hoglake.auth.StaticSigningKeys
 import com.posthog.hoglake.auth.TestTokens
+import com.posthog.hoglake.model.HoglakeException
 import io.ktor.client.request.delete
 import io.ktor.client.request.get
 import io.ktor.client.request.header
@@ -35,6 +36,7 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.security.interfaces.ECPublicKey
 import java.time.Instant
+import java.util.UUID
 
 /**
  * End-to-end integration tests of Hoglake's auth enforcement against a live
@@ -556,6 +558,162 @@ class HogliteJwtIntegrationTest {
                         }
                     assertThat(resp.status).isEqualTo(HttpStatusCode.ServiceUnavailable)
                     assertThat(resp.bodyAsText()).doesNotContain("wrong-db-secret").doesNotContain("correct-db-secret")
+                }
+            }
+        }
+    }
+
+    @Test
+    fun `warn mode enforces read-only tenant scope on static hoglite and fences view list and paged scan`() {
+        val pair = TestTokens.keyPair()
+        val backendId = "7c9e2a14-3f51-4b8d-9e60-2d5a1f8c44aa"
+        val dbSecret = "warn-mode-static-db-token"
+        val tokenFile = dir.resolve("warn-hoglite.token")
+        Files.writeString(tokenFile, "$dbSecret\n")
+        val jwksFile = dir.resolve("warn-jwks.json")
+        Files.writeString(jwksFile, TestTokens.jwks(pair))
+
+        HogliteConformanceEngine(
+            listOf("-auth-mode", "token", "-auth-token", dbSecret),
+        ).use { engine ->
+            val backends = dir.resolve("backends-warn.json")
+            Files.writeString(
+                backends,
+                """{"backends":[{"id":"$backendId","kind":"hoglite","url":"${engine.url()}",""" +
+                    """"auth":"token","bearer_token_file":"$tokenFile"}]}""",
+            )
+            val cfg =
+                Config(
+                    defaultBackend = "none",
+                    backendsFile = backends.toString(),
+                    authMode = "warn",
+                    authJwksFile = jwksFile.toString(),
+                    authPredicateFields = "team_id",
+                    hogliteDataPathTemplate = "s3://example-customer/{catalog}",
+                    jdbcUrl = "jdbc:no-driver:must-not-open",
+                    dbUser = "",
+                    dbPassword = "",
+                )
+            val auth =
+                AuthService(
+                    AuthMode.WARN,
+                    JwtVerifier(
+                        TestTokens.ISSUER,
+                        "hoglake",
+                        JwksSigningKeys.fromFile(jwksFile),
+                        predicateFields = setOf("team_id"),
+                        backends = cfg.backendKinds,
+                    ),
+                )
+            val now = Instant.now().epochSecond
+            val opTok =
+                TestTokens.mint(
+                    pair,
+                    """{"iss":"${TestTokens.ISSUER}","aud":["hoglake"],"sub":"op",""" +
+                        """"jti":"warn-op","ten":"operator","org":"org-1",""" +
+                        """"cat":{"lake":["admin"]},"iat":$now,"nbf":$now,"exp":${now + 900},""" +
+                        """"rtg":{"b":"hoglite","be":"$backendId","t":"opaque_warn"}}""",
+                )
+            val roTenantTok =
+                TestTokens.mint(
+                    pair,
+                    """{"iss":"${TestTokens.ISSUER}","aud":["hoglake"],"sub":"ro-tenant",""" +
+                        """"jti":"warn-ro","ten":"tenant","org":"org-1",""" +
+                        """"cat":{"lake":["read"]},"iat":$now,"nbf":$now,"exp":${now + 900},""" +
+                        """"rtg":{"b":"hoglite","be":"$backendId","t":"opaque_warn"}}""",
+                )
+
+            testApplication {
+                App.build(cfg).use { app ->
+                    application { app.module(this, auth) }
+                    // Bootstrap catalog and a team-contained namespace with operator token.
+                    val createCat =
+                        client.post("/v1/catalogs") {
+                            header(HttpHeaders.Authorization, "Bearer $opTok")
+                            contentType(ContentType.Application.Json)
+                            setBody("""{"name":"lake","data_path":"s3://example-customer/lake"}""")
+                        }
+                    assertThat(createCat.status).isEqualTo(HttpStatusCode.Created)
+                    val createNs =
+                        client.post("/v1/catalogs/lake/namespaces") {
+                            header(HttpHeaders.Authorization, "Bearer $opTok")
+                            contentType(ContentType.Application.Json)
+                            setBody(
+                                """{"name":"team_42","containment":{"field":"team_id","value":42}}""",
+                            )
+                        }
+                    assertThat(createNs.status).isEqualTo(HttpStatusCode.Created)
+
+                    // Under warn mode, a read-only tenant JWT attempting a write MUST still be refused (403)
+                    // before static DB credentials touch hoglited!
+                    val roWrite =
+                        client.post("/v1/catalogs/lake/namespaces") {
+                            header(HttpHeaders.Authorization, "Bearer $roTenantTok")
+                            contentType(ContentType.Application.Json)
+                            setBody("""{"name":"unauthorized_ns"}""")
+                        }
+                    assertThat(roWrite.status).isEqualTo(HttpStatusCode.Forbidden)
+                    // Verify the namespace was NOT created in hoglited.
+                    val checkMissing =
+                        client.get("/v1/catalogs/lake/namespaces/unauthorized_ns") {
+                            header(HttpHeaders.Authorization, "Bearer $opTok")
+                        }
+                    assertThat(checkMissing.status).isEqualTo(HttpStatusCode.NotFound)
+
+                    // Direct fence check against live HogliteViews.list and HogliteCatalogStore.planScanPage:
+                    // after clearing and reassigning team_42 to team 99, a stale team 42 fence is refused (404).
+                    val store =
+                        HogliteCatalogStore(
+                            HogliteClient.fromConfig(
+                                HogliteBackend(
+                                    id = UUID.fromString(backendId),
+                                    url = engine.url(),
+                                    authMode = "token",
+                                    bearerToken = dbSecret,
+                                ),
+                            ),
+                            { "opaque_warn" },
+                        )
+                    val nsBefore = store.getNamespace("lake", "team_42")
+                    val staleFence =
+                        com.posthog.hoglake.store.NamespaceFence(nsBefore.namespaceId, nsBefore.containment)
+                    // Reassign empty namespace team_42 from team 42 -> team 99 and populate a view + table.
+                    store.setNamespaceContainment("lake", "team_42", null, "op")
+                    store.setNamespaceContainment(
+                        "lake",
+                        "team_42",
+                        com.posthog.hoglake.model.NamespaceContainment("team_id", 99L),
+                        "op",
+                    )
+                    store.views.create("lake", "team_42", "secret_v", "SELECT 99", "trino", "op", "init")
+                    store.createTable(
+                        "lake",
+                        "team_42",
+                        "secret_t",
+                        listOf(com.posthog.hoglake.model.ColumnDef("id", com.posthog.hoglake.model.ColType.LONG)),
+                        "op",
+                        "init",
+                    )
+                    assertThat(
+                        org.assertj.core.api.Assertions.catchThrowable {
+                            store.views.list("lake", "team_42", namespaceFence = staleFence)
+                        },
+                    ).isInstanceOf(HoglakeException.NotFound::class.java)
+                    assertThat(
+                        org.assertj.core.api.Assertions.catchThrowable {
+                            store.planScanPage(
+                                "lake",
+                                "team_42",
+                                "secret_t",
+                                null,
+                                null,
+                                null,
+                                false,
+                                com.posthog.hoglake.service.ScanPaging(null, null),
+                                namespaceFence = staleFence,
+                            )
+                        },
+                    ).isInstanceOf(HoglakeException.NotFound::class.java)
                 }
             }
         }

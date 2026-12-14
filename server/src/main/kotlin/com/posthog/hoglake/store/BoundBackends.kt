@@ -150,6 +150,7 @@ internal class BoundAlters(
         author: String?,
         message: String?,
         namespaceFence: NamespaceFence?,
+        maxResponseBytes: Int?,
     ): TableInfo {
         val (stored, grantFence) = grant.writeWithFence(catalog, namespace)
         val fence = namespaceFence ?: grantFence
@@ -163,6 +164,7 @@ internal class BoundAlters(
             author,
             message,
             fence,
+            maxResponseBytes,
         )
     }
 }
@@ -216,9 +218,11 @@ internal class BoundViews(
     override fun list(
         catalog: String,
         namespace: String,
+        namespaceFence: NamespaceFence?,
     ): List<ViewInfo> {
-        val stored = grant.read(catalog, namespace)
-        return inner.list(catalog, stored)
+        val (stored, grantFence) = grant.readWithFence(catalog, namespace)
+        val fence = namespaceFence ?: grantFence
+        return inner.list(catalog, stored, fence)
     }
 
     override fun listPage(
@@ -274,9 +278,17 @@ internal class BoundPartitionStats(
         namespace: String?,
         table: String?,
         limit: Int,
+        namespaceFence: NamespaceFence?,
     ): PartitionStatsReport {
-        val stored = if (namespace == null) null.also { grant.closed(catalog) } else grant.read(catalog, namespace)
-        return inner.partitionStats(catalog, stored, table, limit)
+        val (stored, grantFence) =
+            if (namespace == null) {
+                grant.closed(catalog)
+                null to null
+            } else {
+                grant.readWithFence(catalog, namespace)
+            }
+        val fence = namespaceFence ?: grantFence
+        return inner.partitionStats(catalog, stored, table, limit, fence)
     }
 }
 
@@ -294,9 +306,13 @@ internal class BoundPartitionListing(
         offset: Int,
         filters: List<PartitionListingService.Filter>,
         allowedTableUuids: Set<String>?,
+        namespaceFence: NamespaceFence?,
     ): PartitionListing {
-        val stored = grant.read(catalog, namespace)
-        return inner.listPartitions(catalog, stored, table, sort, desc, limit, offset, filters, allowedTableUuids)
+        val (stored, grantFence) = grant.readWithFence(catalog, namespace)
+        val fence = namespaceFence ?: grantFence
+        return inner.listPartitions(
+            catalog, stored, table, sort, desc, limit, offset, filters, allowedTableUuids, fence,
+        )
     }
 }
 
@@ -314,6 +330,7 @@ internal class BoundPartitionLookup(
         limit: Int?,
         cursor: String?,
         allowedTableUuids: Set<String>?,
+        namespaceFence: NamespaceFence?,
     ): PartitionLookup {
         // A continuation without `snapshot` is still pinned: the backend resolves the stored name at the
         // cursor's snapshot, so that is the pin the grant checks. The cursor is unsigned, so its pin is the
@@ -327,8 +344,9 @@ internal class BoundPartitionLookup(
                     null
                 }
             }
-        val stored = grant.readAt(catalog, namespace, pin, null)
-        return inner.lookup(catalog, stored, table, specId, values, snapshot, limit, cursor, allowedTableUuids)
+        val (stored, grantFence) = grant.readAtWithFence(catalog, namespace, pin, null)
+        val fence = namespaceFence ?: grantFence
+        return inner.lookup(catalog, stored, table, specId, values, snapshot, limit, cursor, allowedTableUuids, fence)
     }
 }
 

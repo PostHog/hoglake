@@ -219,6 +219,7 @@ class RemoteSchemaClientTest {
                 namespace: String?,
                 table: String?,
                 limit: Int,
+                namespaceFence: NamespaceFence?,
             ): PartitionStatsReport {
                 fun debt(ns: String) =
                     PartitionDebt(ns, "events", UUID.randomUUID(), emptyList(), null, 1, 1, 1, 1, 1, 0, 1)

@@ -154,6 +154,8 @@ class HogliteCatalogStore(
 ) : CatalogStore {
     internal val json: ObjectMapper = jacksonObjectMapper()
 
+    internal val usesStaticAuth: Boolean get() = client.usesStaticAuth
+
     private val log = io.github.oshai.kotlinlogging.KotlinLogging.logger {}
 
     /**
@@ -1513,9 +1515,12 @@ class HogliteCatalogStore(
     override fun getNamespace(
         catalog: String,
         namespace: String,
+        namespaceFence: NamespaceFence?,
     ): NamespaceInfo =
         catalogOperation(catalog) {
-            return liveNamespace(catalog, namespace)
+            val ns = liveNamespace(catalog, namespace)
+            namespaceFence?.checkRead(ns) { HoglakeException.NotFound("namespace '$namespace' in catalog '$catalog'") }
+            return ns
         }
 
     /**
@@ -2512,6 +2517,7 @@ class HogliteCatalogStore(
         val ns =
             resolveNamespace(namespace, nsResult.rows)
                 ?: throw HoglakeException.NotFound("namespace '$namespace' in catalog '$catalog'")
+        namespaceFence?.checkRead(ns) { HoglakeException.NotFound("namespace '$namespace' in catalog '$catalog'") }
         namespaceFence?.check(ns)
         val row =
             resolveTable(ns.name, table, tableResult.rows)
@@ -2565,6 +2571,7 @@ class HogliteCatalogStore(
         val ns =
             resolveNamespace(namespace, nsResult.rows)
                 ?: throw HoglakeException.NotFound("namespace '$namespace' in catalog '$catalog'")
+        namespaceFence?.checkRead(ns) { HoglakeException.NotFound("namespace '$namespace' in catalog '$catalog'") }
         if (namespaceFence != null &&
             (
                 ns.namespaceId != namespaceFence.expectedNamespaceId ||
@@ -2672,12 +2679,15 @@ class HogliteCatalogStore(
         namespace: String,
         snapshot: Long?,
         atTimestamp: Instant?,
+        namespaceFence: NamespaceFence?,
     ): List<TableSummaryInfo> =
         catalogOperation(catalog) {
-            if (snapshot == null && atTimestamp == null) return headRetried(true) { headListing(catalog, namespace) }
+            if (snapshot == null && atTimestamp == null) {
+                return headRetried(true) { headListing(catalog, namespace, namespaceFence) }
+            }
             val m = meta(catalog)
             val at = resolveRead(catalog, m, snapshot, atTimestamp)
-            return pinnedListing(catalog, namespace, at, m.earliestSnapshotId)
+            return pinnedListing(catalog, namespace, at, m.earliestSnapshotId, namespaceFence)
         }
 
     /**
@@ -2695,12 +2705,15 @@ class HogliteCatalogStore(
         namespace: String,
         at: Long,
         floor: Long,
+        namespaceFence: NamespaceFence? = null,
     ): List<TableSummaryInfo> {
         var attempt = 1
         var window = floor
         while (true) {
             try {
-                return retainedRead(catalog, at, window) { pinnedListingPages(catalog, namespace, at, window) }
+                return retainedRead(catalog, at, window) {
+                    pinnedListingPages(catalog, namespace, at, window, namespaceFence)
+                }
             } catch (e: HoglakeException.Expired) {
                 val now = meta(catalog).earliestSnapshotId
                 if (attempt == HEAD_READ_ATTEMPTS || at < now) throw e
@@ -2716,9 +2729,10 @@ class HogliteCatalogStore(
         namespace: String,
         at: Long,
         floor: Long,
+        namespaceFence: NamespaceFence? = null,
     ): List<TableSummaryInfo> {
         // A pinned listing resolves the namespace incarnation at its snapshot.
-        val ns = namespaceAt(catalog, namespace, at)
+        val ns = namespaceForRead(catalog, namespace, at, headRead = false, namespaceFence = namespaceFence)
         // snapshotCount/earliestSnapshotId count RETAINED change rows, so
         // the window opens at the expiry floor [floor].
         // Object ids overlap across tables, namespaces, and views.
@@ -2789,7 +2803,11 @@ class HogliteCatalogStore(
     private fun headListing(
         catalog: String,
         namespace: String,
+        namespaceFence: NamespaceFence? = null,
     ): List<TableSummaryInfo> {
+        if (namespaceFence?.expectedContainment?.org != null) {
+            throw HoglakeException.Validation("org-marked containment needs the Postgres backend")
+        }
         val head = HogliteSchema.HEAD_SQL
         // snapshotCount/earliestSnapshotId count RETAINED change rows, so the
         // window opens at the expiry floor. Object ids overlap across tables,
@@ -2832,6 +2850,7 @@ class HogliteCatalogStore(
         val ns =
             resolveNamespace(namespace, nsResult.rows)
                 ?: throw HoglakeException.NotFound("namespace '$namespace' in catalog '$catalog'")
+        namespaceFence?.checkRead(ns) { HoglakeException.NotFound("namespace '$namespace' in catalog '$catalog'") }
         // One transaction is one engine snapshot, so a statement head that
         // differs from the meta row is an engine defect, never a race.
         check(listing.rows.all { it[9].asLong() == m.head }) {
@@ -3408,12 +3427,20 @@ class HogliteCatalogStore(
         limit: Int?,
         offset: Int,
         partitionFilter: Map<Int, String>,
+        namespaceFence: NamespaceFence?,
     ): List<DataFile> =
         catalogOperation(catalog) {
             val m = meta(catalog)
             val at = resolveRead(catalog, m, snapshot, atTimestamp)
             return retainedRead(catalog, at) {
-                val ns = namespaceForRead(catalog, namespace, at, headRead = snapshot == null && atTimestamp == null)
+                val ns =
+                    namespaceForRead(
+                        catalog,
+                        namespace,
+                        at,
+                        headRead = snapshot == null && atTimestamp == null,
+                        namespaceFence = namespaceFence,
+                    )
                 val t =
                     tableForRead(
                         catalog,
@@ -3561,13 +3588,14 @@ class HogliteCatalogStore(
         table: String,
         snapshot: Long?,
         atTimestamp: Instant?,
+        namespaceFence: NamespaceFence?,
     ): PartitionValues =
         catalogOperation(catalog) {
             val headRead = snapshot == null && atTimestamp == null
             // One bound for the request, across its head attempts.
             val started = System.nanoTime()
             return headRetried(headRead) {
-                partitionValuesAt(catalog, namespace, table, snapshot, atTimestamp, started)
+                partitionValuesAt(catalog, namespace, table, snapshot, atTimestamp, started, namespaceFence)
             }
         }
 
@@ -3626,12 +3654,13 @@ class HogliteCatalogStore(
         snapshot: Long?,
         atTimestamp: Instant?,
         started: Long,
+        namespaceFence: NamespaceFence? = null,
     ): PartitionValues {
         val m = meta(catalog)
         val at = resolveRead(catalog, m, snapshot, atTimestamp)
         return retainedRead(catalog, at) {
             val headRead = snapshot == null && atTimestamp == null
-            val ns = namespaceForRead(catalog, namespace, at, headRead)
+            val ns = namespaceForRead(catalog, namespace, at, headRead, namespaceFence)
             val t = tableForRead(catalog, ns, namespace, table, at, headRead)
             val spec = specAt(catalog, t.tableId, at) ?: return PartitionValues(-1, emptyList())
             val cap = PartitionValues.PARTITION_VALUES_CAP
@@ -3859,12 +3888,20 @@ class HogliteCatalogStore(
         fileId: Long,
         snapshot: Long?,
         atTimestamp: Instant?,
+        namespaceFence: NamespaceFence?,
     ): FileStats =
         catalogOperation(catalog) {
             val m = meta(catalog)
             val at = resolveRead(catalog, m, snapshot, atTimestamp)
             return retainedRead(catalog, at) {
-                val ns = namespaceForRead(catalog, namespace, at, headRead = snapshot == null && atTimestamp == null)
+                val ns =
+                    namespaceForRead(
+                        catalog,
+                        namespace,
+                        at,
+                        headRead = snapshot == null && atTimestamp == null,
+                        namespaceFence = namespaceFence,
+                    )
                 val t =
                     tableForRead(
                         catalog,
@@ -3904,6 +3941,7 @@ class HogliteCatalogStore(
         table: String,
         fromSnapshot: Long,
         toSnapshot: Long?,
+        namespaceFence: NamespaceFence?,
     ): ChangesPlan =
         catalogOperation(catalog) {
             val m = meta(catalog)
@@ -3933,7 +3971,8 @@ class HogliteCatalogStore(
             requireRetained(m.earliestSnapshotId)
             // An explicit to_snapshot pins the feed: its table and namespace
             // are the ones alive at `to`, as for every other pinned read.
-            val ns = namespaceForRead(catalog, namespace, to, headRead = toSnapshot == null)
+            val ns =
+                namespaceForRead(catalog, namespace, to, headRead = toSnapshot == null, namespaceFence = namespaceFence)
             val t = tableForRead(catalog, ns, namespace, table, to, headRead = toSnapshot == null)
             // TRUNCATE / replacement barrier: a window that crosses a
             // table_altered + table_deleted_from pair, or a table_replaced
@@ -4299,13 +4338,14 @@ class HogliteCatalogStore(
         columnStats: ScanService.ColumnStatsRequest?,
         splitOffsets: Boolean,
         paging: ScanPaging,
+        namespaceFence: NamespaceFence?,
     ): ScanPage =
         catalogOperation(catalog) {
             val m = meta(catalog)
             val at = paging.resolving { resolveRead(catalog, m, snapshot, atTimestamp) }
             val headRead = snapshot == null && atTimestamp == null
             return retainedRead(catalog, at) {
-                val ns = namespaceForRead(catalog, namespace, at, headRead)
+                val ns = namespaceForRead(catalog, namespace, at, headRead, namespaceFence)
                 val t = tableForRead(catalog, ns, namespace, table, at, headRead)
                 val pageSize = paging.requestedPageSize(scanPageLimits)
                 val scope =
@@ -5152,12 +5192,62 @@ class HogliteCatalogStore(
      * pinned read agrees on the incarnation. [at] alone cannot tell a head
      * read from a pinned read that names head, hence the flag.
      */
-    private fun namespaceForRead(
+    internal fun namespaceForRead(
         catalog: String,
         namespace: String,
         at: Long,
         headRead: Boolean,
-    ): NamespaceInfo = if (headRead) liveNamespace(catalog, namespace) else namespaceAt(catalog, namespace, at)
+        namespaceFence: NamespaceFence? = null,
+    ): NamespaceInfo {
+        if (namespaceFence == null) {
+            return if (headRead) liveNamespace(catalog, namespace) else namespaceAt(catalog, namespace, at)
+        }
+        if (namespaceFence.expectedContainment?.org != null) {
+            throw HoglakeException.Validation("org-marked containment needs the Postgres backend")
+        }
+        val missing = { HoglakeException.NotFound("namespace '$namespace' in catalog '$catalog'") }
+        val fenced =
+            readCatalog(
+                catalog,
+                listOf(
+                    HogliteStatement(
+                        "SELECT COUNT(*) FROM meta WHERE id = 1 AND name = ? AND dropping = 0",
+                        listOf(catalog),
+                    ),
+                    readFencedNamespaceStmt(namespaceFence),
+                    HogliteStatement(
+                        HogliteNames.NAMESPACE_AT_CANDIDATES,
+                        listOf(namespace, at, at, namespace),
+                    ),
+                ),
+            )
+        if ((fenced[0].firstRow()?.get(0)?.asLong() ?: 0L) != 1L) throw missing()
+        checkFencedNamespaceRow(fenced[1].firstRow(), namespace, namespaceFence, missing)
+        val atNs = resolveNamespace(namespace, fenced[2].rows) ?: throw missing()
+        namespaceFence.checkRead(atNs, missing)
+        return atNs
+    }
+
+    internal fun readFencedNamespaceStmt(fence: NamespaceFence): HogliteStatement {
+        if (fence.expectedContainment?.org != null) {
+            throw HoglakeException.Validation("org-marked containment needs the Postgres backend")
+        }
+        return HogliteStatement(
+            "SELECT $NAMESPACE_COLUMNS FROM namespaces WHERE id = ? AND dropped_snapshot IS NULL",
+            listOf(fence.expectedNamespaceId),
+        )
+    }
+
+    internal fun checkFencedNamespaceRow(
+        row: List<Any?>?,
+        namespace: String,
+        fence: NamespaceFence,
+        missing: () -> HoglakeException,
+    ): NamespaceInfo {
+        val ns = row?.let(::namespaceInfo) ?: throw missing()
+        if (ns.name != namespace || ns.containment != fence.expectedContainment) throw missing()
+        return ns
+    }
 
     /** A namespace row read with [NAMESPACE_COLUMNS]. */
     internal fun namespaceInfo(row: List<Any?>): NamespaceInfo =

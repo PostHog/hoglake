@@ -102,7 +102,8 @@ class PostgresCatalogStore(
     override fun getNamespace(
         catalog: String,
         namespace: String,
-    ): NamespaceInfo = catalogs.getNamespace(catalog, namespace)
+        namespaceFence: NamespaceFence?,
+    ): NamespaceInfo = catalogs.getNamespace(catalog, namespace, namespaceFence)
 
     override fun dropNamespace(
         catalog: String,
@@ -208,7 +209,8 @@ class PostgresCatalogStore(
         namespace: String,
         snapshot: Long?,
         atTimestamp: Instant?,
-    ): List<TableSummaryInfo> = catalogs.listTables(catalog, namespace, snapshot, atTimestamp)
+        namespaceFence: NamespaceFence?,
+    ): List<TableSummaryInfo> = catalogs.listTables(catalog, namespace, snapshot, atTimestamp, namespaceFence)
 
     override fun listTablesPage(
         catalog: String,
@@ -250,8 +252,21 @@ class PostgresCatalogStore(
         limit: Int?,
         offset: Int,
         partitionFilter: Map<Int, String>,
+        namespaceFence: NamespaceFence?,
     ): List<DataFile> =
-        catalogs.listFiles(catalog, namespace, table, snapshot, atTimestamp, sort, desc, limit, offset, partitionFilter)
+        catalogs.listFiles(
+            catalog,
+            namespace,
+            table,
+            snapshot,
+            atTimestamp,
+            sort,
+            desc,
+            limit,
+            offset,
+            partitionFilter,
+            namespaceFence,
+        )
 
     override fun partitionValues(
         catalog: String,
@@ -259,7 +274,8 @@ class PostgresCatalogStore(
         table: String,
         snapshot: Long?,
         atTimestamp: Instant?,
-    ): PartitionValues = catalogs.partitionValues(catalog, namespace, table, snapshot, atTimestamp)
+        namespaceFence: NamespaceFence?,
+    ): PartitionValues = catalogs.partitionValues(catalog, namespace, table, snapshot, atTimestamp, namespaceFence)
 
     override fun fileStats(
         catalog: String,
@@ -268,7 +284,8 @@ class PostgresCatalogStore(
         fileId: Long,
         snapshot: Long?,
         atTimestamp: Instant?,
-    ): FileStats = catalogs.fileStats(catalog, namespace, table, fileId, snapshot, atTimestamp)
+        namespaceFence: NamespaceFence?,
+    ): FileStats = catalogs.fileStats(catalog, namespace, table, fileId, snapshot, atTimestamp, namespaceFence)
 
     override fun changes(
         catalog: String,
@@ -276,7 +293,8 @@ class PostgresCatalogStore(
         table: String,
         fromSnapshot: Long,
         toSnapshot: Long?,
-    ): ChangesPlan = catalogs.changes(catalog, namespace, table, fromSnapshot, toSnapshot)
+        namespaceFence: NamespaceFence?,
+    ): ChangesPlan = catalogs.changes(catalog, namespace, table, fromSnapshot, toSnapshot, namespaceFence)
 
     override fun resolveSnapshot(
         catalog: String,
@@ -346,6 +364,7 @@ class PostgresCatalogStore(
         columnStats: ScanService.ColumnStatsRequest?,
         splitOffsets: Boolean,
         paging: ScanPaging,
+        namespaceFence: NamespaceFence?,
     ): ScanPage =
         scans.planScanPage(
             catalog,
@@ -356,6 +375,7 @@ class PostgresCatalogStore(
             columnStats,
             splitOffsets,
             paging,
+            namespaceFence,
         )
 
     override fun listConsumers(catalog: String): List<ConsumerTableOffset> = catalogs.listConsumers(catalog)

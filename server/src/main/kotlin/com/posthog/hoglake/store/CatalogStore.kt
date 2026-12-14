@@ -46,6 +46,15 @@ data class NamespaceFence(
             )
         }
     }
+
+    fun checkRead(
+        ns: NamespaceInfo,
+        missing: () -> com.posthog.hoglake.model.HoglakeException,
+    ) {
+        if (ns.namespaceId != expectedNamespaceId || ns.containment != expectedContainment) {
+            throw missing()
+        }
+    }
 }
 
 /**
@@ -135,6 +144,7 @@ interface CatalogStore {
     fun getNamespace(
         catalog: String,
         namespace: String,
+        namespaceFence: NamespaceFence? = null,
     ): NamespaceInfo
 
     /** [mayDropContained] is false for a non-operator caller. A contained namespace is then refused. */
@@ -271,6 +281,7 @@ interface CatalogStore {
         namespace: String,
         snapshot: Long? = null,
         atTimestamp: Instant? = null,
+        namespaceFence: NamespaceFence? = null,
     ): List<TableSummaryInfo>
 
     /** Keyset-paginated live tables in [namespace] ordered by name, plus whether more rows exist. */
@@ -322,6 +333,7 @@ interface CatalogStore {
         limit: Int? = null,
         offset: Int = 0,
         partitionFilter: Map<Int, String> = emptyMap(),
+        namespaceFence: NamespaceFence? = null,
     ): List<DataFile>
 
     fun partitionValues(
@@ -330,6 +342,7 @@ interface CatalogStore {
         table: String,
         snapshot: Long? = null,
         atTimestamp: Instant? = null,
+        namespaceFence: NamespaceFence? = null,
     ): PartitionValues
 
     fun fileStats(
@@ -339,6 +352,7 @@ interface CatalogStore {
         fileId: Long,
         snapshot: Long? = null,
         atTimestamp: Instant? = null,
+        namespaceFence: NamespaceFence? = null,
     ): FileStats
 
     fun changes(
@@ -347,6 +361,7 @@ interface CatalogStore {
         table: String,
         fromSnapshot: Long,
         toSnapshot: Long? = null,
+        namespaceFence: NamespaceFence? = null,
     ): ChangesPlan
 
     // ---- snapshots -------------------------------------------------------
@@ -420,6 +435,7 @@ interface CatalogStore {
         columnStats: ScanService.ColumnStatsRequest?,
         splitOffsets: Boolean,
         paging: ScanPaging,
+        namespaceFence: NamespaceFence? = null,
     ): ScanPage
 
     // ---- consumer offsets ------------------------------------------------

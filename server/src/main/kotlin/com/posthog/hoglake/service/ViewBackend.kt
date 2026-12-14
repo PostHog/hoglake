@@ -76,6 +76,7 @@ interface ViewBackend {
     fun list(
         catalog: String,
         namespace: String,
+        namespaceFence: NamespaceFence? = null,
     ): List<ViewInfo>
 
     /** Keyset-paginated live views in [namespace] ordered by name, plus whether more rows exist. */

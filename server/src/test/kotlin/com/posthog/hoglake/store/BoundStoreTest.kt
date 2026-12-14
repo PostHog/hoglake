@@ -17,7 +17,10 @@ import com.posthog.hoglake.model.TableDeletes
 import com.posthog.hoglake.model.TableFileEnds
 import com.posthog.hoglake.observability.Metrics
 import com.posthog.hoglake.service.AlterBackend
+import com.posthog.hoglake.service.PartitionListingBackend
+import com.posthog.hoglake.service.PartitionLookupBackend
 import com.posthog.hoglake.service.PartitionStatsBackend
+import com.posthog.hoglake.service.ScanPaging
 import com.posthog.hoglake.service.TableCreationBackend
 import com.posthog.hoglake.service.UploadBackend
 import com.posthog.hoglake.service.ViewBackend
@@ -482,7 +485,7 @@ class BoundStoreTest {
                     val given = arguments(op, "alpha", namespace)
                     val refusal = BoundStoreCalls.call(views.getValue(op.type), op, given)
                     val expectedArgs =
-                        if (op.rule in setOf(Rule.READ, Rule.WRITE, Rule.BODY)) {
+                        if (op.rule in setOf(Rule.READ, Rule.READ_OR_CLOSED, Rule.WRITE, Rule.BODY)) {
                             val expectedFence = stores.fenceOf(namespace)
                             if (expectedFence != null) {
                                 val params = op.fn.parameters.drop(1)
@@ -962,5 +965,45 @@ class BoundStoreTest {
         // Exactly one lookup on the request spelling ("MINE") — no second lookup on stored "Mine".
         assertThat(stores.calls.filter { it.name == "CatalogStore.liveContainedNamespace" }.map { it.arguments })
             .containsExactly(listOf("alpha", "MINE"))
+    }
+
+    @Test
+    fun `ordinary scoped listing, paged scan, file, partition, and changefeed reads carry the authorized fence`() {
+        val stores = RecordingStores(contained)
+        val (status, _) =
+            request(AuthMode.ENFORCE, scoped(), stores) { views ->
+                val store = views.view<CatalogStore>()
+                store.getNamespace("alpha", "mine")
+                store.listTables("alpha", "mine")
+                store.listFiles("alpha", "mine", "events")
+                store.partitionValues("alpha", "mine", "events")
+                store.fileStats("alpha", "mine", "events", 1L)
+                store.changes("alpha", "mine", "events", 0L, null)
+                store.planScanPage("alpha", "mine", "events", null, null, null, false, ScanPaging(null, null))
+                views.view<ViewBackend>().list("alpha", "mine")
+                views.view<PartitionStatsBackend>().partitionStats("alpha", "mine", null, 10)
+                views.view<PartitionListingBackend>().listPartitions("alpha", "mine", "events")
+                views.view<PartitionLookupBackend>().lookup("alpha", "mine", "events", 1L, emptyList())
+            }
+        assertThat(status).isEqualTo(HttpStatusCode.OK)
+        val expected = stores.fenceOf("mine")
+        val fencedCalls =
+            listOf(
+                "CatalogStore.getNamespace",
+                "CatalogStore.listTables",
+                "CatalogStore.listFiles",
+                "CatalogStore.partitionValues",
+                "CatalogStore.fileStats",
+                "CatalogStore.changes",
+                "CatalogStore.planScanPage",
+                "ViewBackend.list",
+                "PartitionStatsBackend.partitionStats",
+                "PartitionListingBackend.listPartitions",
+                "PartitionLookupBackend.lookup",
+            )
+        for (name in fencedCalls) {
+            val call = stores.calls.single { it.name == name }
+            assertThat(call.arguments.last()).describedAs(name).isEqualTo(expected)
+        }
     }
 }

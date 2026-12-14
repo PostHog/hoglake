@@ -29,8 +29,10 @@ import com.posthog.hoglake.model.ViewInfo
 import com.posthog.hoglake.observability.Metrics
 import com.posthog.hoglake.service.AlterBackend
 import com.posthog.hoglake.service.Identifiers
+import com.posthog.hoglake.service.TableResponseBudget
 import com.posthog.hoglake.service.ViewBackend
 import com.posthog.hoglake.service.ViewPage
+import com.posthog.hoglake.service.ViewResponseBudget
 import com.posthog.hoglake.store.CatalogStore
 import com.posthog.hoglake.store.CatalogStoreSelector
 import com.posthog.hoglake.store.MountHostResolver
@@ -566,10 +568,12 @@ class ScopedNamespaceDispatchTest {
                     author: String?,
                     message: String?,
                     namespaceFence: NamespaceFence?,
+                    maxResponseBytes: Int?,
                 ): TableInfo {
                     callCount++
                     lastNamespaceFence = namespaceFence
-                    namespaceFence?.check(findNs(namespace))
+                    val nsInfo = findNs(namespace)
+                    namespaceFence?.check(nsInfo)
                     val key = findTableKey(namespace, table)
                     var current = tables.getValue(key)
                     if (expectedTableUuid != null && current.tableUuid != expectedTableUuid) {
@@ -579,6 +583,7 @@ class ScopedNamespaceDispatchTest {
                         throw HoglakeException.CommitConflict("stale readSnapshot")
                     }
                     val s = snap.incrementAndGet()
+                    var renamedFrom: Pair<String, String>? = null
                     for (op in ops) {
                         current =
                             when (op) {
@@ -619,15 +624,25 @@ class ScopedNamespaceDispatchTest {
                                         readSnapshotId = s,
                                     )
                                 is AlterOp.RenameTable -> {
-                                    tables.remove(key)
-                                    val renamed = current.copy(name = op.newName, readSnapshotId = s)
-                                    tables[key.first to op.newName] = renamed
-                                    renamed
+                                    renamedFrom = key
+                                    current.copy(name = op.newName, readSnapshotId = s)
                                 }
                                 is AlterOp.SetTableComment -> current.copy(comment = op.comment, readSnapshotId = s)
                                 else -> current
                             }
                     }
+                    if (maxResponseBytes != null) {
+                        TableResponseBudget.checkLocalTable(
+                            maxResponseBytes,
+                            nsInfo,
+                            current.name,
+                            current.columns,
+                            tableId = current.tableId,
+                            tableUuid = current.tableUuid,
+                            readSnapshotId = current.readSnapshotId,
+                        )
+                    }
+                    if (renamedFrom != null) tables.remove(renamedFrom)
                     tables[current.namespace to current.name] = current
                     return current
                 }
@@ -694,10 +709,12 @@ class ScopedNamespaceDispatchTest {
                 override fun list(
                     catalog: String,
                     namespace: String,
+                    namespaceFence: NamespaceFence?,
                 ): List<ViewInfo> {
                     callCount++
-                    val ns = findNs(namespace).name
-                    return views.values.filter { it.namespace == ns }
+                    val nsInfo = findNs(namespace)
+                    namespaceFence?.checkRead(nsInfo) { HoglakeException.NotFound("namespace '$namespace'") }
+                    return views.values.filter { it.namespace == nsInfo.name }
                 }
 
                 override fun listPage(
@@ -784,10 +801,8 @@ class ScopedNamespaceDispatchTest {
                     namespaceFence?.check(nsInfo)
                     val ns = nsInfo.name
                     val existing = views[ns to name] ?: throw HoglakeException.NotFound("view '$name'")
-                    if (maxResponseBytes != null &&
-                        newName.length + existing.dialect.length + existing.sql.length + 256 > maxResponseBytes
-                    ) {
-                        throw HoglakeException.BackendResultTooLarge("view exceeds budget")
+                    if (maxResponseBytes != null) {
+                        ViewResponseBudget.checkRenamed(maxResponseBytes, existing, newName)
                     }
                     views.remove(ns to name)
                     val renamed = existing.copy(name = newName)
@@ -1557,6 +1572,85 @@ class ScopedNamespaceDispatchTest {
             assertThat(fake.views["reports" to "b_escaped"]?.viewUuid).isEqualTo(escapedUuid)
             assertThat(fake.views).doesNotContainKey("reports" to "b_escaped_renamed")
             fake.views.remove("reports" to "b_escaped")
+
+            // A rename to a SHORTER name whose new serialized payload fits 256 KiB succeeds even if the old name was over.
+            val longName = "v_" + "a".repeat(120)
+            val tightSql = "x".repeat(256 * 1024 - 220)
+            fake.views["reports" to longName] =
+                ViewInfo(908L, UUID.randomUUID(), "reports", longName, "trino", tightSql)
+            val shorterRename =
+                client.post("$base/namespaces/reports/views/$longName/rename") {
+                    header(HttpHeaders.Authorization, "Bearer $rwTok")
+                    setBody("""{"new_name":"v_s"}""")
+                }
+            assertThat(shorterRename.status).isEqualTo(HttpStatusCode.OK)
+            assertThat(fake.views).containsKey("reports" to "v_s")
+            fake.views.remove("reports" to "v_s")
+
+            // Local-only createView rejects a request whose body fits 256 KiB but whose response (with generated
+            // view_id/view_uuid/namespace) exceeds 256 KiB, BEFORE committing.
+            val nearCapCreateViewSql = "x".repeat(256 * 1024 - 110)
+            val hugeCreateView =
+                client.post("$base/namespaces/reports/views") {
+                    header(HttpHeaders.Authorization, "Bearer $rwTok")
+                    setBody(
+                        mapper.writeValueAsString(
+                            mapOf("name" to "v_too_big", "dialect" to "trino", "sql" to nearCapCreateViewSql),
+                        ),
+                    )
+                }
+            assertThat(hugeCreateView.status).isEqualTo(HttpStatusCode.UnprocessableEntity)
+            assertThat(fake.views).doesNotContainKey("reports" to "v_too_big")
+
+            // Local-only createTable rejects a request whose body fits 256 KiB but whose response (with generated
+            // field_id/nullable/ordinal metadata) exceeds 256 KiB, BEFORE committing.
+            val wideCols = (1..2400).map { mapOf("name" to "c_${it}_${"x".repeat(28)}", "type" to "string") }
+            val hugeCreateTable =
+                client.post("$base/namespaces/reports/tables") {
+                    header(HttpHeaders.Authorization, "Bearer $rwTok")
+                    setBody(mapper.writeValueAsString(mapOf("name" to "t_too_wide", "columns" to wideCols)))
+                }
+            assertThat(hugeCreateTable.status).isEqualTo(HttpStatusCode.UnprocessableEntity)
+            assertThat(fake.tables).doesNotContainKey("reports" to "t_too_wide")
+
+            // Local-only ALTER on an already-wide table rejects an oversized response BEFORE committing.
+            val nearCapUuid = UUID.randomUUID()
+            val nearCapCols =
+                (1..2350).map { idx ->
+                    Column(
+                        idx.toLong(),
+                        idx - 1,
+                        ColumnDef("c_${idx}_${"y".repeat(45)}", ColType.STRING),
+                    )
+                }
+            fake.tables["reports" to "wide_tbl"] =
+                TableInfo(
+                    tableId = 990L,
+                    tableUuid = nearCapUuid,
+                    namespace = "reports",
+                    name = "wide_tbl",
+                    columns = nearCapCols,
+                    readSnapshotId = 1L,
+                    recordCount = 0L,
+                    fileCount = 0L,
+                    fileSizeBytes = 0L,
+                )
+            val wideAlter =
+                client.post("$base/namespaces/reports/tables/wide_tbl/alter") {
+                    header(HttpHeaders.Authorization, "Bearer $rwTok")
+                    setBody(
+                        mapper.writeValueAsString(
+                            mapOf(
+                                "table_uuid" to nearCapUuid.toString(),
+                                "op" to "add_column",
+                                "column" to mapOf("name" to "extra_${"z".repeat(120)}", "type" to "string"),
+                            ),
+                        ),
+                    )
+                }
+            assertThat(wideAlter.status).isEqualTo(HttpStatusCode.UnprocessableEntity)
+            assertThat(fake.tables["reports" to "wide_tbl"]?.columns).hasSize(nearCapCols.size)
+            fake.tables.remove("reports" to "wide_tbl")
 
             val list1 =
                 mapper.readTree(
