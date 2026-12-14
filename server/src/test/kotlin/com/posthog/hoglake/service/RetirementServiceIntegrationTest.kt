@@ -1913,7 +1913,7 @@ class RetirementServiceIntegrationTest {
                     MaintenanceRunStore(jdbi).lastByTask(h, f.catalogId)
                 }[MaintenanceTask.RETIREMENT]
             assertThat(run).isNotNull
-            assertThat(run!!.status).isEqualTo("failed")
+            assertThat(run!!.status).isEqualTo(MaintenanceRunStatus.FAILED)
             assertThat(run.resultJson).contains("\"batches\": 1")
             assertThat(run.resultJson).contains("\"rows_retired\": 1")
         } finally {
