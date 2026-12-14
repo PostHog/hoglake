@@ -3671,7 +3671,7 @@ on the existing servers, as do manual maintenance endpoints.
 
 | Selector | Interval variable (prefix `HOGLAKE_`) | Initial scaling policy |
 |---|---|---|
-| `compaction` | `COMPACTION_INTERVAL_MS` (required) | Scale on sustained small-file growth. Claims share work; use unique pod names and private spill volumes. |
+| `compaction` | `COMPACTION_INTERVAL_MS` (required) | Scale on sustained small-file growth. Require `HOGLAKE_COMPACTION_CLAIMS_ENABLED=true` before scaling beyond one replica, or replicas can rewrite the same inputs. Use unique pod names and private spill volumes. |
 | `cleanup` | `CLEANUP_INTERVAL_MS` | Scale on undrained paths. Replicas and `CLEANUP_WORKERS` multiply concurrent claims. |
 | `hydrator` | `HYDRATOR_INTERVAL_MS` | Scale on pending files. Watch database and object-store saturation. |
 | `expiry` | `EXPIRY_INTERVAL_MS` | Start with one. Extra sweeps contend for each catalog's commit lock. |
@@ -3690,8 +3690,14 @@ back to an image that ignores the selector: it can run every inherited loop.
 For KEDA's Prometheus scaler, scope to one database and the dedicated metrics
 Deployment. For example, with `job="hoglake-metrics"` unique to that Deployment,
 use `sum(max by (catalog) (hoglake_removal_queue_depth{job="hoglake-metrics"}))`
-with `AverageValue` and a threshold in paths per replica. Use the same pattern
-for `hoglake_stats_pending_files`. Deduplicate before summing during rollouts.
+with `AverageValue` and a threshold in paths per replica. Account for fresh
+`compaction_staging` tickets when setting that threshold. The gauge counts all
+undrained paths, but cleanup cannot claim those tickets until
+`HOGLAKE_CLEANUP_STAGING_GRACE_SECONDS` elapses (one hour by default). A burst
+of compaction can therefore trigger scale-up with nothing to drain.
+
+Use the same query pattern for `hoglake_stats_pending_files`. Deduplicate
+before summing during rollouts.
 `hoglake_table_small_files` is sampled, capped per catalog and includes files
 that cannot yet form a group. Track `hoglake_table_series_truncated` and
 `hoglake_live_totals_age_seconds` before using it as a compaction signal.

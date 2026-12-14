@@ -21,7 +21,10 @@ class MaintenanceServiceTest {
             ProcessBuilder(java, "-cp", System.getProperty("java.class.path"), ConfigBootProbe::class.java.name)
         builder.environment().apply {
             put("HOGLAKE_MAINTENANCE_SERVICE", role)
-            put("HOGLAKE_DB_POOL_SIZE", "16")
+            // Four reserved connections leave room for any one of compaction, cleanup or reindex, but not all three.
+            put("HOGLAKE_DB_POOL_SIZE", "5")
+            put("HOGLAKE_COMPACTION_PARALLEL_GROUPS", "1")
+            put("HOGLAKE_CLEANUP_WORKERS", "1")
             for (service in MaintenanceService.entries) {
                 put("HOGLAKE_${service.name}_INTERVAL_MS", if (service.loopName == role) "12345" else "45678")
             }
