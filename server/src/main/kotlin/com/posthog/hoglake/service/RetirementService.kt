@@ -364,11 +364,27 @@ class RetirementService(
                 }
                 return@use empty.copy(skippedLocked = 1)
             }
+            var sweepResult: RetirementResult? = null
+            var sweepError: Throwable? = null
             try {
-                sweepLocked(catalog, catalogId, started)
+                sweepResult = sweepLocked(catalog, catalogId, started)
+            } catch (e: Throwable) {
+                sweepError = e
+                throw e
             } finally {
-                Locks.releaseCatalogRetirementLock(session, catalogId)
+                try {
+                    Locks.releaseCatalogRetirementLock(session, catalogId)
+                } catch (unlockError: Throwable) {
+                    if (sweepError != null) {
+                        if (unlockError !== sweepError) sweepError.addSuppressed(unlockError)
+                    } else if (sweepResult != null && sweepResult.batches > 0) {
+                        throw RetirementSweepFailure(unlockError, sweepResult)
+                    } else {
+                        throw unlockError
+                    }
+                }
             }
+            sweepResult
         }
     }
 
@@ -511,6 +527,7 @@ class RetirementService(
                 // 13.9M-row retirement at 62 rows for a day.
                 val n = batchSize
                 touched = false
+                var candidateTimedOut = false
                 var done = false
                 while (!done && !budgetSpent(started)) {
                     when (val outcome = batch(catalogId, catalog, candidate, n)) {
@@ -584,7 +601,7 @@ class RetirementService(
                                     "($batchSize) is too large for this table's per-row cascade, " +
                                     "which is an operator's call and not this loop's"
                             }
-                            timedOutTables++
+                            candidateTimedOut = true
                             done = true
                             // THE PAUSE IS PAID AFTER A TIMEOUT TOO. A
                             // rolled-back batch still HELD the lock for its
@@ -679,6 +696,7 @@ class RetirementService(
                 // prevent.
                 if (!done) break
                 index++
+                if (candidateTimedOut) timedOutTables++
             }
         } catch (e: Throwable) {
             if (batches > 0) {

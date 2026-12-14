@@ -1903,7 +1903,7 @@ class RetirementServiceIntegrationTest {
             assertThat(partial.tables).isEqualTo(1)
             assertThat(partial.tablesRemaining).isEqualTo(1)
             assertThat(
-                registry.find("hoglake_retirement_rows_retired_total").tag("catalog", catalog).counter()?.count(),
+                registry.find("hoglake_rows_retired_total").tag("catalog", catalog).counter()?.count(),
             ).isEqualTo(1.0)
             assertThat(
                 registry.find("hoglake_retirement_batches_total").tag("catalog", catalog).counter()?.count(),
