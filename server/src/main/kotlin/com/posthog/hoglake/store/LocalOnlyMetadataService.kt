@@ -59,8 +59,8 @@ internal object LocalOnlyMetadataService {
     private const val LIST_PAGE_LIMIT = 100
     private const val MAX_LIVE_NAMESPACES_PER_TEAM = 100
     internal const val SCOPED_TABLE_MAX_BYTES = 256 * 1024
-    internal const val SCOPED_SCAN_MAX_FILES = 1_000
-    internal const val SCOPED_SCAN_MAX_BYTES = 1L * 1024 * 1024
+    internal const val SCOPED_SCAN_MAX_FILES = 100_000
+    internal const val SCOPED_SCAN_MAX_BYTES = 128L * 1024 * 1024
     internal const val SCOPED_READ_DEADLINE_MS = 5_000L
     private val PROTECTED_SCHEMA_LIFECYCLE_RE = Regex("^local_team_[0-9]+$", RegexOption.IGNORE_CASE)
     private val wireJson = wireObjectMapper()

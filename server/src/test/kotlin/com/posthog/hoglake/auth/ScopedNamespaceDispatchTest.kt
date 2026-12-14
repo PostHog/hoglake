@@ -1304,7 +1304,7 @@ class ScopedNamespaceDispatchTest {
                 }
             assertThat(badAlter.status).isEqualTo(HttpStatusCode.BadRequest)
 
-            // Scoped scan passes dedicated 1,000-file / 1 MiB budget and failOnOffPrefix = true.
+            // Scoped scan passes dedicated 100,000-file / 128 MiB budget and failOnOffPrefix = true.
             val scanResp =
                 client.get(
                     "/v1/catalogs/example-catalog/namespaces/local_team_42/tables/typed/scan" +
@@ -1313,7 +1313,7 @@ class ScopedNamespaceDispatchTest {
                     header(HttpHeaders.Authorization, "Bearer $rwTok")
                 }
             assertThat(scanResp.status).isEqualTo(HttpStatusCode.OK)
-            assertThat(fake.lastPlanScanArgs).isEqualTo(Triple(1_000, 1L * 1024 * 1024, true))
+            assertThat(fake.lastPlanScanArgs).isEqualTo(Triple(100_000, 128L * 1024 * 1024, true))
         }
 
     @Test
