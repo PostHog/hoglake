@@ -147,48 +147,43 @@ internal object CompactionClaimRepo {
             .mapTo(String::class.java)
             .set()
 
-    /** Both halves of a table's live claims, read in one primary-key prefix scan. */
-    internal data class LiveClaims(
-        val bucketKeys: Set<String> = emptySet(),
-        val fileIds: Set<Long> = emptySet(),
-    )
-
-    internal const val LIVE_TABLE_CLAIMS_SQL: String =
+    /**
+     * Scoped overlap check for phase (a)'s free-group stop: returns only the
+     * subset of `:fileIds` currently held by a live claim on this table.
+     *
+     * Rides `hog_compaction_claim_pkey` on `(catalog_id, table_id)`, rejects
+     * non-overlapping claims (including `bucket:*` rows whose `input_file_ids`
+     * is empty) in PostgreSQL via `input_file_ids && :fileIds` before
+     * unnesting, and avoids decoding unrelated sibling claims over JDBC.
+     */
+    internal const val LIVE_CLAIMED_FILE_IDS_IN_SQL: String =
         """
-        SELECT group_key, input_file_ids
+        SELECT DISTINCT fid
         FROM hog_compaction_claim
+        CROSS JOIN LATERAL unnest(input_file_ids) AS fid
         WHERE catalog_id = :catalogId AND table_id = :tableId
           AND expires_at > now()
+          AND input_file_ids && :fileIds
+          AND fid = ANY(:fileIds)
         """
 
     /**
-     * Every live bucket claim key and live claimed file id on this table, in one
-     * primary-key prefix scan, so the planner's bucket loop can skip fully claimed
-     * buckets before probing and discount already-claimed groups when deciding
-     * whether it has fetched enough free work for the sweep.
+     * The subset of [fileIds] currently under a live claim on this table.
+     * Returns empty without issuing a statement when [fileIds] is empty.
      */
-    fun liveTableClaims(
+    fun liveClaimedFileIdsIn(
         h: Handle,
         catalogId: Long,
         tableId: Long,
-    ): LiveClaims {
-        val buckets = HashSet<String>()
-        val files = HashSet<Long>()
-        h.createQuery(LIVE_TABLE_CLAIMS_SQL)
+        fileIds: List<Long>,
+    ): Set<Long> {
+        if (fileIds.isEmpty()) return emptySet()
+        return h.createQuery(LIVE_CLAIMED_FILE_IDS_IN_SQL)
             .bind("catalogId", catalogId)
             .bind("tableId", tableId)
-            .map { rs, _ ->
-                val key = rs.getString("group_key")
-                if (key.startsWith(BUCKET_KEY_PREFIX)) {
-                    buckets += key
-                } else {
-                    for (id in rs.getArray("input_file_ids").array as Array<*>) {
-                        files += (id as Number).toLong()
-                    }
-                }
-            }
-            .list()
-        return LiveClaims(buckets, files)
+            .bindBigintArrayOrNull("fileIds", fileIds)
+            .mapTo(Long::class.java)
+            .set()
     }
 
     /**
@@ -213,14 +208,13 @@ internal object CompactionClaimRepo {
      * Every file id under a LIVE claim for this table — the planner's
      * skip set.
      *
-     * On execution sweeps, phase (a) also reads claimed file ids together with
-     * bucket keys in [liveTableClaims] to discount already-claimed groups when
-     * bounding bucket probes. This method then runs after packing, unlocked
-     * (phase (c), an early drop), and again inside the claim transaction under
-     * the catalog planning lock, where it is exact because every sibling
-     * commits its claims before releasing that lock. Metadata-only previews
-     * skip the phase (a) file-id read, read here once, and take no lock and no
-     * claim.
+     * On execution sweeps, phase (a) checks only the probed candidate ids via
+     * [liveClaimedFileIdsIn] when deciding whether the free-group budget is
+     * full. This method then runs after packing, unlocked (phase (c), an early
+     * drop), and again inside the claim transaction under the catalog planning
+     * lock, where it is exact because every sibling commits its claims before
+     * releasing that lock. Metadata-only previews skip the phase (a) file-id
+     * check, read here once, and take no lock and no claim.
      */
     fun liveClaimedFileIds(
         h: Handle,

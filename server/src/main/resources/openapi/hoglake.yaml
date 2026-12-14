@@ -7286,16 +7286,19 @@ components:
           type: integer
           format: int64
           description: >
-            Table plans whose candidate fetch hit its own cap, so the
-            table has compactable debt that plan could not see.
+            Table plans whose candidate fetch stopped early at a fetch
+            bound (candidate row cap, bucket probe limit, the per-sweep
+            free-group budget, or the in-transaction packing cap), so
+            the table has additional compactable buckets that plan did
+            not probe.
 
-            Never an error. The fetch is ordered by file size and
-            compaction consumes candidates in that order, so a truncated
-            prefix is the most compactable part of the table and the
-            next sweep sees the next-smallest files. A STANDING nonzero
-            on a table that never drains says the run should rewrite
-            more groups (HOGLAKE_COMPACTION_MAX_GROUPS_PER_RUN), not
-            that the caps should move.
+            Never an error. On sampled tables the planner rotates its
+            per-pod bucket cursor across value-ordered buckets so later
+            sweeps and sibling pods cover the remaining buckets (on the
+            no-sample fallback, the fetch is size-ordered). A STANDING
+            nonzero on a table that never drains says the fleet needs
+            more groups per sweep (HOGLAKE_COMPACTION_MAX_GROUPS_PER_RUN)
+            or more replicas, not larger fetch caps.
         plan_ms:
           type: integer
           format: int64

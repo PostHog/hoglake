@@ -1377,6 +1377,10 @@ class CompactionService(
             executor.appendFloorBytes = value
         }
 
+    /** Test seam for phase (a)'s per-bucket and cumulative in-tx packing caps. */
+    internal var maxInTxPackBucketRows: Int = MAX_IN_TX_PACK_BUCKET_ROWS
+    internal var maxInTxPackRows: Int = MAX_IN_TX_PACK_ROWS
+
     /** Public metadata-only planning for one table (also the test surface). */
     fun planTable(
         catalog: String,
@@ -1631,14 +1635,7 @@ class CompactionService(
         // the full candidate budget even when `maxGroupsPerRun` is small.
         val groupBudget = maxGroups?.let { cfg.candidateHeadroom.toLong() * maxOf(1, it).toLong() }
         val bucketPacker = groupBudget?.let { executor.BucketPacker(ctx, cfg, budget, recordRefusals = false) }
-        val liveClaims =
-            if (groupBudget != null) {
-                liveTableClaims(h, ctx, cfg)
-            } else {
-                CompactionClaimRepo.LiveClaims(bucketKeys = liveBucketClaims(h, ctx, cfg))
-            }
-        val held = liveClaims.bucketKeys
-        val heldFiles = liveClaims.fileIds
+        val held = liveBucketClaims(h, ctx, cfg)
         val byBucket = LinkedHashMap<Bucket, List<CompactionCandidate>>()
         val markable = HashSet<Bucket>()
         var fetched = 0L
@@ -1646,11 +1643,32 @@ class CompactionService(
         var skipped = 0L
         var freeGroupsFound = 0L
         var inTxPackedRows = 0
+        var packCapReached = false
+        val uncheckedGroups = mutableListOf<CompactionGroup>()
         var truncated = false
+
+        fun flushUncheckedGroups() {
+            if (uncheckedGroups.isEmpty()) return
+            val claimedIds =
+                if (!cfg.claimsEnabled) {
+                    emptySet()
+                } else {
+                    val fileIds = uncheckedGroups.flatMapTo(LinkedHashSet()) { g -> g.files.map { it.dataFileId } }
+                    liveClaimedFileIdsIn(h, ctx, cfg, fileIds.toList())
+                }
+            freeGroupsFound +=
+                if (claimedIds.isEmpty()) {
+                    uncheckedGroups.size
+                } else {
+                    uncheckedGroups.count { g -> g.files.none { it.dataFileId in claimedIds } }
+                }
+            uncheckedGroups.clear()
+        }
+
         for (bucket in rotated(ctx, sampled)) {
             if (fetched >= candidateBudget ||
                 considered >= bucketLimit ||
-                (groupBudget != null && freeGroupsFound >= groupBudget)
+                (groupBudget != null && (freeGroupsFound >= groupBudget || packCapReached))
             ) {
                 truncated = true
                 break
@@ -1681,22 +1699,34 @@ class CompactionService(
                 // expensive bucket (e.g. one just below `candidateBudget`, or
                 // with variant layout borrowing) cannot stall an open
                 // PostgreSQL snapshot against `idle_in_transaction_session_timeout`.
-                // Larger buckets or plans past the cumulative row cap are
-                // deferred to phase (b) outside the transaction.
-                if (bucketPacker != null &&
+                // Claim overlap is checked lazily via a scoped SQL intersection
+                // only when accumulated groups reach `groupBudget` or the
+                // packing cap, so sweeps that skip every bucket via markers
+                // decode zero claimed file ids.
+                if (groupBudget != null &&
+                    bucketPacker != null &&
                     fetched < candidateBudget &&
-                    considered < bucketLimit &&
-                    taken.size <= MAX_IN_TX_PACK_BUCKET_ROWS &&
-                    inTxPackedRows + taken.size <= MAX_IN_TX_PACK_ROWS
+                    considered < bucketLimit
                 ) {
-                    inTxPackedRows += taken.size
-                    val admitted = bucketPacker.packBucket(bucket.bucket, taken)
-                    freeGroupsFound +=
-                        if (heldFiles.isEmpty()) {
-                            admitted.size
-                        } else {
-                            admitted.count { g -> g.files.none { it.dataFileId in heldFiles } }
+                    if (taken.size <= maxInTxPackBucketRows &&
+                        inTxPackedRows + taken.size <= maxInTxPackRows
+                    ) {
+                        inTxPackedRows += taken.size
+                        uncheckedGroups += bucketPacker.packBucket(bucket.bucket, taken)
+                        if (freeGroupsFound + uncheckedGroups.size >= groupBudget) {
+                            flushUncheckedGroups()
                         }
+                    } else if (inTxPackedRows + taken.size > maxInTxPackRows) {
+                        // Packing cap reached: flush what we packed and stop
+                        // probing once we have free admissible work so
+                        // concurrent replicas keep their rotated slices instead
+                        // of falling back to scanning the whole table. When
+                        // every packed bucket so far was claimed or refused
+                        // (`freeGroupsFound == 0`), keep probing so the sweep
+                        // cannot starve.
+                        flushUncheckedGroups()
+                        if (freeGroupsFound > 0) packCapReached = true
+                    }
                 }
             }
             rememberCursor(ctx, bucket)
@@ -1775,13 +1805,14 @@ class CompactionService(
             CompactionClaimRepo.liveBucketKeys(h, ctx.catalogId, ctx.tableId)
         }
 
-    private fun liveTableClaims(
+    private fun liveClaimedFileIdsIn(
         h: Handle,
         ctx: TableContext,
         cfg: CompactionConfig,
-    ): CompactionClaimRepo.LiveClaims =
-        runClaimRead(h, ctx, cfg, CompactionClaimRepo.LiveClaims()) {
-            CompactionClaimRepo.liveTableClaims(h, ctx.catalogId, ctx.tableId)
+        fileIds: List<Long>,
+    ): Set<Long> =
+        runClaimRead(h, ctx, cfg, emptySet()) {
+            CompactionClaimRepo.liveClaimedFileIdsIn(h, ctx.catalogId, ctx.tableId, fileIds)
         }
 
     /** One sampled bucket and the debt the sample credits it with. */
@@ -3948,7 +3979,7 @@ class CompactionService(
          * bucket cannot hold the PostgreSQL snapshot open past
          * `idle_in_transaction_session_timeout`.
          */
-        internal const val MAX_IN_TX_PACK_BUCKET_ROWS = 512
+        internal const val MAX_IN_TX_PACK_BUCKET_ROWS = 2_048
 
         /**
          * Cumulative candidate rows phase (a) may pack inside one table plan's

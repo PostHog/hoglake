@@ -136,12 +136,21 @@ class V15CompactionClaimsMigrationIntegrationTest {
                 .describedAs("bucket-claim read plan:%n%s", bucketPlan)
                 .doesNotContain("Seq Scan on hog_compaction_claim")
 
-            val tableClaimsPlan = explain(db, CompactionClaimRepo.LIVE_TABLE_CLAIMS_SQL, catalogId, tableId = 7)
-            assertThat(tableClaimsPlan)
-                .describedAs("combined table-claims read plan:%n%s", tableClaimsPlan)
+            val scopedClaimsPlan =
+                db.jdbi.withHandleUnchecked { h ->
+                    h.createQuery("EXPLAIN (COSTS OFF) ${CompactionClaimRepo.LIVE_CLAIMED_FILE_IDS_IN_SQL}")
+                        .bind("catalogId", catalogId)
+                        .bind("tableId", 7L)
+                        .bindBigintArrayOrNull("fileIds", listOf(1L, 2L, 3L))
+                        .mapTo(String::class.java)
+                        .list()
+                        .joinToString("\n")
+                }
+            assertThat(scopedClaimsPlan)
+                .describedAs("scoped claim-overlap read plan:%n%s", scopedClaimsPlan)
                 .contains("hog_compaction_claim_pkey")
-            assertThat(tableClaimsPlan)
-                .describedAs("combined table-claims read plan:%n%s", tableClaimsPlan)
+            assertThat(scopedClaimsPlan)
+                .describedAs("scoped claim-overlap read plan:%n%s", scopedClaimsPlan)
                 .doesNotContain("Seq Scan on hog_compaction_claim")
 
             // The refresh takes its row locks in a subquery, in group_key

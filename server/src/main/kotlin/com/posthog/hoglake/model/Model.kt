@@ -1746,15 +1746,18 @@ data class CompactionResult(
     @get:JsonInclude(JsonInclude.Include.NON_DEFAULT)
     val bucketsAvailable: Long = 0,
     /**
-     * Table plans whose candidate fetch hit its own cap, so the table
-     * has compactable debt the plan could not see.
+     * Table plans whose candidate fetch stopped early at a fetch bound
+     * (`candidateBudget`, `bucketLimit`, the per-sweep free-group budget
+     * `candidateHeadroom * maxGroups`, or phase (a)'s in-transaction packing
+     * cap), so the table has additional compactable buckets the plan did not
+     * probe.
      *
-     * Never an error: the next sweep sees the next-smallest files,
-     * because the fetch is ordered by size and compaction consumes
-     * candidates in that order. A STANDING nonzero on a table that
-     * never drains is the signal to raise
-     * HOGLAKE_COMPACTION_MAX_GROUPS_PER_RUN (so the run can use more of
-     * what it reads) rather than the caps themselves.
+     * Never an error: on sampled tables the planner rotates its per-pod bucket
+     * cursor across value-ordered buckets so subsequent sweeps and sibling pods
+     * cover the remaining buckets, and on the no-sample fallback the fetch is
+     * size-ordered. A STANDING nonzero on a table that never drains is the
+     * signal to raise HOGLAKE_COMPACTION_MAX_GROUPS_PER_RUN (or scale replicas)
+     * rather than raising the candidate cap.
      */
     @get:JsonInclude(JsonInclude.Include.NON_DEFAULT)
     val candidatesTruncated: Long = 0,
