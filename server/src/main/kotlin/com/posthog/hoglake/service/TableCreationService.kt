@@ -115,15 +115,14 @@ class TableCreationService(
                         definition.message,
                     )
                     val target = TableRepo.findAt(h, cat.catalogId, ns.namespaceId, definition.name, it.readSnapshot)
-                    val hasLayout =
-                        target != null && LayoutRepo.live(h, cat.catalogId, listOf(target.tableId)).isNotEmpty()
                     TableCreationProtocol.validateReplacementTarget(
                         ns.name,
                         target?.name ?: definition.name,
                         it,
                         target?.tableUuid,
-                        hasLayout,
-                    )
+                    ) {
+                        target != null && LayoutRepo.live(h, cat.catalogId, listOf(target.tableId)).isNotEmpty()
+                    }
                 }
                 // Prefix includes a server-generated identity: even a future catalog recreation
                 // and reused client operation id cannot reuse old object paths.
@@ -206,7 +205,9 @@ class TableCreationService(
                     return@operationTransaction operation
                 }
                 if (operation.state == "aborted") return@operationTransaction operation
-                TableCreationProtocol.validatePublishFiles(files, operation.writePath)
+                // Keep the deeper path containment check on registerInitialFiles after receipt
+                // state checks so stale/changed targets still record a durable `rejected` receipt.
+                TableCreationProtocol.validatePublishFiles(files, operation.writePath, checkPathStaysUnder = false)
                 h.createUpdate(
                     """
                 UPDATE hog_table_creation SET files = CAST(:files AS jsonb) WHERE catalog_id = :catalog AND

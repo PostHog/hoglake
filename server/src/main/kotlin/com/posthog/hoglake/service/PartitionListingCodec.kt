@@ -183,6 +183,9 @@ internal object PartitionListingCodec {
                             avgFileBytes = if (row.fileCount > 0) row.totalBytes / row.fileCount else 0,
                             dvCount = row.dvCount,
                             debtScore = row.debtScore,
+                            // Gate both V22 measures at generation scope, never row-by-row: a newer
+                            // sampler finishing a generation started by an older one can leave rows
+                            // with a non-null newestBeginSnapshot beside an undercounted recordCount.
                             recordCount = if (measured) row.recordCount else null,
                             lastWrittenSnapshot = if (measured) row.newestBeginSnapshot else null,
                         ),

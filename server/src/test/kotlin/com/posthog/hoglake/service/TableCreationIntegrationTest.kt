@@ -788,4 +788,24 @@ class TableCreationIntegrationTest {
         }
         assertThat(catalogs.tableWithExactTotals(catalog, "test", "target").recordCount).isEqualTo(7)
     }
+
+    @Test
+    fun `publish records durable rejection before deeper path containment check when target exists`() {
+        val catalog = catalog()
+        val prepared = creations.prepare(catalog, UUID.randomUUID(), definition)
+        catalogs.createTable(catalog, "test", "target", definition.columns)
+        val escapedPathFile =
+            FileRegistration(
+                path = "${prepared.writePath}../escape.parquet",
+                recordCount = 1,
+                fileSizeBytes = 100,
+                footerSize = 12,
+            )
+
+        val rejected = creations.publish(catalog, prepared.operationId, listOf(escapedPathFile))
+
+        assertThat(rejected.state).isEqualTo("rejected")
+        assertThat(rejected.reason).isEqualTo("target_exists")
+        assertThat(creations.status(catalog, prepared.operationId).state).isEqualTo("rejected")
+    }
 }

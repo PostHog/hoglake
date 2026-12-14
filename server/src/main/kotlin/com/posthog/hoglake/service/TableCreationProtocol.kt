@@ -1,5 +1,6 @@
 package com.posthog.hoglake.service
 
+import com.posthog.hoglake.model.Column
 import com.posthog.hoglake.model.Containment
 import com.posthog.hoglake.model.FileRegistration
 import com.posthog.hoglake.model.HoglakeException
@@ -21,7 +22,10 @@ import java.util.UUID
 internal object TableCreationProtocol {
     const val MAX_PUBLISH_FILES = 10_000
 
-    fun validateDefinition(definition: TableCreationDefinition) {
+    fun validateDefinition(
+        definition: TableCreationDefinition,
+        assignedColumns: List<Column>? = null,
+    ) {
         TableMetadata.validateComment(definition.comment)
         TableMetadata.validateProperties(definition.properties)
         Identifiers.validate("table", definition.name)
@@ -29,7 +33,7 @@ internal object TableCreationProtocol {
             throw HoglakeException.Validation("table '${definition.name}' must have at least one column")
         }
         ColumnTrees.validate(definition.columns)
-        val cols = initialColumns(definition.columns)
+        val cols = assignedColumns ?: initialColumns(definition.columns)
         AlterService.validatePartitionFields(cols, definition.partitionFields)
         AlterService.validateSortFields(cols, definition.sortFields)
         Identifiers.validate("namespace", definition.namespace)
@@ -55,12 +59,12 @@ internal object TableCreationProtocol {
         tableName: String,
         replacement: ReplacementTarget,
         targetUuid: UUID?,
-        hasObjectPrefixLayout: Boolean,
+        hasObjectPrefixLayout: () -> Boolean,
     ) {
         if (targetUuid != replacement.expectedTableUuid) {
             throw HoglakeException.CommitConflict("replacement target does not match read snapshot")
         }
-        if (hasObjectPrefixLayout) {
+        if (hasObjectPrefixLayout()) {
             throw HoglakeException.Validation(
                 "cannot replace table '$namespace.$tableName': it has the " +
                     "object-prefix layout (object_prefix_field), which a replacement would not carry " +
@@ -87,13 +91,14 @@ internal object TableCreationProtocol {
     fun validatePublishFiles(
         files: List<FileRegistration>,
         writePath: String,
+        checkPathStaysUnder: Boolean = true,
     ) {
         if (files.size > MAX_PUBLISH_FILES) throw HoglakeException.Validation("too many files")
         if (files.map { it.path }.toSet().size != files.size) {
             throw HoglakeException.Validation("duplicate file paths")
         }
         files.forEach {
-            if (!it.path.startsWith(writePath) || !pathStaysUnder(it.path, writePath)) {
+            if (!it.path.startsWith(writePath) || (checkPathStaysUnder && !pathStaysUnder(it.path, writePath))) {
                 throw HoglakeException.Validation("file outside operation write_path")
             }
             it.validateFooterSize(required = true)

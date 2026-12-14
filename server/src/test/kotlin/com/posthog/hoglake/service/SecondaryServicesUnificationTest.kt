@@ -168,5 +168,29 @@ class SecondaryServicesUnificationTest {
         assertThatThrownBy {
             TableCreationProtocol.validatePublishFiles(listOf(outside), "s3://b/cat/data/$uuid/")
         }.isInstanceOf(HoglakeException.Validation::class.java)
+
+        val traversal = FileRegistration("s3://b/cat/data/$uuid/../escape.parquet", 1, 100, footerSize = 12)
+        assertThatThrownBy {
+            TableCreationProtocol.validatePublishFiles(listOf(traversal), "s3://b/cat/data/$uuid/")
+        }.isInstanceOf(HoglakeException.Validation::class.java)
+        TableCreationProtocol.validatePublishFiles(
+            listOf(traversal),
+            "s3://b/cat/data/$uuid/",
+            checkPathStaysUnder = false,
+        )
+
+        var layoutChecked = false
+        assertThatThrownBy {
+            TableCreationProtocol.validateReplacementTarget(
+                namespace = "default",
+                tableName = "events",
+                replacement = ReplacementTarget(expectedTableUuid = UUID.randomUUID(), readSnapshot = 1L),
+                targetUuid = UUID.randomUUID(),
+            ) {
+                layoutChecked = true
+                true
+            }
+        }.isInstanceOf(HoglakeException.CommitConflict::class.java)
+        assertThat(layoutChecked).isFalse()
     }
 }

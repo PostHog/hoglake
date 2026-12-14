@@ -96,14 +96,14 @@ internal class HogliteTableCreations(
                     )
                     val target =
                         tableAtOrNull(catalog, ns, definition.namespace, definition.name, it.readSnapshot)
-                    val hasLayout = target != null && store.liveLayouts(catalog).containsKey(target.tableId)
                     TableCreationProtocol.validateReplacementTarget(
                         definition.namespace,
                         definition.name,
                         it,
                         target?.tableUuid,
-                        hasLayout,
-                    )
+                    ) {
+                        target != null && store.liveLayouts(catalog).containsKey(target.tableId)
+                    }
                 }
                 // The receipt's write path carries a server-generated identity:
                 // even a future catalog recreation and reused operation id
@@ -428,7 +428,7 @@ internal class HogliteTableCreations(
                 // binary) must land as a durable rejection, not a 422 that
                 // strands the receipt prepared forever.
                 try {
-                    TableCreationProtocol.validateDefinition(definition)
+                    TableCreationProtocol.validateDefinition(definition, assignedColumns = cols)
                     // CatalogService.createTable's backstop: replacing a table
                     // with the object-prefix layout would mint an incarnation
                     // without it under the same path scope. Reaching here means
