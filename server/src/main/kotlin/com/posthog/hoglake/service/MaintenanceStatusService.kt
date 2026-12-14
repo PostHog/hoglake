@@ -18,14 +18,136 @@ import org.jdbi.v3.core.kotlin.inTransactionUnchecked
 import java.time.Duration
 import java.time.Instant
 
+/** Raw catalog maintenance snapshot returned by a [MaintenanceStatusStorage] adapter. */
+internal data class CatalogMaintenanceSnapshot(
+    val catalog: String,
+    val retentionSeconds: Long?,
+    val consumerFloor: Boolean,
+    val earliestSnapshotId: Long,
+    val headSnapshotId: Long,
+    val pendingFiles: Long?,
+    val failedFiles: Long?,
+    val queuedRemovals: Long?,
+    val oldestQueuedAt: Instant?,
+    val smallFiles: Long?,
+    val lastRuns: Map<MaintenanceTask, MaintenanceRun>,
+    val loopRuns: Map<MaintenanceTask, List<Instant>>,
+    val sampledAt: Instant? = null,
+    val sampleStartedAt: Instant? = null,
+    val sampledSnapshotId: Long? = null,
+    val sampleReanchored: Int? = null,
+)
+
+/**
+ * Database-specific persistence adapter for per-catalog [MaintenanceStatusService] reads.
+ *
+ * [MaintenanceStatusService] owns cadence observation (`observe`), limit validation,
+ * pagination, and response assembly; each adapter owns only its SQL reads.
+ */
+internal interface MaintenanceStatusStorage {
+    /** Tasks with no background loop on this backend (report null `loopIntervalMs` and null `loop`). */
+    val looplessTasks: Set<MaintenanceTask> get() = emptySet()
+
+    /** True to format cleanup backlog age with millisecond fractions (Hoglite); false for whole seconds (PostgreSQL). */
+    val fractionalCleanupAge: Boolean get() = false
+
+    fun readCatalogStatus(
+        catalog: String,
+        smallFileThresholdBytes: Long,
+    ): CatalogMaintenanceSnapshot
+
+    fun readCatalogRuns(
+        catalog: String,
+        task: MaintenanceTask?,
+        before: Long?,
+        limitPlusOne: Int,
+    ): List<MaintenanceRun>
+}
+
+internal class PostgresMaintenanceStatusStorage(
+    private val jdbi: Jdbi,
+    private val minInputFiles: Int,
+    private val maxInputFiles: Int,
+    private val runStore: MaintenanceRunStore,
+) : MaintenanceStatusStorage {
+    override fun readCatalogStatus(
+        catalog: String,
+        smallFileThresholdBytes: Long,
+    ): CatalogMaintenanceSnapshot =
+        jdbi.inTransactionUnchecked { h ->
+            h.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            val cat = CatalogRepo.require(h, catalog)
+            snapshotOf(
+                cat = cat,
+                published = MaintenanceSummarySampler.read(h, listOf(cat.catalogId))[cat.catalogId],
+                runs = runStore.lastByTask(h, cat.catalogId),
+                loopRuns = runStore.recentLoopRuns(h, cat.catalogId),
+                smallFileThresholdBytes = smallFileThresholdBytes,
+                minInputFiles = minInputFiles,
+                maxInputFiles = maxInputFiles,
+            )
+        }
+
+    override fun readCatalogRuns(
+        catalog: String,
+        task: MaintenanceTask?,
+        before: Long?,
+        limitPlusOne: Int,
+    ): List<MaintenanceRun> =
+        jdbi.inTransactionUnchecked { h ->
+            val cat = CatalogRepo.require(h, catalog)
+            runStore.history(h, cat.catalogId, task, before, limitPlusOne)
+        }
+
+    internal companion object {
+        fun snapshotOf(
+            cat: CatalogInfo,
+            published: MaintenanceSummarySampler.Published?,
+            runs: Map<MaintenanceTask, MaintenanceRun>,
+            loopRuns: Map<MaintenanceTask, List<Instant>>,
+            smallFileThresholdBytes: Long,
+            minInputFiles: Int,
+            maxInputFiles: Int,
+        ): CatalogMaintenanceSnapshot {
+            val valid =
+                published?.takeIf {
+                    it.sample.targetBytes == smallFileThresholdBytes &&
+                        it.sample.minInputFiles == minInputFiles &&
+                        it.sample.maxInputFiles == maxInputFiles
+                }
+            val sample = valid?.sample
+            return CatalogMaintenanceSnapshot(
+                catalog = cat.name,
+                retentionSeconds = cat.snapshotRetentionSeconds,
+                consumerFloor = cat.consumerFloor,
+                earliestSnapshotId = cat.earliestSnapshotId,
+                headSnapshotId = cat.headSnapshotId,
+                pendingFiles = sample?.pendingFiles,
+                failedFiles = sample?.failedFiles,
+                queuedRemovals = sample?.queuedRemovals,
+                oldestQueuedAt = sample?.oldestQueuedAt,
+                smallFiles = sample?.smallFiles,
+                lastRuns = runs,
+                loopRuns = loopRuns,
+                sampledAt = valid?.sampledAt,
+                sampleStartedAt = sample?.startedAt,
+                sampledSnapshotId = sample?.snapshotId,
+                sampleReanchored = sample?.reanchors,
+            )
+        }
+    }
+}
+
 /**
  * Dashboard reads touch only catalog identity, persisted summaries and
  * bounded latest-run index lookups. NEVER scan the manifest on this path.
  * Backlogs are the last completed sampling window; absent means warming
  * up, not zero. Catalog head/options and run history remain current.
  */
-class MaintenanceStatusService(
-    private val jdbi: Jdbi,
+class MaintenanceStatusService private constructor(
+    private val storage: MaintenanceStatusStorage,
+    private val fleetJdbi: Jdbi?,
+    private val fleetRunStore: MaintenanceRunStore?,
     private val hydratorIntervalMs: Long,
     private val expiryIntervalMs: Long,
     private val cleanupIntervalMs: Long,
@@ -44,45 +166,77 @@ class MaintenanceStatusService(
     private val smallFileThresholdBytes: Long,
     private val minInputFiles: Int = CompactionGrouping.DEFAULT_MIN_INPUT_FILES,
     private val maxInputFiles: Int = CompactionGrouping.DEFAULT_MAX_INPUT_FILES,
-    private val runStore: MaintenanceRunStore = MaintenanceRunStore(jdbi),
 ) : MaintenanceStatusBackend {
+    constructor(
+        jdbi: Jdbi,
+        hydratorIntervalMs: Long,
+        expiryIntervalMs: Long,
+        cleanupIntervalMs: Long,
+        compactionIntervalMs: Long,
+        retirementIntervalMs: Long,
+        reindexIntervalMs: Long,
+        smallFileThresholdBytes: Long,
+        minInputFiles: Int = CompactionGrouping.DEFAULT_MIN_INPUT_FILES,
+        maxInputFiles: Int = CompactionGrouping.DEFAULT_MAX_INPUT_FILES,
+        runStore: MaintenanceRunStore = MaintenanceRunStore(jdbi),
+    ) : this(
+        storage = PostgresMaintenanceStatusStorage(jdbi, minInputFiles, maxInputFiles, runStore),
+        fleetJdbi = jdbi,
+        fleetRunStore = runStore,
+        hydratorIntervalMs = hydratorIntervalMs,
+        expiryIntervalMs = expiryIntervalMs,
+        cleanupIntervalMs = cleanupIntervalMs,
+        compactionIntervalMs = compactionIntervalMs,
+        retirementIntervalMs = retirementIntervalMs,
+        reindexIntervalMs = reindexIntervalMs,
+        smallFileThresholdBytes = smallFileThresholdBytes,
+        minInputFiles = minInputFiles,
+        maxInputFiles = maxInputFiles,
+    )
+
     override fun status(catalog: String): MaintenanceStatus =
-        jdbi.inTransactionUnchecked { h ->
-            h.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-            val cat = CatalogRepo.require(h, catalog)
-            assemble(
-                cat,
-                MaintenanceSummarySampler.read(h, listOf(cat.catalogId))[cat.catalogId],
-                runStore.lastByTask(h, cat.catalogId),
-                runStore.recentLoopRuns(h, cat.catalogId),
-            )
-        }
+        assembleSnapshot(
+            storage.readCatalogStatus(catalog, smallFileThresholdBytes),
+            storage.looplessTasks,
+            storage.fractionalCleanupAge,
+        )
 
     fun instanceStatus(
         after: String? = null,
         limit: Int = 50,
     ): InstanceMaintenanceStatus {
+        val db = requireNotNull(fleetJdbi) { "instanceStatus requires PostgreSQL fleet storage" }
+        val runs = requireNotNull(fleetRunStore)
         val cap = validateLimit(limit).coerceAtMost(100)
-        return jdbi.inTransactionUnchecked { h ->
+        return db.inTransactionUnchecked { h ->
             h.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             val rows = CatalogRepo.page(h, after, cap + 1)
             val page = rows.take(cap)
             val ids = page.map { it.catalogId }
             val summaries = MaintenanceSummarySampler.read(h, ids)
-            val runs = runStore.lastByTaskAll(h, ids)
-            val loopRuns = runStore.recentLoopRunsAll(h, ids)
+            val lastByTask = runs.lastByTaskAll(h, ids)
+            val loopRuns = runs.recentLoopRunsAll(h, ids)
             InstanceMaintenanceStatus(
                 catalogs =
                     page.map { cat ->
-                        assemble(
-                            cat,
-                            summaries[cat.catalogId],
-                            MaintenanceTask.entries.mapNotNull { task ->
-                                runs[cat.name to task]?.let { task to it }
-                            }.toMap(),
-                            MaintenanceTask.entries.mapNotNull { task ->
-                                loopRuns[cat.name to task]?.let { task to it }
-                            }.toMap(),
+                        assembleSnapshot(
+                            PostgresMaintenanceStatusStorage.snapshotOf(
+                                cat = cat,
+                                published = summaries[cat.catalogId],
+                                runs =
+                                    MaintenanceTask.entries.mapNotNull { task ->
+                                        lastByTask[cat.name to task]?.let { task to it }
+                                    }.toMap(),
+                                loopRuns =
+                                    MaintenanceTask.entries.mapNotNull { task ->
+                                        loopRuns[cat.name to task]?.let { task to it }
+                                    }.toMap(),
+                                smallFileThresholdBytes = smallFileThresholdBytes,
+                                minInputFiles = minInputFiles,
+                                maxInputFiles = maxInputFiles,
+                            ),
+                            looplessTasks = emptySet(),
+                            fractionalCleanupAge = false,
                         )
                     },
                 hasMore = rows.size > cap,
@@ -127,74 +281,73 @@ class MaintenanceStatusService(
         )
     }
 
-    private fun assemble(
-        cat: CatalogInfo,
-        published: MaintenanceSummarySampler.Published?,
-        runs: Map<MaintenanceTask, MaintenanceRun>,
-        loopRuns: Map<MaintenanceTask, List<Instant>>,
+    private fun assembleSnapshot(
+        snap: CatalogMaintenanceSnapshot,
+        looplessTasks: Set<MaintenanceTask>,
+        fractionalCleanupAge: Boolean,
     ): MaintenanceStatus {
-        /**
-         * A published sample is only usable if it was computed under the
-         * policy that is running NOW. The ladder's predecessor compared the
-         * tier ratio here; the bin-packing bounds are its replacement, and
-         * `Sample` carries both for exactly this check. Without it, changing
-         * a bound leaves both endpoints serving debt from the old policy
-         * until the next full scan republishes.
-         */
-        val valid =
-            published?.takeIf {
-                it.sample.targetBytes == smallFileThresholdBytes &&
-                    it.sample.minInputFiles == minInputFiles &&
-                    it.sample.maxInputFiles == maxInputFiles
-            }
-        val sample = valid?.sample
         val now = Instant.now()
 
-        fun loop(task: MaintenanceTask) = observe(task, loopRuns[task].orEmpty(), now)
+        fun loop(task: MaintenanceTask): LoopObservation? =
+            if (task in looplessTasks) null else observe(task, snap.loopRuns[task].orEmpty(), now)
+
+        fun interval(
+            task: MaintenanceTask,
+            configuredMs: Long,
+        ): Long? = if (task in looplessTasks) null else configuredMs
+
+        val oldestQueuedAgeSeconds =
+            snap.oldestQueuedAt?.let {
+                val delta = Duration.between(it, now)
+                if (fractionalCleanupAge) {
+                    delta.toMillis().coerceAtLeast(0L) / 1000.0
+                } else {
+                    delta.seconds.coerceAtLeast(0L).toDouble()
+                }
+            }
+
         return MaintenanceStatus(
-            catalog = cat.name,
-            sampledAt = valid?.sampledAt,
-            sampleStartedAt = sample?.startedAt,
-            sampledSnapshotId = sample?.snapshotId,
-            sampleReanchored = sample?.reanchors,
+            catalog = snap.catalog,
+            sampledAt = snap.sampledAt,
+            sampleStartedAt = snap.sampleStartedAt,
+            sampledSnapshotId = snap.sampledSnapshotId,
+            sampleReanchored = snap.sampleReanchored,
             tasks =
                 listOf(
                     MaintenanceTaskStatus(
                         MaintenanceTask.HYDRATOR,
-                        hydratorIntervalMs,
-                        runs[MaintenanceTask.HYDRATOR],
-                        MaintenanceBacklog.HydratorBacklog(sample?.pendingFiles, sample?.failedFiles),
+                        interval(MaintenanceTask.HYDRATOR, hydratorIntervalMs),
+                        snap.lastRuns[MaintenanceTask.HYDRATOR],
+                        MaintenanceBacklog.HydratorBacklog(snap.pendingFiles, snap.failedFiles),
                         loop(MaintenanceTask.HYDRATOR),
                     ),
                     MaintenanceTaskStatus(
                         MaintenanceTask.EXPIRY,
-                        expiryIntervalMs,
-                        runs[MaintenanceTask.EXPIRY],
+                        interval(MaintenanceTask.EXPIRY, expiryIntervalMs),
+                        snap.lastRuns[MaintenanceTask.EXPIRY],
                         MaintenanceBacklog.ExpiryBacklog(
-                            cat.snapshotRetentionSeconds,
-                            cat.consumerFloor,
-                            cat.earliestSnapshotId,
-                            cat.headSnapshotId,
+                            snap.retentionSeconds,
+                            snap.consumerFloor,
+                            snap.earliestSnapshotId,
+                            snap.headSnapshotId,
                         ),
                         loop(MaintenanceTask.EXPIRY),
                     ),
                     MaintenanceTaskStatus(
                         MaintenanceTask.CLEANUP,
-                        cleanupIntervalMs,
-                        runs[MaintenanceTask.CLEANUP],
+                        interval(MaintenanceTask.CLEANUP, cleanupIntervalMs),
+                        snap.lastRuns[MaintenanceTask.CLEANUP],
                         MaintenanceBacklog.CleanupBacklog(
-                            sample?.queuedRemovals,
-                            sample?.oldestQueuedAt?.let {
-                                Duration.between(it, now).seconds.coerceAtLeast(0).toDouble()
-                            },
+                            snap.queuedRemovals,
+                            oldestQueuedAgeSeconds,
                         ),
                         loop(MaintenanceTask.CLEANUP),
                     ),
                     MaintenanceTaskStatus(
                         MaintenanceTask.COMPACTION,
-                        compactionIntervalMs,
-                        runs[MaintenanceTask.COMPACTION],
-                        MaintenanceBacklog.CompactionBacklog(sample?.smallFiles, smallFileThresholdBytes),
+                        interval(MaintenanceTask.COMPACTION, compactionIntervalMs),
+                        snap.lastRuns[MaintenanceTask.COMPACTION],
+                        MaintenanceBacklog.CompactionBacklog(snap.smallFiles, smallFileThresholdBytes),
                         loop(MaintenanceTask.COMPACTION),
                     ),
                     // Appended, never inserted: the task list's ORDER is
@@ -206,8 +359,8 @@ class MaintenanceStatusService(
                     // positional assertions moved with it.
                     MaintenanceTaskStatus(
                         MaintenanceTask.RETIREMENT,
-                        retirementIntervalMs,
-                        runs[MaintenanceTask.RETIREMENT],
+                        interval(MaintenanceTask.RETIREMENT, retirementIntervalMs),
+                        snap.lastRuns[MaintenanceTask.RETIREMENT],
                         // No backlog number, and see
                         // MaintenanceBacklog.RetirementBacklog for why:
                         // the honest one is a manifest scan, which this
@@ -222,8 +375,8 @@ class MaintenanceStatusService(
                     // cadence; `loop` (the ledger) reads ~1 h.
                     MaintenanceTaskStatus(
                         MaintenanceTask.REINDEX,
-                        reindexIntervalMs,
-                        runs[MaintenanceTask.REINDEX],
+                        interval(MaintenanceTask.REINDEX, reindexIntervalMs),
+                        snap.lastRuns[MaintenanceTask.REINDEX],
                         MaintenanceBacklog.ReindexBacklog,
                         loop(MaintenanceTask.REINDEX),
                     ),
@@ -238,10 +391,7 @@ class MaintenanceStatusService(
         limit: Int,
     ): MaintenanceRunPage {
         val cap = validateLimit(limit)
-        return jdbi.inTransactionUnchecked { h ->
-            val cat = CatalogRepo.require(h, catalog)
-            page(runStore.history(h, cat.catalogId, task, before, cap + 1), cap)
-        }
+        return page(storage.readCatalogRuns(catalog, task, before, cap + 1), cap)
     }
 
     fun instanceRuns(
@@ -249,8 +399,10 @@ class MaintenanceStatusService(
         before: Long?,
         limit: Int,
     ): MaintenanceRunPage {
+        val db = requireNotNull(fleetJdbi) { "instanceRuns requires PostgreSQL fleet storage" }
+        val runs = requireNotNull(fleetRunStore)
         val cap = validateLimit(limit)
-        return jdbi.inTransactionUnchecked { h -> page(runStore.historyAll(h, task, before, cap + 1), cap) }
+        return db.inTransactionUnchecked { h -> page(runs.historyAll(h, task, before, cap + 1), cap) }
     }
 
     private fun validateLimit(limit: Int): Int {
@@ -276,5 +428,28 @@ class MaintenanceStatusService(
 
         /** Floor on that window, so a sub-second loop cannot flap. */
         const val MIN_STALE_WINDOW_MS = 30_000L
+
+        internal fun forStorage(
+            storage: MaintenanceStatusStorage,
+            hydratorIntervalMs: Long = 0,
+            expiryIntervalMs: Long,
+            cleanupIntervalMs: Long,
+            compactionIntervalMs: Long,
+            retirementIntervalMs: Long,
+            reindexIntervalMs: Long = 0,
+            smallFileThresholdBytes: Long,
+        ): MaintenanceStatusBackend =
+            MaintenanceStatusService(
+                storage = storage,
+                fleetJdbi = null,
+                fleetRunStore = null,
+                hydratorIntervalMs = hydratorIntervalMs,
+                expiryIntervalMs = expiryIntervalMs,
+                cleanupIntervalMs = cleanupIntervalMs,
+                compactionIntervalMs = compactionIntervalMs,
+                retirementIntervalMs = retirementIntervalMs,
+                reindexIntervalMs = reindexIntervalMs,
+                smallFileThresholdBytes = smallFileThresholdBytes,
+            )
     }
 }

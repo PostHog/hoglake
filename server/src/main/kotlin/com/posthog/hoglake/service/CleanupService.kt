@@ -19,7 +19,6 @@ import io.github.oshai.kotlinlogging.KotlinLogging
 import org.jdbi.v3.core.Handle
 import org.jdbi.v3.core.Jdbi
 import org.jdbi.v3.core.kotlin.inTransactionUnchecked
-import org.jdbi.v3.core.kotlin.useTransactionUnchecked
 import org.jdbi.v3.core.kotlin.withHandleUnchecked
 import software.amazon.awssdk.auth.credentials.AwsCredentialsProvider
 import software.amazon.awssdk.awscore.AwsRequest
@@ -865,11 +864,6 @@ class CleanupService(
      */
     private data class ReceiptPurge(val purged: Long = 0, val failures: Long = 0)
 
-    private data class Entry(val removalId: Long, val path: String, val reason: String)
-
-    /** A per-path audit event, collected in a sub-batch and emitted after it settles. */
-    private data class PathEvent(val action: String, val path: String, val outcome: String, val detail: String?)
-
     /**
      * Drain up to [batchSize] queue entries for [catalog]. The summary
      * audit event and the files-removed counter are emitted at the end
@@ -1041,7 +1035,7 @@ class CleanupService(
                 ReceiptPurge(failures = 1)
             }
         Metrics.commitReceiptPurgeFailures(catalog, receipts.failures)
-        val total = tallies.fold(Tally()) { a, b -> a + b }
+        val total = tallies.fold(CleanupTally()) { a, b -> a + b }
         return CleanupResult(
             total.removed,
             total.missing,
@@ -1057,24 +1051,6 @@ class CleanupService(
             receiptsPurged = receipts.purged,
             receiptsPurgeFailures = receipts.failures,
         )
-    }
-
-    /** One worker's, or one sub-batch's, tally. Summed, never reported alone. */
-    private data class Tally(
-        val removed: Long = 0,
-        val missing: Long = 0,
-        val stillReferenced: Long = 0,
-        val objectsRemoved: Long = 0,
-        val settledElsewhere: Long = 0,
-    ) {
-        operator fun plus(o: Tally) =
-            Tally(
-                removed + o.removed,
-                missing + o.missing,
-                stillReferenced + o.stillReferenced,
-                objectsRemoved + o.objectsRemoved,
-                settledElsewhere + o.settledElsewhere,
-            )
     }
 
     /**
@@ -1138,79 +1114,90 @@ class CleanupService(
         /** THIS worker's budget, PER REASON, not the run's: see the KDoc above. */
         batchSize: Int,
         handled: MutableSet<Long>,
-    ): Tally {
-        var tally = Tally()
-        // ONE BUDGET PER ARM, and it is not tidiness. Shared, the bulk arm
-        // spends it first — it claims [subBatchSize] rows to staging's 25 —
-        // so on a catalog whose bulk queue is bigger than the batch, a
-        // staging ticket got at most 25 per worker per run, and with
-        // `batchSize <= subBatchSize` (a natural setting once the interval
-        // drops to seconds) it got NONE: the bulk arm consumed the budget
-        // in the first iteration and the staging `want` was 0 for ever
-        // after. On gigahog-prod-us that is ~9.4k orphaned tickets at 50/h
-        // — eight days, with the verify subsystem's
-        // `staging_tickets.leaked` arm firing for all of it, on a drain
-        // working exactly as designed.
-        // Per arm, the same queue clears in ~5 runs.
-        val budgets = mutableMapOf(false to batchSize, true to batchSize)
-        while (budgets.values.any { it > 0 }) {
-            var progressed = false
-            for (staging in listOf(false, true)) {
-                val budget = budgets.getValue(staging)
-                val want = minOf(budget, if (staging) STAGING_SUB_BATCH else subBatchSize)
-                if (want <= 0) continue
-                val claimed = claim(catalogId, worker, want, staging)
-                if (claimed.isEmpty()) {
-                    // This arm is empty for this catalog. Zero its budget
-                    // rather than asking again every iteration: the other
-                    // arm can still have 80 iterations left in it, and
-                    // each one would spend a round trip re-discovering
-                    // that this one has nothing.
-                    budgets[staging] = 0
-                    continue
-                }
-                budgets[staging] = budget - claimed.size
-                if (claimed.size == want) progressed = true
-                val (fresh, again) = claimed.partition { handled.add(it.removalId) }
-                if (again.isNotEmpty()) {
-                    releaseClaims(catalogId, worker, again.map { it.removalId })
-                    log.debug {
-                        "cleanup: ${again.size} rows this run already handled were claimed again " +
-                            "(a still-referenced skip releases its claim); released without a " +
-                            "second touch"
+    ): CleanupTally =
+        CleanupDrainExecutor.drainArms(
+            catalog = catalog,
+            storage = PostgresCleanupStorage(catalogId),
+            objects = objects,
+            worker = worker,
+            batchSize = batchSize,
+            subBatchSize = subBatchSize,
+            stagingSubBatch = STAGING_SUB_BATCH,
+            handled = handled,
+        )
+
+    private inner class PostgresCleanupStorage(
+        private val catalogId: Long,
+    ) : CleanupStorage {
+        override fun claim(
+            worker: String,
+            want: Int,
+            staging: Boolean,
+            afterId: Long,
+        ): List<CleanupEntry> = this@CleanupService.claim(catalogId, worker, want, staging)
+
+        override fun releaseClaims(
+            worker: String,
+            ids: List<Long>,
+        ) = this@CleanupService.releaseClaims(catalogId, worker, ids)
+
+        override fun referencedPaths(paths: List<String>): Set<String> =
+            this@CleanupService.referencedPaths(catalogId, paths)
+
+        override fun settleSubBatch(
+            worker: String,
+            drainedByOutcome: Map<String, List<Long>>,
+            violations: List<CleanupEntry>,
+            failed: List<CleanupEntry>,
+            onMissedRows: (List<CleanupMissedRow>) -> Unit,
+        ): CleanupSettleOutcome =
+            jdbi.inTransactionUnchecked { h ->
+                var removed = 0L
+                var missing = 0L
+                var missedSettleCount = 0L
+                for ((outcome, ids) in drainedByOutcome) {
+                    if (ids.isEmpty()) continue
+                    val settled =
+                        h.createQuery(SETTLE_SQL)
+                            .bind("outcome", outcome)
+                            .bind("catalogId", catalogId)
+                            .bind("worker", worker)
+                            .bindArray("ids", Long::class.javaObjectType, ids)
+                            .mapTo(Long::class.javaObjectType)
+                            .list()
+                    val missed = ids - settled.toSet()
+                    if (missed.isNotEmpty()) {
+                        onMissedRows(missedRows(h, catalogId, missed, outcome))
+                    }
+                    missedSettleCount += missed.size
+                    when (outcome) {
+                        "deleted" -> removed = settled.size.toLong()
+                        "absent" -> missing = settled.size.toLong()
                     }
                 }
-                if (fresh.isNotEmpty()) {
-                    tally += drainSubBatch(catalog, catalogId, objects, worker, fresh, probeEachPath = staging)
-                }
+                val trueViolationIds = bumpAttempts(h, catalogId, worker, violations)
+                val bumpedFailedIds = bumpAttempts(h, catalogId, worker, failed)
+                CleanupSettleOutcome(
+                    removed = removed,
+                    missing = missing,
+                    missedSettleCount = missedSettleCount,
+                    trueViolationIds = trueViolationIds,
+                    bumpedFailedIds = bumpedFailedIds,
+                )
             }
-            // Neither kind filled a claim: the queue is empty for this
-            // worker and there is nothing left to ask for.
-            if (!progressed) return tally
-        }
-        return tally
     }
 
     /**
      * Claim up to [want] rows of ONE reason for [worker]: ONE statement,
      * its own transaction, committed before anything touches an object
      * store.
-     *
-     * No explicit transaction is opened, so this is autocommit — one
-     * statement is one transaction, which is the shortest form the claim
-     * can take and the one a test can assert cannot span an S3 call.
-     *
-     * The returned order is the UPDATE's, not the inner select's
-     * (`RETURNING` does not carry an `ORDER BY`), and nothing depends on
-     * it: one claim is one sub-batch, so there is no partition of the
-     * claim for an order to decide.
      */
     private fun claim(
         catalogId: Long,
         worker: String,
         want: Int,
         staging: Boolean,
-    ): List<Entry> =
+    ): List<CleanupEntry> =
         jdbi.withHandleUnchecked { h ->
             h.createQuery(if (staging) CLAIM_STAGING_SQL else CLAIM_BULK_SQL)
                 .bind("catalogId", catalogId)
@@ -1219,7 +1206,7 @@ class CleanupService(
                 .bind("leaseSeconds", claimLeaseSeconds.toDouble())
                 .apply { if (staging) bind("stagingGraceSeconds", stagingGraceSeconds.toDouble()) }
                 .map { rs, _ ->
-                    Entry(rs.getLong("removal_id"), rs.getString("path"), rs.getString("reason"))
+                    CleanupEntry(rs.getLong("removal_id"), rs.getString("path"), rs.getString("reason"))
                 }
                 .list()
         }
@@ -1238,292 +1225,40 @@ class CleanupService(
         }
     }
 
-    /**
-     * ONE sub-batch of a worker's claim: reference check, deletes, one
-     * settle transaction, one flush of audit events after it commits.
-     *
-     * [probeEachPath] is what separates the two shapes. False (the bulk
-     * path) deletes with [RemovalStore.deleteBatch] — one call per bucket
-     * chunk — and settles everything it did not fail as `'deleted'`.
-     * True (the `compaction_staging` path) does HEAD + DELETE per path so
-     * `'absent'` still reaches the ledger, and is called with at most
-     * [STAGING_SUB_BATCH] rows for exactly that reason.
-     *
-     * Nothing is accumulated into the run's counters until the settle
-     * transaction has committed: a settle that rolls back must contribute
-     * nothing, including its violations.
-     */
-    private fun drainSubBatch(
-        catalog: String,
-        catalogId: Long,
-        objects: RemovalStore,
-        worker: String,
-        sub: List<Entry>,
-        probeEachPath: Boolean,
-    ): Tally {
-        // Liveness is checked at drain time, on the freshest answer the
-        // database can give — and it now blocks nobody. The claim already
-        // committed, so this runs on a connection with no transaction of
-        // its own and no lock of any kind.
-        val referenced = referencedPaths(catalogId, sub.map { it.path })
-        val violations = mutableListOf<Entry>()
-        val survivors = mutableListOf<Entry>()
-        for (entry in sub) {
-            if (entry.path in referenced) violations += entry else survivors += entry
-        }
-
-        // Ledger outcomes for this sub-batch: settled entries by outcome,
-        // plus the ones that stay queued (attempts bump).
-        val drainedByOutcome = mapOf("deleted" to mutableListOf<Long>(), "absent" to mutableListOf())
-        val failed = mutableListOf<Entry>()
-        // Paths whose object this sub-batch physically removed. A SET
-        // because two queue rows over one path are legitimate state
-        // (V16's non-unique argument) and one object went: this is what
-        // the physical-delete metric and the audit events count.
-        val removedPaths = LinkedHashSet<String>()
-
-        if (probeEachPath) {
-            // Staging tickets: HEAD before DELETE, one path at a time.
-            for (entry in survivors) {
-                try {
-                    when (objects.deleteIfExists(entry.path)) {
-                        RemovalStore.Outcome.REMOVED -> {
-                            removedPaths += entry.path
-                            drainedByOutcome.getValue("deleted") += entry.removalId
-                        }
-                        RemovalStore.Outcome.MISSING -> {
-                            log.info { "cleanup: '${entry.path}' already gone; draining queue row" }
-                            drainedByOutcome.getValue("absent") += entry.removalId
-                        }
-                    }
-                } catch (e: Exception) {
-                    // Leave the row queued (attempts bumped, claim
-                    // released); the next run retries it.
-                    log.error(e) {
-                        "cleanup: delete failed for '${entry.path}' " +
-                            "(removal_id ${entry.removalId}); leaving queued"
-                    }
-                    failed += entry
-                }
-            }
-        } else if (survivors.isNotEmpty()) {
-            // Everything else: one DeleteObjects call per bucket chunk.
-            // A key that was not there comes back indistinguishable from
-            // one that was removed, and that is the end state the queue
-            // asked for, so the row settles 'deleted' either way.
-            val rowsByPath = survivors.groupBy { it.path }
-            val failures = objects.deleteBatch(rowsByPath.keys)
-            for ((path, rows) in rowsByPath) {
-                val failure = failures[path]
-                if (failure == null) {
-                    removedPaths += path
-                    drainedByOutcome.getValue("deleted") += rows.map { it.removalId }
-                } else {
-                    log.error {
-                        "cleanup: batched delete failed for '$path' (removal_id " +
-                            rows.joinToString { it.removalId.toString() } +
-                            "): $failure; leaving queued"
-                    }
-                    failed += rows
-                }
-            }
-        }
-
-        var tally = Tally(objectsRemoved = removedPaths.size.toLong())
-        val events = mutableListOf<PathEvent>()
-        // Settles this sub-batch lost to a 'registered' over a path it had
-        // already deleted — B1's signature, counted as an invariant
-        // violation rather than as ordinary contention.
-        var registeredAfterDelete = 0L
-        // ONE transaction for every ledger write this sub-batch makes, so
-        // its accounting is atomic: either the settles, the bumps and the
-        // releases all landed or none did.
-        jdbi.useTransactionUnchecked { h ->
-            var removed = 0L
-            var missing = 0L
-            var settledElsewhere = 0L
-            // Soft-delete the settled entries: the row survives as the
-            // queryable ledger of what cleanup did and when.
-            for ((outcome, ids) in drainedByOutcome) {
-                if (ids.isEmpty()) continue
-                val settled =
-                    h.createQuery(SETTLE_SQL)
-                        .bind("outcome", outcome)
-                        .bind("catalogId", catalogId)
-                        .bind("worker", worker)
-                        .bindArray("ids", Long::class.javaObjectType, ids)
-                        .mapTo(Long::class.javaObjectType)
-                        .list()
-                val missed = ids - settled.toSet()
-                if (missed.isNotEmpty()) {
-                    // WHY THE SETTLE MISSED IS NOT A DETAIL, and the fence
-                    // cannot say: `drained_at IS NULL AND claimed_by =
-                    // :worker` refuses two events with opposite meanings.
-                    // One is a compaction group registering the path
-                    // (normal). The other is A LIVE FILE ROW FOR A PATH
-                    // THIS SUB-BATCH JUST DELETED, which is an invariant
-                    // violation and the ONLY observable signature it has —
-                    // nothing else in the system could see it — the
-                    // verify subsystem's staging_tickets arms all passed
-                    // once the file row existed, and #261 removed them
-                    // anyway. So the missed ids are read back and
-                    // classified here.
-                    //
-                    // It is unreachable as of this change: compaction's
-                    // re-read refuses any ticket cleanup has TOUCHED
-                    // (claimed or attempted), not merely one whose lease
-                    // is live. This is the detector for the day that stops
-                    // being true.
-                    for (row in missedRows(h, catalogId, missed)) {
-                        val deletedHere = row.path in removedPaths
-                        if (row.drainedOutcome == "registered" && deletedHere) {
-                            log.error {
-                                "cleanup: removal_id ${row.removalId} path '${row.path}' was " +
-                                    "settled 'registered' by a compaction group AFTER this " +
-                                    "sub-batch deleted the object — a live file row now points " +
-                                    "at a deleted object; invariant violation"
-                            }
-                            events +=
-                                PathEvent(
-                                    "cleanup_violation",
-                                    row.path,
-                                    "invariant_violation",
-                                    "removal_id=${row.removalId} registered after this drain " +
-                                        "deleted the object",
-                                )
-                            registeredAfterDelete++
-                        } else if (row.claimedBy != null && row.claimedBy != worker) {
-                            log.warn {
-                                "cleanup: removal_id ${row.removalId} is now claimed by " +
-                                    "'${row.claimedBy}' rather than '$worker' — this worker's " +
-                                    "lease lapsed while it was working; the new claimant settles it"
-                            }
-                        } else {
-                            log.warn {
-                                "cleanup: removal_id ${row.removalId} was settled by another " +
-                                    "writer ('${row.drainedOutcome}') before this sub-batch " +
-                                    "could; leaving it alone and not counting it as '$outcome'"
-                            }
-                        }
-                    }
-                }
-                settledElsewhere += missed.size
-                when (outcome) {
-                    "deleted" -> removed = settled.size.toLong()
-                    "absent" -> missing = settled.size.toLong()
-                }
-            }
-            // THE FENCE DECIDES WHAT WAS A VIOLATION, and it has to,
-            // because the reference check is not authoritative about
-            // WHOSE row it read. A compaction group that committed
-            // between this worker's claim and its check makes the path a
-            // live file and settles the ticket 'registered' in one
-            // transaction — a group committing normally. Counting the
-            // check's hit would page someone for it. So the bump is
-            // asked first and only the rows it actually touched are
-            // violations; the rest were settled elsewhere.
-            val trueViolations = bumpAttempts(h, catalogId, worker, violations)
-            tally = tally.copy(stillReferenced = trueViolations.size.toLong())
-            settledElsewhere += violations.size - trueViolations.size
-            for (entry in trueViolations) {
-                log.error {
-                    "cleanup: path '${entry.path}' (removal_id ${entry.removalId}) is " +
-                        "still referenced by the catalog — invariant violation; skipping"
-                }
-                // Per-path audit trail for the alert-worthy case: WHICH
-                // path the queue wrongly suggested. Bounded by batch size.
-                events +=
-                    PathEvent(
-                        "cleanup_violation",
-                        entry.path,
-                        "invariant_violation",
-                        "removal_id=${entry.removalId} still referenced; not deleted",
-                    )
-            }
-            settledElsewhere += failed.size - bumpAttempts(h, catalogId, worker, failed).size
-            tally =
-                tally.copy(
-                    removed = removed,
-                    missing = missing,
-                    // A settle lost over a path this sub-batch deleted is
-                    // an invariant violation, not contention: it flags the
-                    // run `invariant_violation` exactly as a
-                    // still-referenced path does.
-                    stillReferenced = tally.stillReferenced + registeredAfterDelete,
-                    settledElsewhere = settledElsewhere,
-                )
-        }
-        // Physical deletions are the audit log's whole point: one event
-        // per object actually removed.
-        for (path in removedPaths) {
-            events += PathEvent("file_deleted", path, "ok", null)
-        }
-        // Settled (no transaction open): emit this sub-batch's events.
-        for (e in events) {
-            Audit.event(e.action, catalog, e.path, outcome = e.outcome, detail = e.detail)
-        }
-        return tally
-    }
-
-    /** A row a settle did not match, read back so the miss can be classified. */
-    private data class MissedRow(
-        val removalId: Long,
-        val path: String,
-        val drainedOutcome: String?,
-        val claimedBy: String?,
-    )
-
-    /**
-     * Read back the rows a settle did not match, in the settle's own
-     * transaction. Four columns, because the classification needs all of
-     * them: which row, which path (to compare against what this
-     * sub-batch deleted), what outcome another writer recorded, and
-     * whether the claim moved.
-     */
     private fun missedRows(
         h: Handle,
         catalogId: Long,
         ids: List<Long>,
-    ): List<MissedRow> =
+        attemptedOutcome: String,
+    ): List<CleanupMissedRow> =
         h.createQuery(MISSED_SETTLE_SQL)
             .bind("catalogId", catalogId)
             .bindArray("ids", Long::class.javaObjectType, ids)
             .map { rs, _ ->
-                MissedRow(
+                CleanupMissedRow(
                     rs.getLong("removal_id"),
                     rs.getString("path"),
                     rs.getString("drained_outcome"),
                     rs.getString("claimed_by"),
+                    attemptedOutcome,
                 )
             }
             .list()
 
-    /**
-     * Bump `attempts` on rows that were touched and NOT drained — a
-     * still-referenced skip, or a delete that failed — releasing the
-     * claim with it, and return the entries the fence actually matched.
-     *
-     * The RETURNING is the point: a row this worker no longer holds (its
-     * lease lapsed, or a compaction group settled it 'registered') must
-     * not be counted, logged or audited as anything, and the only way to
-     * know is to let the database say which rows the statement touched.
-     */
     private fun bumpAttempts(
         h: Handle,
         catalogId: Long,
         worker: String,
-        entries: List<Entry>,
-    ): List<Entry> {
-        if (entries.isEmpty()) return emptyList()
-        val bumped =
-            h.createQuery(BUMP_ATTEMPTS_SQL)
-                .bind("catalogId", catalogId)
-                .bind("worker", worker)
-                .bindArray("ids", Long::class.javaObjectType, entries.map { it.removalId })
-                .mapTo(Long::class.javaObjectType)
-                .list()
-                .toSet()
-        return entries.filter { it.removalId in bumped }
+        entries: List<CleanupEntry>,
+    ): Set<Long> {
+        if (entries.isEmpty()) return emptySet()
+        return h.createQuery(BUMP_ATTEMPTS_SQL)
+            .bind("catalogId", catalogId)
+            .bind("worker", worker)
+            .bindArray("ids", Long::class.javaObjectType, entries.map { it.removalId })
+            .mapTo(Long::class.javaObjectType)
+            .list()
+            .toSet()
     }
 
     /**
