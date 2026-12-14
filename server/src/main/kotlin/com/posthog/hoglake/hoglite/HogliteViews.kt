@@ -366,6 +366,7 @@ internal class HogliteViews(
         after: String?,
         limit: Int,
         namespaceFence: NamespaceFence?,
+        maxResponseBytes: Int?,
     ): Pair<List<ViewInfo>, Boolean> =
         store.catalogOperation(catalog) {
             var pageSize = limit.coerceIn(1, VIEW_PAGE_SIZE)
@@ -373,17 +374,65 @@ internal class HogliteViews(
                 if (namespaceFence.expectedContainment?.org != null) {
                     throw HoglakeException.Validation("org-marked containment needs the Postgres backend")
                 }
+                val filterArgs =
+                    buildList {
+                        add(namespace)
+                        add(namespaceFence.expectedNamespaceId)
+                        if (after != null) add(after)
+                    }
+                val whereClause =
+                    "WHERE namespace = ? AND namespace_id = ? AND dropped_snapshot IS NULL" +
+                        (if (after == null) "" else " AND name > ?")
+                if (maxResponseBytes != null) {
+                    val probe =
+                        store.readCatalog(
+                            catalog,
+                            listOf(
+                                HogliteStatement(
+                                    "SELECT COUNT(*) FROM meta WHERE id = 1 AND name = ? AND dropping = 0",
+                                    listOf(catalog),
+                                ),
+                                HogliteStatement(
+                                    "SELECT id, name, contained_field, contained_value FROM namespaces " +
+                                        "WHERE id = ? AND dropped_snapshot IS NULL",
+                                    listOf(namespaceFence.expectedNamespaceId),
+                                ),
+                                HogliteStatement(
+                                    "SELECT length(CAST(name AS BLOB)) + length(CAST(dialect AS BLOB)) + " +
+                                        "length(CAST(sql_text AS BLOB)) FROM views INDEXED BY views_live " +
+                                        "$whereClause ORDER BY name LIMIT ${pageSize + 1}",
+                                    filterArgs,
+                                ),
+                            ),
+                        )
+                    if ((probe[0].firstRow()?.get(0)?.asLong() ?: 0L) != 1L) {
+                        throw HoglakeException.NotFound("namespace")
+                    }
+                    val probeNsRow = probe[1].firstRow() ?: throw HoglakeException.NotFound("namespace")
+                    val probeNs = store.namespaceInfo(probeNsRow)
+                    if (probeNs.name != namespace || probeNs.containment != namespaceFence.expectedContainment) {
+                        throw HoglakeException.NotFound("namespace")
+                    }
+                    val sizes = probe[2].rows.map { it[0].asLong() }
+                    if (sizes.isEmpty()) return emptyList<ViewInfo>() to false
+                    val budget = (maxResponseBytes - 256).coerceAtLeast(1).toLong()
+                    var used = 0L
+                    var fit = 0
+                    for (estRaw in sizes.take(pageSize)) {
+                        val est = estRaw + 160L
+                        if (fit > 0 && used + est > budget) break
+                        if (est > budget) {
+                            throw HoglakeException.BackendResultTooLarge(
+                                "view metadata exceeds the dedicated read budget ($maxResponseBytes bytes)",
+                            )
+                        }
+                        used += est
+                        fit++
+                    }
+                    pageSize = fit
+                }
                 while (true) {
                     try {
-                        val filterArgs =
-                            buildList {
-                                add(namespace)
-                                add(namespaceFence.expectedNamespaceId)
-                                if (after != null) add(after)
-                            }
-                        val whereClause =
-                            "WHERE namespace = ? AND namespace_id = ? AND dropped_snapshot IS NULL" +
-                                (if (after == null) "" else " AND name > ?")
                         val results =
                             store.readCatalog(
                                 catalog,

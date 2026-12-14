@@ -1045,6 +1045,22 @@ class HogliteCatalogStoreTest {
         seed("t-c-1", "c")
         tenants["t-c-1"]!!.manifestDataPath = null
         assertThat(store.getCatalog("c").dataPath).isEqualTo("s3://bucket/c")
+
+        // An acknowledged write whose 200 response drops X-Hoglite-Data-Path preserves CommitOutcomeUnknown.
+        seed("t-w-1", "w")
+        assertThat(store.getCatalog("w").dataPath).isEqualTo("s3://bucket/w")
+        tenants["t-w-1"]!!.manifestDataPath = null
+        val writeFailure =
+            catchThrowable {
+                client.tx(
+                    "t-w-1",
+                    "tx-drop-header",
+                    null,
+                    listOf(HogliteStatement("SELECT 1")),
+                )
+            }
+        assertThat(writeFailure).isInstanceOf(HoglakeException.CommitOutcomeUnknown::class.java)
+        assertThat((writeFailure as HoglakeException.CommitOutcomeUnknown).applied).isTrue()
     }
 
     @Test

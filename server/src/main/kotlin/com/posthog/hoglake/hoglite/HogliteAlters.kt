@@ -91,7 +91,8 @@ internal class HogliteAlters(
                     // landing between a live-row read and the head read made
                     // the no-op receipt report the old name with the new
                     // head's columns.
-                    val (meta, ns, t) = store.headTableRow(catalog, namespace, table)
+                    val (meta, ns, t) =
+                        store.headTableRow(catalog, namespace, table, namespaceFence = namespaceFence)
                     val target = Triple(ns.namespaceId, t.tableId, t.tableUuid)
                     val first = original
                     if (first == null) {

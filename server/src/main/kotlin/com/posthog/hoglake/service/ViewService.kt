@@ -188,6 +188,7 @@ class ViewService(
         after: String?,
         limit: Int,
         namespaceFence: NamespaceFence?,
+        maxResponseBytes: Int?,
     ): Pair<List<ViewInfo>, Boolean> =
         jdbi.inTransactionUnchecked(TransactionIsolationLevel.REPEATABLE_READ) { h ->
             val cat = requireCatalog(h, catalog)
@@ -200,7 +201,45 @@ class ViewService(
             ) {
                 throw HoglakeException.NotFound("namespace '$namespace' in catalog '$catalog'")
             }
-            val bounded = limit.coerceIn(1, 1000)
+            var bounded = limit.coerceIn(1, 1000)
+            var extraAfterBudget = false
+            if (maxResponseBytes != null) {
+                val sizes =
+                    h.createQuery(
+                        """
+                        SELECT octet_length(name) + octet_length(dialect) + octet_length(sql) AS est_bytes
+                        FROM hog_view
+                        WHERE catalog_id = :catalogId AND namespace_id = :namespaceId
+                          AND end_snapshot IS NULL
+                          ${if (after != null) "AND name > :after" else ""}
+                        ORDER BY name ASC
+                        LIMIT :limit
+                        """,
+                    )
+                        .bind("catalogId", cat.catalogId)
+                        .bind("namespaceId", ns.namespaceId)
+                        .also { if (after != null) it.bind("after", after) }
+                        .bind("limit", bounded + 1)
+                        .map { rs, _ -> rs.getLong("est_bytes") }
+                        .list()
+                if (sizes.isEmpty()) return@inTransactionUnchecked emptyList<ViewInfo>() to false
+                val budget = (maxResponseBytes - 256).coerceAtLeast(1).toLong()
+                var used = 0L
+                var fit = 0
+                for (estRaw in sizes.take(bounded)) {
+                    val est = estRaw + 160L
+                    if (fit > 0 && used + est > budget) break
+                    if (est > budget) {
+                        throw HoglakeException.BackendResultTooLarge(
+                            "view metadata exceeds the dedicated read budget ($maxResponseBytes bytes)",
+                        )
+                    }
+                    used += est
+                    fit++
+                }
+                extraAfterBudget = sizes.size > fit
+                bounded = fit
+            }
             val rows =
                 h.createQuery(
                     """
@@ -215,7 +254,7 @@ class ViewService(
                     .bind("catalogId", cat.catalogId)
                     .bind("namespaceId", ns.namespaceId)
                     .also { if (after != null) it.bind("after", after) }
-                    .bind("limit", bounded + 1)
+                    .bind("limit", if (maxResponseBytes != null) bounded else bounded + 1)
                     .map { rs, _ ->
                         ViewInfo(
                             viewId = rs.getLong("view_id"),
@@ -227,7 +266,7 @@ class ViewService(
                         )
                     }
                     .list()
-            rows.take(bounded) to (rows.size > bounded)
+            rows.take(bounded) to (if (maxResponseBytes != null) extraAfterBudget else rows.size > bounded)
         }
 
     override fun drop(

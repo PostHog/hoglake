@@ -1,6 +1,7 @@
 package com.posthog.hoglake.service
 
 import com.posthog.hoglake.model.CommitResult
+import com.posthog.hoglake.model.HoglakeException
 import com.posthog.hoglake.model.ViewInfo
 import com.posthog.hoglake.store.NamespaceFence
 import java.util.UUID
@@ -43,13 +44,35 @@ interface ViewBackend {
         after: String? = null,
         limit: Int = 100,
         namespaceFence: NamespaceFence? = null,
+        maxResponseBytes: Int? = null,
     ): Pair<List<ViewInfo>, Boolean> {
         val filtered =
             list(catalog, namespace)
                 .sortedBy { it.name }
                 .let { list -> if (after != null) list.filter { it.name > after } else list }
-        val hasMore = filtered.size > limit
-        return filtered.take(limit) to hasMore
+        if (maxResponseBytes == null) {
+            val hasMore = filtered.size > limit
+            return filtered.take(limit) to hasMore
+        }
+        val budget = (maxResponseBytes - 256).coerceAtLeast(1)
+        val chosen = mutableListOf<ViewInfo>()
+        var used = 0L
+        for (v in filtered.take(limit)) {
+            val est =
+                v.name.toByteArray().size.toLong() +
+                    v.dialect.toByteArray().size.toLong() +
+                    v.sql.toByteArray().size.toLong() +
+                    160L
+            if (chosen.isNotEmpty() && used + est > budget) break
+            if (est > budget) {
+                throw HoglakeException.BackendResultTooLarge(
+                    "view metadata exceeds the dedicated read budget ($maxResponseBytes bytes)",
+                )
+            }
+            chosen += v
+            used += est
+        }
+        return chosen to (filtered.size > chosen.size)
     }
 
     fun drop(

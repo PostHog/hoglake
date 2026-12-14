@@ -1338,6 +1338,13 @@ class HogliteClient(
                 try {
                     servedDataPath(tenant, tenantScoped, status, dataPathOf(resp))
                 } catch (e: DataPathAnomaly) {
+                    if (txid != null && status == 200) {
+                        throw HoglakeException.CommitOutcomeUnknown(
+                            txid,
+                            e.message ?: "data_path anomaly",
+                            applied = true,
+                        )
+                    }
                     throw HoglakeException.BackendUnavailable(e.message ?: "data_path anomaly")
                 }
             return parse(status, resp.body(), served)

@@ -239,7 +239,9 @@ class ScopedNamespaceDispatchTest {
         var lastDropViewUuid: UUID? = null
         var usedKeysetListing = false
         var lastReadDeadlineNanos: Long? = null
+        var lastViewMaxResponseBytes: Int? = null
         var onBeforeDropNamespace: (() -> Unit)? = null
+        var onBeforeGetTable: (() -> Unit)? = null
 
         val store: CatalogStore =
             Proxy.newProxyInstance(
@@ -327,7 +329,12 @@ class ScopedNamespaceDispatchTest {
                         filtered.take(limit) to (filtered.size > limit)
                     }
                     "getTable" -> {
-                        val key = findTableKey(args!![1] as String, args[2] as String)
+                        onBeforeGetTable?.invoke()
+                        val nsInfo = findNs(args!![1] as String)
+                        val fence = args[6] as NamespaceFence?
+                        lastNamespaceFence = fence
+                        fence?.check(nsInfo)
+                        val key = findTableKey(args[1] as String, args[2] as String)
                         val t = tables.getValue(key)
                         val includeTotals = args[5] as Boolean
                         if (includeTotals) {
@@ -678,9 +685,11 @@ class ScopedNamespaceDispatchTest {
                     after: String?,
                     limit: Int,
                     namespaceFence: NamespaceFence?,
+                    maxResponseBytes: Int?,
                 ): Pair<List<ViewInfo>, Boolean> {
                     callCount++
                     usedKeysetListing = true
+                    lastViewMaxResponseBytes = maxResponseBytes
                     val nsInfo = findNs(namespace)
                     if (namespaceFence != null &&
                         (
@@ -693,7 +702,20 @@ class ScopedNamespaceDispatchTest {
                     val filtered =
                         views.values.filter { it.namespace == nsInfo.name }.sortedBy { it.name }
                             .let { l -> if (after != null) l.filter { it.name > after } else l }
-                    return filtered.take(limit) to (filtered.size > limit)
+                    if (maxResponseBytes == null) {
+                        return filtered.take(limit) to (filtered.size > limit)
+                    }
+                    val budget = (maxResponseBytes - 256).coerceAtLeast(1)
+                    val chosen = mutableListOf<ViewInfo>()
+                    var used = 0
+                    for (v in filtered.take(limit)) {
+                        val est = v.name.length + v.dialect.length + v.sql.length + 160
+                        if (chosen.isNotEmpty() && used + est > budget) break
+                        if (est > budget) throw HoglakeException.BackendResultTooLarge("view exceeds budget")
+                        chosen += v
+                        used += est
+                    }
+                    return chosen to (filtered.size > chosen.size)
                 }
 
                 override fun drop(
@@ -1428,5 +1450,35 @@ class ScopedNamespaceDispatchTest {
             assertThat(seenDeadline).isNotNull()
             val remainingMs = (seenDeadline!! - beforeNsRead) / 1_000_000L
             assertThat(remainingMs).isBetween(1L, 6_000L)
+
+            // dropTable fences its preflight table lookup before checking UUID mismatch (no 409 leak across teams).
+            val otherUuid = UUID.randomUUID()
+            fake.onBeforeGetTable = {
+                fake.namespaces["reports"] =
+                    NamespaceInfo(fake.nextNsId.incrementAndGet(), "reports", NamespaceContainment("team_id", 99L))
+            }
+            val racedDropTable =
+                client.delete("$base/namespaces/reports/tables/metrics?table_uuid=$otherUuid") {
+                    header(HttpHeaders.Authorization, "Bearer $rwTok")
+                }
+            assertThat(racedDropTable.status).isEqualTo(HttpStatusCode.Forbidden)
+            fake.onBeforeGetTable = null
+            fake.namespaces["reports"] = NamespaceInfo(17L, "reports", NamespaceContainment("team_id", 42L))
+
+            // Dedicated view listing caps response bytes at 256 KiB and advances next_after from the last returned view.
+            val bigSql = "SELECT '" + "x".repeat(120 * 1024) + "'"
+            fake.views["reports" to "v_a"] = ViewInfo(901L, UUID.randomUUID(), "reports", "v_a", "trino", bigSql)
+            fake.views["reports" to "v_b"] = ViewInfo(902L, UUID.randomUUID(), "reports", "v_b", "trino", bigSql)
+            fake.views["reports" to "v_c"] = ViewInfo(903L, UUID.randomUUID(), "reports", "v_c", "trino", bigSql)
+            val page1 =
+                client.get("$base/namespaces/reports/views") {
+                    header(HttpHeaders.Authorization, "Bearer $rwTok")
+                }
+            assertThat(page1.status).isEqualTo(HttpStatusCode.OK)
+            assertThat(fake.lastViewMaxResponseBytes).isEqualTo(256 * 1024)
+            assertThat(page1.bodyAsText().toByteArray().size).isLessThanOrEqualTo(256 * 1024)
+            val page1Json = mapper.readTree(page1.bodyAsText())
+            assertThat(page1Json["views"].map { it["name"].asText() }).containsExactly("v_a", "v_b")
+            assertThat(page1Json["next_after"].asText()).isEqualTo("v_b")
         }
 }

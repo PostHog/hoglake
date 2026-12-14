@@ -684,7 +684,7 @@ internal object LocalOnlyMetadataService {
                 required = Scope.WRITE,
             )
         val fence = NamespaceFence(ns.namespaceId, ns.containment)
-        val existing = store.getTable(catalog, ns.name, table, totals = false)
+        val existing = store.getTable(catalog, ns.name, table, totals = false, namespaceFence = fence)
         if (expectedTableUuid != null && existing.tableUuid != expectedTableUuid) {
             throw HoglakeException.CommitConflict("table_uuid mismatch")
         }
@@ -919,15 +919,40 @@ internal object LocalOnlyMetadataService {
         withScopedReadDeadline {
             val ns = requireVisibleNamespace(store, catalog, namespace, caller, allowedFields, cfg, "namespace")
             val fence = NamespaceFence(ns.namespaceId, ns.containment)
-            val (page, hasMore) = views.listPage(catalog, ns.name, after, LIST_PAGE_LIMIT, namespaceFence = fence)
-            val resp =
-                LocalViewsResp(
-                    namespaceId = ns.namespaceId,
-                    namespace = ns.name,
-                    views = page.map { it.toLocalViewResp() },
-                    nextAfter = if (hasMore) page.lastOrNull()?.name else null,
+            val (page, hasMore) =
+                views.listPage(
+                    catalog,
+                    ns.name,
+                    after,
+                    LIST_PAGE_LIMIT,
+                    namespaceFence = fence,
+                    maxResponseBytes = SCOPED_TABLE_MAX_BYTES,
                 )
-            LocalOnlyResult(200, wireJson.writeValueAsString(resp))
+            var kept = page
+            var truncated = hasMore
+            var encoded: String
+            while (true) {
+                val resp =
+                    LocalViewsResp(
+                        namespaceId = ns.namespaceId,
+                        namespace = ns.name,
+                        views = kept.map { it.toLocalViewResp() },
+                        nextAfter = if (truncated) kept.lastOrNull()?.name else null,
+                    )
+                val bytes = wireJson.writeValueAsBytes(resp)
+                if (bytes.size <= SCOPED_TABLE_MAX_BYTES) {
+                    encoded = String(bytes)
+                    break
+                }
+                if (kept.size <= 1) {
+                    throw HoglakeException.BackendResultTooLarge(
+                        "view metadata exceeds the dedicated read budget ($SCOPED_TABLE_MAX_BYTES bytes)",
+                    )
+                }
+                kept = kept.dropLast(1)
+                truncated = true
+            }
+            LocalOnlyResult(200, encoded)
         }
 
     private fun getView(

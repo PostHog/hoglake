@@ -222,9 +222,10 @@ internal class BoundViews(
         after: String?,
         limit: Int,
         namespaceFence: NamespaceFence?,
+        maxResponseBytes: Int?,
     ): Pair<List<ViewInfo>, Boolean> {
         val stored = grant.read(catalog, namespace)
-        return inner.listPage(catalog, stored, after, limit, namespaceFence)
+        return inner.listPage(catalog, stored, after, limit, namespaceFence, maxResponseBytes)
     }
 
     override fun drop(

@@ -2481,6 +2481,7 @@ class HogliteCatalogStore(
         catalog: String,
         namespace: String,
         table: String,
+        namespaceFence: NamespaceFence? = null,
     ): Triple<MetaRow, NamespaceInfo, TableRow> {
         val (metaResult, nsResult, tableResult) =
             readCatalog(
@@ -2495,6 +2496,7 @@ class HogliteCatalogStore(
         val ns =
             resolveNamespace(namespace, nsResult.rows)
                 ?: throw HoglakeException.NotFound("namespace '$namespace' in catalog '$catalog'")
+        namespaceFence?.check(ns)
         val row =
             resolveTable(ns.name, table, tableResult.rows)
                 ?: throw HoglakeException.NotFound("table '$namespace.$table' in catalog '$catalog'")
@@ -3312,7 +3314,7 @@ class HogliteCatalogStore(
     ): CommitResult =
         catalogOperation(catalog) {
             requireOperationMetadata(author, message)
-            val t = liveTable(catalog, namespace, table)
+            val (_, _, t) = headTableRow(catalog, namespace, table, namespaceFence = namespaceFence)
             if (t.tableUuid != expectedTableUuid) {
                 throw HoglakeException.TableRecreated(
                     "table '${t.namespace}.${t.name}' no longer has the expected UUID: it was " +

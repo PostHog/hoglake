@@ -37,13 +37,13 @@ data class NamespaceFence(
     val expectedContainment: NamespaceContainment?,
 ) {
     fun check(ns: NamespaceInfo) {
+        if (ns.containment != expectedContainment) {
+            throw com.posthog.hoglake.model.HoglakeException.Forbidden("access denied")
+        }
         if (ns.namespaceId != expectedNamespaceId) {
             throw com.posthog.hoglake.model.HoglakeException.CommitConflict(
                 "namespace '${ns.name}' no longer has the expected identity",
             )
-        }
-        if (ns.containment != expectedContainment) {
-            throw com.posthog.hoglake.model.HoglakeException.Forbidden("access denied")
         }
     }
 }
