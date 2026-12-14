@@ -1032,6 +1032,64 @@ class HogliteJwtIntegrationTest {
                         assertThat(replaced.sql).isEqualTo("SELECT 123")
                         assertThat(proxyResponses).isNotEmpty()
                         assertThat(proxyResponses.none { it.contains(oldSentinel) }).isTrue()
+
+                        // Fenced rename (including same-name no-op), replace, and drop against a reassigned
+                        // namespace must execute in a single SQLite read snapshot AND filter the view SELECT
+                        // with the fence predicate so the new team's SQL/metadata never appears in any backend
+                        // response (neither leaking SQL nor triggering result-size errors before 403).
+                        proxyResponses.clear()
+                        assertThat(
+                            org.assertj.core.api.Assertions.catchThrowable {
+                                proxyStore.views.rename(
+                                    "lake",
+                                    "team_42",
+                                    "secret_v",
+                                    "secret_v",
+                                    author = "op",
+                                    message = "stale same-name rename",
+                                    namespaceFence = staleFence,
+                                )
+                            },
+                        ).isInstanceOf(HoglakeException.Forbidden::class.java)
+                        assertThat(proxyResponses).hasSize(1)
+                        assertThat(proxyResponses.none { it.contains("SELECT 99") }).isTrue()
+
+                        proxyResponses.clear()
+                        assertThat(
+                            org.assertj.core.api.Assertions.catchThrowable {
+                                proxyStore.views.create(
+                                    "lake",
+                                    "team_42",
+                                    "secret_v",
+                                    "SELECT 1",
+                                    dialect = "trino",
+                                    author = "op",
+                                    message = "stale replace",
+                                    replace = true,
+                                    expectedDialect = "spark",
+                                    namespaceFence = staleFence,
+                                )
+                            },
+                        ).isInstanceOf(HoglakeException.Forbidden::class.java)
+                        assertThat(proxyResponses).hasSize(1)
+                        assertThat(proxyResponses.none { it.contains("secret_v") }).isTrue()
+
+                        proxyResponses.clear()
+                        assertThat(
+                            org.assertj.core.api.Assertions.catchThrowable {
+                                proxyStore.views.drop(
+                                    "lake",
+                                    "team_42",
+                                    "secret_v",
+                                    author = "op",
+                                    message = "stale drop",
+                                    expectedViewUuid = UUID.randomUUID(),
+                                    namespaceFence = staleFence,
+                                )
+                            },
+                        ).isInstanceOf(HoglakeException.Forbidden::class.java)
+                        assertThat(proxyResponses).hasSize(1)
+                        assertThat(proxyResponses.none { it.contains("secret_v") }).isTrue()
                     } finally {
                         proxy.stop(0)
                     }
