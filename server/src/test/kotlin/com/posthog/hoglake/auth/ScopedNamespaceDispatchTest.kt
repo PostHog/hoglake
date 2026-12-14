@@ -685,7 +685,9 @@ class ScopedNamespaceDispatchTest {
                     if (expectedViewUuid != null && existing?.viewUuid != expectedViewUuid) {
                         throw HoglakeException.CommitConflict("view_uuid mismatch")
                     }
-                    val info = ViewInfo(nextViewId.incrementAndGet(), UUID.randomUUID(), ns, name, dialect, sql)
+                    val info =
+                        ViewInfo(nextViewId.incrementAndGet(), UUID.randomUUID(), ns, name, dialect, sql)
+                            .withCreatedSnapshotId(snap.incrementAndGet())
                     views[ns to name] = info
                     return info
                 }
@@ -1200,7 +1202,9 @@ class ScopedNamespaceDispatchTest {
                     setBody("""{"name":"v1","dialect":"trino","sql":"SELECT 1"}""")
                 }
             assertThat(viewCreate.status).isEqualTo(HttpStatusCode.Created)
-            val viewUuid = mapper.readTree(viewCreate.bodyAsText())["view_uuid"].asText()
+            val viewCreateJson = mapper.readTree(viewCreate.bodyAsText())
+            val viewUuid = viewCreateJson["view_uuid"].asText()
+            assertThat(viewCreateJson["created_snapshot"].asLong()).isGreaterThan(0L)
 
             assertThat(
                 client.get("$base/namespaces/analytics/views/v1") {

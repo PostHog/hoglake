@@ -20,17 +20,21 @@ internal object ViewResponseBudget {
         maxResponseBytes: Int,
         view: ViewInfo,
         newName: String,
+        includeCreatedSnapshot: Boolean = false,
     ) {
         val candidateId = if (view.name == newName) view.viewId else Long.MAX_VALUE
         val payload =
-            mapOf(
-                "view_id" to candidateId,
-                "view_uuid" to view.viewUuid,
-                "namespace" to view.namespace,
-                "name" to newName,
-                "dialect" to view.dialect,
-                "sql" to view.sql,
-            )
+            buildMap<String, Any> {
+                put("view_id", candidateId)
+                put("view_uuid", view.viewUuid)
+                put("namespace", view.namespace)
+                put("name", newName)
+                put("dialect", view.dialect)
+                put("sql", view.sql)
+                if (includeCreatedSnapshot) {
+                    put("created_snapshot", Long.MAX_VALUE)
+                }
+            }
         if (wireJson.writeValueAsBytes(payload).size > maxResponseBytes) {
             throw HoglakeException.BackendResultTooLarge(
                 "view metadata exceeds the dedicated read budget ($maxResponseBytes bytes)",

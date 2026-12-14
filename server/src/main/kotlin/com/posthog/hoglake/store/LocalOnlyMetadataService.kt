@@ -1060,6 +1060,7 @@ internal object LocalOnlyMetadataService {
             SCOPED_TABLE_MAX_BYTES,
             ViewInfo(Long.MAX_VALUE, UUID(0L, 0L), ns.name, name, dialect, sql),
             name,
+            includeCreatedSnapshot = true,
         )
         val created =
             views.create(
@@ -1075,7 +1076,7 @@ internal object LocalOnlyMetadataService {
                 expectedDialect = expectedDialect,
                 namespaceFence = fence,
             )
-        val bytes = wireJson.writeValueAsBytes(created.toLocalViewResp())
+        val bytes = wireJson.writeValueAsBytes(created.toLocalViewResp(includeCreatedSnapshot = true))
         if (bytes.size > SCOPED_TABLE_MAX_BYTES) {
             throw HoglakeException.BackendResultTooLarge(
                 "view metadata exceeds the dedicated read budget ($SCOPED_TABLE_MAX_BYTES bytes)",
@@ -1293,7 +1294,7 @@ internal object LocalOnlyMetadataService {
 
     private fun Column.toLocalColumnDto(): ColumnDto = toDto()
 
-    private fun ViewInfo.toLocalViewResp() =
+    private fun ViewInfo.toLocalViewResp(includeCreatedSnapshot: Boolean = false) =
         LocalViewItemResp(
             viewId = viewId,
             viewUuid = viewUuid,
@@ -1301,6 +1302,7 @@ internal object LocalOnlyMetadataService {
             name = name,
             dialect = dialect,
             sql = sql,
+            createdSnapshot = if (includeCreatedSnapshot) createdSnapshotId else null,
         )
 
     private data class LocalNamespaceResp(
@@ -1347,6 +1349,8 @@ internal object LocalOnlyMetadataService {
         val name: String,
         val dialect: String,
         val sql: String,
+        @get:JsonInclude(JsonInclude.Include.NON_NULL)
+        val createdSnapshot: Long? = null,
     )
 
     private data class LocalViewsResp(

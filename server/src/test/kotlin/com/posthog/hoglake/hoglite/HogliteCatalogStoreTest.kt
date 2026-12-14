@@ -1115,13 +1115,37 @@ class HogliteCatalogStoreTest {
         val created = noTemplateStore.createCatalog("legacy_ok", "s3://bucket/legacy_ok", null, null)
         assertThat(created.dataPath).isEqualTo("s3://bucket/legacy_ok")
 
-        // Dumb-DB engine serves no X-Hoglite-Data-Path: refused 503 before bootstrap when template is unset.
+        // Dumb-DB engine serves no X-Hoglite-Data-Path: refused 503 before bootstrap and deletes the empty tenant.
         echoHeader = false
         val refused = catchThrowable { noTemplateStore.createCatalog("no_anchor", "s3://bucket/no_anchor", null, null) }
         assertThat(refused)
             .isInstanceOf(HoglakeException.BackendUnavailable::class.java)
             .hasMessageContaining("HOGLAKE_HOGLITE_DATA_PATH_TEMPLATE")
-        assertThat(tenants["t-no_anchor-1"]?.name).isNull()
+        assertThat(tenants).doesNotContainKey("t-no_anchor-1")
+    }
+
+    @Test
+    fun `legacy engine-served data_path stays trusted for reads even when template points elsewhere`() {
+        val relocatedStore = HogliteCatalogStore(client, { "t-$it-1" }, dataPathTemplate = "s3://new-bucket/{catalog}")
+        val row = listOf<Any?>("legacy", "s3://legacy-bucket/legacy", 1L, 1L, 0L, null, null, 0L)
+        val meta = relocatedStore.metaRow("legacy", row, served = "s3://legacy-bucket/legacy")
+        assertThat(meta.dataPath).isEqualTo("s3://legacy-bucket/legacy")
+        assertThat(meta.dataPathTrusted).isTrue()
+
+        // Storage-acting paths still refuse template mismatch via placedDataPath.
+        val trusted = relocatedStore.trustedDataPath("legacy", meta)
+        assertThat(
+            catchThrowable {
+                relocatedStore.placedDataPath(
+                    catalog = "legacy",
+                    trusted = trusted,
+                    template = "s3://new-bucket/{catalog}",
+                    surface = "cleanup",
+                ) { placed -> IllegalStateException("mismatch:$placed") }
+            },
+        )
+            .isInstanceOf(IllegalStateException::class.java)
+            .hasMessageContaining("s3://new-bucket/legacy")
     }
 
     @Test

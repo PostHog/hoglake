@@ -225,7 +225,9 @@ internal class HogliteViews(
                     )
                 views(results)
                 tables(results)
-                val viewId = results[readback].firstRow()!![1].asLong()
+                val readbackRow = results[readback].firstRow()!!
+                val createdSnap = readbackRow[0].asLong()
+                val viewId = readbackRow[1].asLong()
                 return@catalogOperation ViewInfo(
                     viewId = viewId,
                     viewUuid = viewUuid,
@@ -233,7 +235,7 @@ internal class HogliteViews(
                     name = name,
                     dialect = dialect,
                     sql = sql,
-                )
+                ).withCreatedSnapshotId(createdSnap)
             }
         }
 

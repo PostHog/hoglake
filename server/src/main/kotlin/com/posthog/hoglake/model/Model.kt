@@ -1437,7 +1437,18 @@ data class ViewInfo(
     val name: String,
     val dialect: String,
     val sql: String,
-)
+) {
+    /**
+     * Snapshot that created or replaced this view (populated by [com.posthog.hoglake.service.ViewBackend.create]).
+     * Kept out of the primary constructor and ignored by Jackson so `/v1/...` wire payloads and `data class`
+     * equality stay unchanged while local-only view creation can surface `created_snapshot`.
+     */
+    @get:com.fasterxml.jackson.annotation.JsonIgnore
+    var createdSnapshotId: Long? = null
+        private set
+
+    internal fun withCreatedSnapshotId(snapshotId: Long): ViewInfo = apply { createdSnapshotId = snapshotId }
+}
 
 /** Catalog retention/behavior options (the options API surface). */
 data class CatalogOptions(

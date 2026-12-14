@@ -144,7 +144,7 @@ class ViewService(
                     name = name,
                     dialect = dialect,
                     sql = sql,
-                )
+                ).withCreatedSnapshotId(alloc.snapshotId)
             }
         }
 

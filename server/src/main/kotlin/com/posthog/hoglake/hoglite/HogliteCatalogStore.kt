@@ -408,6 +408,15 @@ class HogliteCatalogStore(
                     )
                 }
                 if (dataPathTemplate == null && servedPath == null) {
+                    if (before is TenantProbe.Absent) {
+                        runCatching { backendCall(name) { client.deleteTenant(tenantId) } }
+                            .onFailure { err ->
+                                log.warn(err) {
+                                    "failed to clean up unbootstrapped tenant '$tenantId' after missing " +
+                                        "data_path anchor"
+                                }
+                            }
+                    }
                     throw HoglakeException.BackendUnavailable(
                         "cannot create Hoglite catalog '$name' without HOGLAKE_HOGLITE_DATA_PATH_TEMPLATE: " +
                             "the engine returned no ${HogliteClient.DATA_PATH_HEADER} and no placement template " +
@@ -4904,15 +4913,8 @@ class HogliteCatalogStore(
         val placed = dataPathTemplate?.let { HogliteHydrator.placement(it, catalog) }
         val (effectiveDataPath, trusted) =
             when {
-                placed != null -> {
-                    val candidate = if (served != null) servedDataPath(catalog, rowDataPath, served) else rowDataPath
-                    if (candidate.trimEnd('/') == placed) {
-                        candidate to true
-                    } else {
-                        candidate to false
-                    }
-                }
                 served != null -> servedDataPath(catalog, rowDataPath, served) to true
+                placed != null && rowDataPath.trimEnd('/') == placed -> rowDataPath to true
                 else -> rowDataPath to false
             }
         if (trusted || served != null) {
