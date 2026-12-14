@@ -4,8 +4,6 @@ import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
 import com.posthog.hoglake.RequestAdmission
 import com.posthog.hoglake.api.toDto
-import com.posthog.hoglake.compaction.CompactionConfig
-import com.posthog.hoglake.hydrator.ObjectStore
 import com.posthog.hoglake.model.CatalogInfo
 import com.posthog.hoglake.model.CatalogNotEmptyReason
 import com.posthog.hoglake.model.HoglakeException
@@ -16,7 +14,6 @@ import com.posthog.hoglake.model.WriteReplay
 import com.posthog.hoglake.observability.Metrics
 import com.posthog.hoglake.service.Identifiers
 import com.posthog.hoglake.service.NameResolution
-import com.posthog.hoglake.service.RemovalStore
 import com.sun.net.httpserver.HttpExchange
 import com.sun.net.httpserver.HttpServer
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry
@@ -156,10 +153,14 @@ class HogliteCatalogStoreTest {
 
     /** Incarnation-style ids: the store must use exactly what the resolver names. */
     private val store =
-        HogliteCatalogStore(client, { catalog ->
-            resolved.incrementAndGet()
-            "t-$catalog-1"
-        })
+        HogliteCatalogStore(
+            client,
+            { catalog ->
+                resolved.incrementAndGet()
+                "t-$catalog-1"
+            },
+            dataPathTemplate = "s3://bucket/{catalog}",
+        )
 
     /** The executors of [concurrentServer]s: shut down after each test, with their servers stopped. */
     private val executors = mutableListOf<ExecutorService>()
@@ -437,7 +438,12 @@ class HogliteCatalogStoreTest {
         val results =
             statements.map {
                 val sql = it["sql"].asText()
-                if (sql == store.metaSql && t.name != null) result(metaRow(t)) else result()
+                when {
+                    sql == store.metaSql && t.name != null -> result(metaRow(t))
+                    sql == HogliteSql.READBACK_DDL ->
+                        result(listOf(1L, 1L, 1L, (t.namespaces.maxOfOrNull { n -> n.id } ?: 0L) + 1L))
+                    else -> result()
+                }
             }
         return 200 to mapOf("results" to results)
     }
@@ -468,8 +474,6 @@ class HogliteCatalogStoreTest {
         // The tenant is probed (absent: this call's PUT makes it) before the create.
         assertThat(requests[0]).isEqualTo("POST /v1/t/t-wh-1/query")
         assertThat(requests[1]).isEqualTo("PUT /v1/tenants/t-wh-1")
-        // The tenant create carries the data_path, so hoglite holds the trusted copy.
-        assertThat(tenants["t-wh-1"]!!.manifestDataPath).isEqualTo("s3://bucket/wh")
         // The enforcement probe reads the new tenant before anything is written to it.
         assertThat(requests[2]).isEqualTo("POST /v1/t/t-wh-1/query")
         // The duplicate guard is statement 0, before any DDL.
@@ -550,9 +554,10 @@ class HogliteCatalogStoreTest {
 
     @Test
     fun `a create on a tenant that already holds a catalog is AlreadyExists and changes nothing`() {
+        val untemplated = HogliteCatalogStore(client, { "t-$it-1" })
         seed("t-wh-1", "wh", "s3://bucket/old")
 
-        val failure = catchThrowable { store.createCatalog("wh", "s3://bucket/new", null, null) }
+        val failure = catchThrowable { untemplated.createCatalog("wh", "s3://bucket/new", null, null) }
 
         assertThat(failure)
             .isInstanceOf(HoglakeException.AlreadyExists::class.java)
@@ -560,14 +565,14 @@ class HogliteCatalogStoreTest {
             .hasMessageContaining("set at create")
         assertThat(tenants["t-wh-1"]!!.dataPath).isEqualTo("s3://bucket/old")
         // Decided from the tenant's own schema: no PUT, no bootstrap statement.
-        assertThat(requests).containsExactly("POST /v1/t/t-wh-1/query")
+        assertThat(requests).containsExactly("POST /v1/t/t-wh-1/query", "POST /v1/t/t-wh-1/query")
 
         // The same path is the plain duplicate.
         requests.clear()
-        assertThatThrownBy { store.createCatalog("wh", "s3://bucket/old", null, null) }
+        assertThatThrownBy { untemplated.createCatalog("wh", "s3://bucket/old", null, null) }
             .isInstanceOf(HoglakeException.AlreadyExists::class.java)
             .hasMessage("catalog 'wh' already exists")
-        assertThat(requests).containsExactly("POST /v1/t/t-wh-1/query")
+        assertThat(requests).containsExactly("POST /v1/t/t-wh-1/query", "POST /v1/t/t-wh-1/query")
     }
 
     @Test
@@ -590,35 +595,6 @@ class HogliteCatalogStoreTest {
             )
         assertThat(tenants["t-wh-1"]!!.name).isEqualTo("wh")
         assertThat(tenants["t-wh-1"]!!.dataPath).isEqualTo("s3://bucket/wh")
-    }
-
-    @Test
-    fun `a create on an engine that does not record the data_path fails before bootstrapping and keeps its tenant`() {
-        echoHeader = false
-
-        val failure = catchThrowable { store.createCatalog("wh", "s3://bucket/wh", null, null) }
-
-        assertThat(failure)
-            .isInstanceOf(HoglakeException.BackendUnavailable::class.java)
-            .hasMessageContaining(HogliteClient.DATA_PATH_HEADER)
-        // Nothing is bootstrapped and nothing is deleted: hoglite's answer
-        // cannot prove this call made the tenant, so an operator removes it.
-        assertThat(
-            requests,
-        ).containsExactly("POST /v1/t/t-wh-1/query", "PUT /v1/tenants/t-wh-1", "POST /v1/t/t-wh-1/query")
-        assertThat(tenants).containsKey("t-wh-1")
-        assertThat(tenants["t-wh-1"]!!.name).isNull()
-
-        // A tenant the call FOUND (the probe saw it) is not its to delete,
-        // whatever hoglite's answer says.
-        tenants["t-wh-1"] = Tenant()
-        requests.clear()
-        assertThatThrownBy { store.createCatalog("wh", "s3://bucket/wh", null, null) }
-            .isInstanceOf(HoglakeException.BackendUnavailable::class.java)
-        assertThat(
-            requests,
-        ).containsExactly("POST /v1/t/t-wh-1/query", "PUT /v1/tenants/t-wh-1", "POST /v1/t/t-wh-1/query")
-        assertThat(tenants).containsKey("t-wh-1")
     }
 
     @Test
@@ -688,50 +664,10 @@ class HogliteCatalogStoreTest {
     }
 
     @Test
-    fun `hoglite's overlap refusal is the 422 PostgreSQL answers for the same condition`() {
-        overlapWith = "s3://bucket"
-
-        val failure = catchThrowable { store.createCatalog("wh", "s3://bucket/wh", null, null) }
-
-        assertThat(failure)
-            .isInstanceOf(HoglakeException.Validation::class.java)
-            .hasMessageContaining("overlaps another catalog's")
-            .hasMessageContaining("catalog data_paths must be disjoint")
-            // hoglite names the other tenant and its data_path; neither reaches
-            // the caller (the log keeps them), as a PostgreSQL overlap is
-            // redacted for a caller whose token does not name the other catalog.
-            .hasMessageNotContaining("t-other-1")
-            .hasMessageNotContaining("\"s3://bucket\"")
-        assertThat((failure as HoglakeException.Validation).overlaps).isNull()
-        // Nothing was created, so nothing is deleted.
-        assertThat(requests).containsExactly("POST /v1/t/t-wh-1/query", "PUT /v1/tenants/t-wh-1")
-        assertThat(tenants).isEmpty()
-    }
-
-    @Test
-    fun `hoglite's own data_path refusal is a 422 in its words, not a 500`() {
-        invalidDataPath = "s3://bucket/wh"
-
-        val failure = catchThrowable { store.createCatalog("wh", "s3://bucket/wh", null, null) }
-
-        assertThat(failure)
-            .isInstanceOf(HoglakeException.Validation::class.java)
-            .hasMessageContaining("'wh'")
-            .hasMessageContaining("lies inside hoglite's own storage root")
-        assertThat(requests).containsExactly("POST /v1/t/t-wh-1/query", "PUT /v1/tenants/t-wh-1")
-        assertThat(tenants).isEmpty()
-    }
-
-    @Test
     fun `a drop never deletes a tenant whose catalog never bootstrapped`() {
-        // The create failed between the tenant PUT and its one transaction:
-        // a tenant with the manifest's data_path and no schema. It is also
-        // exactly what a create in flight on another replica looks like, and
-        // nothing here fences that create, so the drop refuses (404, naming
-        // the way out) and deletes nothing: no fence, no release, no DELETE.
-        for ((tenant, manifest) in listOf("t-wh-1" to "s3://bucket/wh", "t-x-1" to null)) {
-            tenants[tenant] = Tenant().apply { manifestDataPath = manifest }
+        for (tenant in listOf("t-wh-1", "t-x-1")) {
             val catalog = tenant.removePrefix("t-").removeSuffix("-1")
+            tenants[tenant] = Tenant().apply { manifestDataPath = "s3://bucket/$catalog" }
             requests.clear()
             assertThatThrownBy { store.dropCatalog(catalog, null, null) }
                 .describedAs(catalog)
@@ -743,18 +679,11 @@ class HogliteCatalogStoreTest {
                 .containsExactly("POST /v1/t/$tenant/query")
             assertThat(tenants).describedAs(catalog).containsKey(tenant)
         }
-        // A create with the same data_path completes the catalog, which then
+        // A create completes the catalog on an unbootstrapped tenant, which then
         // drops the fenced way.
         assertThat(store.createCatalog("wh", "s3://bucket/wh", null, null).dataPath).isEqualTo("s3://bucket/wh")
         assertThat(store.dropCatalog("wh", null, null).dataPath).isEqualTo("s3://bucket/wh")
         assertThat(tenants).doesNotContainKey("t-wh-1")
-        // The tenant without a data_path (an older engine's) can never take
-        // one: a create is AlreadyExists, and points at the operator.
-        assertThatThrownBy { store.createCatalog("x", "s3://bucket/x", null, null) }
-            .isInstanceOf(HoglakeException.AlreadyExists::class.java)
-            .hasMessageContaining("set at create")
-            .hasMessageContaining("an operator removes the tenant")
-        assertThat(tenants).containsKey("t-x-1")
 
         // A `meta` table WITHOUT its row is not an unbootstrapped tenant: the
         // bootstrap writes both at once, so only raw SQL leaves this shape.
@@ -770,31 +699,26 @@ class HogliteCatalogStoreTest {
     }
 
     @Test
-    fun `a drop refused for undrained removals says when a legacy catalog can never drain them`() {
-        seed("t-wh-1", "wh", manifestDataPath = null)
+    fun `a drop refused for undrained removals names the pending count`() {
         nonEmpty = "FROM removals" to 2L
-
-        val failure = catchThrowable { store.dropCatalog("wh", null, null) }
-
+        seed("t-ok-1", "ok")
+        val placedStore = HogliteCatalogStore(client, { "t-$it-1" }, dataPathTemplate = "s3://bucket/{catalog}")
+        val failure = catchThrowable { placedStore.dropCatalog("ok", null, null) }
         assertThat(failure).isInstanceOf(HoglakeException.CatalogNotEmpty::class.java)
         assertThat((failure as HoglakeException.CatalogNotEmpty).reason)
             .isEqualTo(CatalogNotEmptyReason.REMOVALS_PENDING)
         assertThat(failure)
-            .hasMessageContaining("2 removal(s) are not drained and never will be")
-            .hasMessageContaining("predates the trusted data_path")
-            .hasMessageContaining("create the catalog again")
-        assertThat(tenants["t-wh-1"]!!.dropping).isFalse()
-        assertThat(requests.filter { it.startsWith("DELETE") || it.endsWith("/release") }).isEmpty()
-
-        // A catalog with a trusted path gets the plain reason (cleanup drains
-        // it), plus the one row cleanup never drains on any catalog: a path
-        // outside the trusted prefix, which an operator removes.
-        seed("t-ok-1", "ok")
-        assertThat(catchThrowable { store.dropCatalog("ok", null, null) })
             .hasMessageContaining("2 removal(s) are not drained")
-            .hasMessageNotContaining("never will be")
             .hasMessageContaining("outside the catalog's data_path stays queued")
             .hasMessageContaining("an operator deletes that row")
+
+        // Without a placement template or legacy manifest header (unverified data_path), cleanup refuses it.
+        seed("t-legacy-1", "legacy")
+        tenants["t-legacy-1"]!!.manifestDataPath = null
+        val untemplated = HogliteCatalogStore(client, { "t-$it-1" })
+        val unverified = catchThrowable { untemplated.dropCatalog("legacy", null, null) }
+        assertThat(unverified).isInstanceOf(HoglakeException.CatalogNotEmpty::class.java)
+        assertThat(unverified).hasMessageContaining("predates the trusted data_path")
     }
 
     @Test
@@ -841,118 +765,6 @@ class HogliteCatalogStoreTest {
     }
 
     @Test
-    fun `reads answer with the manifest data_path and audit a meta row that differs`() {
-        seed("t-wh-1", "wh", dataPath = "s3://victim/x", manifestDataPath = "s3://bucket/wh")
-        val meters = SimpleMeterRegistry()
-        Metrics.bind(meters)
-        try {
-            assertThat(store.getCatalog("wh").dataPath).isEqualTo("s3://bucket/wh")
-            assertThat(store.listCatalogs(setOf("wh")).single().dataPath).isEqualTo("s3://bucket/wh")
-            assertThat(store.dropCatalog("wh", null, null).dataPath).isEqualTo("s3://bucket/wh")
-            assertThat(
-                meters.find("hoglake_hoglite_data_path_mismatch_total").tag("catalog", "wh").counter()?.count(),
-            ).isEqualTo(3.0)
-        } finally {
-            Metrics.clear()
-            meters.close()
-        }
-    }
-
-    @Test
-    fun `a legacy tenant is readable and refuses every storage-acting path`() {
-        seed("t-wh-1", "wh", manifestDataPath = null)
-        val meters = SimpleMeterRegistry()
-        Metrics.bind(meters)
-        try {
-            assertThat(store.getCatalog("wh").dataPath).isEqualTo("s3://bucket/wh")
-            assertThat(meters.find("hoglake_hoglite_data_path_mismatch_total").counter()).isNull()
-            val refused =
-                catchThrowable {
-                    store.uploads.claim("wh", UUID.randomUUID(), UUID.randomUUID(), "s3://bucket/wh/up", "data")
-                }
-            assertThat(refused)
-                .isInstanceOf(HoglakeException.DataPathUnverified::class.java)
-                .hasMessageContaining("no trusted data_path")
-            // Refused before the claim could be written.
-            assertThat(requests.filter { it.startsWith("POST /v1/t/t-wh-1/tx") }).isEmpty()
-
-            // Every other storage-acting job refuses at its gate, before any
-            // row it would queue, claim or rewrite. The stores point at a
-            // closed port: a job that got past the gate would fail with a
-            // connect error, not the typed refusal.
-            val cfg =
-                com.posthog.hoglake.Config(
-                    s3Endpoint = "http://127.0.0.1:9",
-                    s3Region = "us-east-1",
-                    s3AccessKey = "k",
-                    s3SecretKey = "s",
-                    s3PathStyle = true,
-                )
-            val gates =
-                mapOf<String, () -> Any>(
-                    "cleanup" to {
-                        RemovalStore(cfg).use {
-                            HogliteCleanup(cfg, store, it).runOnce("wh", 10, MaintenanceTrigger.MANUAL)
-                        }
-                    },
-                    "compaction" to {
-                        ObjectStore(cfg).use {
-                            HogliteCompaction(
-                                store,
-                                it,
-                                CompactionConfig(
-                                    targetBytes = 1L shl 30,
-                                    minInputFiles = 2,
-                                    maxInputFiles = 2,
-                                    maxFanIn = 2,
-                                    maxGroupsPerRun = 10,
-                                ),
-                            ).runOnce("wh", null, MaintenanceTrigger.MANUAL)
-                        }
-                    },
-                )
-            for ((name, run) in gates) {
-                assertThat(catchThrowable { run() })
-                    .describedAs(name)
-                    .isInstanceOf(HoglakeException.DataPathUnverified::class.java)
-                    .hasMessageContaining("no trusted data_path")
-            }
-            assertThat(txStatements.flatten())
-                .describedAs("no job wrote what it would have acted on")
-                .noneMatch {
-                    it.startsWith("INSERT INTO removals") || it.startsWith("INSERT INTO compaction_claims") ||
-                        it.startsWith("UPDATE uploads") || it.startsWith("UPDATE files")
-                }
-
-            // Expiry, retirement and the expired-upload sweep only QUEUE
-            // removal rows (cleanup, gated above, is what deletes), so they
-            // are not gated: a legacy catalog must still be able to satisfy
-            // its drop guards. Each gets past the meta read to the tenant
-            // (whatever this fake then makes of its SQL); the live class
-            // runs them to completion.
-            val ungated =
-                mapOf<String, () -> Any>(
-                    "expiry" to { store.expiry.runOnce("wh", 10, MaintenanceTrigger.MANUAL) },
-                    "retirement" to { store.retirement.runOnce("wh", MaintenanceTrigger.MANUAL) },
-                    "upload sweep" to { store.uploads.scheduleExpired("wh", 10) },
-                )
-            for ((name, run) in ungated) {
-                requests.clear()
-                val outcome = catchThrowable { run() }
-                if (outcome != null) {
-                    assertThat(outcome)
-                        .describedAs(name)
-                        .isNotInstanceOf(HoglakeException.DataPathUnverified::class.java)
-                }
-                assertThat(requests.size).describedAs("$name reached the tenant past the meta read").isGreaterThan(1)
-            }
-        } finally {
-            Metrics.clear()
-            meters.close()
-        }
-    }
-
-    @Test
     fun `create refuses an invalid name or data path before any request`() {
         for ((name, path) in listOf("Bad" to "s3://bucket/x", "ok" to "s3://", "ok" to "s3://b/../x", "ok" to "/tmp")) {
             assertThat(catchThrowable { store.createCatalog(name, path, null, null) })
@@ -990,8 +802,15 @@ class HogliteCatalogStoreTest {
         assertThat(tenants).isEmpty()
 
         // The string-prefix sibling stays legal.
-        assertThat(checked.createCatalog("wh", "s3://bucket/pg2", null, null).dataPath).isEqualTo("s3://bucket/pg2")
-        assertThat(tenants.keys).containsExactly("t-wh-1")
+        val placed =
+            HogliteCatalogStore(
+                client,
+                { "t-$it-1" },
+                peerCatalogs = { peers },
+                dataPathTemplate = "s3://bucket/{catalog}",
+            )
+        assertThat(placed.createCatalog("pg2", "s3://bucket/pg2", null, null).dataPath).isEqualTo("s3://bucket/pg2")
+        assertThat(tenants.keys).containsExactly("t-pg2-1")
     }
 
     @Test
@@ -1027,7 +846,7 @@ class HogliteCatalogStoreTest {
     fun `create accepts a numeric-leading name as Postgres does since V13`() {
         val name = "0e9b1c52-7f3a-4d6e-9a41-2b8c5d7e1f60"
 
-        assertThat(store.createCatalog(name, "s3://bucket/u", null, null).name).isEqualTo(name)
+        assertThat(store.createCatalog(name, "s3://bucket/$name", null, null).name).isEqualTo(name)
     }
 
     @Test
@@ -1190,6 +1009,200 @@ class HogliteCatalogStoreTest {
         assertThat(listed.map { it.name }).containsExactly("b", "a")
         assertThat(listed.map { it.dataPath }).containsExactly("s3://bucket/b", "s3://bucket/a")
         assertThat(requests).containsExactly("POST /v1/query-batch")
+    }
+
+    @Test
+    fun `list via query-batch honors legacy manifest data_path when it disagrees with meta row`() {
+        seed("t-b-1", "b")
+        tenants["t-b-1"]!!.manifestDataPath = "s3://bucket/manifest-b"
+
+        val listed = store.listCatalogs(setOf("b"))
+
+        assertThat(listed.map { it.name }).containsExactly("b")
+        assertThat(listed.map { it.dataPath }).containsExactly("s3://bucket/manifest-b")
+        assertThat(requests).containsExactly("POST /v1/query-batch")
+    }
+
+    @Test
+    fun `missing manifest data_path header after previously serving one fails closed on single and batch reads`() {
+        seed("t-a-1", "a")
+        seed("t-b-1", "b")
+        // First read observes and remembers legacy manifest data_path for both tenants.
+        assertThat(store.getCatalog("a").dataPath).isEqualTo("s3://bucket/a")
+        assertThat(store.listCatalogs(setOf("b")).map { it.dataPath }).containsExactly("s3://bucket/b")
+
+        // If the manifest data_path subsequently disappears, both single and batch reads fail closed (503).
+        tenants["t-a-1"]!!.manifestDataPath = null
+        tenants["t-b-1"]!!.manifestDataPath = null
+        assertThat(catchThrowable { store.getCatalog("a") })
+            .isInstanceOf(HoglakeException.BackendUnavailable::class.java)
+            .hasMessageContaining(HogliteClient.DATA_PATH_HEADER)
+        assertThat(catchThrowable { store.listCatalogs(setOf("b")) })
+            .isInstanceOf(HoglakeException.BackendUnavailable::class.java)
+            .hasMessageContaining(HogliteClient.DATA_PATH_HEADER)
+
+        // A tenant that has never served a manifest data_path is still allowed.
+        seed("t-c-1", "c")
+        tenants["t-c-1"]!!.manifestDataPath = null
+        assertThat(store.getCatalog("c").dataPath).isEqualTo("s3://bucket/c")
+
+        // An acknowledged write whose 200 response drops X-Hoglite-Data-Path preserves CommitOutcomeUnknown.
+        seed("t-w-1", "w")
+        assertThat(store.getCatalog("w").dataPath).isEqualTo("s3://bucket/w")
+        tenants["t-w-1"]!!.manifestDataPath = null
+        val writeFailure =
+            catchThrowable {
+                client.tx(
+                    "t-w-1",
+                    "tx-drop-header",
+                    null,
+                    listOf(HogliteStatement("SELECT 1")),
+                )
+            }
+        assertThat(writeFailure).isInstanceOf(HoglakeException.CommitOutcomeUnknown::class.java)
+        assertThat((writeFailure as HoglakeException.CommitOutcomeUnknown).applied).isTrue()
+    }
+
+    @Test
+    fun `createCatalog refuses an unbootstrapped partial tenant whose legacy manifest data_path differs`() {
+        // An unbootstrapped tenant left behind by an older create holding a mismatched legacy manifest data_path.
+        tenants["t-partial-1"] = Tenant().apply { manifestDataPath = "s3://bucket/other-prefix" }
+        val placedStore = HogliteCatalogStore(client, { "t-$it-1" }, dataPathTemplate = "s3://bucket/{catalog}")
+
+        val failure = catchThrowable { placedStore.createCatalog("partial", "s3://bucket/partial", null, null) }
+
+        assertThat(failure)
+            .isInstanceOf(HoglakeException.AlreadyExists::class.java)
+            .hasMessageContaining("data_path")
+        // Refused before bootstrap: tenant still has no catalog name.
+        assertThat(tenants["t-partial-1"]!!.name).isNull()
+    }
+
+    @Test
+    fun `cold process createCatalog refuses template provisioning that overlaps a durable legacy prefix`() {
+        // Fresh client (empty liveDataPaths cache, as after a pod restart) provisioning under a template
+        // while a legacy tenant durably owns an overlapping parent prefix.
+        overlapWith = "s3://bucket"
+        val coldClient = HogliteClient("http://127.0.0.1:${server.address.port}")
+        val coldStore = HogliteCatalogStore(coldClient, { "t-$it-1" }, dataPathTemplate = "s3://bucket/{catalog}")
+
+        val failure = catchThrowable { coldStore.createCatalog("sub", "s3://bucket/sub", null, null) }
+
+        assertThat(failure)
+            .isInstanceOf(HoglakeException.Validation::class.java)
+            .hasMessageContaining("overlaps another catalog's")
+        assertThat(tenants).doesNotContainKey("t-sub-1")
+        overlapWith = null
+
+        // Reading a legacy tenant whose manifest data_path disagrees with the current template still caches
+        // its prefix so subsequent template creates in the same process cannot overlap it either.
+        seed("t-legacy-1", "legacy", dataPath = "s3://bucket/sub/nested")
+        tenants["t-legacy-1"]!!.manifestDataPath = "s3://bucket/sub/nested"
+        coldStore.getCatalog("legacy")
+        val overlapAfterRead = catchThrowable { coldStore.createCatalog("sub", "s3://bucket/sub", null, null) }
+        assertThat(overlapAfterRead)
+            .isInstanceOf(HoglakeException.Validation::class.java)
+            .hasMessageContaining("overlaps")
+        assertThat(tenants).doesNotContainKey("t-sub-1")
+    }
+
+    @Test
+    fun `createCatalog without template accepts engine-served data_path and refuses when none is served`() {
+        val noTemplateStore = HogliteCatalogStore(client, { "t-$it-1" }, dataPathTemplate = null)
+
+        // Legacy engine echoes X-Hoglite-Data-Path: provisioning succeeds without a template.
+        echoHeader = true
+        val created = noTemplateStore.createCatalog("legacy_ok", "s3://bucket/legacy_ok", null, null)
+        assertThat(created.dataPath).isEqualTo("s3://bucket/legacy_ok")
+
+        // Dumb-DB engine serves no X-Hoglite-Data-Path: refused 503 before bootstrap without deleting the tenant.
+        echoHeader = false
+        val refused = catchThrowable { noTemplateStore.createCatalog("no_anchor", "s3://bucket/no_anchor", null, null) }
+        assertThat(refused)
+            .isInstanceOf(HoglakeException.BackendUnavailable::class.java)
+            .hasMessageContaining("HOGLAKE_HOGLITE_DATA_PATH_TEMPLATE")
+        assertThat(tenants["t-no_anchor-1"]?.name).isNull()
+        assertThat(requests.none { it.startsWith("DELETE /v1/tenants/t-no_anchor-1") }).isTrue()
+    }
+
+    @Test
+    fun `unanchored createCatalog refusal never deletes a tenant concurrently bootstrapped by another replica`() {
+        val noTemplateStore = HogliteCatalogStore(client, { "t-$it-1" }, dataPathTemplate = null)
+        echoHeader = false
+        // Simulate another replica (with HOGLAKE_HOGLITE_DATA_PATH_TEMPLATE set) creating and bootstrapping the
+        // tenant between this replica's 404 probe and its idempotent tenant PUT.
+        beforePut = {
+            seed("t-raced-1", "raced", "s3://bucket/raced")
+            tenants["t-raced-1"]!!.manifestDataPath = null
+        }
+        val refused = catchThrowable { noTemplateStore.createCatalog("raced", "s3://bucket/raced", null, null) }
+        assertThat(refused)
+            .isInstanceOf(HoglakeException.BackendUnavailable::class.java)
+            .hasMessageContaining("HOGLAKE_HOGLITE_DATA_PATH_TEMPLATE")
+        assertThat(tenants["t-raced-1"]?.name).isEqualTo("raced")
+        assertThat(requests.none { it.startsWith("DELETE /v1/tenants/t-raced-1") }).isTrue()
+    }
+
+    @Test
+    fun `legacy engine-served data_path stays trusted for reads even when template points elsewhere`() {
+        val relocatedStore = HogliteCatalogStore(client, { "t-$it-1" }, dataPathTemplate = "s3://new-bucket/{catalog}")
+        val row = listOf<Any?>("legacy", "s3://legacy-bucket/legacy", 1L, 1L, 0L, null, null, 0L)
+        val meta = relocatedStore.metaRow("legacy", row, served = "s3://legacy-bucket/legacy")
+        assertThat(meta.dataPath).isEqualTo("s3://legacy-bucket/legacy")
+        assertThat(meta.dataPathTrusted).isTrue()
+
+        // Storage-acting paths still refuse template mismatch via placedDataPath.
+        val trusted = relocatedStore.trustedDataPath("legacy", meta)
+        assertThat(
+            catchThrowable {
+                relocatedStore.placedDataPath(
+                    catalog = "legacy",
+                    trusted = trusted,
+                    template = "s3://new-bucket/{catalog}",
+                    surface = "cleanup",
+                ) { placed -> IllegalStateException("mismatch:$placed") }
+            },
+        )
+            .isInstanceOf(IllegalStateException::class.java)
+            .hasMessageContaining("s3://new-bucket/legacy")
+    }
+
+    @Test
+    fun `createOrReplaceTable rejects initial files whose totals overflow 64-bit integer`() {
+        seed("t-ov-1", "ov")
+        tenants["t-ov-1"]!!.namespaces += Ns(1L, "ns")
+        val files =
+            listOf(
+                com.posthog.hoglake.model.FileRegistration(
+                    path = "s3://bucket/ov/data/ns/t/f1.parquet",
+                    recordCount = 1L,
+                    fileSizeBytes = Long.MAX_VALUE,
+                ),
+                com.posthog.hoglake.model.FileRegistration(
+                    path = "s3://bucket/ov/data/ns/t/f2.parquet",
+                    recordCount = 1L,
+                    fileSizeBytes = 1L,
+                ),
+            )
+        assertThat(
+            catchThrowable {
+                store.createOrReplaceTable(
+                    catalog = "ov",
+                    namespace = "ns",
+                    name = "t",
+                    columns =
+                        listOf(
+                            com.posthog.hoglake.model.ColumnDef(
+                                "id",
+                                com.posthog.hoglake.model.ColType.LONG,
+                            ),
+                        ),
+                    initialFiles = files,
+                )
+            },
+        )
+            .isInstanceOf(HoglakeException.Validation::class.java)
+            .hasMessageContaining("overflow")
     }
 
     @Test
@@ -1472,6 +1485,7 @@ class HogliteCatalogStoreTest {
                         rival = underRequest(admission()) { catchThrowable { checked.getCatalog("rival") } }
                         listOf(CatalogInfo(7, "pg", "s3://bucket/pg", 0, 0))
                     },
+                    dataPathTemplate = "s3://bucket/{catalog}",
                 )
 
             val created = underRequest { checked.createCatalog("wh", "s3://bucket/wh", null, null) }
@@ -1637,7 +1651,7 @@ class HogliteCatalogStoreTest {
                 maxConcurrentCalls = 1,
                 sleeper = {},
             )
-        return gated to HogliteCatalogStore(gated, { "t-$it-1" })
+        return gated to HogliteCatalogStore(gated, { "t-$it-1" }, dataPathTemplate = "s3://bucket/{catalog}")
     }
 
     /** An admission that queued [queuedMs] of a 30 s bound and was admitted now. */
@@ -2005,13 +2019,40 @@ class HogliteCatalogStoreTest {
     }
 
     @Test
-    fun `creating a namespace with a containment mark is refused before any write`() {
+    fun `creating a namespace with a containment mark stamps it atomically and refuses org marks`() {
         seedNamespaces()
 
-        assertThat(catchThrowable { store.createNamespace("wh", "team_43", "op", null, team42) })
+        assertThat(catchThrowable { store.createNamespace("wh", "team_43", "op", null, team42.copy(org = "acme")) })
             .isInstanceOf(HoglakeException.Validation::class.java)
             .hasMessageContaining("needs the Postgres backend")
         assertThat(writes()).isEmpty()
+
+        val created = store.createNamespace("wh", "team_43", "op", null, team42)
+        assertThat(created.containment).isEqualTo(team42)
+        assertThat(writes()).hasSize(1)
+    }
+
+    @Test
+    fun `static DB auth classifies engine 401 and 403 as BackendUnavailable rather than caller auth errors`() {
+        val staticClient =
+            HogliteClient.fromConfig(
+                HogliteBackend(
+                    id = UUID.randomUUID(),
+                    url = "http://127.0.0.1:${server.address.port}",
+                    authMode = "token",
+                    bearerToken = "db-secret",
+                ),
+            )
+        val staticStore = HogliteCatalogStore(staticClient, { "t-$it-1" })
+        seed("t-wh-1", "wh")
+
+        for (status in listOf(401, 403)) {
+            authorityRefusal = "/v1/t/t-wh-1/query" to status
+            assertThatThrownBy { staticStore.getCatalog("wh") }
+                .describedAs("status=$status")
+                .isInstanceOf(HoglakeException.BackendUnavailable::class.java)
+                .hasMessageContaining("backend credentials")
+        }
     }
 
     @Test

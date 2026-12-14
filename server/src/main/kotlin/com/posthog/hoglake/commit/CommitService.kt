@@ -24,6 +24,7 @@ import com.posthog.hoglake.persistence.CommitLockPath
 import com.posthog.hoglake.persistence.Locks
 import com.posthog.hoglake.service.Identifiers
 import com.posthog.hoglake.service.NameResolution
+import com.posthog.hoglake.store.NamespaceFence
 import com.posthog.hoglake.storedPayloadObjectMapper
 import io.github.oshai.kotlinlogging.KotlinLogging
 import org.jdbi.v3.core.Handle
@@ -233,6 +234,8 @@ class CommitService(
         userAgent: String? = null,
         /** Non-null when the caller is an append-only table token (`tab`); holds granted lowercase UUIDs. */
         allowedAppendTableUuids: Set<String>? = null,
+        namespaceFence: NamespaceFence? = null,
+        namespaceFences: Map<String, NamespaceFence> = emptyMap(),
     ): CommitResult {
         val files = request.appends.sumOf { it.files.size }
         val deletes = request.deletes.sumOf { it.files.size }
@@ -265,7 +268,17 @@ class CommitService(
                 // see the fallback in [doCommit].
                 val fingerprint = requestJson?.let { commitFingerprintDigest(it) }
                 jdbi.inTransaction<CommitResult, RuntimeException> { handle ->
-                    doCommit(handle, catalog, request, requestJson, fingerprint, userAgent, allowedAppendTableUuids)
+                    doCommit(
+                        handle,
+                        catalog,
+                        request,
+                        requestJson,
+                        fingerprint,
+                        userAgent,
+                        allowedAppendTableUuids,
+                        namespaceFence,
+                        namespaceFences,
+                    )
                 }
             } catch (e: HoglakeException) {
                 Metrics.commitFailureResult(e)?.let { Metrics.commitRecorded(catalog, it) }
@@ -538,6 +551,8 @@ class CommitService(
         fingerprint: ByteArray?,
         userAgent: String? = null,
         allowedAppendTableUuids: Set<String>? = null,
+        namespaceFence: NamespaceFence? = null,
+        namespaceFences: Map<String, NamespaceFence> = emptyMap(),
     ): CommitResult {
         // Resolve only the catalog before checking receipts. Replays must not
         // depend on current table, snapshot, or data-path validation.
@@ -615,6 +630,42 @@ class CommitService(
         val ordOf = tableKeys.withIndex().associate { (i, k) -> (k.namespace to k.table) to i + 1 }
 
         Locks.acquireCatalogCommitLock(h, catalogId, catalogName, CommitLockPath.COMMIT, commitLockTimeoutMs)
+        val lockFences = LinkedHashSet<NamespaceFence>()
+        if (namespaceFence != null) lockFences += namespaceFence
+        lockFences += namespaceFences.values
+        for (fence in lockFences) {
+            val fencedNs =
+                h.createQuery(
+                    """
+                    SELECT namespace_id, name, contained_field, contained_value, contained_org
+                    FROM hog_namespace
+                    WHERE catalog_id = :catalogId AND namespace_id = :namespaceId AND NOT dropped
+                    """,
+                )
+                    .bind("catalogId", catalogId)
+                    .bind("namespaceId", fence.expectedNamespaceId)
+                    .map { rs, _ ->
+                        val field = rs.getString("contained_field")
+                        val containment =
+                            if (field == null) {
+                                null
+                            } else {
+                                NamespaceContainment(
+                                    field = field,
+                                    value = rs.getLong("contained_value"),
+                                    org = rs.getString("contained_org"),
+                                )
+                            }
+                        com.posthog.hoglake.model.NamespaceInfo(
+                            namespaceId = rs.getLong("namespace_id"),
+                            name = rs.getString("name"),
+                            containment = containment,
+                        )
+                    }
+                    .findOne()
+                    .orElseThrow { HoglakeException.Forbidden("access denied") }
+            fence.check(fencedNs)
+        }
 
         // ONE statement reads everything the steps below decide on: the
         // receipt, the head, every table's resolution, spec, live columns
@@ -739,6 +790,22 @@ class CommitService(
                             // says so too.
                             throw droppedTableRefusal(h, catalogId, null, namespace, table)
                         }
+                if (namespaceFence != null && ns.namespaceId != namespaceFence.expectedNamespaceId) {
+                    throw HoglakeException.CommitConflict(
+                        "namespace '${ns.name}' no longer has the expected identity",
+                    )
+                }
+                if (namespaceFences.isNotEmpty()) {
+                    val expected =
+                        namespaceFences[ns.name]
+                            ?: namespaceFences.entries.firstOrNull { Identifiers.foldEquals(it.key, ns.name) }?.value
+                            ?: throw HoglakeException.Forbidden("access denied")
+                    if (ns.namespaceId != expected.expectedNamespaceId) {
+                        throw HoglakeException.CommitConflict(
+                            "namespace '${ns.name}' no longer has the expected identity",
+                        )
+                    }
+                }
                 val candidates = read.tables[ord].orEmpty().filter { it.namespaceId == ns.namespaceId }
                 check(candidates.filter { it.name == table }.distinctBy { it.tableId }.size <= 1) {
                     "more than one live table resolves '${ns.name}.$table' in catalog_id=$catalogId"

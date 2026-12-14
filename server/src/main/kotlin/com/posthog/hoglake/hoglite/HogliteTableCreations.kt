@@ -20,6 +20,7 @@ import com.posthog.hoglake.service.TableCreationDefinition
 import com.posthog.hoglake.service.TableCreationDefinitionCodec
 import com.posthog.hoglake.service.TableMetadata
 import com.posthog.hoglake.service.requireOperationMetadata
+import com.posthog.hoglake.store.NamespaceFence
 import java.time.Instant
 import java.time.temporal.ChronoUnit
 import java.util.UUID
@@ -62,6 +63,7 @@ internal class HogliteTableCreations(
         catalog: String,
         operationId: UUID,
         definition: TableCreationDefinition,
+        namespaceFence: NamespaceFence?,
     ): TableCreation {
         var replay = false
         return observed("prepare", catalog, operationId, { if (replay) "replayed" else it.state }, { definition }) {
@@ -88,6 +90,7 @@ internal class HogliteTableCreations(
                 AlterService.validateSortFields(cols, definition.sortFields)
                 Identifiers.validate("namespace", definition.namespace)
                 val ns = store.liveNamespace(catalog, definition.namespace)
+                namespaceFence?.check(ns)
                 // Sibling columns that differ only by case, and `_hog` in
                 // another case, staged at PREPARE against the namespace (the
                 // table has no id yet). Publish re-validates exact rules only,
@@ -127,6 +130,7 @@ internal class HogliteTableCreations(
                 val writePath = meta.dataPath.trimEnd('/') + "/data/$namespacePath$tableUuid/"
                 val now = Instant.now()
                 val tx = HogliteTx()
+                if (namespaceFence != null) store.addNamespaceFence(tx, namespaceFence)
                 // A racing prepare of the same operation id makes this guard
                 // fail; the classify below re-reads and answers as a replay or
                 // the reuse conflict, mirroring ON CONFLICT DO NOTHING.
@@ -203,6 +207,7 @@ internal class HogliteTableCreations(
         catalog: String,
         operationId: UUID,
         files: List<FileRegistration>,
+        namespaceFence: NamespaceFence?,
     ): TableCreation {
         var replay = false
         var attempted: TableCreationDefinition? = null
@@ -252,6 +257,7 @@ internal class HogliteTableCreations(
                         null
                     }
                 val ns = nsInfo?.namespaceId
+                if (nsInfo != null) namespaceFence?.check(nsInfo)
                 val originalNamespace =
                     store.queryCatalog(
                         catalog,
@@ -355,6 +361,7 @@ internal class HogliteTableCreations(
                 val maxFieldId = cols.flatMap { it.selfAndDescendants() }.maxOf { it.fieldId }
                 val newIdSql = "(SELECT next_table_id - 1 FROM meta WHERE id = 1)"
                 val tx = HogliteTx()
+                if (namespaceFence != null) store.addNamespaceFence(tx, namespaceFence)
                 // The stored namespace name: containment compares path prefixes as bytes.
                 val storedNamespace = checkNotNull(nsInfo) { "a publish past the reject branch has its namespace" }.name
                 guardContainment(catalog, tx, meta.dataPath, storedNamespace, definition.name, files)

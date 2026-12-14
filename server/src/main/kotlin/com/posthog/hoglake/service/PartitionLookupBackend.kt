@@ -1,6 +1,7 @@
 package com.posthog.hoglake.service
 
 import com.posthog.hoglake.model.PartitionLookup
+import com.posthog.hoglake.store.NamespaceFence
 
 /**
  * The exact partition inspection seam (`POST .../partitions/lookup`). The
@@ -21,5 +22,6 @@ interface PartitionLookupBackend {
         limit: Int? = null,
         cursor: String? = null,
         allowedTableUuids: Set<String>? = null,
+        namespaceFence: NamespaceFence? = null,
     ): PartitionLookup
 }

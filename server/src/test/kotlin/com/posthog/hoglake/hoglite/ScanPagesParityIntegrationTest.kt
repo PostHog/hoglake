@@ -68,7 +68,12 @@ class ScanPagesParityIntegrationTest {
             }
             Backend.HOGLITE -> {
                 val engine = live ?: HogliteConformanceEngine().also { live = it }
-                HogliteCatalogStore(engine.client, HogliteConformanceEngine.TENANTS, scanPageLimits = limits)
+                HogliteCatalogStore(
+                    engine.client,
+                    HogliteConformanceEngine.TENANTS,
+                    scanPageLimits = limits,
+                    dataPathTemplate = HogliteConformanceEngine.DATA_PATH_TEMPLATE,
+                )
             }
         }
 

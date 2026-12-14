@@ -1217,25 +1217,27 @@ The drain checks live and historical file references and active uploads.
 It uses the server's object-store configuration, as PostgreSQL cleanup does.
 Per-call AWS identity remains separate work. Hoglite has no cleanup loop,
 catalog registry, or loop lease.
-Cleanup acts only on the catalog's trusted `data_path` (the tenant manifest's,
-served in `X-Hoglite-Data-Path`; see the top-level README). A legacy catalog,
-one whose tenant was created before hoglite held the field, answers 409
-`data_path_unverified` to it, so its removal queue never drains and a drop
-with removals queued is refused as `removals_pending` for good (the refusal
-says so). Such catalogs exist in dev only, none in prod; the procedure is to
-drop and recreate them (below). A legacy catalog with nothing queued drops as
-any other. Until then its reads and commits are bounded by its writable
-`meta.data_path` row alone: a tenant writer who rewrites the row can register
-another catalog's objects as this catalog's live files, and its scans and
-listings serve those paths; nothing deletes or rewrites them (cleanup and
-compaction refuse the catalog).
-With `HOGLAKE_HOGLITE_DATA_PATH_TEMPLATE` set, cleanup, compaction and the
-hydrator also require the trusted `data_path` to be the catalog's placement
-under the template: both must agree. A catalog whose manifest holds another
-prefix (created before the template) is refused by each, audited
-(`data_path_placement_mismatch`) and counted
-(`hoglake_hoglite_data_path_placement_mismatch_total{catalog,surface}`); a
-legacy catalog is still 409 `data_path_unverified`, template or not.
+Cleanup acts only on the catalog's trusted `data_path`. New catalog creation
+sends `data_path` in the tenant PUT body: legacy engines persist it in the
+tenant manifest, enforce cross-tenant prefix overlap, and echo it in
+`X-Hoglite-Data-Path`, whereas dumb-DB engines ignore the field and rely on
+`HOGLAKE_HOGLITE_DATA_PATH_TEMPLATE` to anchor placement without storing it in
+Hoglite's manifest. When neither a placement template nor an engine-served
+`X-Hoglite-Data-Path` is available, creation is refused (`503`) before
+bootstrapping. Legacy tenants whose manifests still carry `data_path`
+serve it in `X-Hoglite-Data-Path`, which takes precedence over `meta.data_path`
+and must still match the template placement when a template is configured.
+Without `HOGLAKE_HOGLITE_DATA_PATH_TEMPLATE`, a tenant that serves no
+`X-Hoglite-Data-Path` header answers 409 `data_path_unverified`, so its removal
+queue does not drain and a drop with removals queued is refused as
+`removals_pending` until a placement template is configured or the queued
+removals are cleared. Until trusted placement is established, reads and commits
+rely on `meta.data_path` alone while cleanup and compaction refuse the catalog.
+With `HOGLAKE_HOGLITE_DATA_PATH_TEMPLATE` set, cleanup, compaction, and the
+hydrator require the effective `data_path` (the served legacy header if present,
+else `meta.data_path`) to match the catalog's template placement; a mismatch is
+refused, audited (`data_path_placement_mismatch`), and counted
+(`hoglake_hoglite_data_path_placement_mismatch_total{catalog,surface}`).
 
 **Hoglite cleanup: what an operator removes by hand.** The API never deletes
 what it cannot prove safe, so three shapes need an operator with raw access to

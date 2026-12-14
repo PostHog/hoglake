@@ -103,7 +103,12 @@ class HogliteScanStatsParityIntegrationTest {
                     start()
                 }
             client = HogliteClient(standardUrl = "http://127.0.0.1:${proxy.address.port}", sleeper = {})
-            val hg = HogliteCatalogStore(client, HogliteConformanceEngine.TENANTS)
+            val hg =
+                HogliteCatalogStore(
+                    client,
+                    HogliteConformanceEngine.TENANTS,
+                    dataPathTemplate = HogliteConformanceEngine.DATA_PATH_TEMPLATE,
+                )
             store = hg
         } else {
             val db = pg ?: PgTestSupport.freshDatabase().also { pg = it }

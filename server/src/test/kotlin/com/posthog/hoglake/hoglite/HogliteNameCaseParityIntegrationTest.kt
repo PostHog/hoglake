@@ -130,7 +130,12 @@ class HogliteNameCaseParityIntegrationTest {
 
                 fun ports(policy: CollidingNames): Ports {
                     val store =
-                        HogliteCatalogStore(engine.client, HogliteConformanceEngine.TENANTS, collidingNames = policy)
+                        HogliteCatalogStore(
+                            engine.client,
+                            HogliteConformanceEngine.TENANTS,
+                            collidingNames = policy,
+                            dataPathTemplate = HogliteConformanceEngine.DATA_PATH_TEMPLATE,
+                        )
                     return Ports(store, HogliteAlters(store), HogliteViews(store), store.tableCreations)
                 }
                 accept = ports(CollidingNames.ACCEPT)

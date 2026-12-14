@@ -42,6 +42,7 @@ internal fun ApplicationCall.requireCatalogEntitlement(catalog: String) {
         countRefusal(service, client, caller, match, refusal, enforced, catalog = catalog, at = "store")
     }
     if (enforced) throw refusal
+    if (!attributes.contains(WarnRefusalKey)) attributes.put(WarnRefusalKey, refusal)
 }
 
 /**
@@ -67,6 +68,7 @@ internal fun ApplicationCall.refuseTokenAtStore(
         countRefusal(service, service.clientClass(this), caller, match, refusal, enforced, catalog = catalog, at = at)
     }
     if (enforced) throw refusal
+    if (!attributes.contains(WarnRefusalKey)) attributes.put(WarnRefusalKey, refusal)
 }
 
 /**

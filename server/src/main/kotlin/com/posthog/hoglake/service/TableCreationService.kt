@@ -21,6 +21,7 @@ import com.posthog.hoglake.persistence.Locks
 import com.posthog.hoglake.persistence.NamespaceRepo
 import com.posthog.hoglake.persistence.Pg
 import com.posthog.hoglake.persistence.TableRepo
+import com.posthog.hoglake.store.NamespaceFence
 import org.jdbi.v3.core.Handle
 import org.jdbi.v3.core.Jdbi
 import org.jdbi.v3.core.kotlin.inTransactionUnchecked
@@ -78,6 +79,7 @@ class TableCreationService(
         catalog: String,
         operationId: UUID,
         definition: TableCreationDefinition,
+        namespaceFence: NamespaceFence?,
     ): TableCreation {
         var replay = false
         return observed("prepare", catalog, operationId, { if (replay) "replayed" else it.state }, { definition }) {
@@ -110,6 +112,7 @@ class TableCreationService(
                 val ns =
                     NamespaceRepo.findLiveByName(h, cat.catalogId, definition.namespace)
                         ?: throw HoglakeException.NotFound("namespace '${definition.namespace}'")
+                namespaceFence?.check(ns)
                 // The definition's fold collisions, staged here so a refusal
                 // comes before a receipt exists; publish (createTable) stages
                 // them again, so with the flag off one atomic creation counts
@@ -210,6 +213,7 @@ class TableCreationService(
         catalog: String,
         operationId: UUID,
         files: List<FileRegistration>,
+        namespaceFence: NamespaceFence?,
     ): TableCreation {
         var replay = false
         var attempted: TableCreationDefinition? = null
@@ -261,6 +265,7 @@ class TableCreationService(
                         transition(h, cat.catalogId, operationId, "rejected", "namespace_changed")
                         return@operationTransaction load(h, cat.catalogId, operationId)
                     }
+                if (ns != null) namespaceFence?.check(ns)
                 val originalNamespace =
                     h.createQuery(
                         """

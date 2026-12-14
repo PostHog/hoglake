@@ -76,6 +76,16 @@ class ScopedNamespaceConfigTest {
             { it.copy(authPredicateFields = "") },
             { it.copy(backendsFile = "") },
             { it.copy(backendsFile = "", postgresBackendId = id) },
+            {
+                it.copy(
+                    backendsFile =
+                        file(
+                            "backends-caller-jwt.json",
+                            """{"backends":[{"id":"$id","kind":"hoglite",""" +
+                                """"url":"http://localhost:1","auth":"caller_jwt"}]}""",
+                        ),
+                )
+            },
         )) {
             assertThatThrownBy { change(cfg) }.isInstanceOf(IllegalArgumentException::class.java)
         }

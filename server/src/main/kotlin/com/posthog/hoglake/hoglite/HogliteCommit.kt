@@ -32,7 +32,9 @@ import com.posthog.hoglake.model.pathStaysUnder
 import com.posthog.hoglake.model.validateFooterSize
 import com.posthog.hoglake.model.validateSplitOffsets
 import com.posthog.hoglake.observability.Metrics
+import com.posthog.hoglake.service.Identifiers
 import com.posthog.hoglake.service.NameResolution
+import com.posthog.hoglake.store.NamespaceFence
 import io.github.oshai.kotlinlogging.KotlinLogging
 import java.util.UUID
 
@@ -93,6 +95,8 @@ internal object HogliteCommit {
         store: HogliteCatalogStore,
         catalog: String,
         request: CommitRequest,
+        namespaceFence: NamespaceFence? = null,
+        namespaceFences: Map<String, NamespaceFence> = emptyMap(),
     ): CommitResult {
         // Match CommitService's transaction admission before any planning or writes.
         FileEnds.validate(request)
@@ -120,7 +124,7 @@ internal object HogliteCommit {
         var receiptReplans = 0
         while (true) {
             try {
-                return doCommit(store, catalog, request)
+                return doCommit(store, catalog, request, namespaceFence, namespaceFences)
             } catch (e: HoglakeException.CommitConflict) {
                 when {
                     e === SCHEMA_CHANGED && schemaReplans < MAX_SCHEMA_REPLANS -> schemaReplans++
@@ -142,6 +146,8 @@ internal object HogliteCommit {
         store: HogliteCatalogStore,
         catalog: String,
         request: CommitRequest,
+        namespaceFence: NamespaceFence?,
+        namespaceFences: Map<String, NamespaceFence>,
     ): CommitResult {
         if (request.appends.isEmpty() && request.deletes.isEmpty() && request.fileEnds.isNullOrEmpty()) {
             throw HoglakeException.Validation("at least one of appends/deletes must be non-empty")
@@ -237,6 +243,17 @@ internal object HogliteCommit {
         // line up against its own last commit.
         val resolved = LinkedHashMap<String, HogliteCatalogStore.TableRow>()
         for (t in order.values) {
+            if (namespaceFence != null || namespaceFences.isNotEmpty()) {
+                val ns = plan.resolveNamespace(t)
+                namespaceFence?.check(ns)
+                if (namespaceFences.isNotEmpty()) {
+                    val expected =
+                        namespaceFences[ns.name]
+                            ?: namespaceFences.entries.firstOrNull { Identifiers.foldEquals(it.key, ns.name) }?.value
+                            ?: throw HoglakeException.Forbidden("access denied")
+                    expected.check(ns)
+                }
+            }
             val row =
                 try {
                     plan.table(t)
@@ -648,6 +665,12 @@ internal object HogliteCommit {
         // ---- build the transaction
 
         val tx = HogliteTx()
+        val txFences = LinkedHashSet<NamespaceFence>()
+        if (namespaceFence != null) txFences += namespaceFence
+        txFences += namespaceFences.values
+        for (fence in txFences) {
+            store.addNamespaceFence(tx, fence)
+        }
         // The store retains its outer catalog fence before this receipt guard.
         // A retained publication takes precedence over stale claim or DV state.
         request.idempotencyKey?.let { key ->
@@ -1466,12 +1489,17 @@ internal object HogliteCommit {
          * resolved one whenever this returns; an ambiguous name throws
          * here, before any of them is read.
          */
-        fun table(t: Touched): HogliteCatalogStore.TableRow {
+        fun resolveNamespace(t: Touched): NamespaceInfo {
             val key = key(t.namespace, t.table)
-            val ns =
+            return namespaceRows.getOrPut(key) {
                 store.resolveNamespace(t.namespace, results[namespaceAt.getValue(key)].rows)
                     ?: throw HoglakeException.NotFound("namespace '${t.namespace}' in catalog '$catalog'")
-            namespaceRows[key] = ns
+            }
+        }
+
+        fun table(t: Touched): HogliteCatalogStore.TableRow {
+            val key = key(t.namespace, t.table)
+            val ns = resolveNamespace(t)
             val row =
                 store.resolveTable(ns.name, t.table, results[tableAt.getValue(key)].rows)
                     ?: throw HoglakeException.NotFound("table '${t.namespace}.${t.table}' in catalog '$catalog'")

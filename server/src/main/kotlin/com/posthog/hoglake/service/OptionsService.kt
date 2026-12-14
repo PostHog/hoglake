@@ -36,6 +36,71 @@ internal fun CatalogInfo.options() =
     )
 
 /**
+ * Database-specific persistence adapter for [OptionsService].
+ *
+ * The service owns validation, operation-metadata enforcement, and audit logging;
+ * each backend adapter owns only its SQL read and transactional update.
+ */
+internal interface OptionsStorage {
+    fun get(catalog: String): CatalogOptions
+
+    /**
+     * Apply [snapshotRetentionSeconds] and [consumerFloor] atomically.
+     * The adapter invokes [validateNarrowing] whenever the update enables retention
+     * (from null) or lowers it below the current value.
+     */
+    fun patch(
+        catalog: String,
+        snapshotRetentionSeconds: PatchField<Long>,
+        consumerFloor: Boolean?,
+        validateNarrowing: () -> Unit,
+    ): CatalogOptions
+}
+
+internal class PostgresOptionsStorage(private val jdbi: Jdbi) : OptionsStorage {
+    override fun get(catalog: String): CatalogOptions =
+        jdbi.withHandleUnchecked { h -> CatalogRepo.require(h, catalog).options() }
+
+    override fun patch(
+        catalog: String,
+        snapshotRetentionSeconds: PatchField<Long>,
+        consumerFloor: Boolean?,
+        validateNarrowing: () -> Unit,
+    ): CatalogOptions =
+        jdbi.inTransactionUnchecked { h ->
+            val cat = CatalogRepo.requireForUpdate(h, catalog)
+            if (snapshotRetentionSeconds is PatchField.Set) {
+                val next = snapshotRetentionSeconds.value
+                val current = cat.snapshotRetentionSeconds
+                if (next != null && (current == null || next < current)) {
+                    validateNarrowing()
+                }
+                h.createUpdate(
+                    """
+                    UPDATE hog_catalog SET snapshot_retention_seconds = :v
+                    WHERE catalog_id = :catalogId
+                    """,
+                )
+                    .apply {
+                        val v = snapshotRetentionSeconds.value
+                        if (v == null) bindNull("v", java.sql.Types.BIGINT) else bind("v", v)
+                    }
+                    .bind("catalogId", cat.catalogId)
+                    .execute()
+            }
+            if (consumerFloor != null) {
+                h.createUpdate(
+                    "UPDATE hog_catalog SET consumer_floor = :v WHERE catalog_id = :catalogId",
+                )
+                    .bind("v", consumerFloor)
+                    .bind("catalogId", cat.catalogId)
+                    .execute()
+            }
+            CatalogRepo.require(h, catalog).options()
+        }
+}
+
+/**
  * The catalog options surface (GET/PATCH /v1/catalogs/{catalog}/options):
  * retention as a catalog property the service enforces continuously
  * (README.md §6), never a cron bolted on outside it.
@@ -45,9 +110,12 @@ internal fun CatalogInfo.options() =
  * must be positive (mirrors the schema CHECK) or the patch is rejected
  * with Validation before touching the row.
  */
-class OptionsService(private val jdbi: Jdbi) : OptionsBackend {
-    override fun get(catalog: String): CatalogOptions =
-        jdbi.withHandleUnchecked { h -> CatalogRepo.require(h, catalog).options() }
+class OptionsService internal constructor(
+    private val storage: OptionsStorage,
+) : OptionsBackend {
+    constructor(jdbi: Jdbi) : this(PostgresOptionsStorage(jdbi))
+
+    override fun get(catalog: String): CatalogOptions = storage.get(catalog)
 
     override fun patch(
         catalog: String,
@@ -76,36 +144,8 @@ class OptionsService(private val jdbi: Jdbi) : OptionsBackend {
                     )
                 }
             }
-            jdbi.inTransactionUnchecked { h ->
-                val cat = CatalogRepo.requireForUpdate(h, catalog)
-                if (snapshotRetentionSeconds is PatchField.Set) {
-                    val next = snapshotRetentionSeconds.value
-                    val current = cat.snapshotRetentionSeconds
-                    if (next != null && (current == null || next < current)) {
-                        requireOperationMetadata(author, message)
-                    }
-                    h.createUpdate(
-                        """
-                    UPDATE hog_catalog SET snapshot_retention_seconds = :v
-                    WHERE catalog_id = :catalogId
-                    """,
-                    )
-                        .apply {
-                            val v = snapshotRetentionSeconds.value
-                            if (v == null) bindNull("v", java.sql.Types.BIGINT) else bind("v", v)
-                        }
-                        .bind("catalogId", cat.catalogId)
-                        .execute()
-                }
-                if (consumerFloor != null) {
-                    h.createUpdate(
-                        "UPDATE hog_catalog SET consumer_floor = :v WHERE catalog_id = :catalogId",
-                    )
-                        .bind("v", consumerFloor)
-                        .bind("catalogId", cat.catalogId)
-                        .execute()
-                }
-                CatalogRepo.require(h, catalog).options()
+            storage.patch(catalog, snapshotRetentionSeconds, consumerFloor) {
+                requireOperationMetadata(author, message)
             }
         }
 }
