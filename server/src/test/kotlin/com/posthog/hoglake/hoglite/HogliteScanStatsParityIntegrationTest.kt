@@ -301,6 +301,46 @@ class HogliteScanStatsParityIntegrationTest {
             assertThat(store.getTable(cat, "ns", "t").columns.last().def.name).isEqualTo("renamed")
         }
 
+    // #692: both stores return a file's stats by field id, whatever order
+    // the commit sent them in.
+    @ParameterizedTest(name = "{displayName} [{index}] {0}")
+    @EnumSource(Backend::class)
+    fun `file stats and scan column_stats come back in field id order`(backend: Backend) =
+        fixture(
+            backend,
+            listOf(ColumnDef("a", ColType.LONG), ColumnDef("b", ColType.LONG), ColumnDef("c", ColType.LONG)),
+        ) { store, cat ->
+            store.commit(
+                cat,
+                CommitRequest(
+                    appends =
+                        listOf(
+                            TableAppend(
+                                "ns",
+                                "t",
+                                listOf(
+                                    FileRegistration(
+                                        "s3://hoglake-it/$cat/a",
+                                        4,
+                                        100,
+                                        50,
+                                        columnStats =
+                                            listOf(3L, 1L, 2L).map { ColumnStats(it, 4, 0, null, null, null, null) },
+                                    ),
+                                ),
+                            ),
+                        ),
+                ),
+            )
+            val fileId = store.listFiles(cat, "ns", "t").single().dataFileId
+            assertThat(store.fileStats(cat, "ns", "t", fileId, null, null).columns.map { it.fieldId })
+                .containsExactly(1L, 2L, 3L)
+            val whole = store.planScan(cat, "ns", "t", columnStats = ScanService.ColumnStatsRequest())
+            assertThat(whole.single().dataFile.columnStats!!.map { it.fieldId }).containsExactly(1L, 2L, 3L)
+            val narrowed = store.planScan(cat, "ns", "t", columnStats = ScanService.ColumnStatsRequest(setOf(3L, 1L)))
+            assertThat(narrowed.single().dataFile.columnStats!!.map { it.fieldId }).containsExactly(1L, 3L)
+        }
+
     /**
      * The whole-scan statistics cap counts provided files x requested
      * visible leaf columns, whatever is stored: 1,000 files x 1,000
