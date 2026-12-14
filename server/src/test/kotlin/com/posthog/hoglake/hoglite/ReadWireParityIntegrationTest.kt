@@ -326,12 +326,13 @@ class ReadWireParityIntegrationTest {
                     assertThat(snapshot).isGreaterThan(base)
                     assertThat(commit["deletes_added"].asInt()).isEqualTo(1)
 
-                    val scan = "$table/scan?snapshot=$snapshot&table_uuid=$uuid"
-                    val ordinary = client.get("/v1$scan") { bearerAuth(tenant) }.jsonBody()
-                    val localResponse = client.get("$LOCAL_ONLY_PREFIX$scan") { bearerAuth(session) }
+                    val scan = "$table/scan?snapshot=$snapshot"
+                    val ordinaryResponse = client.get("/v1$scan") { bearerAuth(tenant) }
+                    assertThat(ordinaryResponse.headers[LOCAL_ONLY_MARKER]).isNull()
+                    val localResponse = client.get("$LOCAL_ONLY_PREFIX$scan&table_uuid=$uuid") { bearerAuth(session) }
                     assertThat(localResponse.headers[LOCAL_ONLY_MARKER]).isEqualTo("true")
                     val localBody = localResponse.jsonBody()
-                    assertThat(localBody).isEqualTo(ordinary)
+                    assertThat(localBody).isEqualTo(ordinaryResponse.jsonBody())
                     assertDv(localBody.single()["delete_file"], dv, 1)
                 }
             }
