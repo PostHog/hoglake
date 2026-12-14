@@ -25,6 +25,7 @@ import com.posthog.hoglake.service.NameResolution
 import com.posthog.hoglake.service.TableMetadata
 import com.posthog.hoglake.service.VariantShredding
 import com.posthog.hoglake.stats.IcebergSingleValue
+import com.posthog.hoglake.store.NamespaceFence
 import java.util.Base64
 import java.util.UUID
 
@@ -61,6 +62,7 @@ internal class HogliteAlters(
         readSnapshot: Long?,
         author: String?,
         message: String?,
+        namespaceFence: NamespaceFence?,
     ): TableInfo =
         Audit.audited(
             "table_alter",
@@ -213,6 +215,7 @@ internal class HogliteAlters(
                     }
 
                     val tx = HogliteTx()
+                    if (namespaceFence != null) store.addNamespaceFence(tx, namespaceFence)
                     tx.expectOne(
                         "SELECT COUNT(*) FROM tables WHERE id = ? AND dropped_snapshot IS NULL AND table_uuid = ?",
                         t.tableId,

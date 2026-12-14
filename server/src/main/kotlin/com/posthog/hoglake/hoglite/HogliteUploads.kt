@@ -43,9 +43,15 @@ internal class HogliteUploads(
             if (kind !in setOf("data", "delete")) throw HoglakeException.Validation("invalid upload file_kind")
             val normalized = prefix.trimEnd('/')
             // meta read: the catalog 404 and the data_path the prefix must
-            // stay under — the TRUSTED one, since a claim is a licence to
-            // write there (#668).
-            val dataPath = store.trustedDataPath(catalog, store.meta(catalog))
+            // stay under — verified against placement when configured.
+            val trusted = store.trustedDataPath(catalog, store.meta(catalog))
+            val dataPath =
+                store.placedDataPath(catalog, trusted, store.dataPathTemplate, "upload") { placed ->
+                    HoglakeException.DataPathUnverified(
+                        "upload claim refused: catalog '$catalog' data_path does not match placement '$placed' " +
+                            "under HOGLAKE_HOGLITE_DATA_PATH_TEMPLATE",
+                    )
+                }
             val path = "$normalized/trino-upload/${UUID.randomUUID()}.${if (kind == "data") "parquet" else "puffin"}"
             val root = dataPath.trimEnd('/') + "/"
             if (!pathStaysUnder(path, root)) {

@@ -138,10 +138,14 @@ class HogliteSubBackendsTest {
         }
     private val client = HogliteClient("http://127.0.0.1:${server.address.port}")
     private val store =
-        HogliteCatalogStore(client, {
-            resolutions.incrementAndGet()
-            "opaque_1"
-        })
+        HogliteCatalogStore(
+            client,
+            {
+                resolutions.incrementAndGet()
+                "opaque_1"
+            },
+            dataPathTemplate = "s3://bucket/{catalog}",
+        )
 
     @AfterEach
     fun stop() {

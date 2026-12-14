@@ -116,6 +116,7 @@ class HogliteJwtIntegrationTest {
                 tenant: String,
                 catalog: String = "lake",
                 writable: Boolean = true,
+                teamId: String = "42",
             ): String {
                 val actions = if (writable) ReadSessionProfile.WRITE_ACTIONS else ReadSessionProfile.READ_ACTIONS
                 val catScopes = if (writable) listOf("read", "write") else listOf("read")
@@ -149,7 +150,7 @@ class HogliteJwtIntegrationTest {
                         "aud" to listOf("trino-session", "hoglake-session", "hoglite-session"),
                         "sub" to "example.alice",
                         "usr" to "example.alice",
-                        "jti" to "rs-$tenant-$writable",
+                        "jti" to "rs-$tenant-$writable-$teamId",
                         "profile" to "example.aws-session",
                         "version" to 1,
                         "purpose" to "user-session",
@@ -163,7 +164,7 @@ class HogliteJwtIntegrationTest {
                         "nbf" to now,
                         "exp" to now + 600,
                         "cat" to mapOf(catalog to catScopes),
-                        "prd" to mapOf("team_id" to mapOf("42" to teamScope)),
+                        "prd" to mapOf("team_id" to mapOf(teamId to teamScope)),
                         "rtg" to mapOf("b" to "hoglite", "be" to backendId, "t" to tenant),
                         "remote_schemas" to mapOf("team" to listOf("read")),
                         "aws" to
@@ -273,6 +274,14 @@ class HogliteJwtIntegrationTest {
                     assertThat(localNsCreate.status).isEqualTo(HttpStatusCode.Created)
                     val nsId = json.readTree(localNsCreate.bodyAsText())["namespace_id"].asLong()
 
+                    // Another team in the same catalog cannot see team 42's newly created schema.
+                    val otherTeamSession = readSessionToken("opaque_1", writable = true, teamId = "99")
+                    assertThat(
+                        client.get("$base/namespaces/team_work/tables") {
+                            header(HttpHeaders.Authorization, "Bearer $otherTeamSession")
+                        }.status,
+                    ).isEqualTo(HttpStatusCode.NotFound)
+
                     // Non-writable session cannot create table.
                     assertThat(
                         client.post("$base/namespaces/team_work/tables") {
@@ -281,7 +290,22 @@ class HogliteJwtIntegrationTest {
                         }.status,
                     ).isEqualTo(HttpStatusCode.Forbidden)
 
-                    // Create table with CTAS add_files -> commit -> scan -> alter -> truncate -> drop.
+                    // Failed CTAS (bad duplicate file) is atomic and leaves no empty table behind.
+                    val failedCtas =
+                        client.post("$base/namespaces/team_work/tables") {
+                            header(HttpHeaders.Authorization, "Bearer $rwSession")
+                            setBody(
+                                """{"name":"t1","columns":[{"name":"id","type":"int"}],""" +
+                                    """"add_files":[""" +
+                                    """{"path":"s3://example-customer/lake/data/dup.parquet",""" +
+                                    """"record_count":1,"file_size_bytes":100},""" +
+                                    """{"path":"s3://example-customer/lake/data/dup.parquet",""" +
+                                    """"record_count":1,"file_size_bytes":100}]}""",
+                            )
+                        }
+                    assertThat(failedCtas.status).isEqualTo(HttpStatusCode.BadRequest)
+
+                    // Create table with CTAS add_files -> failed replace leaves original intact -> scan -> alter.
                     val tblResp =
                         client.post("$base/namespaces/team_work/tables") {
                             header(HttpHeaders.Authorization, "Bearer $rwSession")
@@ -295,6 +319,23 @@ class HogliteJwtIntegrationTest {
                     val tblNode = json.readTree(tblResp.bodyAsText())
                     val tblUuid = tblNode["table_uuid"].asText()
                     val tblSnap = tblNode["read_snapshot_id"].asLong()
+
+                    // Failed replacement (duplicate column name) leaves the original table intact.
+                    val failedReplace =
+                        client.post("$base/namespaces/team_work/tables") {
+                            header(HttpHeaders.Authorization, "Bearer $rwSession")
+                            setBody(
+                                """{"name":"t1","replace":true,"expected_table_uuid":"$tblUuid",""" +
+                                    """"columns":[{"name":"id","type":"int"},{"name":"id","type":"string"}]}""",
+                            )
+                        }
+                    assertThat(failedReplace.status).isEqualTo(HttpStatusCode.BadRequest)
+                    val stillOriginal =
+                        client.get("$base/namespaces/team_work/tables/t1") {
+                            header(HttpHeaders.Authorization, "Bearer $rwSession")
+                        }
+                    assertThat(stillOriginal.status).isEqualTo(HttpStatusCode.OK)
+                    assertThat(json.readTree(stillOriginal.bodyAsText())["table_uuid"].asText()).isEqualTo(tblUuid)
 
                     val scanResp =
                         client.get("$base/namespaces/team_work/tables/t1/scan?snapshot=$tblSnap&table_uuid=$tblUuid") {
@@ -413,7 +454,7 @@ class HogliteJwtIntegrationTest {
                             contentType(ContentType.Application.Json)
                             setBody("""{"name":"lake","data_path":"s3://example-customer/lake"}""")
                         }
-                    assertThat(resp.status.value).isIn(401, 403, 503)
+                    assertThat(resp.status).isEqualTo(HttpStatusCode.ServiceUnavailable)
                     assertThat(resp.bodyAsText()).doesNotContain("wrong-db-secret").doesNotContain("correct-db-secret")
                 }
             }

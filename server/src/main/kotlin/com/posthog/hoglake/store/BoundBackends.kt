@@ -148,9 +148,20 @@ internal class BoundAlters(
         readSnapshot: Long?,
         author: String?,
         message: String?,
+        namespaceFence: NamespaceFence?,
     ): TableInfo {
         val stored = grant.write(catalog, namespace)
-        return inner.alterTable(catalog, stored, table, ops, expectedTableUuid, readSnapshot, author, message)
+        return inner.alterTable(
+            catalog,
+            stored,
+            table,
+            ops,
+            expectedTableUuid,
+            readSnapshot,
+            author,
+            message,
+            namespaceFence,
+        )
     }
 }
 
@@ -169,6 +180,7 @@ internal class BoundViews(
         replace: Boolean,
         expectedViewUuid: UUID?,
         expectedDialect: String?,
+        namespaceFence: NamespaceFence?,
     ): ViewInfo {
         val stored = grant.write(catalog, namespace)
         return inner.create(
@@ -182,6 +194,7 @@ internal class BoundViews(
             replace,
             expectedViewUuid,
             expectedDialect,
+            namespaceFence,
         )
     }
 
@@ -202,15 +215,27 @@ internal class BoundViews(
         return inner.list(catalog, stored)
     }
 
+    override fun listPage(
+        catalog: String,
+        namespace: String,
+        after: String?,
+        limit: Int,
+    ): Pair<List<ViewInfo>, Boolean> {
+        val stored = grant.read(catalog, namespace)
+        return inner.listPage(catalog, stored, after, limit)
+    }
+
     override fun drop(
         catalog: String,
         namespace: String,
         name: String,
         author: String?,
         message: String?,
+        expectedViewUuid: UUID?,
+        namespaceFence: NamespaceFence?,
     ): CommitResult {
         val stored = grant.write(catalog, namespace)
-        return inner.drop(catalog, stored, name, author, message)
+        return inner.drop(catalog, stored, name, author, message, expectedViewUuid, namespaceFence)
     }
 
     override fun rename(
@@ -220,9 +245,10 @@ internal class BoundViews(
         newName: String,
         author: String?,
         message: String?,
+        namespaceFence: NamespaceFence?,
     ): ViewInfo {
         val stored = grant.write(catalog, namespace)
-        return inner.rename(catalog, stored, name, newName, author, message)
+        return inner.rename(catalog, stored, name, newName, author, message, namespaceFence)
     }
 }
 

@@ -12,6 +12,7 @@ import com.posthog.hoglake.persistence.Locks
 import com.posthog.hoglake.persistence.NamespaceRepo
 import com.posthog.hoglake.persistence.SnapshotRepo
 import com.posthog.hoglake.persistence.ViewRepo
+import com.posthog.hoglake.store.NamespaceFence
 import org.jdbi.v3.core.Handle
 import org.jdbi.v3.core.Jdbi
 import org.jdbi.v3.core.kotlin.inTransactionUnchecked
@@ -49,6 +50,7 @@ class ViewService(
         replace: Boolean,
         expectedViewUuid: UUID?,
         expectedDialect: String?,
+        namespaceFence: NamespaceFence?,
     ): ViewInfo =
         Audit.audited(
             if (replace) "view_replace" else "view_create",
@@ -72,6 +74,7 @@ class ViewService(
                 val cat = requireCatalog(h, catalog)
                 Locks.acquireCatalogCommitLock(h, cat.catalogId, cat.name, CommitLockPath.DDL)
                 val ns = requireNamespace(h, cat.catalogId, catalog, namespace)
+                namespaceFence?.check(ns)
                 val existing =
                     if (replace) {
                         ViewRepo.findLiveByName(h, cat.catalogId, ns.namespaceId, ns.name, name)
@@ -169,12 +172,53 @@ class ViewService(
             ViewRepo.listLive(h, cat.catalogId, ns.namespaceId, ns.name)
         }
 
+    override fun listPage(
+        catalog: String,
+        namespace: String,
+        after: String?,
+        limit: Int,
+    ): Pair<List<ViewInfo>, Boolean> =
+        jdbi.withHandleUnchecked { h ->
+            val cat = requireCatalog(h, catalog)
+            val ns = requireNamespace(h, cat.catalogId, catalog, namespace)
+            val bounded = limit.coerceIn(1, 1000)
+            val rows =
+                h.createQuery(
+                    """
+                    SELECT view_id, view_uuid, name, dialect, sql FROM hog_view
+                    WHERE catalog_id = :catalogId AND namespace_id = :namespaceId
+                      AND end_snapshot IS NULL
+                      ${if (after != null) "AND name > :after" else ""}
+                    ORDER BY name ASC
+                    LIMIT :limit
+                    """,
+                )
+                    .bind("catalogId", cat.catalogId)
+                    .bind("namespaceId", ns.namespaceId)
+                    .also { if (after != null) it.bind("after", after) }
+                    .bind("limit", bounded + 1)
+                    .map { rs, _ ->
+                        ViewInfo(
+                            viewId = rs.getLong("view_id"),
+                            viewUuid = rs.getObject("view_uuid", UUID::class.java),
+                            namespace = ns.name,
+                            name = rs.getString("name"),
+                            dialect = rs.getString("dialect"),
+                            sql = rs.getString("sql"),
+                        )
+                    }
+                    .list()
+            rows.take(bounded) to (rows.size > bounded)
+        }
+
     override fun drop(
         catalog: String,
         namespace: String,
         name: String,
         author: String?,
         message: String?,
+        expectedViewUuid: UUID?,
+        namespaceFence: NamespaceFence?,
     ): CommitResult =
         Audit.audited(
             "view_drop",
@@ -189,11 +233,15 @@ class ViewService(
                 val cat = requireCatalog(h, catalog)
                 Locks.acquireCatalogCommitLock(h, cat.catalogId, cat.name, CommitLockPath.DROP)
                 val ns = requireNamespace(h, cat.catalogId, catalog, namespace)
+                namespaceFence?.check(ns)
                 val view =
                     ViewRepo.findLiveByName(h, cat.catalogId, ns.namespaceId, ns.name, name)
                         ?: throw HoglakeException.NotFound(
                             "view '$namespace.$name' in catalog '$catalog'",
                         )
+                if (expectedViewUuid != null && view.viewUuid != expectedViewUuid) {
+                    throw HoglakeException.CommitConflict("view '$namespace.$name' expected_view_uuid mismatch")
+                }
                 val alloc = CatalogRepo.allocateSnapshot(h, cat.catalogId)
                 SnapshotRepo.insert(h, cat.catalogId, alloc.snapshotId, alloc.schemaVersion, author, message)
                 SnapshotRepo.insertChange(
@@ -215,6 +263,7 @@ class ViewService(
         newName: String,
         author: String?,
         message: String?,
+        namespaceFence: NamespaceFence?,
     ): ViewInfo =
         Audit.audited(
             "view_rename",
@@ -229,6 +278,7 @@ class ViewService(
                 val cat = requireCatalog(h, catalog)
                 Locks.acquireCatalogCommitLock(h, cat.catalogId, cat.name, CommitLockPath.DDL)
                 val ns = requireNamespace(h, cat.catalogId, catalog, namespace)
+                namespaceFence?.check(ns)
                 val view =
                     ViewRepo.findLiveByName(h, cat.catalogId, ns.namespaceId, ns.name, name)
                         ?: throw HoglakeException.NotFound(

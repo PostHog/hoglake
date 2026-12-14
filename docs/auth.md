@@ -249,15 +249,30 @@ For local tests, set `HOGLAKE_AUTH_READ_WRITE_OPERATOR_AUDIENCE` in both the ser
 Use `hoglake token mint --operator --scope write --ttl 60s`.
 Do not specify `--catalog` or `--org` for this token.
 
+### Hoglite backend authentication
+
+Each hoglite backend entry in `HOGLAKE_BACKENDS_FILE` configures how hoglake authenticates to the engine via its `auth` field:
+
+| `auth` | engine mode | behavior |
+| --- | --- | --- |
+| `none` (default) | `HL_AUTH_MODE=off` | hoglake enforces all caller JWT and catalog/namespace authorization itself and sends no `Authorization` header to hoglite. Rely on network policy to restrict hoglite access to hoglake pods. |
+| `token` | `HL_AUTH_MODE=token` | hoglake enforces all caller authorization itself and authenticates to hoglite with a shared static bearer token loaded from `bearer_token_env` or `bearer_token_file`. |
+| `caller_jwt` | `HL_AUTH_MODE=enforce` | transitional compatibility mode for existing deployments whose hoglite engines still enforce caller JWTs. hoglake forwards the current request's verified JWT unchanged on generic SQL routes. |
+
+Under `none` and `token`, a `401` or `403` from hoglite indicates a backend credential misconfiguration rather than a caller token issue, so hoglake surfaces it as `503 backend_unavailable` and clients do not retry with fresh caller JWTs.
+
+**Rolling upgrade from `HL_AUTH_MODE=enforce`:**
+
+1. Set `"auth": "caller_jwt"` on the backend entry in `HOGLAKE_BACKENDS_FILE` and deploy hoglake. Existing JWT-enforcing hoglite engines continue to accept forwarded caller JWTs on `/query` and `/tx`.
+2. Switch hoglite to `HL_AUTH_MODE=token` (with a shared secret) or `HL_AUTH_MODE=off`, and update the backend entry in `HOGLAKE_BACKENDS_FILE` to `"auth": "token"` (with `bearer_token_env` or `bearer_token_file`) or `"auth": "none"`.
+
 ### Backends that verify the token themselves
 
-A catalog placed on a hoglite backend (`HOGLAKE_BACKENDS_FILE`; it requires
-`warn` or `enforce`) is served by a separate process that verifies the token
-on its own. hoglake forwards the current request's verified JWT to that
-backend unchanged and nothing else: no credential of hoglake's own, and no
-caller credential shared across requests. The backend verifies it offline
-against the same JWKS, requires its own audience to be present, and binds the
-request to the backend and tenant the `rtg` claim names.
+When a hoglite backend entry uses `"auth": "caller_jwt"`, hoglake forwards the
+current request's verified JWT unchanged to that backend: no credential of
+hoglake's own, and no caller credential shared across requests. The backend
+verifies it offline against the same JWKS, requires its own audience to be
+present, and binds the request to the backend and tenant the `rtg` claim names.
 The raw SQL routes refuse `scoped` tokens and any `prd` constraint.
 Raw SQL cannot preserve that authority.
 Ordinary reads and writes never provision a tenant or bootstrap a schema

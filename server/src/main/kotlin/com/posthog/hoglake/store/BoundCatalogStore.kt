@@ -87,9 +87,10 @@ internal class BoundCatalogStore(
         author: String?,
         message: String?,
         containment: NamespaceContainment?,
+        maxLiveForContainment: Int?,
     ): NamespaceInfo {
         grant.mutation(catalog)
-        return inner.createNamespace(catalog, name, author, message, containment)
+        return inner.createNamespace(catalog, name, author, message, containment, maxLiveForContainment)
     }
 
     override fun listNamespaces(
@@ -116,9 +117,18 @@ internal class BoundCatalogStore(
         author: String?,
         message: String?,
         mayDropContained: Boolean,
+        namespaceFence: NamespaceFence?,
     ): CommitResult {
         grant.mutation(catalog)
-        return inner.dropNamespace(catalog, namespace, expectedNamespaceId, author, message, mayDropContained)
+        return inner.dropNamespace(
+            catalog,
+            namespace,
+            expectedNamespaceId,
+            author,
+            message,
+            mayDropContained,
+            namespaceFence,
+        )
     }
 
     override fun setNamespaceContainment(
@@ -167,9 +177,39 @@ internal class BoundCatalogStore(
         columns: List<ColumnDef>,
         author: String?,
         message: String?,
+        namespaceFence: NamespaceFence?,
     ): TableInfo {
         val stored = grant.write(catalog, namespace)
-        return inner.createTable(catalog, stored, name, columns, author, message)
+        return inner.createTable(catalog, stored, name, columns, author, message, namespaceFence)
+    }
+
+    override fun createOrReplaceTable(
+        catalog: String,
+        namespace: String,
+        name: String,
+        columns: List<ColumnDef>,
+        comment: String?,
+        replace: Boolean,
+        expectedTableUuid: UUID?,
+        initialFiles: List<com.posthog.hoglake.model.FileRegistration>,
+        author: String?,
+        message: String?,
+        namespaceFence: NamespaceFence?,
+    ): TableInfo {
+        val stored = grant.write(catalog, namespace)
+        return inner.createOrReplaceTable(
+            catalog,
+            stored,
+            name,
+            columns,
+            comment,
+            replace,
+            expectedTableUuid,
+            initialFiles,
+            author,
+            message,
+            namespaceFence,
+        )
     }
 
     override fun getTable(
@@ -201,9 +241,10 @@ internal class BoundCatalogStore(
         expectedTableUuid: UUID?,
         author: String?,
         message: String?,
+        namespaceFence: NamespaceFence?,
     ): CommitResult {
         val stored = grant.write(catalog, namespace)
-        return inner.dropTable(catalog, stored, table, expectedTableUuid, author, message)
+        return inner.dropTable(catalog, stored, table, expectedTableUuid, author, message, namespaceFence)
     }
 
     override fun truncateTable(
@@ -213,9 +254,10 @@ internal class BoundCatalogStore(
         expectedTableUuid: UUID,
         author: String?,
         message: String?,
+        namespaceFence: NamespaceFence?,
     ): CommitResult {
         val stored = grant.write(catalog, namespace)
-        return inner.truncateTable(catalog, stored, table, expectedTableUuid, author, message)
+        return inner.truncateTable(catalog, stored, table, expectedTableUuid, author, message, namespaceFence)
     }
 
     // ---- files and changefeed --------------------------------------------
@@ -300,12 +342,13 @@ internal class BoundCatalogStore(
         request: CommitRequest,
         userAgent: String?,
         allowedAppendTableUuids: Set<String>?,
+        namespaceFence: NamespaceFence?,
     ): CommitResult {
         grant.mutation(catalog, scopedAllowed = true)
         for (append in request.appends) grant.write(catalog, append.namespace)
         for (delete in request.deletes) grant.write(catalog, delete.namespace)
         for (ends in request.fileEnds.orEmpty()) grant.write(catalog, ends.namespace)
-        return inner.commit(catalog, request, userAgent, allowedAppendTableUuids)
+        return inner.commit(catalog, request, userAgent, allowedAppendTableUuids, namespaceFence)
     }
 
     /** A receipt names an operation and no namespace. */
@@ -330,6 +373,9 @@ internal class BoundCatalogStore(
         validateFiles: ((List<ScanFile>) -> Unit)?,
         pageable: Boolean,
         expectedTableUuid: UUID?,
+        maxFiles: Int?,
+        maxBytes: Long?,
+        failOnOffPrefix: Boolean,
     ): List<ScanFile> {
         val stored = grant.readAt(catalog, namespace, snapshot, atTimestamp)
         return inner.planScan(
@@ -343,6 +389,9 @@ internal class BoundCatalogStore(
             validateFiles,
             pageable,
             expectedTableUuid,
+            maxFiles,
+            maxBytes,
+            failOnOffPrefix,
         )
     }
 

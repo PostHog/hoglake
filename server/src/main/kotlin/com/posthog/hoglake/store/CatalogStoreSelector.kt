@@ -29,6 +29,7 @@ import com.posthog.hoglake.auth.requireCatalogEntitlement
 import com.posthog.hoglake.auth.requireRemoteSchemaEntitlement
 import com.posthog.hoglake.auth.requireServedNamespaceEntitlement
 import com.posthog.hoglake.auth.verifiedBackendAuthority
+import com.posthog.hoglake.auth.verifiedBackendToken
 import com.posthog.hoglake.compaction.CompactionConfig
 import com.posthog.hoglake.compaction.ParquetRewriter
 import com.posthog.hoglake.hoglite.HogliteCatalogStore
@@ -1213,9 +1214,19 @@ class CatalogStoreSelector(
             BackendKind.POSTGRES -> postgres ?: throw HoglakeException.NotFound("catalog '${routing.catalog}'")
             BackendKind.HOGLITE ->
                 call.attributes.computeIfAbsent(requestStore) {
+                    val baseClient = client(routing.backendId)
+                    val requestClient =
+                        if (baseClient.usesStaticAuth) {
+                            baseClient.forRequest()
+                        } else {
+                            baseClient.forRequest(
+                                token = call.verifiedBackendToken,
+                                staticAuth = false,
+                            )
+                        }
                     hogliteStore(
                         routing,
-                        client(routing.backendId).forRequest(),
+                        requestClient,
                         operatorAuthority = call.hoglakeAuth.callerOrNull?.kind?.isOperator() != false,
                     )
                 }

@@ -7,7 +7,11 @@ import com.posthog.hoglake.model.HoglakeException
  * never truncate it. Each refusal names `GET .../scan/pages`, which has
  * none of these caps.
  */
-internal class HogliteScanBudget {
+internal class HogliteScanBudget(
+    private val maxFiles: Int = HogliteCatalogStore.SCAN_MAX_FILES,
+    private val maxBytes: Long = HogliteCatalogStore.SCAN_MAX_BYTES,
+    private val maxMetadataBytes: Long = HogliteCatalogStore.SCAN_MAX_METADATA_BYTES,
+) {
     private var files = 0
     private var bytes = 0L
     private var metadata = 0L
@@ -19,9 +23,9 @@ internal class HogliteScanBudget {
         chargeMetadata(metadataBytes)
         files++
         bytes += rowBytes
-        if (files > HogliteCatalogStore.SCAN_MAX_FILES) {
+        if (files > maxFiles) {
             throw HoglakeException.Validation(
-                "scan plan exceeds maximum ${HogliteCatalogStore.SCAN_MAX_FILES} files$PAGED",
+                "scan plan exceeds maximum $maxFiles files$PAGED",
             )
         }
         checkBytes()
@@ -43,18 +47,18 @@ internal class HogliteScanBudget {
 
     private fun chargeMetadata(metadataBytes: Long) {
         metadata += metadataBytes
-        if (metadata > HogliteCatalogStore.SCAN_MAX_METADATA_BYTES) {
+        if (metadata > maxMetadataBytes) {
             throw HoglakeException.Validation(
-                "scan plan requested metadata exceeds maximum ${HogliteCatalogStore.SCAN_MAX_METADATA_BYTES} " +
+                "scan plan requested metadata exceeds maximum $maxMetadataBytes " +
                     "bytes$PAGED",
             )
         }
     }
 
     private fun checkBytes() {
-        if (bytes > HogliteCatalogStore.SCAN_MAX_BYTES) {
+        if (bytes > maxBytes) {
             throw HoglakeException.Validation(
-                "scan plan exceeds maximum ${HogliteCatalogStore.SCAN_MAX_BYTES} bytes$PAGED",
+                "scan plan exceeds maximum $maxBytes bytes$PAGED",
             )
         }
     }

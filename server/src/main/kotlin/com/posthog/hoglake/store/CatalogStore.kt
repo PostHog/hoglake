@@ -9,6 +9,7 @@ import com.posthog.hoglake.model.ConsumerOffset
 import com.posthog.hoglake.model.ConsumerTableOffset
 import com.posthog.hoglake.model.DataFile
 import com.posthog.hoglake.model.DroppedCatalog
+import com.posthog.hoglake.model.FileRegistration
 import com.posthog.hoglake.model.FileStats
 import com.posthog.hoglake.model.NamespaceContainment
 import com.posthog.hoglake.model.NamespaceInfo
@@ -25,6 +26,27 @@ import com.posthog.hoglake.service.ScanPaging
 import com.posthog.hoglake.service.ScanService
 import java.time.Instant
 import java.util.UUID
+
+/**
+ * Transactional namespace authorization fence checked inside a mutating
+ * transaction so a concurrent drop+recreate or containment mark change
+ * between pre-flight authorization and commit cannot slip past authorization.
+ */
+data class NamespaceFence(
+    val expectedNamespaceId: Long,
+    val expectedContainment: NamespaceContainment?,
+) {
+    fun check(ns: NamespaceInfo) {
+        if (ns.namespaceId != expectedNamespaceId) {
+            throw com.posthog.hoglake.model.HoglakeException.CommitConflict(
+                "namespace '${ns.name}' no longer has the expected identity",
+            )
+        }
+        if (ns.containment != expectedContainment) {
+            throw com.posthog.hoglake.model.HoglakeException.Forbidden("access denied")
+        }
+    }
+}
 
 /**
  * The catalog persistence seam. The core `/v1` catalog routes and the
@@ -87,6 +109,7 @@ interface CatalogStore {
         author: String? = null,
         message: String? = null,
         containment: NamespaceContainment? = null,
+        maxLiveForContainment: Int? = null,
     ): NamespaceInfo
 
     fun listNamespaces(
@@ -94,6 +117,20 @@ interface CatalogStore {
         snapshot: Long? = null,
         atTimestamp: Instant? = null,
     ): List<NamespaceInfo>
+
+    /** Keyset-paginated live namespaces ordered by name, plus whether more rows exist. */
+    fun listNamespacesPage(
+        catalog: String,
+        after: String? = null,
+        limit: Int = 100,
+    ): Pair<List<NamespaceInfo>, Boolean> {
+        val filtered =
+            listNamespaces(catalog)
+                .sortedBy { it.name }
+                .let { list -> if (after != null) list.filter { it.name > after } else list }
+        val hasMore = filtered.size > limit
+        return filtered.take(limit) to hasMore
+    }
 
     fun getNamespace(
         catalog: String,
@@ -108,6 +145,7 @@ interface CatalogStore {
         author: String? = null,
         message: String? = null,
         mayDropContained: Boolean = true,
+        namespaceFence: NamespaceFence? = null,
     ): CommitResult
 
     /**
@@ -187,7 +225,35 @@ interface CatalogStore {
         columns: List<ColumnDef>,
         author: String? = null,
         message: String? = null,
+        namespaceFence: NamespaceFence? = null,
     ): TableInfo
+
+    /**
+     * Atomically create or replace a table — with optional comment and initial
+     * CTAS files — inside a single backend transaction.
+     */
+    fun createOrReplaceTable(
+        catalog: String,
+        namespace: String,
+        name: String,
+        columns: List<ColumnDef>,
+        comment: String? = null,
+        replace: Boolean = false,
+        expectedTableUuid: UUID? = null,
+        initialFiles: List<FileRegistration> = emptyList(),
+        author: String? = null,
+        message: String? = null,
+        namespaceFence: NamespaceFence? = null,
+    ): TableInfo =
+        createTable(
+            catalog = catalog,
+            namespace = namespace,
+            name = name,
+            columns = columns,
+            author = author,
+            message = message,
+            namespaceFence = namespaceFence,
+        )
 
     fun getTable(
         catalog: String,
@@ -205,6 +271,21 @@ interface CatalogStore {
         atTimestamp: Instant? = null,
     ): List<TableSummaryInfo>
 
+    /** Keyset-paginated live tables in [namespace] ordered by name, plus whether more rows exist. */
+    fun listTablesPage(
+        catalog: String,
+        namespace: String,
+        after: String? = null,
+        limit: Int = 100,
+    ): Pair<List<TableSummaryInfo>, Boolean> {
+        val filtered =
+            listTables(catalog, namespace)
+                .sortedBy { it.name }
+                .let { list -> if (after != null) list.filter { it.name > after } else list }
+        val hasMore = filtered.size > limit
+        return filtered.take(limit) to hasMore
+    }
+
     fun dropTable(
         catalog: String,
         namespace: String,
@@ -212,6 +293,7 @@ interface CatalogStore {
         expectedTableUuid: UUID? = null,
         author: String? = null,
         message: String? = null,
+        namespaceFence: NamespaceFence? = null,
     ): CommitResult
 
     fun truncateTable(
@@ -221,6 +303,7 @@ interface CatalogStore {
         expectedTableUuid: UUID,
         author: String? = null,
         message: String? = null,
+        namespaceFence: NamespaceFence? = null,
     ): CommitResult
 
     // ---- files and changefeed --------------------------------------------
@@ -290,6 +373,7 @@ interface CatalogStore {
         request: CommitRequest,
         userAgent: String? = null,
         allowedAppendTableUuids: Set<String>? = null,
+        namespaceFence: NamespaceFence? = null,
     ): CommitResult
 
     fun receipt(
@@ -310,6 +394,9 @@ interface CatalogStore {
         validateFiles: ((List<ScanFile>) -> Unit)? = null,
         pageable: Boolean = true,
         expectedTableUuid: UUID? = null,
+        maxFiles: Int? = null,
+        maxBytes: Long? = null,
+        failOnOffPrefix: Boolean = false,
     ): List<ScanFile>
 
     /**

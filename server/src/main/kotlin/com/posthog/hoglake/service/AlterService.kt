@@ -32,6 +32,7 @@ import com.posthog.hoglake.persistence.SpecRepo
 import com.posthog.hoglake.persistence.TableRepo
 import com.posthog.hoglake.persistence.TableRow
 import com.posthog.hoglake.stats.IcebergSingleValue
+import com.posthog.hoglake.store.NamespaceFence
 import org.jdbi.v3.core.Handle
 import org.jdbi.v3.core.Jdbi
 import org.jdbi.v3.core.kotlin.inTransactionUnchecked
@@ -74,6 +75,7 @@ class AlterService(
         readSnapshot: Long?,
         author: String?,
         message: String?,
+        namespaceFence: NamespaceFence?,
     ): TableInfo =
         Audit.audited(
             "table_alter",
@@ -94,6 +96,7 @@ class AlterService(
                 val ns =
                     NamespaceRepo.findLiveByName(h, cat.catalogId, namespace)
                         ?: throw HoglakeException.NotFound("namespace '$namespace' in catalog '$catalog'")
+                namespaceFence?.check(ns)
                 val t =
                     TableRepo.findLive(h, cat.catalogId, ns.namespaceId, table)
                         ?: throw HoglakeException.NotFound("table '$namespace.$table' in catalog '$catalog'")

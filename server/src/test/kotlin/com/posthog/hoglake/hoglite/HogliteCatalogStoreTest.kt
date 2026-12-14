@@ -434,7 +434,12 @@ class HogliteCatalogStoreTest {
         val results =
             statements.map {
                 val sql = it["sql"].asText()
-                if (sql == store.metaSql && t.name != null) result(metaRow(t)) else result()
+                when {
+                    sql == store.metaSql && t.name != null -> result(metaRow(t))
+                    sql == HogliteSql.READBACK_DDL ->
+                        result(listOf(1L, 1L, 1L, (t.namespaces.maxOfOrNull { n -> n.id } ?: 0L) + 1L))
+                    else -> result()
+                }
             }
         return 200 to mapOf("results" to results)
     }
@@ -692,7 +697,8 @@ class HogliteCatalogStoreTest {
     fun `a drop refused for undrained removals names the pending count`() {
         nonEmpty = "FROM removals" to 2L
         seed("t-ok-1", "ok")
-        val failure = catchThrowable { store.dropCatalog("ok", null, null) }
+        val placedStore = HogliteCatalogStore(client, { "t-$it-1" }, dataPathTemplate = "s3://bucket/{catalog}")
+        val failure = catchThrowable { placedStore.dropCatalog("ok", null, null) }
         assertThat(failure).isInstanceOf(HoglakeException.CatalogNotEmpty::class.java)
         assertThat((failure as HoglakeException.CatalogNotEmpty).reason)
             .isEqualTo(CatalogNotEmptyReason.REMOVALS_PENDING)
@@ -700,6 +706,11 @@ class HogliteCatalogStoreTest {
             .hasMessageContaining("2 removal(s) are not drained")
             .hasMessageContaining("outside the catalog's data_path stays queued")
             .hasMessageContaining("an operator deletes that row")
+
+        // Without a placement template (unverified data_path), the message explains cleanup refuses it.
+        val unverified = catchThrowable { store.dropCatalog("ok", null, null) }
+        assertThat(unverified).isInstanceOf(HoglakeException.CatalogNotEmpty::class.java)
+        assertThat(unverified).hasMessageContaining("predates the trusted data_path")
     }
 
     @Test
@@ -1798,13 +1809,40 @@ class HogliteCatalogStoreTest {
     }
 
     @Test
-    fun `creating a namespace with a containment mark is refused before any write`() {
+    fun `creating a namespace with a containment mark stamps it atomically and refuses org marks`() {
         seedNamespaces()
 
-        assertThat(catchThrowable { store.createNamespace("wh", "team_43", "op", null, team42) })
+        assertThat(catchThrowable { store.createNamespace("wh", "team_43", "op", null, team42.copy(org = "acme")) })
             .isInstanceOf(HoglakeException.Validation::class.java)
             .hasMessageContaining("needs the Postgres backend")
         assertThat(writes()).isEmpty()
+
+        val created = store.createNamespace("wh", "team_43", "op", null, team42)
+        assertThat(created.containment).isEqualTo(team42)
+        assertThat(writes()).hasSize(1)
+    }
+
+    @Test
+    fun `static DB auth classifies engine 401 and 403 as BackendUnavailable rather than caller auth errors`() {
+        val staticClient =
+            HogliteClient.fromConfig(
+                HogliteBackend(
+                    id = UUID.randomUUID(),
+                    url = "http://127.0.0.1:${server.address.port}",
+                    authMode = "token",
+                    bearerToken = "db-secret",
+                ),
+            )
+        val staticStore = HogliteCatalogStore(staticClient, { "t-$it-1" })
+        seed("t-wh-1", "wh")
+
+        for (status in listOf(401, 403)) {
+            authorityRefusal = "/v1/t/t-wh-1/query" to status
+            assertThatThrownBy { staticStore.getCatalog("wh") }
+                .describedAs("status=$status")
+                .isInstanceOf(HoglakeException.BackendUnavailable::class.java)
+                .hasMessageContaining("backend credentials")
+        }
     }
 
     @Test

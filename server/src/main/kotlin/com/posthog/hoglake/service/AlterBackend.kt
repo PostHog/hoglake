@@ -2,6 +2,7 @@ package com.posthog.hoglake.service
 
 import com.posthog.hoglake.model.AlterOp
 import com.posthog.hoglake.model.TableInfo
+import com.posthog.hoglake.store.NamespaceFence
 import java.util.UUID
 
 /**
@@ -20,5 +21,6 @@ interface AlterBackend {
         readSnapshot: Long? = null,
         author: String? = null,
         message: String? = null,
+        namespaceFence: NamespaceFence? = null,
     ): TableInfo
 }

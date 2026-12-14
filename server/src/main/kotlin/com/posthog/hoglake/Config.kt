@@ -2615,12 +2615,14 @@ private fun readBackends(
         val concurrentCalls = positive("max_concurrent_calls", defaultMaxConcurrentCalls.toLong())
         require(concurrentCalls <= Int.MAX_VALUE) { "max_concurrent_calls is too large" }
         val authMode = text("auth", "none")
-        require(authMode in setOf("none", "token")) { "backend auth must be 'none' or 'token'" }
+        require(authMode in setOf("none", "token", "caller_jwt")) {
+            "backend auth must be 'none', 'token', or 'caller_jwt'"
+        }
         val tokenEnv = text("bearer_token_env", "")
         val tokenFile = text("bearer_token_file", "")
         val bearerToken =
             when (authMode) {
-                "none" -> {
+                "none", "caller_jwt" -> {
                     require(tokenEnv.isEmpty() && tokenFile.isEmpty()) {
                         "backend bearer_token_env and bearer_token_file require auth='token'"
                     }

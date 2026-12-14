@@ -2,6 +2,7 @@ package com.posthog.hoglake.service
 
 import com.posthog.hoglake.model.CommitResult
 import com.posthog.hoglake.model.ViewInfo
+import com.posthog.hoglake.store.NamespaceFence
 import java.util.UUID
 
 /**
@@ -20,6 +21,7 @@ interface ViewBackend {
         replace: Boolean = false,
         expectedViewUuid: UUID? = null,
         expectedDialect: String? = null,
+        namespaceFence: NamespaceFence? = null,
     ): ViewInfo
 
     fun get(
@@ -33,12 +35,29 @@ interface ViewBackend {
         namespace: String,
     ): List<ViewInfo>
 
+    /** Keyset-paginated live views in [namespace] ordered by name, plus whether more rows exist. */
+    fun listPage(
+        catalog: String,
+        namespace: String,
+        after: String? = null,
+        limit: Int = 100,
+    ): Pair<List<ViewInfo>, Boolean> {
+        val filtered =
+            list(catalog, namespace)
+                .sortedBy { it.name }
+                .let { list -> if (after != null) list.filter { it.name > after } else list }
+        val hasMore = filtered.size > limit
+        return filtered.take(limit) to hasMore
+    }
+
     fun drop(
         catalog: String,
         namespace: String,
         name: String,
         author: String? = null,
         message: String? = null,
+        expectedViewUuid: UUID? = null,
+        namespaceFence: NamespaceFence? = null,
     ): CommitResult
 
     fun rename(
@@ -48,5 +67,6 @@ interface ViewBackend {
         newName: String,
         author: String? = null,
         message: String? = null,
+        namespaceFence: NamespaceFence? = null,
     ): ViewInfo
 }

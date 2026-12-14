@@ -33,6 +33,7 @@ import com.posthog.hoglake.model.validateFooterSize
 import com.posthog.hoglake.model.validateSplitOffsets
 import com.posthog.hoglake.observability.Metrics
 import com.posthog.hoglake.service.NameResolution
+import com.posthog.hoglake.store.NamespaceFence
 import io.github.oshai.kotlinlogging.KotlinLogging
 import java.util.UUID
 
@@ -93,6 +94,7 @@ internal object HogliteCommit {
         store: HogliteCatalogStore,
         catalog: String,
         request: CommitRequest,
+        namespaceFence: NamespaceFence? = null,
     ): CommitResult {
         // Match CommitService's transaction admission before any planning or writes.
         FileEnds.validate(request)
@@ -120,7 +122,7 @@ internal object HogliteCommit {
         var receiptReplans = 0
         while (true) {
             try {
-                return doCommit(store, catalog, request)
+                return doCommit(store, catalog, request, namespaceFence)
             } catch (e: HoglakeException.CommitConflict) {
                 when {
                     e === SCHEMA_CHANGED && schemaReplans < MAX_SCHEMA_REPLANS -> schemaReplans++
@@ -142,6 +144,7 @@ internal object HogliteCommit {
         store: HogliteCatalogStore,
         catalog: String,
         request: CommitRequest,
+        namespaceFence: NamespaceFence?,
     ): CommitResult {
         if (request.appends.isEmpty() && request.deletes.isEmpty() && request.fileEnds.isNullOrEmpty()) {
             throw HoglakeException.Validation("at least one of appends/deletes must be non-empty")
@@ -648,6 +651,7 @@ internal object HogliteCommit {
         // ---- build the transaction
 
         val tx = HogliteTx()
+        if (namespaceFence != null) store.addNamespaceFence(tx, namespaceFence)
         // The store retains its outer catalog fence before this receipt guard.
         // A retained publication takes precedence over stale claim or DV state.
         request.idempotencyKey?.let { key ->

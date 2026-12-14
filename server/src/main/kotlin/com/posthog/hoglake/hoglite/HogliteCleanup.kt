@@ -104,7 +104,7 @@ internal class HogliteCleanup(
         // a legacy tenant is refused here (409 data_path_unverified),
         // template or not. With HOGLAKE_HOGLITE_DATA_PATH_TEMPLATE set it
         // must also be the catalog's placement: both must agree (#668).
-        val trusted = store.trustedDataPath(catalog, m)
+        val trusted = store.trustedDataPath(catalog, m, dataPathTemplate)
         val expectedDataPath =
             store.placedDataPath(catalog, trusted, dataPathTemplate, "cleanup") { placed ->
                 IllegalStateException(

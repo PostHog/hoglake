@@ -17,6 +17,7 @@ import com.posthog.hoglake.model.CommitRequest
 import com.posthog.hoglake.model.CommitResult
 import com.posthog.hoglake.model.DataFile
 import com.posthog.hoglake.model.DeleteFile
+import com.posthog.hoglake.model.FileRegistration
 import com.posthog.hoglake.model.HoglakeException
 import com.posthog.hoglake.model.NamespaceContainment
 import com.posthog.hoglake.model.NamespaceInfo
@@ -32,6 +33,7 @@ import com.posthog.hoglake.service.ViewBackend
 import com.posthog.hoglake.store.CatalogStore
 import com.posthog.hoglake.store.CatalogStoreSelector
 import com.posthog.hoglake.store.MountHostResolver
+import com.posthog.hoglake.store.NamespaceFence
 import com.posthog.hoglake.store.StaticMountHosts
 import com.sun.net.httpserver.HttpServer
 import io.ktor.client.request.delete
@@ -232,6 +234,12 @@ class ScopedNamespaceDispatchTest {
                 ?: throw HoglakeException.NotFound("table '$table'")
         }
 
+        var lastPlanScanArgs: Triple<Int?, Long?, Boolean>? = null
+        var lastNamespaceFence: NamespaceFence? = null
+        var lastDropViewUuid: UUID? = null
+        var usedKeysetListing = false
+        var onBeforeDropNamespace: (() -> Unit)? = null
+
         val store: CatalogStore =
             Proxy.newProxyInstance(
                 CatalogStore::class.java.classLoader,
@@ -240,20 +248,34 @@ class ScopedNamespaceDispatchTest {
                 callCount++
                 when (method.name) {
                     "listNamespaces" -> namespaces.values.toList()
+                    "listNamespacesPage" -> {
+                        usedKeysetListing = true
+                        val after = args!![1] as String?
+                        val limit = args[2] as Int
+                        val filtered =
+                            namespaces.values.sortedBy { it.name }
+                                .let { l -> if (after != null) l.filter { it.name > after } else l }
+                        filtered.take(limit) to (filtered.size > limit)
+                    }
                     "getNamespace" -> findNs(args!![1] as String)
                     "namespaceIdAt" -> namespaceIdAtOverride ?: findNs(args!![1] as String).namespaceId
                     "createNamespace" -> {
                         val name = args!![1] as String
+                        val containment = args[4] as NamespaceContainment?
                         if (namespaces.values.any { Identifiers.foldEquals(it.name, name) }) {
                             throw HoglakeException.AlreadyExists("namespace '$name' already exists")
                         }
-                        val info = NamespaceInfo(nextNsId.incrementAndGet(), name, null)
+                        val info = NamespaceInfo(nextNsId.incrementAndGet(), name, containment)
                         namespaces[name] = info
                         info
                     }
                     "dropNamespace" -> {
+                        onBeforeDropNamespace?.invoke()
                         val ns = findNs(args!![1] as String)
                         val expected = args[2] as Long?
+                        val fence = args[6] as NamespaceFence?
+                        lastNamespaceFence = fence
+                        fence?.check(ns)
                         if (expected != null && ns.namespaceId != expected) {
                             throw HoglakeException.CommitConflict("namespace id mismatch")
                         }
@@ -279,6 +301,29 @@ class ScopedNamespaceDispatchTest {
                             )
                         }
                     }
+                    "listTablesPage" -> {
+                        usedKeysetListing = true
+                        val ns = findNs(args!![1] as String).name
+                        val after = args[2] as String?
+                        val limit = args[3] as Int
+                        val filtered =
+                            tables.values.filter { it.namespace == ns }.sortedBy { it.name }
+                                .let { l -> if (after != null) l.filter { it.name > after } else l }
+                                .map {
+                                    TableSummaryInfo(
+                                        tableId = it.tableId,
+                                        tableUuid = it.tableUuid,
+                                        name = it.name,
+                                        comment = it.comment,
+                                        recordCount = it.recordCount ?: 0L,
+                                        fileCount = it.fileCount ?: 0L,
+                                        fileSizeBytes = it.fileSizeBytes ?: 0L,
+                                        snapshotCount = 1L,
+                                        earliestSnapshotId = 1L,
+                                    )
+                                }
+                        filtered.take(limit) to (filtered.size > limit)
+                    }
                     "getTable" -> {
                         val key = findTableKey(args!![1] as String, args[2] as String)
                         val t = tables.getValue(key)
@@ -290,8 +335,12 @@ class ScopedNamespaceDispatchTest {
                         }
                     }
                     "createTable" -> {
-                        val ns = findNs(args!![1] as String).name
+                        val nsInfo = findNs(args!![1] as String)
+                        val ns = nsInfo.name
                         val name = args[2] as String
+                        val fence = args[6] as NamespaceFence?
+                        lastNamespaceFence = fence
+                        fence?.check(nsInfo)
 
                         @Suppress("UNCHECKED_CAST")
                         val colDefs = args[3] as List<ColumnDef>
@@ -316,8 +365,80 @@ class ScopedNamespaceDispatchTest {
                         scanFiles[ns to name] = mutableListOf()
                         info
                     }
+                    "createOrReplaceTable" -> {
+                        val nsInfo = findNs(args!![1] as String)
+                        val ns = nsInfo.name
+                        val name = args[2] as String
+
+                        @Suppress("UNCHECKED_CAST")
+                        val colDefs = args[3] as List<ColumnDef>
+                        val comment = args[4] as String?
+                        val replace = args[5] as Boolean
+                        val expectedUuid = args[6] as UUID?
+
+                        @Suppress("UNCHECKED_CAST")
+                        val initialFiles = args[7] as List<FileRegistration>
+                        val fence = args[10] as NamespaceFence?
+                        lastNamespaceFence = fence
+                        fence?.check(nsInfo)
+                        val existingKey =
+                            tables.keys.firstOrNull { it.first == ns && Identifiers.foldEquals(it.second, name) }
+                        val existing = existingKey?.let { tables[it] }
+                        if (!replace && existing != null) {
+                            throw HoglakeException.AlreadyExists("table '$name' already exists")
+                        }
+                        if (expectedUuid != null && existing?.tableUuid != expectedUuid) {
+                            throw HoglakeException.CommitConflict("expected_table_uuid mismatch")
+                        }
+                        if (existingKey != null) {
+                            tables.remove(existingKey)
+                            scanFiles.remove(existingKey)
+                        }
+                        val s = snap.incrementAndGet()
+                        val tableId = nextTableId.incrementAndGet()
+                        val info =
+                            TableInfo(
+                                tableId = tableId,
+                                tableUuid = UUID.randomUUID(),
+                                namespace = ns,
+                                name = name,
+                                columns = colDefs.mapIndexed { idx, c -> Column(idx + 1L, idx, c) },
+                                comment = comment,
+                                readSnapshotId = s,
+                                recordCount = initialFiles.sumOf { it.recordCount },
+                                fileCount = initialFiles.size.toLong(),
+                                fileSizeBytes = initialFiles.sumOf { it.fileSizeBytes },
+                                snapshotId = s,
+                            )
+                        tables[ns to name] = info
+                        val files =
+                            initialFiles.mapIndexed { idx, f ->
+                                ScanFile(
+                                    dataFile =
+                                        DataFile(
+                                            dataFileId = (idx + 1).toLong(),
+                                            tableId = tableId,
+                                            path = f.path,
+                                            fileFormat = "parquet",
+                                            recordCount = f.recordCount,
+                                            fileSizeBytes = f.fileSizeBytes,
+                                            footerSize = f.footerSize,
+                                            rowIdStart = 0L,
+                                            statsState = StatsState.PENDING,
+                                            beginSnapshot = s,
+                                        ),
+                                    deleteFile = null,
+                                )
+                            }.toMutableList()
+                        scanFiles[ns to name] = files
+                        info
+                    }
                     "dropTable" -> {
-                        val key = findTableKey(args!![1] as String, args[2] as String)
+                        val nsInfo = findNs(args!![1] as String)
+                        val fence = args[6] as NamespaceFence?
+                        lastNamespaceFence = fence
+                        fence?.check(nsInfo)
+                        val key = findTableKey(args[1] as String, args[2] as String)
                         val expectedUuid = args[3] as UUID?
                         val existing = tables.getValue(key)
                         if (expectedUuid != null && existing.tableUuid != expectedUuid) {
@@ -328,7 +449,11 @@ class ScopedNamespaceDispatchTest {
                         CommitResult(snap.incrementAndGet(), 1L)
                     }
                     "truncateTable" -> {
-                        val key = findTableKey(args!![1] as String, args[2] as String)
+                        val nsInfo = findNs(args!![1] as String)
+                        val fence = args[6] as NamespaceFence?
+                        lastNamespaceFence = fence
+                        fence?.check(nsInfo)
+                        val key = findTableKey(args[1] as String, args[2] as String)
                         val expectedUuid = args[3] as UUID
                         val existing = tables.getValue(key)
                         if (existing.tableUuid != expectedUuid) {
@@ -340,6 +465,10 @@ class ScopedNamespaceDispatchTest {
                     "planScan" -> {
                         val key = findTableKey(args!![1] as String, args[2] as String)
                         val expectedUuid = args[9] as UUID?
+                        val maxFiles = args[10] as Int?
+                        val maxBytes = args[11] as Long?
+                        val failOnOffPrefix = args[12] as Boolean
+                        lastPlanScanArgs = Triple(maxFiles, maxBytes, failOnOffPrefix)
                         val existing = tables.getValue(key)
                         if (expectedUuid != null && existing.tableUuid != expectedUuid) {
                             throw HoglakeException.NotFound("table")
@@ -348,6 +477,14 @@ class ScopedNamespaceDispatchTest {
                     }
                     "commit" -> {
                         val req = args!![1] as CommitRequest
+                        val fence = args[4] as NamespaceFence?
+                        lastNamespaceFence = fence
+                        if (fence != null) {
+                            val nsInfo =
+                                namespaces.values.firstOrNull { it.namespaceId == fence.expectedNamespaceId }
+                                    ?: throw HoglakeException.Forbidden("access denied")
+                            fence.check(nsInfo)
+                        }
                         val s = snap.incrementAndGet()
                         for (app in req.appends) {
                             val key = findTableKey(app.namespace, app.table)
@@ -397,8 +534,11 @@ class ScopedNamespaceDispatchTest {
                     readSnapshot: Long?,
                     author: String?,
                     message: String?,
+                    namespaceFence: NamespaceFence?,
                 ): TableInfo {
                     callCount++
+                    lastNamespaceFence = namespaceFence
+                    namespaceFence?.check(findNs(namespace))
                     val key = findTableKey(namespace, table)
                     var current = tables.getValue(key)
                     if (expectedTableUuid != null && current.tableUuid != expectedTableUuid) {
@@ -475,9 +615,13 @@ class ScopedNamespaceDispatchTest {
                     replace: Boolean,
                     expectedViewUuid: UUID?,
                     expectedDialect: String?,
+                    namespaceFence: NamespaceFence?,
                 ): ViewInfo {
                     callCount++
-                    val ns = findNs(namespace).name
+                    val nsInfo = findNs(namespace)
+                    lastNamespaceFence = namespaceFence
+                    namespaceFence?.check(nsInfo)
+                    val ns = nsInfo.name
                     val existing = views[ns to name]
                     if (existing != null && !replace) {
                         throw HoglakeException.AlreadyExists("view '$name' already exists")
@@ -509,16 +653,41 @@ class ScopedNamespaceDispatchTest {
                     return views.values.filter { it.namespace == ns }
                 }
 
+                override fun listPage(
+                    catalog: String,
+                    namespace: String,
+                    after: String?,
+                    limit: Int,
+                ): Pair<List<ViewInfo>, Boolean> {
+                    callCount++
+                    usedKeysetListing = true
+                    val ns = findNs(namespace).name
+                    val filtered =
+                        views.values.filter { it.namespace == ns }.sortedBy { it.name }
+                            .let { l -> if (after != null) l.filter { it.name > after } else l }
+                    return filtered.take(limit) to (filtered.size > limit)
+                }
+
                 override fun drop(
                     catalog: String,
                     namespace: String,
                     name: String,
                     author: String?,
                     message: String?,
+                    expectedViewUuid: UUID?,
+                    namespaceFence: NamespaceFence?,
                 ): CommitResult {
                     callCount++
-                    val ns = findNs(namespace).name
-                    views.remove(ns to name) ?: throw HoglakeException.NotFound("view '$name'")
+                    val nsInfo = findNs(namespace)
+                    lastNamespaceFence = namespaceFence
+                    lastDropViewUuid = expectedViewUuid
+                    namespaceFence?.check(nsInfo)
+                    val ns = nsInfo.name
+                    val existing = views[ns to name] ?: throw HoglakeException.NotFound("view '$name'")
+                    if (expectedViewUuid != null && existing.viewUuid != expectedViewUuid) {
+                        throw HoglakeException.CommitConflict("view_uuid mismatch")
+                    }
+                    views.remove(ns to name)
                     return CommitResult(snap.incrementAndGet(), 1L)
                 }
 
@@ -529,9 +698,13 @@ class ScopedNamespaceDispatchTest {
                     newName: String,
                     author: String?,
                     message: String?,
+                    namespaceFence: NamespaceFence?,
                 ): ViewInfo {
                     callCount++
-                    val ns = findNs(namespace).name
+                    val nsInfo = findNs(namespace)
+                    lastNamespaceFence = namespaceFence
+                    namespaceFence?.check(nsInfo)
+                    val ns = nsInfo.name
                     val existing = views.remove(ns to name) ?: throw HoglakeException.NotFound("view '$name'")
                     val renamed = existing.copy(name = newName)
                     views[ns to newName] = renamed
@@ -950,5 +1123,74 @@ class ScopedNamespaceDispatchTest {
                     header(HttpHeaders.Authorization, "Bearer $rwTok")
                 }
             assertThat(nsDrop.status).isEqualTo(HttpStatusCode.OK)
+            assertThat(fake.lastDropViewUuid).isEqualTo(UUID.fromString(viewUuid))
+            assertThat(fake.usedKeysetListing).isTrue()
+        }
+
+    @Test
+    fun `namespace containment fence rejects concurrent marking and set_column_type rejects type_params`() =
+        testApplication {
+            val fake = FakeCatalog()
+            application { harness(config(), fake = fake) }
+            val rwTok = writableToken()
+            val base = "$LOCAL_ONLY_PREFIX/catalogs/example-catalog"
+
+            val nsCreate =
+                client.post("$base/namespaces") {
+                    header(HttpHeaders.Authorization, "Bearer $rwTok")
+                    setBody("""{"name":"raced"}""")
+                }
+            assertThat(nsCreate.status).isEqualTo(HttpStatusCode.Created)
+            val nsId = mapper.readTree(nsCreate.bodyAsText())["namespace_id"].asLong()
+            assertThat(fake.namespaces["raced"]?.containment).isEqualTo(NamespaceContainment("team_id", 42L, null))
+
+            // Simulate an operator changing the namespace containment to another team between preflight and drop.
+            fake.onBeforeDropNamespace = {
+                fake.namespaces["raced"] =
+                    NamespaceInfo(nsId, "raced", NamespaceContainment("team_id", 999L, null))
+            }
+            val racedDrop =
+                client.delete("$base/namespaces/raced?namespace_id=$nsId") {
+                    header(HttpHeaders.Authorization, "Bearer $rwTok")
+                }
+            assertThat(racedDrop.status).isEqualTo(HttpStatusCode.Forbidden)
+            assertThat(fake.namespaces).containsKey("raced")
+            fake.onBeforeDropNamespace = null
+
+            // set_column_type with type_params is explicitly rejected rather than silently ignored.
+            fake.namespaces["local_team_42"] =
+                NamespaceInfo(
+                    fake.nextNsId.incrementAndGet(),
+                    "local_team_42",
+                    NamespaceContainment("team_id", 42L, null),
+                )
+            val tblCreate =
+                client.post("$base/namespaces/local_team_42/tables") {
+                    header(HttpHeaders.Authorization, "Bearer $rwTok")
+                    setBody("""{"name":"typed","columns":[{"name":"x","type":"int"}]}""")
+                }
+            assertThat(tblCreate.status).isEqualTo(HttpStatusCode.Created)
+            val tblUuid = mapper.readTree(tblCreate.bodyAsText())["table_uuid"].asText()
+
+            val badAlter =
+                client.post("$base/namespaces/local_team_42/tables/typed/alter") {
+                    header(HttpHeaders.Authorization, "Bearer $rwTok")
+                    setBody(
+                        """{"table_uuid":"$tblUuid","op":"set_column_type","name":"x",""" +
+                            """"type":"decimal","type_params":{"precision":10,"scale":2}}""",
+                    )
+                }
+            assertThat(badAlter.status).isEqualTo(HttpStatusCode.BadRequest)
+
+            // Scoped scan passes dedicated 1,000-file / 1 MiB budget and failOnOffPrefix = true.
+            val scanResp =
+                client.get(
+                    "/v1/catalogs/example-catalog/namespaces/local_team_42/tables/typed/scan" +
+                        "?snapshot=1&table_uuid=$tblUuid",
+                ) {
+                    header(HttpHeaders.Authorization, "Bearer $rwTok")
+                }
+            assertThat(scanResp.status).isEqualTo(HttpStatusCode.OK)
+            assertThat(fake.lastPlanScanArgs).isEqualTo(Triple(1_000, 1L * 1024 * 1024, true))
         }
 }

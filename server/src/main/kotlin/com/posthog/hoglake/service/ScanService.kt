@@ -271,6 +271,8 @@ class ScanService(
         validateFiles: ((List<ScanFile>) -> Unit)? = null,
         pageable: Boolean = true,
         expectedTableUuid: UUID? = null,
+        maxFiles: Int? = null,
+        maxBytes: Long? = null,
     ): List<ScanFile> =
         jdbi.withHandleUnchecked { h ->
             val target = resolve(h, catalog, namespace, table, snapshot, atTimestamp)
@@ -280,6 +282,8 @@ class ScanService(
             if (expectedTableUuid != null && t.tableUuid != expectedTableUuid) {
                 throw HoglakeException.NotFound("table '$namespace.$table' in catalog '$catalog'")
             }
+            val effectiveMaxFiles =
+                listOfNotNull(unpagedMaxFiles.takeIf { it > 0 }, maxFiles?.toLong()).minOrNull() ?: 0L
             h.createQuery(
                 """
             SELECT df.data_file_id, df.table_id, df.path, df.file_format,
@@ -306,10 +310,10 @@ class ScanService(
              WHERE df.catalog_id = :catalogId AND df.table_id = :tableId
                AND ${FileRepo.visibleAt("df")}
              ORDER BY df.row_id_start, df.data_file_id
-            ${if (unpagedMaxFiles > 0) "LIMIT :maxFiles" else ""}
+            ${if (effectiveMaxFiles > 0) "LIMIT :maxFiles" else ""}
             """,
             )
-                .also { if (unpagedMaxFiles > 0) it.bind("maxFiles", unpagedMaxFiles + 1) }
+                .also { if (effectiveMaxFiles > 0) it.bind("maxFiles", effectiveMaxFiles + 1) }
                 .bind("catalogId", cat.catalogId)
                 .bind("tableId", t.tableId)
                 .bind("snapshot", at)
@@ -320,12 +324,22 @@ class ScanService(
                     // Authorize or validate the bare plan before any count-bearing cap or stats read.
                     validateFiles?.invoke(files)
                     // Read one past the cap, so a plan past it is refused without reading the rest.
-                    if (unpagedMaxFiles > 0 && files.size > unpagedMaxFiles) {
+                    if (effectiveMaxFiles > 0 && files.size > effectiveMaxFiles) {
                         throw HoglakeException.Validation(
-                            "scan plan exceeds maximum $unpagedMaxFiles files for an unpaged scan " +
+                            "scan plan exceeds maximum $effectiveMaxFiles files for an unpaged scan " +
                                 "(HOGLAKE_SCAN_UNPAGED_MAX_FILES); plan it page by page with GET .../scan/pages, " +
                                 "or, for a caller that cannot page (a read session), raise the cap",
                         )
+                    }
+                    if (maxBytes != null) {
+                        var estimated = 0L
+                        for (sf in files) {
+                            estimated += sf.dataFile.path.length.toLong() +
+                                (sf.deleteFile?.path?.length?.toLong() ?: 0L) + 256L
+                            if (estimated > maxBytes) {
+                                throw HoglakeException.Validation("scan plan exceeds maximum $maxBytes bytes")
+                            }
+                        }
                     }
                     if (columnStats == null) {
                         files

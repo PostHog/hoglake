@@ -403,6 +403,13 @@ class HogliteClient(
     private val bearerToken: String? = null,
     /** The bulkhead's width (class KDoc); `0` is no bulkhead, for a client built outside `Config`. */
     private val maxConcurrentCalls: Int = 0,
+    /**
+     * True when the client authenticates to the engine with a deployment-configured
+     * static mode (`none` or `token`) rather than forwarding a caller JWT (`caller_jwt`).
+     * Under static auth, 401/403 from the engine is a backend credential failure, not
+     * a caller token failure. [fromConfig] sets this from `HogliteBackend.authMode`.
+     */
+    internal val usesStaticAuth: Boolean = false,
 ) : AutoCloseable {
     init {
         require(connectTimeoutMs > 0) { "connectTimeoutMs=$connectTimeoutMs must be positive" }
@@ -447,6 +454,13 @@ class HogliteClient(
     }
 
     private val tenantRoutes: ConcurrentHashMap<String, Route> = shared?.tenantRoutes ?: ConcurrentHashMap()
+
+    /**
+     * Normalized catalog `data_path` observed per tenant on this backend,
+     * shared across per-request clones so same-backend catalog creates refuse
+     * overlapping prefixes even when `HOGLAKE_HOGLITE_DATA_PATH_TEMPLATE` is unset.
+     */
+    internal val liveDataPaths: ConcurrentHashMap<String, String> = shared?.liveDataPaths ?: ConcurrentHashMap()
 
     private val breakers: Map<Pool, CircuitBreaker> =
         shared?.breakers ?: mapOf(
@@ -503,11 +517,15 @@ class HogliteClient(
     internal val permitQueueLength: Int get() = bulkhead?.queueLength ?: 0
 
     /** Bind immutable request authority. Share transport, routing pins, breakers and the bulkhead. */
-    internal fun forRequest(token: String? = this.bearerToken): HogliteClient =
+    internal fun forRequest(
+        token: String? = this.bearerToken,
+        staticAuth: Boolean = this.usesStaticAuth && token == this.bearerToken,
+    ): HogliteClient =
         HogliteClient(
             standardUrl, whaleUrl, ownerUrlPattern, whaleOwnerUrlPattern, connectTimeoutMs, readTimeoutMs,
             commitTimeoutMs, retryBudgetMs, circuitFailureThreshold, circuitOpenMs,
             sleeper, shared = shared ?: this, bearerToken = token, maxConcurrentCalls = maxConcurrentCalls,
+            usesStaticAuth = staticAuth,
         )
 
     /**
@@ -1872,6 +1890,7 @@ class HogliteClient(
                 circuitOpenMs = backend.circuitOpenMs,
                 bearerToken = backend.bearerToken,
                 maxConcurrentCalls = backend.maxConcurrentCalls,
+                usesStaticAuth = backend.authMode != "caller_jwt",
             )
 
         /**

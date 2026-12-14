@@ -25,7 +25,13 @@ data class HogliteBackend(
      * "Bulkhead" KDoc for what it does and does not bound.
      */
     val maxConcurrentCalls: Int = DEFAULT_MAX_CONCURRENT_CALLS,
-    /** Database-level authentication to the engine: `"none"` (default) or `"token"`. */
+    /**
+     * Database-level authentication to the engine:
+     * - `"none"` (default): no `Authorization` header (for engines with `HL_AUTH_MODE=off`).
+     * - `"token"`: static bearer token from `bearer_token_env` or `bearer_token_file` (`HL_AUTH_MODE=token`).
+     * - `"caller_jwt"`: transitional rollout mode that forwards the verified caller JWT on generic SQL
+     *   to engines still running `HL_AUTH_MODE=enforce`.
+     */
     val authMode: String = "none",
     /** Static bearer token for [authMode] `"token"` (never logged). */
     val bearerToken: String? = null,

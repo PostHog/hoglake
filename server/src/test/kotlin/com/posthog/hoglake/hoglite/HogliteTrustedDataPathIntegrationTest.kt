@@ -131,25 +131,62 @@ class HogliteTrustedDataPathIntegrationTest {
 
     @Test
     fun `a create naming another data_path for an existing tenant is AlreadyExists and changes nothing`() {
+        val untemplated = HogliteCatalogStore(client, HogliteConformanceEngine.TENANTS)
         val cat = HogliteConformanceEngine.uniqueName("immutable")
-        store.createCatalog(cat, dataPathOf(cat), null, null)
+        untemplated.createCatalog(cat, dataPathOf(cat), null, null)
 
-        store.createNamespace(cat, "kept", null, null)
+        untemplated.createNamespace(cat, "kept", null, null)
 
-        assertThatThrownBy { store.createCatalog(cat, "${dataPathOf(cat)}-moved", null, null) }
+        assertThatThrownBy { untemplated.createCatalog(cat, "${dataPathOf(cat)}-moved", null, null) }
             .isInstanceOf(HoglakeException.AlreadyExists::class.java)
             .hasMessageContaining("set at create")
-        assertThatThrownBy { store.createCatalog(cat, dataPathOf(cat), null, null) }
+        assertThatThrownBy { untemplated.createCatalog(cat, dataPathOf(cat), null, null) }
             .isInstanceOf(HoglakeException.AlreadyExists::class.java)
             .hasMessage("catalog '$cat' already exists")
-        assertThat(store.getCatalog(cat).dataPath).isEqualTo(dataPathOf(cat))
-        assertThat(store.listNamespaces(cat, null, null).map { it.name }).containsExactly("kept")
-        store.dropNamespace(cat, "kept", author = "test", message = "drop")
+        assertThat(untemplated.getCatalog(cat).dataPath).isEqualTo(dataPathOf(cat))
+        assertThat(untemplated.listNamespaces(cat, null, null).map { it.name }).containsExactly("kept")
+        untemplated.dropNamespace(cat, "kept", author = "test", message = "drop")
 
         // Dropped, the name and its prefix are free again, with a new path.
-        store.dropCatalog(cat, null, null)
-        assertThat(store.createCatalog(cat, "${dataPathOf(cat)}-moved", null, null).dataPath)
+        untemplated.dropCatalog(cat, null, null)
+        assertThat(untemplated.createCatalog(cat, "${dataPathOf(cat)}-moved", null, null).dataPath)
             .isEqualTo("${dataPathOf(cat)}-moved")
+    }
+
+    @Test
+    fun `same-backend catalog creates refuse overlapping prefixes even without a placement template`() {
+        val untemplated = HogliteCatalogStore(client, HogliteConformanceEngine.TENANTS)
+        val first = HogliteConformanceEngine.uniqueName("overlap-a")
+        val second = HogliteConformanceEngine.uniqueName("overlap-b")
+        val base = dataPathOf(first)
+        untemplated.createCatalog(first, base, null, null)
+
+        for (bad in listOf(base, "$base/", "$base/nested")) {
+            assertThatThrownBy { untemplated.createCatalog(second, bad, null, null) }
+                .describedAs(bad)
+                .isInstanceOf(HoglakeException.Validation::class.java)
+                .hasMessageContaining("overlaps another catalog's")
+        }
+
+        // After dropping first, the prefix is free again.
+        untemplated.dropCatalog(first, null, null)
+        assertThat(untemplated.createCatalog(second, base, null, null).dataPath).isEqualTo(base)
+    }
+
+    @Test
+    fun `unverified tenant without placement template fails closed on storage-acting paths and uploads`() {
+        val untemplated = HogliteCatalogStore(client, HogliteConformanceEngine.TENANTS)
+        val cat = HogliteConformanceEngine.uniqueName("unverified")
+        untemplated.createCatalog(cat, dataPathOf(cat), null, null)
+
+        assertThatThrownBy {
+            untemplated.uploads.claim(cat, UUID.randomUUID(), UUID.randomUUID(), "${dataPathOf(cat)}/up", "data")
+        }.isInstanceOf(HoglakeException.DataPathUnverified::class.java)
+        assertThatThrownBy {
+            RemovalStore(engine.config()).use { objects ->
+                HogliteCleanup(engine.config(), untemplated, objects).runOnce(cat, 10, MaintenanceTrigger.MANUAL)
+            }
+        }.isInstanceOf(HoglakeException.DataPathUnverified::class.java)
     }
 
     @Test
@@ -325,6 +362,7 @@ class HogliteTrustedDataPathIntegrationTest {
                 client,
                 HogliteConformanceEngine.TENANTS,
                 scanPageLimits = com.posthog.hoglake.service.ScanPageLimits(skipAllowance = 1),
+                dataPathTemplate = template,
             )
 
         fun page(token: com.posthog.hoglake.service.ScanPageToken?) =
@@ -506,10 +544,15 @@ class HogliteTrustedDataPathIntegrationTest {
         assertThat(agreed.map { it["action"].asText() }).doesNotContain("data_path_placement_mismatch")
         assertThat(counter("hoglake_hoglite_data_path_placement_mismatch_total", "catalog", placed)).isZero()
 
-        // Off-template catalog: every job is refused, audited, and counted.
+        // Off-template catalog: every job and upload claim is refused, audited, and counted.
+        val untemplated = HogliteCatalogStore(client, HogliteConformanceEngine.TENANTS)
         val off = HogliteConformanceEngine.uniqueName("off")
         val elsewhere = dataPathOf("elsewhere-$off")
-        store.createCatalog(off, elsewhere, null, null)
+        untemplated.createCatalog(off, elsewhere, null, null)
+        assertThatThrownBy {
+            templated.uploads.claim(off, UUID.randomUUID(), UUID.randomUUID(), "$elsewhere/up", "data")
+        }.isInstanceOf(HoglakeException.DataPathUnverified::class.java)
+            .hasMessageContaining("HOGLAKE_HOGLITE_DATA_PATH_TEMPLATE")
         val refused =
             audited {
                 for ((name, run) in storageJobs(templated, off)) {
