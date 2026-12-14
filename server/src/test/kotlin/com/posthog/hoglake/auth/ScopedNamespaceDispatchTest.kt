@@ -67,6 +67,7 @@ class ScopedNamespaceDispatchTest {
     private val path = "/v1/catalogs/lake/namespaces/reports"
     private val success = """{"namespace_id":17,"name":"reports","containment":{"field":"team_id","value":42}}"""
     private val requests = CopyOnWriteArrayList<Pair<String, String?>>()
+    private val requestBodies = CopyOnWriteArrayList<String>()
     private val sessionDigests = CopyOnWriteArrayList<String>()
     private val legacy = CopyOnWriteArrayList<String>()
     private var server: HttpServer? = null
@@ -161,7 +162,7 @@ class ScopedNamespaceDispatchTest {
         val peer = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
         server = peer
         peer.createContext("/") { exchange ->
-            exchange.requestBody.readBytes()
+            requestBodies.add(exchange.requestBody.readBytes().toString(Charsets.UTF_8))
             val request = "${exchange.requestMethod} ${exchange.requestURI}"
             val authorization = exchange.requestHeaders.getFirst("Authorization")
             if (readFixture) {
@@ -1851,7 +1852,8 @@ class ScopedNamespaceDispatchTest {
                 }
             assertThat(badGrantCtas.status).isEqualTo(HttpStatusCode.Forbidden)
 
-            // Writable session forwards in-grant CTAS, alter, truncate, and view CRUD/rename.
+            // Writable session forwards in-grant CTAS (including nested list/map/struct children),
+            // alter, truncate, and view CRUD/rename.
             body = tableSuccess
             assertThat(
                 client.post("$localBase/tables") {
@@ -1861,13 +1863,146 @@ class ScopedNamespaceDispatchTest {
                         """
                         {
                           "name": "ctas_ok",
-                          "columns": [{"name": "id", "type": "long", "nullable": true}],
+                          "columns": [
+                            {"name": "id", "type": "long", "type_params": null, "nullable": true},
+                            {
+                              "name": "tags",
+                              "type": "list",
+                              "type_params": null,
+                              "nullable": true,
+                              "children": [
+                                {"name": "element", "type": "string", "type_params": null, "nullable": true}
+                              ]
+                            }
+                          ],
                           "add_files": [{"path": "s3://example-customer/data/team_42/part-1.parquet", "record_count": 3, "file_size_bytes": 1024}]
                         }
                         """.trimIndent(),
                     )
                 }.status,
             ).isEqualTo(HttpStatusCode.OK)
+            // Nested add_column forwards cleanly; invalid nested children are rejected before forwarding.
+            assertThat(
+                client.post("$tableItem/alter") {
+                    header(HttpHeaders.Authorization, "Bearer $writeJwt")
+                    header(HttpHeaders.ContentType, "application/json")
+                    setBody(
+                        """
+                        {
+                          "table_uuid": "$tableUuid",
+                          "base_snapshot_id": 5,
+                          "op": "add_column",
+                          "column": {
+                            "name": "extra_tags",
+                            "type": "list",
+                            "type_params": null,
+                            "nullable": true,
+                            "children": [{"name": "element", "type": "string", "nullable": true}]
+                          }
+                        }
+                        """.trimIndent(),
+                    )
+                }.status,
+            ).isEqualTo(HttpStatusCode.OK)
+            // Verify forwarded create and add_column bodies preserve nested children intact.
+            val forwardedCreate = mapper.readTree(requestBodies[1])
+            assertThat(forwardedCreate["columns"][1]["name"].asText()).isEqualTo("tags")
+            assertThat(forwardedCreate["columns"][1]["children"][0]["name"].asText()).isEqualTo("element")
+            assertThat(forwardedCreate["columns"][1]["children"][0]["type"].asText()).isEqualTo("string")
+            val forwardedAdd = mapper.readTree(requestBodies[2])
+            assertThat(forwardedAdd["column"]["name"].asText()).isEqualTo("extra_tags")
+            assertThat(forwardedAdd["column"]["children"][0]["name"].asText()).isEqualTo("element")
+
+            for (badNested in listOf(
+                """{"name":"bad1","columns":[{"name":"s","type":"struct",""" +
+                    """"children":[{"name":"_hog_id","type":"int"}]}]}""",
+                """{"name":"bad2","columns":[{"name":"s","type":"list",""" +
+                    """"children":[{"name":"element","type":"string","evil":1}]}]}""",
+                """{"name":"bad3","columns":[{"name":"s","type":"list","children":"not_an_array"}]}""",
+            )) {
+                assertThat(
+                    client.post("$localBase/tables") {
+                        header(HttpHeaders.Authorization, "Bearer $writeJwt")
+                        header(HttpHeaders.ContentType, "application/json")
+                        setBody(badNested)
+                    }.status,
+                ).isEqualTo(HttpStatusCode.UnprocessableEntity)
+            }
+            // Bad nested child on alter add_column is also rejected before forwarding.
+            for (badAlter in listOf(
+                """{"table_uuid":"$tableUuid","op":"add_column","column":{"name":"s","type":"struct",""" +
+                    """"children":[{"name":"_hog_bad","type":"int"}]}}""",
+                """{"table_uuid":"$tableUuid","op":"add_column","column":{"name":"s","type":"list",""" +
+                    """"children":[{"name":"element","type":"string","evil":1}]}}""",
+                """{"table_uuid":"$tableUuid","op":"add_column","column":{"name":"s","type":"list",""" +
+                    """"children":"not_an_array"}}""",
+            )) {
+                assertThat(
+                    client.post("$tableItem/alter") {
+                        header(HttpHeaders.Authorization, "Bearer $writeJwt")
+                        header(HttpHeaders.ContentType, "application/json")
+                        setBody(badAlter)
+                    }.status,
+                ).isEqualTo(HttpStatusCode.UnprocessableEntity)
+            }
+
+            // Depth boundary: MAX_COLUMN_NESTING_DEPTH (8) forwards; 9 is rejected before forwarding.
+            fun nestedListCol(
+                rootName: String,
+                levels: Int,
+            ): String {
+                var col = """{"name":"element","type":"int"}"""
+                repeat(levels - 1) { idx ->
+                    val name = if (idx == levels - 2) rootName else "element"
+                    col = """{"name":"$name","type":"list","children":[$col]}"""
+                }
+                return col
+            }
+            assertThat(
+                client.post("$localBase/tables") {
+                    header(HttpHeaders.Authorization, "Bearer $writeJwt")
+                    header(HttpHeaders.ContentType, "application/json")
+                    setBody("""{"name":"depth_ok","columns":[${nestedListCol("d8", 8)}]}""")
+                }.status,
+            ).isEqualTo(HttpStatusCode.OK)
+            assertThat(
+                client.post("$localBase/tables") {
+                    header(HttpHeaders.Authorization, "Bearer $writeJwt")
+                    header(HttpHeaders.ContentType, "application/json")
+                    setBody("""{"name":"depth_bad","columns":[${nestedListCol("d9", 9)}]}""")
+                }.status,
+            ).isEqualTo(HttpStatusCode.UnprocessableEntity)
+
+            // Node-count boundary across multiple roots: 1024 total nodes forwards; 1025 is rejected.
+            fun structWithChildren(
+                name: String,
+                childCount: Int,
+            ): String {
+                val fields = (0 until childCount).joinToString(",") { """{"name":"f$it","type":"int"}""" }
+                return """{"name":"$name","type":"struct","children":[$fields]}"""
+            }
+            // 2 roots: (1 + 511) + (1 + 511) = 1024 nodes -> OK.
+            assertThat(
+                client.post("$localBase/tables") {
+                    header(HttpHeaders.Authorization, "Bearer $writeJwt")
+                    header(HttpHeaders.ContentType, "application/json")
+                    setBody(
+                        """{"name":"nodes_ok","columns":[${structWithChildren("a", 511)},""" +
+                            """${structWithChildren("b", 511)}]}""",
+                    )
+                }.status,
+            ).isEqualTo(HttpStatusCode.OK)
+            // 2 roots: (1 + 512) + (1 + 511) = 1025 nodes (each root < 1024, combined > 1024) -> 422.
+            assertThat(
+                client.post("$localBase/tables") {
+                    header(HttpHeaders.Authorization, "Bearer $writeJwt")
+                    header(HttpHeaders.ContentType, "application/json")
+                    setBody(
+                        """{"name":"nodes_bad","columns":[${structWithChildren("a", 512)},""" +
+                            """${structWithChildren("b", 511)}]}""",
+                    )
+                }.status,
+            ).isEqualTo(HttpStatusCode.UnprocessableEntity)
             assertThat(
                 client.post("$tableItem/alter") {
                     header(HttpHeaders.Authorization, "Bearer $writeJwt")
@@ -1924,6 +2059,9 @@ class ScopedNamespaceDispatchTest {
             val metaPrefix = "/v1/t/fixture_3/metadata/v1/catalogs/example-catalog/namespaces/reports"
             assertThat(requests.map { it.first }).containsExactly(
                 "GET $metaPrefix/tables/metrics?totals=true",
+                "POST $metaPrefix/tables",
+                "POST $metaPrefix/tables/metrics/alter",
+                "POST $metaPrefix/tables",
                 "POST $metaPrefix/tables",
                 "POST $metaPrefix/tables/metrics/alter",
                 "POST $metaPrefix/tables/metrics/truncate",

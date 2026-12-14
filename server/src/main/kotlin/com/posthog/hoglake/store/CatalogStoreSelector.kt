@@ -3,6 +3,7 @@ package com.posthog.hoglake.store
 import com.fasterxml.jackson.core.JsonFactory
 import com.fasterxml.jackson.core.StreamReadFeature
 import com.fasterxml.jackson.databind.DeserializationFeature
+import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.databind.ObjectMapper
 import com.fasterxml.jackson.databind.node.ArrayNode
 import com.fasterxml.jackson.databind.node.ObjectNode
@@ -50,6 +51,7 @@ import com.posthog.hoglake.hoglite.ScopedReadOutcome
 import com.posthog.hoglake.hydrator.ObjectStore
 import com.posthog.hoglake.model.CatalogInfo
 import com.posthog.hoglake.model.HoglakeException
+import com.posthog.hoglake.model.MAX_COLUMN_NESTING_DEPTH
 import com.posthog.hoglake.service.AlterBackend
 import com.posthog.hoglake.service.CleanupBackend
 import com.posthog.hoglake.service.CompactionBackend
@@ -374,6 +376,36 @@ class CatalogStoreSelector(
         return scopedJson.writeValueAsBytes(node)
     }
 
+    private fun validateLocalColumn(
+        col: JsonNode,
+        errorMessage: String,
+        depth: Int,
+        nodes: IntArray,
+    ) {
+        if (depth > MAX_COLUMN_NESTING_DEPTH) {
+            throw HoglakeException.Validation(errorMessage)
+        }
+        nodes[0] += 1
+        if (nodes[0] > LOCAL_COLUMN_MAX_NODES) {
+            throw HoglakeException.Validation(errorMessage)
+        }
+        val colObj = col as? ObjectNode ?: throw HoglakeException.Validation(errorMessage)
+        if (colObj.fieldNames().asSequence().any { it !in LOCAL_COLUMN_KEYS }) {
+            throw HoglakeException.Validation(errorMessage)
+        }
+        val colName = colObj.get("name")?.textValue() ?: throw HoglakeException.Validation("invalid column name")
+        if (colName.lowercase(java.util.Locale.ROOT).startsWith("_hog")) {
+            throw HoglakeException.Validation("column name '$colName' uses reserved prefix '_hog'")
+        }
+        val childrenNode = colObj.get("children")
+        if (childrenNode != null && !childrenNode.isNull) {
+            val children = childrenNode as? ArrayNode ?: throw HoglakeException.Validation(errorMessage)
+            for (child in children) {
+                validateLocalColumn(child, errorMessage, depth + 1, nodes)
+            }
+        }
+    }
+
     private fun validateAndCanonicalizeCreateTable(
         requestBody: ByteArray?,
         catalog: String,
@@ -388,16 +420,9 @@ class CatalogStoreSelector(
         val columns =
             node.get("columns") as? ArrayNode
                 ?: throw HoglakeException.Validation("invalid create table body")
-        val allowedColKeys = setOf("name", "type", "type_params", "nullable", "comment")
+        val nodes = intArrayOf(0)
         for (col in columns) {
-            val colObj = col as? ObjectNode ?: throw HoglakeException.Validation("invalid create table body")
-            if (colObj.fieldNames().asSequence().any { it !in allowedColKeys }) {
-                throw HoglakeException.Validation("invalid create table body")
-            }
-            val colName = colObj.get("name")?.textValue() ?: throw HoglakeException.Validation("invalid column name")
-            if (colName.lowercase(java.util.Locale.ROOT).startsWith("_hog")) {
-                throw HoglakeException.Validation("column name '$colName' uses reserved prefix '_hog'")
-            }
+            validateLocalColumn(col, "invalid create table body", depth = 1, nodes = nodes)
         }
         node.get("add_files")?.let { arr ->
             if (!arr.isArray) throw HoglakeException.Validation("invalid create table body")
@@ -435,15 +460,7 @@ class CatalogStoreSelector(
                 "invalid alter table body",
             )
         node.get("column")?.let { col ->
-            val colObj = col as? ObjectNode ?: throw HoglakeException.Validation("invalid alter table body")
-            val allowedColKeys = setOf("name", "type", "type_params", "nullable", "comment")
-            if (colObj.fieldNames().asSequence().any { it !in allowedColKeys }) {
-                throw HoglakeException.Validation("invalid alter table body")
-            }
-            val colName = colObj.get("name")?.textValue() ?: throw HoglakeException.Validation("invalid column name")
-            if (colName.lowercase(java.util.Locale.ROOT).startsWith("_hog")) {
-                throw HoglakeException.Validation("column name '$colName' uses reserved prefix '_hog'")
-            }
+            validateLocalColumn(col, "invalid alter table body", depth = 1, nodes = intArrayOf(0))
         }
         node.get("to")?.textValue()?.let { toName ->
             if (toName.lowercase(java.util.Locale.ROOT).startsWith("_hog")) {
@@ -1397,6 +1414,9 @@ class CatalogStoreSelector(
          * takes milliseconds when PostgreSQL answers.
          */
         const val PEER_READ_TIMEOUT_MS = 5_000
+
+        private val LOCAL_COLUMN_KEYS = setOf("name", "type", "type_params", "nullable", "children", "comment")
+        private const val LOCAL_COLUMN_MAX_NODES = 1024
 
         /**
          * The routes selected for [requireTokenLifetime], by method and
