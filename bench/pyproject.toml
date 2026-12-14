@@ -12,7 +12,7 @@ dependencies = [
     # generated in the catalog's own writer type.
     "pyarrow>=26.0.1",
     "numpy>=1.26",
-    "faker>=30.0",
+    "faker>=40.69.0",
     # ANALYZE-only stats settling between seed and measure (pg.py).
     "psycopg[binary]>=3.3.9",
 ]
