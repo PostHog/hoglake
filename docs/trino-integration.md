@@ -227,7 +227,9 @@ path. Scans read one more column from rows they already fetch.
 
 **Checklist.**
 
-- [ ] Migration on PostgreSQL; the column in its scan queries. The
+- [ ] Migration on PostgreSQL; the column in its scan queries,
+  including the served stream scan (`MountReadService.scopedScan`),
+  which has its own projection and mapper. The
   mount relay needs no change: `MountHostClient` streams scan responses
   and rewrites no field of them, so the new field passes through (the
   wire test below checks it).
@@ -266,7 +268,11 @@ path. Scans read one more column from rows they already fetch.
   survivor count does not mark its output `true`.
 - [ ] Reader tests: a scan with one `true` file and one explicit
   `false` file whose registered count differs from its Parquet row
-  count reads the files, and `count(*)` returns the physical total; an
+  count reads the files, and `count(*)` returns the physical total;
+  the same check where the `true` and `false` files are two live
+  registrations of one Parquet object, with a wrong registered count on
+  the `false` copy, reads the files and counts the physical rows once
+  per registration; an
   all-`true` scan over a file whose physical row count equals its
   verified `record_count`, with an otherwise valid deletion vector
   whose largest position equals `record_count`, reads the files and
@@ -284,7 +290,8 @@ path. Scans read one more column from rows they already fetch.
   all-`true` scan with one object the caller cannot open fails with an
   access error.
 - [ ] Wire tests: the field on `.../scan`, `.../scan/pages` and the
-  served read-session scan; a mount relaying to a new host passes it
+  served read-session scan, for both an imported table and a published
+  stream table (a verified stream file scans `true`); a mount relaying to a new host passes it
   through, and a relay to an old host omits it. A reader given the
   omitted field reads the files. A verified file scans `true`, and the
   same file omits the field in a partition file lookup, since both
