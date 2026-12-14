@@ -124,6 +124,11 @@ too. The connector's unfiltered `count(*)` above has this gap today.
   otherwise. A compaction output also gets true, because
   `CompactionExecutor` refuses to commit unless the rows it wrote equal
   the survivor count it registers, and both backends use that executor.
+  That count must itself be overflow-checked: the unsorted
+  `ParquetRewriter` path adds appended row groups' counts with an
+  unchecked `sumOf`, so a wrapped sum could equal the survivor count.
+  An output gets true only when every count that `rowsWritten` adds is
+  non-negative and summed with overflow detection.
   That holds when the writer returned no footer and the output registers
   `pending`: the server wrote the object, so its compaction insert sets
   true regardless of `stats_state`. A later hydration that ends
@@ -205,7 +210,11 @@ path. Scans read one more column from rows they already fetch.
   parseable earlier footer scans `false`; row groups whose counts
   overflow to `record_count` scan `false`; in both of those cases a
   hydration that otherwise succeeds scans `provided` with the flag
-  `false`.
+  `false`; a compaction whose appended row-group counts overflow to the
+  survivor count does not mark its output `true`.
+- [ ] Reader tests: a scan with one `true` file and one explicit
+  `false` file reads the files; an all-`true` scan answers from
+  metadata.
 - [ ] Wire tests: the field on `.../scan`, `.../scan/pages` and the
   served read-session scan; a mount relaying to a new host passes it
   through, and a relay to an old host omits it. A reader given the
