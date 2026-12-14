@@ -55,20 +55,9 @@ internal object TableResponseBudget {
         tableName: String,
         columnDefs: List<ColumnDef>,
     ) {
-        val synthetic = columnDefs.mapIndexed { idx, def -> syntheticColumn(def, idx) }
-        checkLocalTable(maxResponseBytes, ns, tableName, synthetic)
+        val allocated = com.posthog.hoglake.model.initialColumns(columnDefs)
+        checkLocalTable(maxResponseBytes, ns, tableName, allocated)
     }
-
-    private fun syntheticColumn(
-        def: ColumnDef,
-        ordinal: Int,
-    ): Column =
-        Column(
-            fieldId = Long.MAX_VALUE,
-            ordinal = ordinal,
-            def = def,
-            children = def.children.orEmpty().mapIndexed { idx, child -> syntheticColumn(child, idx) },
-        )
 }
 
 /**

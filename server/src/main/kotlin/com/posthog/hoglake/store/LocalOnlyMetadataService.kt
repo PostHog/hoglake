@@ -691,27 +691,24 @@ internal object LocalOnlyMetadataService {
                 required = Scope.WRITE,
             )
         val fence = NamespaceFence(ns.namespaceId, ns.containment)
-        val existing = store.getTable(catalog, ns.name, table, totals = false, namespaceFence = fence)
-        if (expectedTableUuid != null && existing.tableUuid != expectedTableUuid) {
-            throw HoglakeException.CommitConflict("table_uuid mismatch")
-        }
         val res =
             store.dropTable(
                 catalog = catalog,
                 namespace = ns.name,
-                table = existing.name,
-                expectedTableUuid = expectedTableUuid ?: existing.tableUuid,
+                table = table,
+                expectedTableUuid = expectedTableUuid,
                 author = caller.subject,
                 message = "drop table",
                 namespaceFence = fence,
             )
+        val droppedUuid = res.droppedObjectUuid ?: expectedTableUuid
         return LocalOnlyResult(
             200,
             wireJson.writeValueAsString(
-                mapOf(
-                    "dropped_snapshot" to res.snapshotId,
-                    "table_uuid" to existing.tableUuid.toString(),
-                ),
+                buildMap {
+                    put("dropped_snapshot", res.snapshotId)
+                    if (droppedUuid != null) put("table_uuid", droppedUuid.toString())
+                },
             ),
         )
     }
@@ -1106,27 +1103,24 @@ internal object LocalOnlyMetadataService {
                 required = Scope.WRITE,
             )
         val fence = NamespaceFence(ns.namespaceId, ns.containment)
-        val existing = views.get(catalog, ns.name, view, namespaceFence = fence)
-        if (expectedViewUuid != null && existing.viewUuid != expectedViewUuid) {
-            throw HoglakeException.CommitConflict("view_uuid mismatch")
-        }
         val res =
             views.drop(
                 catalog = catalog,
                 namespace = ns.name,
-                name = existing.name,
+                name = view,
                 author = caller.subject,
                 message = "drop view",
-                expectedViewUuid = expectedViewUuid ?: existing.viewUuid,
+                expectedViewUuid = expectedViewUuid,
                 namespaceFence = fence,
             )
+        val droppedUuid = res.droppedObjectUuid ?: expectedViewUuid
         return LocalOnlyResult(
             200,
             wireJson.writeValueAsString(
-                mapOf(
-                    "dropped_snapshot" to res.snapshotId,
-                    "view_uuid" to existing.viewUuid.toString(),
-                ),
+                buildMap {
+                    put("dropped_snapshot", res.snapshotId)
+                    if (droppedUuid != null) put("view_uuid", droppedUuid.toString())
+                },
             ),
         )
     }

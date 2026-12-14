@@ -1462,6 +1462,7 @@ class CatalogService(
                 // (DropDvLifecycleIntegrationTest).
                 TableRepo.markDropped(h, cat.catalogId, t.tableId, alloc.snapshotId)
                 CommitResult(snapshotId = alloc.snapshotId, schemaVersion = alloc.schemaVersion)
+                    .withDroppedObjectUuid(t.tableUuid)
             }
         }
 

@@ -3307,9 +3307,20 @@ class HogliteCatalogStore(
             // the commit lock was an outage).
             val tx = HogliteTx()
             if (namespaceFence != null) addNamespaceFence(tx, namespaceFence)
+            // Guard identity, resolved namespace, and stored name in-tx so a concurrent
+            // rename cannot cause a delete against the old name to drop the renamed table.
+            val dropGuardArgs =
+                buildList<Any?> {
+                    add(t.tableId)
+                    add(t.namespaceId)
+                    add(t.name)
+                    if (expectedTableUuid != null) add(expectedTableUuid.toString())
+                }
             tx.expectOne(
-                "SELECT COUNT(*) FROM tables WHERE id = ? AND dropped_snapshot IS NULL",
-                t.tableId,
+                "SELECT COUNT(*) FROM tables WHERE id = ? AND namespace_id = ? AND name = ? " +
+                    "AND dropped_snapshot IS NULL" +
+                    (if (expectedTableUuid != null) " AND table_uuid = ?" else ""),
+                *dropGuardArgs.toTypedArray(),
             ) { HoglakeException.NotFound("table '$namespace.$table' in catalog '$catalog'") }
             tx.allocateDdlSnapshot()
             tx.insertSnapshotRow(author, message)
@@ -3336,6 +3347,7 @@ class HogliteCatalogStore(
             val results = runTx(catalog, freshTxid("drop-table"), null, tx, replay = WriteReplay.DDL)
             val row = results[readback].firstRow()!!
             return CommitResult(snapshotId = row[0].asLong(), schemaVersion = row[1].asLong())
+                .withDroppedObjectUuid(t.tableUuid)
         }
 
     override fun truncateTable(

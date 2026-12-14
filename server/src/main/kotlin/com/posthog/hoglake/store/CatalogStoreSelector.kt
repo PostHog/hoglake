@@ -191,7 +191,9 @@ class CatalogStoreSelector(
                     "or auth='none', not 'caller_jwt'",
             )
         }
-        call.attributes.getOrNull(WarnRefusalKey)?.let { throw it }
+        call.attributes.getOrNull(WarnRefusalKey)?.let { refusal ->
+            enforceStaticBackendRefusal(call, routing.catalog, refusal)
+        }
         val store =
             call.attributes.computeIfAbsent(requestStore) {
                 hogliteStore(
@@ -1240,11 +1242,17 @@ class CatalogStoreSelector(
                         if (baseClient.usesStaticAuth) {
                             // Database credentials do not forward the caller JWT, so enforce any
                             // auth refusal that `warn` mode recorded before touching the backend.
-                            call.attributes.getOrNull(WarnRefusalKey)?.let { throw it }
+                            call.attributes.getOrNull(WarnRefusalKey)?.let { refusal ->
+                                enforceStaticBackendRefusal(call, routing.catalog, refusal)
+                            }
                             if (call.hoglakeAuth !is AuthState.Off && call.hoglakeAuth.callerOrNull == null) {
-                                throw HoglakeException.Unauthenticated(
-                                    JwtViolation.NO_TOKEN,
-                                    "a bearer token is required",
+                                enforceStaticBackendRefusal(
+                                    call,
+                                    routing.catalog,
+                                    HoglakeException.Unauthenticated(
+                                        JwtViolation.NO_TOKEN,
+                                        "a bearer token is required",
+                                    ),
                                 )
                             }
                             baseClient.forRequest()
@@ -1263,6 +1271,22 @@ class CatalogStoreSelector(
                     )
                 }
         }
+
+    private fun enforceStaticBackendRefusal(
+        call: ApplicationCall,
+        catalog: String,
+        refusal: HoglakeException,
+    ): Nothing {
+        com.posthog.hoglake.observability.Audit.event(
+            action = "auth_refused",
+            catalog = catalog,
+            obj = null,
+            outcome = "refused",
+            actor = call.hoglakeAuth.callerOrNull?.subject,
+            detail = "${refusal.message} at=static_backend",
+        )
+        throw refusal
+    }
 
     /**
      * Refuse a hoglite request on a long-running route ([LONG_RUNNING_ROUTES])

@@ -585,9 +585,9 @@ internal class HogliteViews(
                 val ns = store.liveNamespace(catalog, namespace)
                 namespaceFence?.check(ns)
                 val view =
-                    viewRow(catalog, ns, name)
+                    viewIdentityRow(catalog, ns, name)
                         ?: throw HoglakeException.NotFound("view '$namespace.$name' in catalog '$catalog'")
-                if (expectedViewUuid != null && view.viewUuid != expectedViewUuid) {
+                if (expectedViewUuid != null && view.second != expectedViewUuid) {
                     throw HoglakeException.CommitConflict("view '$namespace.$name' expected_view_uuid mismatch")
                 }
 
@@ -598,20 +598,20 @@ internal class HogliteViews(
                 tx.add(
                     "INSERT INTO changes(snapshot_id, kind, object_id) " +
                         "VALUES (${HogliteSchema.HEAD_SQL}, 'view_dropped', ?)",
-                    view.viewId,
+                    view.first,
                 )
                 if (expectedViewUuid != null) {
                     tx.affectOne(
                         "UPDATE views SET dropped_snapshot = ${HogliteSchema.HEAD_SQL} " +
                             "WHERE id = ? AND dropped_snapshot IS NULL AND view_uuid = ?",
-                        view.viewId,
+                        view.first,
                         expectedViewUuid.toString(),
                     ) { HoglakeException.CommitConflict("view '$namespace.$name' expected_view_uuid mismatch") }
                 } else {
                     tx.affectOne(
                         "UPDATE views SET dropped_snapshot = ${HogliteSchema.HEAD_SQL} " +
                             "WHERE id = ? AND dropped_snapshot IS NULL",
-                        view.viewId,
+                        view.first,
                     ) { HoglakeException.NotFound("view '$namespace.$name' in catalog '$catalog'") }
                 }
                 val readback = tx.add(HogliteSql.READBACK_DDL)
@@ -625,6 +625,7 @@ internal class HogliteViews(
                     )
                 val row = results[readback].firstRow()!!
                 return@catalogOperation CommitResult(snapshotId = row[0].asLong(), schemaVersion = row[1].asLong())
+                    .withDroppedObjectUuid(view.second)
             }
         }
 
@@ -794,6 +795,28 @@ internal class HogliteViews(
                 )
             }
         }
+
+    /** Identity-only projection for view drops so multi-megabyte SQL text is never fetched just to drop a view. */
+    private fun viewIdentityRow(
+        catalog: String,
+        ns: NamespaceInfo,
+        name: String,
+    ): Pair<Long, UUID>? {
+        val rows =
+            store.queryCatalog(
+                catalog,
+                "SELECT id, view_uuid, name FROM views " +
+                    "WHERE namespace = ? AND name = ? COLLATE NOCASE AND dropped_snapshot IS NULL " +
+                    "ORDER BY name = ? DESC, name LIMIT ${NameResolution.CANDIDATE_LIMIT}",
+                ns.name,
+                name,
+                name,
+            ).rows
+        val row =
+            NameResolution.resolve("view", name, rows, NameResolution.inNamespace(ns.name)) { it[2].asString() }
+                ?: return null
+        return row[0].asLong() to UUID.fromString(row[1].asString())
+    }
 
     /** The live view [name] of [ns], resolved by fold ([NameResolution]); the answer carries stored names. */
     private fun viewRow(

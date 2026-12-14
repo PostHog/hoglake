@@ -364,12 +364,35 @@ class ViewService(
                 Locks.acquireCatalogCommitLock(h, cat.catalogId, cat.name, CommitLockPath.DROP)
                 val ns = requireNamespace(h, cat.catalogId, catalog, namespace)
                 namespaceFence?.check(ns)
+                val candidates =
+                    h.createQuery(
+                        """
+                        SELECT view_id, view_uuid, name
+                        FROM hog_view
+                        WHERE catalog_id = :catalogId AND namespace_id = :namespaceId
+                          AND lower(name) = lower(:name) AND end_snapshot IS NULL
+                        ORDER BY (name = :name) DESC, name ASC
+                        LIMIT :limit
+                        """,
+                    )
+                        .bind("catalogId", cat.catalogId)
+                        .bind("namespaceId", ns.namespaceId)
+                        .bind("name", name)
+                        .bind("limit", NameResolution.CANDIDATE_LIMIT)
+                        .map { rs, _ ->
+                            Triple(
+                                rs.getLong("view_id"),
+                                rs.getObject("view_uuid", UUID::class.java),
+                                rs.getString("name"),
+                            )
+                        }
+                        .list()
                 val view =
-                    ViewRepo.findLiveByName(h, cat.catalogId, ns.namespaceId, ns.name, name)
+                    NameResolution.resolve("view", name, candidates, NameResolution.inNamespace(ns.name)) { it.third }
                         ?: throw HoglakeException.NotFound(
                             "view '$namespace.$name' in catalog '$catalog'",
                         )
-                if (expectedViewUuid != null && view.viewUuid != expectedViewUuid) {
+                if (expectedViewUuid != null && view.second != expectedViewUuid) {
                     throw HoglakeException.CommitConflict("view '$namespace.$name' expected_view_uuid mismatch")
                 }
                 val alloc = CatalogRepo.allocateSnapshot(h, cat.catalogId)
@@ -379,10 +402,11 @@ class ViewService(
                     cat.catalogId,
                     alloc.snapshotId,
                     ChangeKind.VIEW_DROPPED,
-                    view.viewId,
+                    view.first,
                 )
-                ViewRepo.endLive(h, cat.catalogId, view.viewId, alloc.snapshotId)
+                ViewRepo.endLive(h, cat.catalogId, view.first, alloc.snapshotId)
                 CommitResult(snapshotId = alloc.snapshotId, schemaVersion = alloc.schemaVersion)
+                    .withDroppedObjectUuid(view.second)
             }
         }
 

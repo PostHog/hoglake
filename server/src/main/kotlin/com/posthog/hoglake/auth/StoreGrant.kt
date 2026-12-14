@@ -306,10 +306,19 @@ internal class StoreGrant private constructor(
         id: UUID,
         find: () -> String,
     ) {
+        writeWithFence(name, id, find)
+    }
+
+    /** [write] by table-creation [id] together with the authorized [NamespaceFence] (null for non-scoped callers). */
+    fun writeWithFence(
+        name: String,
+        id: UUID,
+        find: () -> String,
+    ): NamespaceFence? {
         open(name)
         refuseReadOnlyMutation(name)
-        if (scoped == null) return
-        mustHold(name, idNamespaces.computeIfAbsent(id) { find() }, Scope.WRITE, id)
+        if (scoped == null) return null
+        return mustHoldInfo(name, idNamespaces.computeIfAbsent(id) { find() }, Scope.WRITE, id).second
     }
 
     /** Table creation [id] is in [namespace], as the handler's own check read it: kept for [write]. */

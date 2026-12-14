@@ -100,10 +100,12 @@ internal class BoundTableCreations(
         catalog: String,
         operationId: UUID,
         definition: TableCreationDefinition,
+        namespaceFence: NamespaceFence?,
     ): TableCreation {
         // The definition is stored and resolved again at publish, so it names the namespace that was authorized.
-        val stored = grant.write(catalog, definition.namespace)
-        return inner.prepare(catalog, operationId, definition.copy(namespace = stored))
+        val (stored, grantFence) = grant.writeWithFence(catalog, definition.namespace)
+        val fence = namespaceFence ?: grantFence
+        return inner.prepare(catalog, operationId, definition.copy(namespace = stored), fence)
     }
 
     /** The namespace is the creation's own, known only once it is read: read, then checked, then answered. */
@@ -130,9 +132,12 @@ internal class BoundTableCreations(
         catalog: String,
         operationId: UUID,
         files: List<FileRegistration>,
+        namespaceFence: NamespaceFence?,
     ): TableCreation {
-        grant.write(catalog, operationId) { inner.status(catalog, operationId).definition.namespace }
-        return inner.publish(catalog, operationId, files)
+        val grantFence =
+            grant.writeWithFence(catalog, operationId) { inner.status(catalog, operationId).definition.namespace }
+        val fence = namespaceFence ?: grantFence
+        return inner.publish(catalog, operationId, files, fence)
     }
 }
 

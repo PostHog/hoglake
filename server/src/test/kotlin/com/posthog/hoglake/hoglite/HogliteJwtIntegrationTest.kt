@@ -677,6 +677,24 @@ class HogliteJwtIntegrationTest {
                     val nsBefore = store.getNamespace("lake", "team_42")
                     val staleFence =
                         com.posthog.hoglake.store.NamespaceFence(nsBefore.namespaceId, nsBefore.containment)
+                    // Prepare a table creation while team_42 still belongs to team 42.
+                    val opId = UUID.randomUUID()
+                    store.tableCreations.prepare(
+                        "lake",
+                        opId,
+                        com.posthog.hoglake.service.TableCreationDefinition(
+                            namespace = "team_42",
+                            name = "raced_created",
+                            columns =
+                                listOf(
+                                    com.posthog.hoglake.model.ColumnDef(
+                                        "id",
+                                        com.posthog.hoglake.model.ColType.LONG,
+                                    ),
+                                ),
+                        ),
+                        namespaceFence = staleFence,
+                    )
                     // Reassign empty namespace team_42 from team 42 -> team 99 and populate a view + table.
                     store.setNamespaceContainment("lake", "team_42", null, "op")
                     store.setNamespaceContainment(
@@ -685,6 +703,18 @@ class HogliteJwtIntegrationTest {
                         com.posthog.hoglake.model.NamespaceContainment("team_id", 99L),
                         "op",
                     )
+                    // Publishing the prepared creation under the stale team-42 fence MUST be refused (403)
+                    // and leave no table created in team 99's namespace.
+                    assertThat(
+                        org.assertj.core.api.Assertions.catchThrowable {
+                            store.tableCreations.publish("lake", opId, emptyList(), namespaceFence = staleFence)
+                        },
+                    ).isInstanceOf(HoglakeException.Forbidden::class.java)
+                    assertThat(
+                        org.assertj.core.api.Assertions.catchThrowable {
+                            store.getTable("lake", "team_42", "raced_created")
+                        },
+                    ).isInstanceOf(HoglakeException.NotFound::class.java)
                     store.views.create("lake", "team_42", "secret_v", "SELECT 99", "trino", "op", "init")
                     store.createTable(
                         "lake",
@@ -693,6 +723,18 @@ class HogliteJwtIntegrationTest {
                         listOf(com.posthog.hoglake.model.ColumnDef("id", com.posthog.hoglake.model.ColType.LONG)),
                         "op",
                         "init",
+                    )
+                    // Also verify dropTable fences the resolved stored name in-tx (dropping under an old name
+                    // cannot drop a renamed table).
+                    val dropped = store.dropTable("lake", "team_42", "secret_t", null, "op", "cleanup")
+                    assertThat(dropped.droppedObjectUuid).isNotNull()
+                    store.createTable(
+                        "lake",
+                        "team_42",
+                        "secret_t",
+                        listOf(com.posthog.hoglake.model.ColumnDef("id", com.posthog.hoglake.model.ColType.LONG)),
+                        "op",
+                        "recreate",
                     )
                     assertThat(
                         org.assertj.core.api.Assertions.catchThrowable {

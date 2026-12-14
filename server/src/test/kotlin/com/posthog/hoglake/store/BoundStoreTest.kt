@@ -485,7 +485,7 @@ class BoundStoreTest {
                     val given = arguments(op, "alpha", namespace)
                     val refusal = BoundStoreCalls.call(views.getValue(op.type), op, given)
                     val expectedArgs =
-                        if (op.rule in setOf(Rule.READ, Rule.READ_OR_CLOSED, Rule.WRITE, Rule.BODY)) {
+                        if (op.rule in setOf(Rule.READ, Rule.READ_OR_CLOSED, Rule.WRITE, Rule.BODY, Rule.ID_WRITE)) {
                             val expectedFence = stores.fenceOf(namespace)
                             if (expectedFence != null) {
                                 val params = op.fn.parameters.drop(1)

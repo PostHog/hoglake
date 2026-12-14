@@ -1,6 +1,7 @@
 package com.posthog.hoglake.service
 
 import com.posthog.hoglake.model.FileRegistration
+import com.posthog.hoglake.store.NamespaceFence
 import java.util.UUID
 
 /**
@@ -14,6 +15,7 @@ interface TableCreationBackend {
         catalog: String,
         operationId: UUID,
         definition: TableCreationDefinition,
+        namespaceFence: NamespaceFence? = null,
     ): TableCreation
 
     fun status(
@@ -30,5 +32,6 @@ interface TableCreationBackend {
         catalog: String,
         operationId: UUID,
         files: List<FileRegistration>,
+        namespaceFence: NamespaceFence? = null,
     ): TableCreation
 }

@@ -1414,7 +1414,14 @@ data class CommitResult(
     val schemaVersion: Long,
     /** Data files ended by a replacement; null on every other commit, and on a receipt written before it was stored. */
     val endedFiles: Long? = null,
-)
+) {
+    /** Identity of a dropped table or view when returned by a drop operation; excluded from wire JSON and equality. */
+    @get:com.fasterxml.jackson.annotation.JsonIgnore
+    var droppedObjectUuid: UUID? = null
+        internal set
+
+    internal fun withDroppedObjectUuid(uuid: UUID): CommitResult = apply { droppedObjectUuid = uuid }
+}
 
 data class ConsumerOffset(
     val consumerId: String,

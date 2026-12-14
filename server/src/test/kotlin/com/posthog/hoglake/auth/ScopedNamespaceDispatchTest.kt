@@ -245,6 +245,9 @@ class ScopedNamespaceDispatchTest {
         var lastViewMaxResponseBytes: Int? = null
         var onBeforeDropNamespace: (() -> Unit)? = null
         var onBeforeGetTable: (() -> Unit)? = null
+        var onBeforeDropTable: (() -> Unit)? = null
+        var getTableCalls = 0
+        var getViewCalls = 0
 
         val store: CatalogStore =
             Proxy.newProxyInstance(
@@ -338,6 +341,7 @@ class ScopedNamespaceDispatchTest {
                         filtered.take(limit) to (filtered.size > limit)
                     }
                     "getTable" -> {
+                        getTableCalls++
                         onBeforeGetTable?.invoke()
                         val nsInfo = findNs(args!![1] as String)
                         val fence = args[6] as NamespaceFence?
@@ -459,6 +463,7 @@ class ScopedNamespaceDispatchTest {
                         info
                     }
                     "dropTable" -> {
+                        onBeforeDropTable?.invoke()
                         val nsInfo = findNs(args!![1] as String)
                         val fence = args[6] as NamespaceFence?
                         lastNamespaceFence = fence
@@ -471,7 +476,7 @@ class ScopedNamespaceDispatchTest {
                         }
                         tables.remove(key)
                         scanFiles.remove(key)
-                        CommitResult(snap.incrementAndGet(), 1L)
+                        CommitResult(snap.incrementAndGet(), 1L).withDroppedObjectUuid(existing.tableUuid)
                     }
                     "truncateTable" -> {
                         val nsInfo = findNs(args!![1] as String)
@@ -688,6 +693,7 @@ class ScopedNamespaceDispatchTest {
                     maxResponseBytes: Int?,
                 ): ViewInfo {
                     callCount++
+                    getViewCalls++
                     val nsInfo = findNs(namespace)
                     if (namespaceFence != null &&
                         (
@@ -782,7 +788,7 @@ class ScopedNamespaceDispatchTest {
                         throw HoglakeException.CommitConflict("view_uuid mismatch")
                     }
                     views.remove(ns to name)
-                    return CommitResult(snap.incrementAndGet(), 1L)
+                    return CommitResult(snap.incrementAndGet(), 1L).withDroppedObjectUuid(existing.viewUuid)
                 }
 
                 override fun rename(
@@ -1500,9 +1506,10 @@ class ScopedNamespaceDispatchTest {
             val remainingMs = (seenDeadline!! - beforeNsRead) / 1_000_000L
             assertThat(remainingMs).isBetween(1L, 6_000L)
 
-            // dropTable fences its preflight table lookup before checking UUID mismatch (no 409 leak across teams).
+            // dropTable fences directly in the drop operation without calling getTable (no 409 leak across teams).
             val otherUuid = UUID.randomUUID()
-            fake.onBeforeGetTable = {
+            val getTableBeforeDrop = fake.getTableCalls
+            fake.onBeforeDropTable = {
                 fake.namespaces["reports"] =
                     NamespaceInfo(fake.nextNsId.incrementAndGet(), "reports", NamespaceContainment("team_id", 99L))
             }
@@ -1510,8 +1517,9 @@ class ScopedNamespaceDispatchTest {
                 client.delete("$base/namespaces/reports/tables/metrics?table_uuid=$otherUuid") {
                     header(HttpHeaders.Authorization, "Bearer $rwTok")
                 }
-            assertThat(racedDropTable.status).isEqualTo(HttpStatusCode.NotFound)
-            fake.onBeforeGetTable = null
+            assertThat(racedDropTable.status).isEqualTo(HttpStatusCode.Forbidden)
+            assertThat(fake.getTableCalls).isEqualTo(getTableBeforeDrop)
+            fake.onBeforeDropTable = null
             fake.namespaces["reports"] = NamespaceInfo(17L, "reports", NamespaceContainment("team_id", 42L))
 
             // Dedicated view listing caps response bytes at 256 KiB and advances next_after from the last returned view.
@@ -1604,7 +1612,7 @@ class ScopedNamespaceDispatchTest {
 
             // Local-only createTable rejects a request whose body fits 256 KiB but whose response (with generated
             // field_id/nullable/ordinal metadata) exceeds 256 KiB, BEFORE committing.
-            val wideCols = (1..2400).map { mapOf("name" to "c_${it}_${"x".repeat(28)}", "type" to "string") }
+            val wideCols = (1..2900).map { mapOf("name" to "c_${it}_${"x".repeat(22)}", "type" to "string") }
             val hugeCreateTable =
                 client.post("$base/namespaces/reports/tables") {
                     header(HttpHeaders.Authorization, "Bearer $rwTok")
@@ -1678,5 +1686,17 @@ class ScopedNamespaceDispatchTest {
                 )
             assertThat(list3["views"].map { it["name"].asText() }).containsExactly("c_small")
             assertThat(list3.get("next_after")).isNull()
+
+            // Dropping a huge (> 256 KiB) view succeeds via identity-only drop without calling views.get.
+            val getViewBeforeDrop = fake.getViewCalls
+            val hugeUuid = fake.views.getValue("reports" to "b_huge").viewUuid
+            val dropHugeView =
+                client.delete("$base/namespaces/reports/views/b_huge") {
+                    header(HttpHeaders.Authorization, "Bearer $rwTok")
+                }
+            assertThat(dropHugeView.status).isEqualTo(HttpStatusCode.OK)
+            assertThat(fake.getViewCalls).isEqualTo(getViewBeforeDrop)
+            assertThat(mapper.readTree(dropHugeView.bodyAsText())["view_uuid"].asText()).isEqualTo(hugeUuid.toString())
+            assertThat(fake.views).doesNotContainKey("reports" to "b_huge")
         }
 }
