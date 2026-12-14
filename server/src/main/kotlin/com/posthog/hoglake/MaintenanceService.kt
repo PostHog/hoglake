@@ -6,7 +6,10 @@ enum class MaintenanceService(
     internal val bind: (App.() -> () -> Unit)? = null,
 ) {
     MAINTENANCE_SUMMARY(Config::maintenanceSummaryIntervalMs),
-    HYDRATOR(Config::hydratorIntervalMs),
+    HYDRATOR(Config::hydratorIntervalMs, {
+        val service = hydrator
+        { service.runOnce() }
+    }),
     EXPIRY(Config::expiryIntervalMs, {
         val service = expiryService
         { service.runOnceAllCatalogs(cfg.expiryBatchSize) }

@@ -304,7 +304,7 @@ class App private constructor(
     }
 
     /** One hydrator: the background sweep loop AND the rehydrate route. */
-    private val hydrator by lazy {
+    internal val hydrator by lazy {
         Hydrator(
             jdbi,
             objectStore,
@@ -422,7 +422,7 @@ class App private constructor(
             MaintenanceService.COMPACTION -> compactionService
             MaintenanceService.EXPIRY -> Unit
             MaintenanceService.CLEANUP -> Unit
-            MaintenanceService.HYDRATOR -> hydrator
+            MaintenanceService.HYDRATOR -> Unit
             MaintenanceService.RETIREMENT -> retirementService
             MaintenanceService.REINDEX -> reindexService
             MaintenanceService.MAINTENANCE_SUMMARY -> maintenanceSummarySampler
@@ -793,7 +793,6 @@ class App private constructor(
         loops.register("maintenance_summary", cfg.maintenanceSummaryIntervalMs) {
             maintenanceSummarySampler.tick(cfg.maintenanceSummaryBatch)
         }
-        loops.register("hydrator", cfg.hydratorIntervalMs) { hydrator.runOnce() }
         MaintenanceService.entries.forEach { it.register(this, loops) }
         // Default interval 0 = off for now; the manual trigger stays live.
         // The ONE jittered loop: N maintenance pods whose sweeps end
