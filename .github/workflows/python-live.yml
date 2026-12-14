@@ -34,7 +34,6 @@ jobs:
           key: gradle-wrapper-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('**/gradle-wrapper.properties') }}
           restore-keys: |
             gradle-wrapper-${{ runner.os }}-${{ runner.arch }}-
-            setup-java-${{ runner.os }}-${{ runner.arch }}-gradle-wrapper-
 
       - name: Restore Gradle cache
         id: gradle-cache
@@ -45,7 +44,6 @@ jobs:
           restore-keys: |
             gradle-${{ runner.os }}-${{ runner.arch }}-python-live-${{ github.job }}-
             gradle-${{ runner.os }}-${{ runner.arch }}-
-            setup-java-${{ runner.os }}-${{ runner.arch }}-gradle-
 
       - name: Warn on a Gradle cache miss
         if: steps.gradle-cache.outputs.cache-matched-key == ''
@@ -113,7 +111,6 @@ jobs:
           key: gradle-wrapper-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('**/gradle-wrapper.properties') }}
           restore-keys: |
             gradle-wrapper-${{ runner.os }}-${{ runner.arch }}-
-            setup-java-${{ runner.os }}-${{ runner.arch }}-gradle-wrapper-
 
       - name: Restore Gradle cache
         id: gradle-cache
@@ -124,7 +121,6 @@ jobs:
           restore-keys: |
             gradle-${{ runner.os }}-${{ runner.arch }}-python-live-${{ github.job }}-
             gradle-${{ runner.os }}-${{ runner.arch }}-
-            setup-java-${{ runner.os }}-${{ runner.arch }}-gradle-
 
       - name: Warn on a Gradle cache miss
         if: steps.gradle-cache.outputs.cache-matched-key == ''

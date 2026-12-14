@@ -112,8 +112,7 @@ jobs:
       # whichever finished first (e.g. live-millrace) saved an incomplete
       # cache and the others hit Maven Central 429s. Wrapper and dependency
       # caches stay separate single-path entries so the ~128 MiB wrapper is
-      # shared across jobs without duplication and existing setup-java cache
-      # entries warm rollouts on first run.
+      # shared across jobs without duplication.
       - name: Restore Gradle wrapper cache
         id: gradle-wrapper-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -122,7 +121,6 @@ jobs:
           key: gradle-wrapper-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('**/gradle-wrapper.properties') }}
           restore-keys: |
             gradle-wrapper-${{ runner.os }}-${{ runner.arch }}-
-            setup-java-${{ runner.os }}-${{ runner.arch }}-gradle-wrapper-
 
       - name: Restore Gradle cache
         id: gradle-cache
@@ -133,7 +131,6 @@ jobs:
           restore-keys: |
             gradle-${{ runner.os }}-${{ runner.arch }}-${{ github.workflow }}-${{ github.job }}-
             gradle-${{ runner.os }}-${{ runner.arch }}-
-            setup-java-${{ runner.os }}-${{ runner.arch }}-gradle-
 
       - name: Warn on a Gradle cache miss
         if: steps.gradle-cache.outputs.cache-matched-key == ''
@@ -204,7 +201,6 @@ jobs:
           key: gradle-wrapper-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('**/gradle-wrapper.properties') }}
           restore-keys: |
             gradle-wrapper-${{ runner.os }}-${{ runner.arch }}-
-            setup-java-${{ runner.os }}-${{ runner.arch }}-gradle-wrapper-
 
       - name: Restore Gradle cache
         id: gradle-cache
@@ -215,7 +211,6 @@ jobs:
           restore-keys: |
             gradle-${{ runner.os }}-${{ runner.arch }}-${{ github.workflow }}-${{ github.job }}-
             gradle-${{ runner.os }}-${{ runner.arch }}-
-            setup-java-${{ runner.os }}-${{ runner.arch }}-gradle-
 
       - name: Warn on a Gradle cache miss
         if: steps.gradle-cache.outputs.cache-matched-key == ''
@@ -286,7 +281,6 @@ jobs:
           key: gradle-wrapper-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('**/gradle-wrapper.properties') }}
           restore-keys: |
             gradle-wrapper-${{ runner.os }}-${{ runner.arch }}-
-            setup-java-${{ runner.os }}-${{ runner.arch }}-gradle-wrapper-
 
       - name: Restore Gradle cache
         id: gradle-cache
@@ -297,7 +291,6 @@ jobs:
           restore-keys: |
             gradle-${{ runner.os }}-${{ runner.arch }}-${{ github.workflow }}-${{ github.job }}-
             gradle-${{ runner.os }}-${{ runner.arch }}-
-            setup-java-${{ runner.os }}-${{ runner.arch }}-gradle-
 
       - name: Warn on a Gradle cache miss
         if: steps.gradle-cache.outputs.cache-matched-key == ''
@@ -369,7 +362,6 @@ jobs:
           key: gradle-wrapper-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('**/gradle-wrapper.properties') }}
           restore-keys: |
             gradle-wrapper-${{ runner.os }}-${{ runner.arch }}-
-            setup-java-${{ runner.os }}-${{ runner.arch }}-gradle-wrapper-
 
       - name: Restore Gradle cache
         id: gradle-cache
@@ -380,7 +372,6 @@ jobs:
           restore-keys: |
             gradle-${{ runner.os }}-${{ runner.arch }}-${{ github.workflow }}-${{ github.job }}-
             gradle-${{ runner.os }}-${{ runner.arch }}-
-            setup-java-${{ runner.os }}-${{ runner.arch }}-gradle-
 
       - name: Warn on a Gradle cache miss
         if: steps.gradle-cache.outputs.cache-matched-key == ''

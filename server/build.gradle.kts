@@ -334,6 +334,27 @@ data class TestShardCandidate(
     val weight: Int,
 )
 
+fun computeShardWeight(
+    fqcn: String,
+    testCount: Int,
+    hogliteBinarySet: Boolean,
+): Int {
+    val simpleName = fqcn.substringAfterLast('.')
+    if (!hogliteBinarySet && fqcn.startsWith("com.posthog.hoglake.hoglite.")) {
+        // Without HOGLITE_BINARY, Hoglite-only classes skip immediately and
+        // dual-backend parity classes run only their Postgres half. Down-weight
+        // them so skipped methods do not skew LPT across server-integration shards.
+        return if ("Parity" in simpleName) maxOf(1, testCount / 2) else 1
+    }
+    val isHeavyIntegration =
+        simpleName.endsWith("Measurement") ||
+            simpleName.endsWith("ScaleIntegrationTest") ||
+            simpleName.endsWith("CostIntegrationTest") ||
+            simpleName.endsWith("PropertyTest") ||
+            simpleName.endsWith("TortureTest")
+    return if (isHeavyIntegration) maxOf(testCount, 60) else testCount
+}
+
 fun partitionTestShard(
     candidates: List<TestShardCandidate>,
     shardIndex: Int,
@@ -392,8 +413,14 @@ tasks.test {
     // `just server contract-vectors`: regenerate oauth/contract-vectors.json
     // (ContractVectorsGenerator), which every other run only checks.
     if (project.hasProperty("updateContractVectors")) systemProperty("hoglake.updateContractVectors", "true")
+    val hogliteBinary = providers.environmentVariable("HOGLITE_BINARY").orNull.orEmpty()
+    val hogliteBinarySet = hogliteBinary.isNotEmpty()
     if (isUnitOnly) {
         exclude("**/*IntegrationTest*")
+        // Pure unit tests use no Docker/Testcontainers and bind no fixed ports;
+        // running 2 worker JVMs on a 4-vCPU runner halves unit-test wall time
+        // while keeping peak heap (2 x 3g) well inside the 16 GiB runner limit.
+        maxParallelForks = minOf(2, Runtime.getRuntime().availableProcessors())
     }
     if (testShardSpec != null) {
         val (shardIndex, shardTotal) = testShardSpec
@@ -437,7 +464,12 @@ tasks.test {
                                 ) {
                                     return@forEach
                                 }
-                                found.add(TestShardCandidate(fqcn = fqcn, weight = testCount))
+                                found.add(
+                                    TestShardCandidate(
+                                        fqcn = fqcn,
+                                        weight = computeShardWeight(fqcn, testCount, hogliteBinarySet),
+                                    ),
+                                )
                             }
                     }
                     found
@@ -453,7 +485,7 @@ tasks.test {
             val selectedWeight = selected.sumOf { it.weight }
             val totalWeight = candidates.sumOf { it.weight }
             logger.lifecycle(
-                "testShard {}/{}: selected {}/{} test classes ({}/{} testable methods)",
+                "testShard {}/{}: selected {}/{} test classes (weight {}/{})",
                 shardIndex,
                 shardTotal,
                 selected.size,
@@ -482,8 +514,7 @@ tasks.test {
     // since hoglited ships for Linux only). Both are inputs,
     // so a change of engine, or of the switch, re-runs :test instead of
     // leaving UP-TO-DATE reports from another engine (or from none).
-    val hogliteBinary = providers.environmentVariable("HOGLITE_BINARY").orNull.orEmpty()
-    inputs.property("hogliteBinarySet", hogliteBinary.isNotEmpty())
+    inputs.property("hogliteBinarySet", hogliteBinarySet)
     inputs.property("hogliteRequired", providers.environmentVariable("HOGLITE_REQUIRED").orNull.orEmpty())
     if (hogliteBinary.isNotEmpty()) {
         inputs

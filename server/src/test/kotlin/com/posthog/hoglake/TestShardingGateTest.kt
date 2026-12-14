@@ -320,6 +320,46 @@ class TestShardingGateTest {
         assertThat(hogliteShards).allSatisfy { assertThat(it).isNotEmpty() }
         assertThat(hogliteShards.flatten().map { it.fqcn })
             .containsExactlyInAnyOrderElementsOf(hogliteCandidates.map { it.fqcn })
+
+        // Verify weighted server-integration partitioning (down-weighting skipped Hoglite
+        // classes when HOGLITE_BINARY is unset and boosting heavy Postgres scale/cost classes).
+        val weightedIntegration =
+            integrationCandidates.map { c ->
+                val simple = c.fqcn.substringAfterLast('.')
+                val w =
+                    when {
+                        c.fqcn.startsWith("com.posthog.hoglake.hoglite.") ->
+                            if ("Parity" in simple) maxOf(1, c.weight / 2) else 1
+                        simple.endsWith("Measurement") ||
+                            simple.endsWith("ScaleIntegrationTest") ||
+                            simple.endsWith("CostIntegrationTest") ||
+                            simple.endsWith("PropertyTest") ||
+                            simple.endsWith("TortureTest") -> maxOf(c.weight, 60)
+                        else -> c.weight
+                    }
+                c.copy(weight = w)
+            }
+        val weightedShards = (1..4).map { idx -> partitionLpt(weightedIntegration, idx, 4) }
+        assertThat(weightedShards).allSatisfy { assertThat(it).isNotEmpty() }
+        assertThat(weightedShards.flatten().map { it.fqcn })
+            .containsExactlyInAnyOrderElementsOf(integrationCandidates.map { it.fqcn })
+        val heavyPerShard =
+            weightedShards.map { shard ->
+                shard.count {
+                    val s = it.fqcn.substringAfterLast('.')
+                    !it.fqcn.startsWith("com.posthog.hoglake.hoglite.") &&
+                        (
+                            s.endsWith("Measurement") ||
+                                s.endsWith("ScaleIntegrationTest") ||
+                                s.endsWith("CostIntegrationTest") ||
+                                s.endsWith("PropertyTest") ||
+                                s.endsWith("TortureTest")
+                        )
+                }
+            }
+        assertThat(heavyPerShard.max() - heavyPerShard.min())
+            .describedAs("heavy integration classes must be spread across shards, got %s", heavyPerShard)
+            .isLessThanOrEqualTo(2)
     }
 
     @Test
