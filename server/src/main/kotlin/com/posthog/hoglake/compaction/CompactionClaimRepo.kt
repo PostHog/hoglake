@@ -151,20 +151,23 @@ internal object CompactionClaimRepo {
      * Scoped overlap check for phase (a)'s free-group stop: returns only the
      * subset of `:fileIds` currently held by a live claim on this table.
      *
-     * Rides `hog_compaction_claim_pkey` on `(catalog_id, table_id)`, rejects
-     * non-overlapping claims (including `bucket:*` rows whose `input_file_ids`
-     * is empty) in PostgreSQL via `input_file_ids && :fileIds` before
-     * unnesting, and avoids decoding unrelated sibling claims over JDBC.
+     * Rides `hog_compaction_claim_pkey` on `(catalog_id, table_id)`, skips
+     * empty-array `bucket:*` markers via `cardinality(input_file_ids) > 0`,
+     * and joins the two unnested sets on `fid` so PostgreSQL can hash-join in
+     * O(N + M) instead of `arrayoverlap` (`&&`)'s O(N * M) nested loop on
+     * disjoint arrays, while returning only overlapping ids over JDBC.
      */
     internal const val LIVE_CLAIMED_FILE_IDS_IN_SQL: String =
         """
-        SELECT DISTINCT fid
-        FROM hog_compaction_claim
-        CROSS JOIN LATERAL unnest(input_file_ids) AS fid
-        WHERE catalog_id = :catalogId AND table_id = :tableId
-          AND expires_at > now()
-          AND input_file_ids && :fileIds
-          AND fid = ANY(:fileIds)
+        SELECT DISTINCT probe.fid
+        FROM unnest(CAST(:fileIds AS bigint[])) AS probe(fid)
+        JOIN (
+            SELECT unnest(c.input_file_ids) AS fid
+            FROM hog_compaction_claim c
+            WHERE c.catalog_id = :catalogId AND c.table_id = :tableId
+              AND c.expires_at > now()
+              AND cardinality(c.input_file_ids) > 0
+        ) claimed ON claimed.fid = probe.fid
         """
 
     /**

@@ -1009,16 +1009,18 @@ class CompactionBucketClaimIntegrationTest {
     }
 
     @Test
-    fun `in-tx packing cap preserves the early stop instead of falling back to full-table probing`() {
+    fun `in-tx packing cap stops once run is full and keeps probing when underfilled`() {
         // Ten buckets of three files each (30 files total, well below
-        // candidateBudget). With maxGroupsPerRun = 2 and candidateHeadroom = 3
-        // (groupBudget = 6, minRunGroups = 2), setting maxInTxPackRows = 6 lets
-        // phase (a) pack two buckets (6 rows, 2 verified free groups >=
-        // minRunGroups) before bucket 3 hits the cumulative packing cap. The
-        // planner must stop after bucket 3 instead of probing all ten buckets.
+        // candidateBudget). With maxInTxPackRows = 6, phase (a) packs two
+        // buckets (6 rows, 2 verified free groups) before bucket 3 hits the
+        // cumulative cap:
+        //  1) Room = 2 (headroom 3 -> groupBudget = 6): 2 verified >= 2, so the
+        //     planner stops after bucket 3 instead of probing all ten buckets.
+        //  2) Room = 4 (headroom 2 -> groupBudget = 8): 2 verified < 4, so the
+        //     planner must probe past bucket 3 and fill all four slots.
         val days = (1..10).map { "2026-10-%02d".format(it) }
-        val cat = fixture(days = days, filesPerDay = 3)
-        val bounded =
+        val catFull = fixture(days = days, filesPerDay = 3)
+        val fullCfg =
             cfg.copy(
                 maxGroupsPerRun = 2,
                 candidateHeadroom = 3,
@@ -1026,14 +1028,25 @@ class CompactionBucketClaimIntegrationTest {
                 maxFanIn = 64,
                 maxCandidates = 1_000,
             )
-        val worker = CompactionService(db.jdbi, store, bounded)
-        worker.maxInTxPackRows = 6
+        val fullWorker = CompactionService(db.jdbi, store, fullCfg)
+        fullWorker.maxInTxPackRows = 6
 
-        val result = worker.runOnce(cat, bounded)
-        assertThat(result.bucketsConsidered)
+        val fullResult = fullWorker.runOnce(catFull, fullCfg)
+        assertThat(fullResult.bucketsConsidered)
             .describedAs("stopped at the packing cap with enough free work for the run instead of probing all 10")
             .isEqualTo(3)
-        assertThat(result.candidatesTruncated).isEqualTo(1)
-        assertThat(result.groupsCompacted).isEqualTo(2)
+        assertThat(fullResult.candidatesTruncated).isEqualTo(1)
+        assertThat(fullResult.groupsCompacted).isEqualTo(2)
+
+        val catUnderfilled = fixture(days = days, filesPerDay = 3)
+        val underfilledCfg = fullCfg.copy(maxGroupsPerRun = 4, candidateHeadroom = 2)
+        val underfilledWorker = CompactionService(db.jdbi, store, underfilledCfg)
+        underfilledWorker.maxInTxPackRows = 6
+
+        val underfilledResult = underfilledWorker.runOnce(catUnderfilled, underfilledCfg)
+        assertThat(underfilledResult.bucketsConsidered)
+            .describedAs("kept probing past bucket 3 because 2 verified groups cannot fill a 4-group run")
+            .isGreaterThan(3)
+        assertThat(underfilledResult.groupsCompacted).isEqualTo(4)
     }
 }
