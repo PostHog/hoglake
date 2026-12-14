@@ -724,6 +724,7 @@ class HogliteJwtIntegrationTest {
                                 ),
                             ),
                             { "opaque_warn" },
+                            dataPathTemplate = cfg.hogliteDataPathTemplate,
                         )
                     val nsBefore = store.getNamespace("lake", "team_42")
                     val staleFence =
