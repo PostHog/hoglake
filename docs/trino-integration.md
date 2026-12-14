@@ -177,6 +177,15 @@ exist.
   delete marker can still become current at the same key. Where neither
   holds, such as writers that hold their own storage credentials and
   can replace a key, the reader keeps reading the files.
+- The same storage guarantee must also cover direct retrieval: for the
+  life of the snapshot, a plain read of each object must succeed without
+  a restore step. A lifecycle rule can move a retained object to an
+  archive class such as S3 Glacier Flexible Retrieval without changing
+  its bytes or version, and a normal `GetObject` then fails with
+  `InvalidObjectState` until someone restores it. A count answered from
+  metadata would succeed where the file read fails. Where storage allows
+  such transitions for objects a snapshot references, the reader keeps
+  reading the files.
 - The server establishes the count with its own storage access, not
   the caller's. A reader that relies on opening each object to enforce
   the caller's storage permissions must apply an equivalent check to
@@ -232,12 +241,16 @@ path. Scans read one more column from rows they already fetch.
 - [ ] Reader tests: a scan with one `true` file and one explicit
   `false` file reads the files; an all-`true` scan answers from
   metadata; an all-`true` scan over replaceable, unversioned paths
-  reads the files; an all-`true` scan with one object the caller cannot
-  open fails with an access error.
+  reads the files; an all-`true` scan where storage may move referenced
+  objects to an archive class that needs a restore reads the files; an
+  all-`true` scan with one object the caller cannot open fails with an
+  access error.
 - [ ] Wire tests: the field on `.../scan`, `.../scan/pages` and the
   served read-session scan; a mount relaying to a new host passes it
   through, and a relay to an old host omits it. A reader given the
-  omitted field reads the files.
+  omitted field reads the files. A verified file scans `true`, and the
+  same file omits the field in a partition file lookup, since both
+  responses go through the shared `DataFile` mapper.
 
 **Open questions.**
 
