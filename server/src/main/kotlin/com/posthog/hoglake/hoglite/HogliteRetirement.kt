@@ -4,9 +4,10 @@ import com.posthog.hoglake.model.HoglakeException
 import com.posthog.hoglake.model.MaintenanceTask
 import com.posthog.hoglake.model.MaintenanceTrigger
 import com.posthog.hoglake.model.RetirementResult
-import com.posthog.hoglake.observability.Audit
-import com.posthog.hoglake.persistence.PartialResult
 import com.posthog.hoglake.service.RetirementBackend
+import com.posthog.hoglake.service.RetirementExecutor
+import com.posthog.hoglake.service.RetirementStorage
+import com.posthog.hoglake.service.RetirementSweepFailure
 
 /**
  * Retire live file rows after their table's drop reaches the retention floor.
@@ -64,26 +65,34 @@ internal class HogliteRetirement(
         val workEnd = late + OVERRUN_MS * 1_000_000
         val countEnd = workEnd + BOOKKEEPING_MS / 2 * 1_000_000
         return HogliteClient.withDeadline(workEnd + BOOKKEEPING_MS * 1_000_000) {
-            store.recorded(catalog, MaintenanceTask.RETIREMENT, trigger) {
-                val tally = Tally()
-                val budget = Budget(deadline, late + OVERRUN_MS / 2 * 1_000_000, owed)
-                try {
-                    sweep(catalog, tally, budget, ceiling, workEnd, countEnd).also { audit(catalog, it, "ok") }
-                } catch (e: Throwable) {
-                    // Refresh the backlog the run leaves, once it has read the floor that defines it.
-                    // A failed probe must not replace the task error.
-                    tally.floor?.let { floor ->
-                        runCatching {
-                            tally.remaining = remaining(catalog, floor, countEnd)
-                        }.onFailure { secondary ->
-                            if (secondary !== e) e.addSuppressed(secondary)
+            val storage =
+                object : RetirementStorage {
+                    override fun recorded(
+                        catalog: String,
+                        trigger: MaintenanceTrigger,
+                        block: () -> RetirementResult,
+                    ): RetirementResult = store.recorded(catalog, MaintenanceTask.RETIREMENT, trigger, block)
+
+                    override fun sweep(catalog: String): RetirementResult {
+                        val tally = Tally()
+                        val budget = Budget(deadline, late + OVERRUN_MS / 2 * 1_000_000, owed)
+                        return try {
+                            this@HogliteRetirement.sweep(catalog, tally, budget, ceiling, workEnd, countEnd)
+                        } catch (e: Throwable) {
+                            // Refresh the backlog the run leaves, once it has read the floor that defines it.
+                            // A failed probe must not replace the task error.
+                            tally.floor?.let { floor ->
+                                runCatching {
+                                    tally.remaining = remaining(catalog, floor, countEnd)
+                                }.onFailure { secondary ->
+                                    if (secondary !== e) e.addSuppressed(secondary)
+                                }
+                            }
+                            throw RetirementSweepFailure(e, tally.result())
                         }
                     }
-                    audit(catalog, tally.result(), "failure")
-                    if (tally.batches > 0) throw RetirementFailed(e, tally.result())
-                    throw e
                 }
-            }
+            RetirementExecutor.runOnce(storage, catalog, trigger)
         }
     }
 
@@ -95,9 +104,6 @@ internal class HogliteRetirement(
     ) = HogliteClient.withDeadline(countEnd) {
         store.queryCatalog(catalog, REMAINING_SQL, floor).firstRow()!![0].asLong()
     }
-
-    private class RetirementFailed(cause: Throwable, override val partial: RetirementResult) :
-        RuntimeException(cause.message, cause), PartialResult
 
     private class Tally {
         val tables = mutableSetOf<Long>()
@@ -112,24 +118,6 @@ internal class HogliteRetirement(
 
         fun result() =
             RetirementResult(tables.size.toLong(), rows, dvs, paths, batches, 0, skipped, full, 0, 0, remaining)
-    }
-
-    private fun audit(
-        catalog: String,
-        result: RetirementResult,
-        outcome: String,
-    ) {
-        Audit.event(
-            "retirement",
-            catalog,
-            null,
-            outcome = if (outcome == "ok" && result.skippedTables > 0) "invariant_violation" else outcome,
-            detail =
-                "tables=${result.tables} rows_retired=${result.rowsRetired} dvs_retired=${result.dvsRetired} " +
-                    "paths_queued=${result.pathsQueued} batches=${result.batches} " +
-                    "skipped_tables=${result.skippedTables} " +
-                    "skipped_queue_full=${result.skippedQueueFull} tables_remaining=${result.tablesRemaining}",
-        )
     }
 
     /**

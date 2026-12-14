@@ -5,10 +5,8 @@ import com.posthog.hoglake.Database
 import com.posthog.hoglake.commit.CommitService
 import com.posthog.hoglake.model.CatalogInfo
 import com.posthog.hoglake.model.ExpiryResult
-import com.posthog.hoglake.model.HoglakeException
 import com.posthog.hoglake.model.MaintenanceTask
 import com.posthog.hoglake.model.MaintenanceTrigger
-import com.posthog.hoglake.observability.Audit
 import com.posthog.hoglake.observability.ExpiryGauges
 import com.posthog.hoglake.observability.Metrics
 import com.posthog.hoglake.persistence.CatalogRepo
@@ -16,7 +14,6 @@ import com.posthog.hoglake.persistence.CommitLockPath
 import com.posthog.hoglake.persistence.Locks
 import com.posthog.hoglake.persistence.MaintenanceRunStore
 import com.posthog.hoglake.persistence.OffsetRepo
-import com.posthog.hoglake.persistence.PartialResult
 import com.posthog.hoglake.persistence.Pg
 import io.github.oshai.kotlinlogging.KotlinLogging
 import org.jdbi.v3.core.Handle
@@ -765,72 +762,69 @@ class ExpiryService(
         catalog: String,
         batchSize: Int,
         trigger: MaintenanceTrigger,
-    ): ExpiryResult =
-        runStore.recorded(catalog, MaintenanceTask.EXPIRY, trigger) {
-            runSweep(catalog, batchSize)
+    ): ExpiryResult = ExpiryExecutor.runOnce(storage, catalog, batchSize, trigger)
+
+    private val storage =
+        object : ExpiryStorage<Long> {
+            override fun recorded(
+                catalog: String,
+                trigger: MaintenanceTrigger,
+                block: () -> ExpiryResult,
+            ): ExpiryResult = runStore.recorded(catalog, MaintenanceTask.EXPIRY, trigger, block)
+
+            override fun prepare(catalog: String): Pair<Long, Long> {
+                val pre = jdbi.withHandleUnchecked { h -> CatalogRepo.require(h, catalog) }
+                return pre.catalogId to pre.earliestSnapshotId
+            }
+
+            override fun advanceFloor(
+                catalog: String,
+                context: Long,
+                batchSize: Int,
+            ): ExpiryAdvanceAttempt = advanceWithHalving(catalog, batchSize)
+
+            override fun purge(
+                catalog: String,
+                context: Long,
+                knownFloor: Long,
+            ): ExpiryPurgeOutcome = this@ExpiryService.purge(catalog, context, knownFloor)
+
+            override fun onPurgeMetrics(
+                catalog: String,
+                purge: ExpiryPurgeOutcome,
+            ) {
+                Metrics.expiryHalvings(catalog, "purge", purge.halvings)
+                ExpiryGauges.publish(catalog, purge.remaining)
+            }
+
+            override fun onAdvanceError(
+                catalog: String,
+                error: Throwable,
+                advanceHalvings: Long,
+                purge: ExpiryPurgeOutcome,
+            ) {
+                log.error(error) {
+                    "expiry: the floor advance failed for catalog '$catalog' after $advanceHalvings " +
+                        "halvings; the purge still ran and removed ${purge.dataRows} data-file rows " +
+                        "(${purge.remaining} left eligible)"
+                }
+            }
         }
 
-    private fun runSweep(
+    private fun advanceWithHalving(
         catalog: String,
         batchSize: Int,
-    ): ExpiryResult {
-        // Validation and catalog resolution still audit their failure
-        // and rethrow unchanged, which is what the API's error mapping
-        // and the ledger's `failed` row have always depended on.
-        val pre =
-            try {
-                if (batchSize <= 0) {
-                    throw HoglakeException.Validation("batch size must be positive (got $batchSize)")
-                }
-                // Resolved BEFORE phase A and outside its transaction,
-                // because phase B needs the id whether or not phase A
-                // succeeds — and the floor this read saw is what a
-                // phase-B that cannot read its own is reported with.
-                jdbi.withHandleUnchecked { h -> CatalogRepo.require(h, catalog) }
-            } catch (e: Throwable) {
-                Audit.event("expiry", catalog, null, Audit.failureOutcome(e), e.message)
-                throw e
-            }
-        val catalogId = pre.catalogId
-        val knownFloor = pre.earliestSnapshotId
-        // PHASE A: the floor advance, one transaction under the
-        // per-catalog commit lock, with the retirement shape's
-        // halve-on-timeout.
-        var advance: Advance? = null
-        var advanceError: Throwable? = null
+    ): ExpiryAdvanceAttempt {
         var batch = batchSize
         var advanceHalvings = 0L
-        while (advance == null) {
+        while (true) {
             try {
-                advance = advanceFloor(catalog, batch)
+                return ExpiryAdvanceAttempt.Succeeded(advanceFloor(catalog, batch).copy(halvings = advanceHalvings))
             } catch (e: Throwable) {
                 val halved = batch / 2
                 if (isStatementBound(e) && halved >= 1) {
-                    // THE RETIREMENT SHAPE, and the reason this loop
-                    // exists at all: [advanceBoundMs] bounds each of
-                    // phase A's statements, and the one that can exceed
-                    // it is the snapshot range delete with its
-                    // `hog_snapshot_change` cascade. Its cost is
-                    // O(batch x change rows per snapshot), a product the
-                    // sweep cannot know in advance — a catch-up sweep on
-                    // a catalog with many change rows per snapshot is
-                    // exactly the case the bound fires on, and it is
-                    // also the case where making no progress is worst.
-                    // Halving converges in at most log2(batch) attempts
-                    // and the floor is monotone, so every attempt that
-                    // commits is progress that the next sweep builds on.
                     advanceHalvings++
                     Metrics.expiryHalvings(catalog, "advance", 1)
-                    // NO PAUSE AND NO RUN BUDGET here, unlike
-                    // `RetirementService`'s loop, and that is a judgement
-                    // rather than an oversight: the ladder is bounded at
-                    // log2(batch) rungs, a rolled-back rung held the
-                    // commit lock only for its own statement bound
-                    // (1,363 ms at the defaults), and the corrected
-                    // cascade arithmetic below makes a rung firing at all
-                    // near-theoretical on a prod-us-shaped catalog. If this
-                    // counter ever runs hot the pause is the next thing
-                    // to add, and the duty cycle is what it would protect.
                     log.warn(e) {
                         "expiry: the floor advance for catalog '$catalog' hit its ${advanceBoundMs}ms " +
                             "statement bound at a batch of $batch snapshots and rolled back; halving to " +
@@ -841,161 +835,10 @@ class ExpiryService(
                     batch = halved
                     continue
                 }
-                advanceError = e
-                break
+                return ExpiryAdvanceAttempt.Failed(e, advanceHalvings)
             }
         }
-        // PHASE B: the file purge, outside the lock, paged.
-        //
-        // UNCONDITIONAL — not gated on `advance.advanced`, and not gated
-        // on phase A having SUCCEEDED. A previous sweep may have left
-        // eligible rows (its budget expired, a page failed, the pod died
-        // between the phases), and the floor they are below is already
-        // committed, so a sweep that advances nothing is still the thing
-        // that has to drain them. And phase A now FAILS precisely when
-        // the backlog is largest, since that is when its statement bound
-        // fires; skipping the purge there would starve it forever while
-        // the ledger said only `failed`.
-        val purge = purge(catalog, catalogId, knownFloor)
-        Metrics.expiryPurgeRows(catalog, purge.dataRows + purge.deleteRows)
-        Metrics.expiryPurgeFailures(catalog, purge.failures)
-        Metrics.expiryHalvings(catalog, "purge", purge.halvings)
-        ExpiryGauges.publish(catalog, purge.remaining)
-        if (purge.truncated) Metrics.expiryPurgeTruncated(catalog)
-        advanceError?.let { e ->
-            // The run FAILED and says so — the floor did not move — but
-            // what the purge did is still recorded, both as metrics
-            // above and on the ledger row through [PartialResult], so an
-            // operator reading `GET /maintenance/runs` is not told the
-            // sweep did nothing when it drained ten thousand rows.
-            Metrics.expiryAdvanceFailures(catalog)
-            Audit.event("expiry", catalog, null, Audit.failureOutcome(e), e.message)
-            log.error(e) {
-                "expiry: the floor advance failed for catalog '$catalog' after $advanceHalvings " +
-                    "halvings; the purge still ran and removed ${purge.dataRows} data-file rows " +
-                    "(${purge.remaining} left eligible)"
-            }
-            throw advanceFailure(
-                e,
-                Advance(catalogId, 0, purge.floor, null, 0, advanceHalvings).toResult(purge),
-            )
-        }
-        val result = advance!!.copy(halvings = advanceHalvings).toResult(purge)
-        // The floored-by page-worthy warn lives HERE, outside the sweep
-        // transaction (and outside the advisory lock): the data is already
-        // in the result, and log I/O must never ride the commit tail.
-        result.flooredByConsumer?.let { consumer ->
-            log.warn {
-                "expiry for catalog '$catalog' floored by consumer '$consumer' " +
-                    "(earliest stays at ${result.newEarliestSnapshotId})"
-            }
-        }
-        // The purge's own metrics were emitted beside the purge (they
-        // have to be: that path is also reached when phase A threw and
-        // this line is not). Only the advance's counter belongs here.
-        Metrics.snapshotsExpired(catalog, result.snapshotsExpired)
-        // A sweep that DELETED consumer positions did work, even when it
-        // expired nothing — on a retention-null catalog that is the only
-        // work it can do, and logging it as "nothing to do" is how the
-        // stranded-offset release stayed invisible for as long as it did.
-        //
-        // The purge counters join the predicate for the same reason, and
-        // one of them is NOT a count of work: `purgeFailures` is a count
-        // of work that FAILED, and a sweep whose every page timed out
-        // reports zero of everything else. Reading that as "nothing to
-        // do" is precisely how the receipt purge's 58 GiB would have sat
-        // there looking idle (`Metrics.commitReceiptPurgeFailures`), so
-        // a failed page is loud here too — and so is a TRUNCATED one,
-        // which the console's `isQuietRun` already treated as loud while
-        // this predicate did not: a sweep that advanced nothing and
-        // stopped with rows left emitted no audit event while the
-        // console flagged it, which is the two surfaces disagreeing
-        // about the same row.
-        val zeroWork =
-            result.snapshotsExpired == 0L && result.dataFilesQueued == 0L &&
-                result.deleteFilesQueued == 0L && result.flooredByConsumer == null &&
-                result.offsetsReleased == 0L && result.purgeFailures == 0L &&
-                !result.purgeTruncated && result.advanceHalvings == 0L &&
-                result.purgeHalvings == 0L
-        if (zeroWork) {
-            log.debug { "expiry sweep for catalog '$catalog': nothing to do" }
-        } else {
-            Audit.event(
-                "expiry",
-                catalog,
-                null,
-                outcome = "ok",
-                detail =
-                    "snapshots_expired=${result.snapshotsExpired} " +
-                        "data_files_queued=${result.dataFilesQueued} " +
-                        "delete_files_queued=${result.deleteFilesQueued} " +
-                        "new_earliest=${result.newEarliestSnapshotId} " +
-                        "offsets_released=${result.offsetsReleased} " +
-                        "purge_pages=${result.purgePages} " +
-                        "purge_failures=${result.purgeFailures} " +
-                        "purge_truncated=${result.purgeTruncated} " +
-                        "purge_remaining=${result.purgeRemaining} " +
-                        "advance_halvings=${result.advanceHalvings} " +
-                        "purge_halvings=${result.purgeHalvings}" +
-                        (result.flooredByConsumer?.let { " floored_by_consumer=$it" } ?: ""),
-            )
-        }
-        return result
     }
-
-    /**
-     * What phase A committed. Carries [catalogId] because phase B runs
-     * on its own connection and must not re-resolve the catalog by name
-     * (a rename between the phases would send the purge at a different
-     * catalog, or at none).
-     */
-    private data class Advance(
-        val catalogId: Long,
-        val snapshotsExpired: Long,
-        val newEarliest: Long,
-        val flooredBy: String?,
-        val offsetsReleased: Long,
-        val halvings: Long = 0,
-    ) {
-        fun toResult(purge: Purge) =
-            ExpiryResult(
-                snapshotsExpired = snapshotsExpired,
-                // "Rows queued for cleanup this sweep", which is the
-                // rows phase B PURGED: the `hog_file_removal` insert
-                // rides the delete in one statement, so the two numbers
-                // are equal by construction and cannot drift. See
-                // [ExpiryResult.dataFilesPurged].
-                dataFilesQueued = purge.dataRows,
-                deleteFilesQueued = purge.deleteRows,
-                newEarliestSnapshotId = newEarliest,
-                flooredByConsumer = flooredBy,
-                offsetsReleased = offsetsReleased,
-                dataFilesPurged = purge.dataRows,
-                purgePages = purge.pages,
-                purgeFailures = purge.failures,
-                purgeTruncated = purge.truncated,
-                purgeRemaining = purge.remaining,
-                advanceHalvings = halvings,
-                purgeHalvings = purge.halvings,
-            )
-    }
-
-    /**
-     * What phase B did, across both file arms, plus [floor] — the floor
-     * it read, so a sweep whose phase A FAILED can still report where
-     * the floor actually stands instead of a zero that reads like a
-     * catalog that has never expired.
-     */
-    private data class Purge(
-        val dataRows: Long = 0,
-        val deleteRows: Long = 0,
-        val pages: Long = 0,
-        val failures: Long = 0,
-        val halvings: Long = 0,
-        val truncated: Boolean = false,
-        val remaining: Long? = 0,
-        val floor: Long = 0,
-    )
 
     /**
      * One arm's walk, counted BY TABLE rather than by whose arm it is.
@@ -1033,7 +876,7 @@ class ExpiryService(
     private fun advanceFloor(
         catalog: String,
         batch: Int,
-    ): Advance =
+    ): ExpiryAdvanceOutcome =
         jdbi.inTransactionUnchecked { h ->
             val pre = CatalogRepo.require(h, catalog)
             Locks.acquireCatalogCommitLock(h, pre.catalogId, pre.name, CommitLockPath.EXPIRY)
@@ -1066,28 +909,6 @@ class ExpiryService(
      */
     private fun isStatementBound(e: Throwable): Boolean =
         e is UnableToExecuteStatementException && Pg.isQueryCanceled(e)
-
-    /**
-     * The phase-A failure, carrying what phase B managed anyway.
-     *
-     * `MaintenanceRunStore.PartialResult` is the repo's mechanism for
-     * exactly this — "a ledger row saying it did nothing is a lie an
-     * operator acts on" — and the run still records as `failed` with the
-     * original error text. A `HoglakeException` is rethrown UNWRAPPED:
-     * its subclass is what the API's error mapping reads, and turning a
-     * 422 into a 500 to attach a counter would be a bad trade. Every
-     * other throwable already maps to a 500, so wrapping one changes
-     * nothing a client can see.
-     */
-    private fun advanceFailure(
-        e: Throwable,
-        partial: ExpiryResult,
-    ): Throwable = if (e is HoglakeException) e else AdvanceFailed(e, partial)
-
-    private class AdvanceFailed(
-        cause: Throwable,
-        override val partial: Any?,
-    ) : RuntimeException(cause.message, cause), PartialResult
 
     /**
      * PHASE A: advance the floor. Runs on [h], inside the one
@@ -1261,7 +1082,7 @@ class ExpiryService(
         h: Handle,
         cat: CatalogInfo,
         batchSize: Int,
-    ): Advance {
+    ): ExpiryAdvanceOutcome {
         // FIRST, and deliberately ABOVE the retention check below.
         //
         // An offset left on an incarnation that atomic replacement
@@ -1295,7 +1116,7 @@ class ExpiryService(
 
         val retention =
             cat.snapshotRetentionSeconds
-                ?: return Advance(cat.catalogId, 0, cat.earliestSnapshotId, null, offsetsReleased)
+                ?: return ExpiryAdvanceOutcome(0, cat.earliestSnapshotId, null, offsetsReleased)
 
         // Oldest snapshot still inside the retention window; everything
         // below it is expirable time-wise.
@@ -1338,21 +1159,20 @@ class ExpiryService(
                 null
             }
 
-        val unfloored =
-            minOf(
-                firstFresh ?: Long.MAX_VALUE,
-                cat.headSnapshotId,
-                cat.earliestSnapshotId + batchSize,
+        val plan =
+            ExpiryFloorPlan.compute(
+                earliestSnapshotId = cat.earliestSnapshotId,
+                headSnapshotId = cat.headSnapshotId,
+                batchSize = batchSize,
+                firstFresh = firstFresh,
+                minOffset = minOffset,
             )
-        val newEarliest = minOf(unfloored, minOffset?.second ?: Long.MAX_VALUE)
-        val flooredBy =
-            minOffset
-                ?.takeIf { it.second < unfloored && unfloored > cat.earliestSnapshotId }
-                ?.first
+        val newEarliest = plan.newEarliest
+        val flooredBy = plan.flooredByConsumer
         // NOTE: no logging in here — this runs inside the sweep transaction
         // under the catalog commit lock; runOnce warns AFTER commit.
-        if (newEarliest <= cat.earliestSnapshotId) {
-            return Advance(cat.catalogId, 0, cat.earliestSnapshotId, flooredBy, offsetsReleased)
+        if (!plan.shouldAdvance) {
+            return ExpiryAdvanceOutcome(0, cat.earliestSnapshotId, flooredBy, offsetsReleased)
         }
 
         // STEPS 1 AND 2 — the delete-vector and data-file arms — USED TO
@@ -1420,8 +1240,7 @@ class ExpiryService(
                 .execute()
         }
 
-        return Advance(
-            catalogId = cat.catalogId,
+        return ExpiryAdvanceOutcome(
             snapshotsExpired = snapshotsExpired.toLong(),
             newEarliest = newEarliest,
             flooredBy = flooredBy,
@@ -1538,7 +1357,7 @@ class ExpiryService(
         catalog: String,
         catalogId: Long,
         knownFloor: Long,
-    ): Purge {
+    ): ExpiryPurgeOutcome {
         // A budget of 0 needs no special case: the deadline is already
         // past, so the first arm stops on it before its first page and
         // the sweep reports `purge_truncated` with the rows it left —
@@ -1565,17 +1384,17 @@ class ExpiryService(
                 // whose phase A also failed reported
                 // `new_earliest_snapshot_id = 0`, which is the "zero that
                 // reads like a catalog that has never expired" that
-                // [Purge.floor] exists to prevent. Purging against it
+                // [ExpiryPurgeOutcome.floor] exists to prevent. Purging against it
                 // would in fact be SOUND (the floor is monotone, so a
                 // stale value is at or below the committed one, which
                 // makes the predicate strictly conservative) — but this
                 // path has already failed to read the database once, and
                 // one counted failure is a better answer than a page.
-                return Purge(failures = 1, truncated = true, floor = knownFloor)
+                return ExpiryPurgeOutcome(failures = 1, truncated = true, floor = knownFloor)
             }
-                ?: return Purge() // dropped between the phases; nothing to purge
+                ?: return ExpiryPurgeOutcome() // dropped between the phases; nothing to purge
         // See the KDoc: no ended row can sit at or below a floor of 0.
-        if (floor <= 0) return Purge(floor = floor)
+        if (floor <= 0) return ExpiryPurgeOutcome(floor = floor)
 
         // The superseded-vector arm, probed first so a catalog with no
         // such rows — every append-only writer's catalog, which is all
@@ -1633,7 +1452,7 @@ class ExpiryService(
                     )
             }
         }
-        return Purge(
+        return ExpiryPurgeOutcome(
             dataRows = data.dataRows,
             deleteRows = vectorRows,
             pages = data.pages + vectors.pages,

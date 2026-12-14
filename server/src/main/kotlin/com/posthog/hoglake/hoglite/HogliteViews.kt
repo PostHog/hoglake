@@ -5,12 +5,12 @@ import com.posthog.hoglake.model.HoglakeException
 import com.posthog.hoglake.model.NamespaceInfo
 import com.posthog.hoglake.model.ViewInfo
 import com.posthog.hoglake.model.WriteReplay
-import com.posthog.hoglake.observability.Audit
 import com.posthog.hoglake.service.CollidingNames
 import com.posthog.hoglake.service.Identifiers
 import com.posthog.hoglake.service.NameResolution
 import com.posthog.hoglake.service.ViewBackend
 import com.posthog.hoglake.service.ViewPage
+import com.posthog.hoglake.service.ViewProtocol
 import com.posthog.hoglake.service.ViewResponseBudget
 import com.posthog.hoglake.service.requireOperationMetadata
 import com.posthog.hoglake.store.NamespaceFence
@@ -42,27 +42,9 @@ internal class HogliteViews(
         expectedDialect: String?,
         namespaceFence: NamespaceFence?,
     ): ViewInfo =
-        Audit.audited(
-            if (replace) "view_replace" else "view_create",
-            catalog,
-            "$namespace.$name",
-            detail = { "dialect=$dialect" },
-            actor = { author },
-            message = { message },
-        ) {
+        ViewProtocol.auditedCreate(catalog, namespace, name, dialect, author, message, replace) {
             store.catalogOperation(catalog) {
-                Identifiers.validate("view", name)
-                if (sql.isBlank()) throw HoglakeException.Validation("view sql must not be blank")
-                if (dialect.isBlank()) throw HoglakeException.Validation("view dialect must not be blank")
-                if (expectedViewUuid != null && !replace) {
-                    throw HoglakeException.Validation("expected_view_uuid requires replace=true")
-                }
-                if (expectedDialect != null) {
-                    if (!replace) throw HoglakeException.Validation("expected_dialect requires replace=true")
-                    if (expectedDialect.isBlank()) {
-                        throw HoglakeException.Validation("expected_dialect must not be blank")
-                    }
-                }
+                ViewProtocol.validateCreate(name, sql, dialect, replace, expectedViewUuid, expectedDialect)
                 val (ns, existing) =
                     if (replace && namespaceFence != null) {
                         val (liveNs, rows) =
@@ -105,19 +87,14 @@ internal class HogliteViews(
                         namespaceFence?.check(liveNs)
                         liveNs to (if (replace) viewMetadataRow(catalog, liveNs, name) else null)
                     }
-                if (expectedViewUuid != null && existing?.viewUuid != expectedViewUuid) {
-                    throw HoglakeException.CommitConflict(
-                        "view '$namespace.$name' expected_view_uuid mismatch",
-                    )
-                }
-                if (expectedDialect != null &&
-                    existing != null &&
-                    !existing.dialect.equals(expectedDialect, ignoreCase = true)
-                ) {
-                    throw HoglakeException.CommitConflict(
-                        "view '$namespace.$name' has dialect '${existing.dialect}', not '$expectedDialect'",
-                    )
-                }
+                ViewProtocol.checkReplaceExpectations(
+                    namespace,
+                    name,
+                    existing?.viewUuid,
+                    existing?.dialect,
+                    expectedViewUuid,
+                    expectedDialect,
+                )
 
                 val tx = HogliteTx()
                 if (namespaceFence != null) {
@@ -567,14 +544,7 @@ internal class HogliteViews(
         expectedViewUuid: UUID?,
         namespaceFence: NamespaceFence?,
     ): CommitResult =
-        Audit.audited(
-            "view_drop",
-            catalog,
-            "$namespace.$name",
-            detail = { "snapshot=${it.snapshotId}" },
-            actor = { author },
-            message = { message },
-        ) {
+        ViewProtocol.auditedDrop(catalog, namespace, name, author, message) {
             store.catalogOperation(catalog) {
                 requireOperationMetadata(author, message)
                 val (ns, view) =
@@ -613,9 +583,7 @@ internal class HogliteViews(
                                 ?: throw HoglakeException.NotFound("view '$namespace.$name' in catalog '$catalog'")
                         liveNs to found
                     }
-                if (expectedViewUuid != null && view.second != expectedViewUuid) {
-                    throw HoglakeException.CommitConflict("view '$namespace.$name' expected_view_uuid mismatch")
-                }
+                ViewProtocol.checkDropExpectedUuid(namespace, name, view.second, expectedViewUuid)
 
                 val tx = HogliteTx()
                 if (namespaceFence != null) store.addNamespaceFence(tx, namespaceFence)
@@ -665,14 +633,7 @@ internal class HogliteViews(
         namespaceFence: NamespaceFence?,
         maxResponseBytes: Int?,
     ): ViewInfo =
-        Audit.audited(
-            "view_rename",
-            catalog,
-            "$namespace.$name",
-            detail = { "new_name=$newName" },
-            actor = { author },
-            message = { message },
-        ) {
+        ViewProtocol.auditedRename(catalog, namespace, name, newName, author, message) {
             store.catalogOperation(catalog) {
                 Identifiers.validate("view", newName)
                 val (selectSql, selectArgs) = boundedViewSelect(maxResponseBytes, nameExpr = "?", nameArg = newName)

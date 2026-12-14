@@ -1,11 +1,19 @@
 plugins {
     kotlin("jvm") version "2.4.21"
     application
-    id("org.jlleitschuh.gradle.ktlint") version "12.1.2"
+    id("org.jlleitschuh.gradle.ktlint") version "15.0.0"
 }
 
 group = "com.posthog.hoglake"
 version = "1.4.12"
+
+// Pin the ktlint ENGINE separately from the Gradle plugin: plugin 15
+// defaults to a newer ktlint whose style flags ~11k existing lines
+// (chain wrapping, one-parameter-per-line). Moving the engine, and
+// reformatting the tree, is its own change.
+ktlint {
+    version.set("1.0.1")
+}
 
 repositories {
     mavenCentral()
@@ -250,12 +258,23 @@ tasks.test {
     // NPE otherwise arrives with no stack and no message, which makes a
     // failure report useless and any frame-based assertion unreliable.
     jvmArgs("-XX:+EnableDynamicAgentLoading", "-XX:-OmitStackTraceInFastThrow")
-    // One worker JVM runs the whole suite, and jazzer-junit's agent
+    // A worker JVM runs a whole share of the suite (all of it by default,
+    // one of -PtestForks' shares otherwise), and jazzer-junit's agent
     // scans the entire test classpath with ClassGraph when a @FuzzTest
     // class initializes. On Gradle's default worker heap that scan, late
     // in a full run, ran the JVM out of memory and killed the executor
     // partway through (#738). 3g completes the full suite with headroom.
     maxHeapSize = "3g"
+    // Parallel test JVMs, one test class at a time in each: `-PtestForks=N`
+    // (CI's server-test sets it; unset runs one JVM, as before). Each fork is a separate JVM with its own 3g heap and its own
+    // Testcontainers (Postgres, Silo), so N forks need roughly N x (3g +
+    // containers) of memory. Test classes may not share fixed ports, files
+    // or other machine-wide state; the suite binds ephemeral ports. Not the
+    // hoglite live tests: HogliteConformanceEngine picks a port with
+    // ServerSocket(0) and closes it before hoglited binds, so two forks
+    // can race for it; hoglite-live stays at one fork until the engine
+    // binds its own port and reports it.
+    maxParallelForks = providers.gradleProperty("testForks").map { it.toInt() }.getOrElse(1)
     testLogging {
         events("failed", "skipped")
         showStackTraces = true

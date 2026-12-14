@@ -21,12 +21,43 @@ jobs:
         with:
           distribution: temurin
           java-version: "25"
-          cache: gradle
+
+      # Per-job Gradle cache, saved only from main: see server-test in
+      # server.yml (#820).
+      - name: Restore Gradle cache
+        id: gradle-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ runner.arch }}-${{ github.workflow }}-${{ github.job }}-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties', '**/gradle/libs.versions.toml') }}
+          # Then any job's entry, so a new or renamed job starts warm.
+          restore-keys: |
+            gradle-${{ runner.os }}-${{ runner.arch }}-${{ github.workflow }}-${{ github.job }}-
+            gradle-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Warn on a Gradle cache miss
+        if: steps.gradle-cache.outputs.cache-matched-key == ''
+        run: >-
+          echo "::warning title=Gradle cache miss::No Gradle cache for this job yet,
+          so dependencies come from Maven Central. A 429 (Too Many Requests) from
+          repo.maven.apache.org in the Gradle step is a cold-cache flake, not a code
+          problem: re-run the job. See the Gradle cache comment in server.yml (#820)."
 
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
 
       - name: Live client suites
         run: bash ci/live-python.sh
+
+      - name: Save Gradle cache
+        if: success() && github.ref == 'refs/heads/main' && steps.gradle-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ steps.gradle-cache.outputs.cache-primary-key }}
 
       - name: Test reports and service logs
         if: always()
@@ -57,12 +88,43 @@ jobs:
         with:
           distribution: temurin
           java-version: "25"
-          cache: gradle
+
+      # Per-job Gradle cache, saved only from main: see server-test in
+      # server.yml (#820).
+      - name: Restore Gradle cache
+        id: gradle-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ runner.arch }}-${{ github.workflow }}-${{ github.job }}-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties', '**/gradle/libs.versions.toml') }}
+          # Then any job's entry, so a new or renamed job starts warm.
+          restore-keys: |
+            gradle-${{ runner.os }}-${{ runner.arch }}-${{ github.workflow }}-${{ github.job }}-
+            gradle-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Warn on a Gradle cache miss
+        if: steps.gradle-cache.outputs.cache-matched-key == ''
+        run: >-
+          echo "::warning title=Gradle cache miss::No Gradle cache for this job yet,
+          so dependencies come from Maven Central. A 429 (Too Many Requests) from
+          repo.maven.apache.org in the Gradle step is a cold-cache flake, not a code
+          problem: re-run the job. See the Gradle cache comment in server.yml (#820)."
 
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
 
       - name: Live millrace suite
         run: bash ci/live-millrace.sh
+
+      - name: Save Gradle cache
+        if: success() && github.ref == 'refs/heads/main' && steps.gradle-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ steps.gradle-cache.outputs.cache-primary-key }}
 
       - name: Test reports and service logs
         if: always()
