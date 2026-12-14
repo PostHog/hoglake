@@ -190,7 +190,8 @@ internal class BoundCatalogStore(
         namespaceFence: NamespaceFence?,
     ): TableInfo {
         val stored = grant.write(catalog, namespace)
-        return inner.createTable(catalog, stored, name, columns, author, message, namespaceFence)
+        val fence = namespaceFence ?: grant.fence(catalog, namespace)
+        return inner.createTable(catalog, stored, name, columns, author, message, fence)
     }
 
     override fun createOrReplaceTable(
@@ -207,6 +208,7 @@ internal class BoundCatalogStore(
         namespaceFence: NamespaceFence?,
     ): TableInfo {
         val stored = grant.write(catalog, namespace)
+        val fence = namespaceFence ?: grant.fence(catalog, namespace)
         return inner.createOrReplaceTable(
             catalog,
             stored,
@@ -218,7 +220,7 @@ internal class BoundCatalogStore(
             initialFiles,
             author,
             message,
-            namespaceFence,
+            fence,
         )
     }
 
@@ -267,7 +269,8 @@ internal class BoundCatalogStore(
         namespaceFence: NamespaceFence?,
     ): CommitResult {
         val stored = grant.write(catalog, namespace)
-        return inner.dropTable(catalog, stored, table, expectedTableUuid, author, message, namespaceFence)
+        val fence = namespaceFence ?: grant.fence(catalog, namespace)
+        return inner.dropTable(catalog, stored, table, expectedTableUuid, author, message, fence)
     }
 
     override fun truncateTable(
@@ -280,7 +283,8 @@ internal class BoundCatalogStore(
         namespaceFence: NamespaceFence?,
     ): CommitResult {
         val stored = grant.write(catalog, namespace)
-        return inner.truncateTable(catalog, stored, table, expectedTableUuid, author, message, namespaceFence)
+        val fence = namespaceFence ?: grant.fence(catalog, namespace)
+        return inner.truncateTable(catalog, stored, table, expectedTableUuid, author, message, fence)
     }
 
     // ---- files and changefeed --------------------------------------------
@@ -368,10 +372,12 @@ internal class BoundCatalogStore(
         namespaceFence: NamespaceFence?,
     ): CommitResult {
         grant.mutation(catalog, scopedAllowed = true)
-        for (append in request.appends) grant.write(catalog, append.namespace)
-        for (delete in request.deletes) grant.write(catalog, delete.namespace)
-        for (ends in request.fileEnds.orEmpty()) grant.write(catalog, ends.namespace)
-        return inner.commit(catalog, request, userAgent, allowedAppendTableUuids, namespaceFence)
+        val touched = linkedSetOf<String>()
+        for (append in request.appends) touched += grant.write(catalog, append.namespace)
+        for (delete in request.deletes) touched += grant.write(catalog, delete.namespace)
+        for (ends in request.fileEnds.orEmpty()) touched += grant.write(catalog, ends.namespace)
+        val fence = namespaceFence ?: touched.singleOrNull()?.let { grant.fence(catalog, it) }
+        return inner.commit(catalog, request, userAgent, allowedAppendTableUuids, fence)
     }
 
     /** A receipt names an operation and no namespace. */

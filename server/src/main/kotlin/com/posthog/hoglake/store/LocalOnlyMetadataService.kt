@@ -1138,8 +1138,15 @@ internal object LocalOnlyMetadataService {
                 author = caller.subject,
                 message = "rename view",
                 namespaceFence = fence,
+                maxResponseBytes = SCOPED_TABLE_MAX_BYTES,
             )
-        return LocalOnlyResult(200, wireJson.writeValueAsString(renamed.toLocalViewResp()))
+        val bytes = wireJson.writeValueAsBytes(renamed.toLocalViewResp())
+        if (bytes.size > SCOPED_TABLE_MAX_BYTES) {
+            throw HoglakeException.BackendResultTooLarge(
+                "view metadata exceeds the dedicated read budget ($SCOPED_TABLE_MAX_BYTES bytes)",
+            )
+        }
+        return LocalOnlyResult(200, String(bytes))
     }
 
     private fun parseColumnDef(node: JsonNode): ColumnDefDto {

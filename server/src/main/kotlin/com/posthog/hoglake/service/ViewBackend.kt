@@ -101,5 +101,6 @@ interface ViewBackend {
         author: String? = null,
         message: String? = null,
         namespaceFence: NamespaceFence? = null,
+        maxResponseBytes: Int? = null,
     ): ViewInfo
 }

@@ -152,6 +152,7 @@ internal class BoundAlters(
         namespaceFence: NamespaceFence?,
     ): TableInfo {
         val stored = grant.write(catalog, namespace)
+        val fence = namespaceFence ?: grant.fence(catalog, namespace)
         return inner.alterTable(
             catalog,
             stored,
@@ -161,7 +162,7 @@ internal class BoundAlters(
             readSnapshot,
             author,
             message,
-            namespaceFence,
+            fence,
         )
     }
 }
@@ -184,6 +185,7 @@ internal class BoundViews(
         namespaceFence: NamespaceFence?,
     ): ViewInfo {
         val stored = grant.write(catalog, namespace)
+        val fence = namespaceFence ?: grant.fence(catalog, namespace)
         return inner.create(
             catalog,
             stored,
@@ -195,7 +197,7 @@ internal class BoundViews(
             replace,
             expectedViewUuid,
             expectedDialect,
-            namespaceFence,
+            fence,
         )
     }
 
@@ -240,7 +242,8 @@ internal class BoundViews(
         namespaceFence: NamespaceFence?,
     ): CommitResult {
         val stored = grant.write(catalog, namespace)
-        return inner.drop(catalog, stored, name, author, message, expectedViewUuid, namespaceFence)
+        val fence = namespaceFence ?: grant.fence(catalog, namespace)
+        return inner.drop(catalog, stored, name, author, message, expectedViewUuid, fence)
     }
 
     override fun rename(
@@ -251,9 +254,11 @@ internal class BoundViews(
         author: String?,
         message: String?,
         namespaceFence: NamespaceFence?,
+        maxResponseBytes: Int?,
     ): ViewInfo {
         val stored = grant.write(catalog, namespace)
-        return inner.rename(catalog, stored, name, newName, author, message, namespaceFence)
+        val fence = namespaceFence ?: grant.fence(catalog, namespace)
+        return inner.rename(catalog, stored, name, newName, author, message, fence, maxResponseBytes)
     }
 }
 

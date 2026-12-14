@@ -4,6 +4,7 @@ import com.posthog.hoglake.model.HoglakeException
 import com.posthog.hoglake.model.NamespaceContainment
 import com.posthog.hoglake.model.NamespaceInfo
 import com.posthog.hoglake.store.CatalogStore
+import com.posthog.hoglake.store.NamespaceFence
 import io.ktor.server.application.ApplicationCall
 import java.time.Instant
 import java.util.Optional
@@ -114,6 +115,20 @@ internal class StoreGrant private constructor(
         name: String,
         namespace: String,
     ): String = mustHold(name, namespace, Scope.WRITE)
+
+    /**
+     * For a scoped caller, the [NamespaceFence] authorized for [namespace]
+     * (its live `namespaceId` and `containment` when the grant authorized it),
+     * or null for non-scoped callers.
+     */
+    fun fence(
+        name: String,
+        namespace: String,
+    ): NamespaceFence? {
+        if (scoped == null) return null
+        val ns = held(name, namespace) ?: return null
+        return NamespaceFence(ns.namespaceId, ns.containment)
+    }
 
     /** A write that leaves the scoped caller rule unchanged. */
     fun mutation(

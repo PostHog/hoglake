@@ -3271,7 +3271,7 @@ class HogliteCatalogStore(
     ): CommitResult =
         catalogOperation(catalog) {
             requireOperationMetadata(author, message)
-            val t = liveTable(catalog, namespace, table)
+            val (_, _, t) = headTableRow(catalog, namespace, table, namespaceFence = namespaceFence)
             if (expectedTableUuid != null && t.tableUuid != expectedTableUuid) {
                 throw HoglakeException.TableRecreated(
                     "table '${t.namespace}.${t.name}' no longer has the expected UUID: it was " +

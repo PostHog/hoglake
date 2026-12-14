@@ -366,6 +366,8 @@ internal class RecordingStores(
 
     private fun idOf(name: Any?): Long = name.hashCode().toLong()
 
+    fun fenceOf(name: String): NamespaceFence? = contained[name]?.let { NamespaceFence(idOf(name), it) }
+
     /** The [contained] key [name] resolves to by fold, as a store resolves it. */
     private fun key(name: Any?): String? = contained.keys.firstOrNull { Identifiers.foldEquals(it, name as String) }
 

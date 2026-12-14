@@ -480,7 +480,20 @@ class BoundStoreTest {
                     stores.calls.clear()
                     val given = arguments(op, "alpha", namespace)
                     val refusal = BoundStoreCalls.call(views.getValue(op.type), op, given)
-                    val reached = RecordingStores.Call(op.name, given) in stores.calls
+                    val expectedArgs =
+                        if (op.rule in setOf(Rule.WRITE, Rule.BODY)) {
+                            val fenceIdx =
+                                op.fn.parameters.drop(1).indexOfFirst { it.type.classifier == NamespaceFence::class }
+                            val expectedFence = stores.fenceOf(namespace)
+                            if (fenceIdx >= 0 && given[fenceIdx] == null && expectedFence != null) {
+                                given.toMutableList().apply { this[fenceIdx] = expectedFence }
+                            } else {
+                                given
+                            }
+                        } else {
+                            given
+                        }
+                    val reached = RecordingStores.Call(op.name, expectedArgs) in stores.calls
                     val what = "$op in '$namespace' under $mode"
                     if (BoundStoreCalls.reaches(op, namespace, readable, writable)) {
                         // The lookup answers from what the request already read.
@@ -872,5 +885,17 @@ class BoundStoreTest {
         val denials = registry.find("hoglake_auth_denials_total").counters()
         assertThat(denials.map { "${it.id.getTag("catalog")}/${it.id.getTag("scope")}/${it.id.getTag("reason")}" })
             .containsExactly("alpha/read/forbidden")
+    }
+
+    @Test
+    fun `ordinary scoped table drop carries the authorized namespace fence into the backend`() {
+        val stores = RecordingStores(contained)
+        val (status, _) =
+            request(AuthMode.ENFORCE, scoped(), stores) { views ->
+                views.view<CatalogStore>().dropTable("alpha", "mine", "events", null, "alice", "drop")
+            }
+        assertThat(status).isEqualTo(HttpStatusCode.OK)
+        val dropCall = stores.calls.single { it.name == "CatalogStore.dropTable" }
+        assertThat(dropCall.arguments.last()).isEqualTo(stores.fenceOf("mine"))
     }
 }

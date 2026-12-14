@@ -382,6 +382,7 @@ class ViewService(
         author: String?,
         message: String?,
         namespaceFence: NamespaceFence?,
+        maxResponseBytes: Int?,
     ): ViewInfo =
         Audit.audited(
             "view_rename",
@@ -398,10 +399,68 @@ class ViewService(
                 val ns = requireNamespace(h, cat.catalogId, catalog, namespace)
                 namespaceFence?.check(ns)
                 val view =
-                    ViewRepo.findLiveByName(h, cat.catalogId, ns.namespaceId, ns.name, name)
-                        ?: throw HoglakeException.NotFound(
-                            "view '$namespace.$name' in catalog '$catalog'",
+                    if (maxResponseBytes != null) {
+                        val budget = (maxResponseBytes - 256).coerceAtLeast(1).toLong()
+                        val candidates =
+                            h.createQuery(
+                                """
+                                SELECT view_id, view_uuid, name, dialect,
+                                       CASE WHEN octet_length(:newName) + octet_length(dialect) +
+                                                 octet_length(sql) > :budget
+                                            THEN NULL ELSE sql END AS sql
+                                FROM hog_view
+                                WHERE catalog_id = :catalogId AND namespace_id = :namespaceId
+                                  AND lower(name) = lower(:name) AND end_snapshot IS NULL
+                                ORDER BY (name = :name) DESC, name ASC
+                                LIMIT :limit
+                                """,
+                            )
+                                .bind("newName", newName)
+                                .bind("budget", budget)
+                                .bind("catalogId", cat.catalogId)
+                                .bind("namespaceId", ns.namespaceId)
+                                .bind("name", name)
+                                .bind("limit", NameResolution.CANDIDATE_LIMIT)
+                                .map { rs, _ ->
+                                    Pair(
+                                        rs.getString("sql"),
+                                        Triple(
+                                            rs.getLong("view_id"),
+                                            rs.getObject("view_uuid", UUID::class.java),
+                                            rs.getString("name") to rs.getString("dialect"),
+                                        ),
+                                    )
+                                }
+                                .list()
+                        val matched =
+                            NameResolution.resolve(
+                                "view",
+                                name,
+                                candidates,
+                                NameResolution.inNamespace(ns.name),
+                            ) { it.second.third.first }
+                                ?: throw HoglakeException.NotFound(
+                                    "view '$namespace.$name' in catalog '$catalog'",
+                                )
+                        val sqlText =
+                            matched.first
+                                ?: throw HoglakeException.BackendResultTooLarge(
+                                    "view metadata exceeds the dedicated read budget ($maxResponseBytes bytes)",
+                                )
+                        ViewInfo(
+                            viewId = matched.second.first,
+                            viewUuid = matched.second.second,
+                            namespace = ns.name,
+                            name = matched.second.third.first,
+                            dialect = matched.second.third.second,
+                            sql = sqlText,
                         )
+                    } else {
+                        ViewRepo.findLiveByName(h, cat.catalogId, ns.namespaceId, ns.name, name)
+                            ?: throw HoglakeException.NotFound(
+                                "view '$namespace.$name' in catalog '$catalog'",
+                            )
+                    }
                 if (view.name == newName) {
                     return@inTransactionUnchecked view
                 }

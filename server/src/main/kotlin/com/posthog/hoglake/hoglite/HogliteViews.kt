@@ -630,6 +630,7 @@ internal class HogliteViews(
         author: String?,
         message: String?,
         namespaceFence: NamespaceFence?,
+        maxResponseBytes: Int?,
     ): ViewInfo =
         Audit.audited(
             "view_rename",
@@ -643,18 +644,53 @@ internal class HogliteViews(
                 Identifiers.validate("view", newName)
                 val ns = store.liveNamespace(catalog, namespace)
                 if (namespaceFence != null) {
-                    if (ns.namespaceId != namespaceFence.expectedNamespaceId) {
-                        throw HoglakeException.CommitConflict(
-                            "namespace '${ns.name}' no longer has the expected identity",
-                        )
-                    }
-                    if (ns.containment != namespaceFence.expectedContainment) {
-                        throw HoglakeException.Forbidden("access denied")
-                    }
+                    namespaceFence.check(ns)
                 }
                 val view =
-                    viewRow(catalog, ns, name)
-                        ?: throw HoglakeException.NotFound("view '$namespace.$name' in catalog '$catalog'")
+                    if (maxResponseBytes != null) {
+                        val budget = (maxResponseBytes - 256).coerceAtLeast(1).toLong()
+                        val rows =
+                            store.queryCatalog(
+                                catalog,
+                                "SELECT id, view_uuid, dialect, " +
+                                    "CASE WHEN length(CAST(? AS BLOB)) + length(CAST(dialect AS BLOB)) + " +
+                                    "length(CAST(sql_text AS BLOB)) > ? THEN NULL ELSE sql_text END, " +
+                                    "name FROM views " +
+                                    "WHERE namespace = ? AND namespace_id = ? AND name = ? COLLATE NOCASE " +
+                                    "AND dropped_snapshot IS NULL ORDER BY name = ? DESC, name " +
+                                    "LIMIT ${NameResolution.CANDIDATE_LIMIT}",
+                                newName,
+                                budget,
+                                ns.name,
+                                ns.namespaceId,
+                                name,
+                                name,
+                            ).rows
+                        val row =
+                            NameResolution.resolve(
+                                "view",
+                                name,
+                                rows,
+                                NameResolution.inNamespace(ns.name),
+                            ) { it[4].asString() }
+                                ?: throw HoglakeException.NotFound("view '$namespace.$name' in catalog '$catalog'")
+                        val sqlText =
+                            row[3]?.asString()
+                                ?: throw HoglakeException.BackendResultTooLarge(
+                                    "view metadata exceeds the dedicated read budget ($maxResponseBytes bytes)",
+                                )
+                        ViewInfo(
+                            viewId = row[0].asLong(),
+                            viewUuid = UUID.fromString(row[1].asString()),
+                            namespace = ns.name,
+                            name = row[4].asString(),
+                            dialect = row[2].asString(),
+                            sql = sqlText,
+                        )
+                    } else {
+                        viewRow(catalog, ns, name)
+                            ?: throw HoglakeException.NotFound("view '$namespace.$name' in catalog '$catalog'")
+                    }
                 if (view.name == newName) {
                     return@catalogOperation view
                 }

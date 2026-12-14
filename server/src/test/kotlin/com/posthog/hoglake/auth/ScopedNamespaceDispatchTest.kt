@@ -776,13 +776,20 @@ class ScopedNamespaceDispatchTest {
                     author: String?,
                     message: String?,
                     namespaceFence: NamespaceFence?,
+                    maxResponseBytes: Int?,
                 ): ViewInfo {
                     callCount++
                     val nsInfo = findNs(namespace)
                     lastNamespaceFence = namespaceFence
                     namespaceFence?.check(nsInfo)
                     val ns = nsInfo.name
-                    val existing = views.remove(ns to name) ?: throw HoglakeException.NotFound("view '$name'")
+                    val existing = views[ns to name] ?: throw HoglakeException.NotFound("view '$name'")
+                    if (maxResponseBytes != null &&
+                        newName.length + existing.dialect.length + existing.sql.length + 256 > maxResponseBytes
+                    ) {
+                        throw HoglakeException.BackendResultTooLarge("view exceeds budget")
+                    }
+                    views.remove(ns to name)
                     val renamed = existing.copy(name = newName)
                     views[ns to newName] = renamed
                     return renamed
@@ -1524,6 +1531,16 @@ class ScopedNamespaceDispatchTest {
                     header(HttpHeaders.Authorization, "Bearer $rwTok")
                 }
             assertThat(hugeGet.status).isEqualTo(HttpStatusCode.UnprocessableEntity)
+
+            // View rename also enforces the 256 KiB budget before committing the rename.
+            val hugeRename =
+                client.post("$base/namespaces/reports/views/b_huge/rename") {
+                    header(HttpHeaders.Authorization, "Bearer $rwTok")
+                    setBody("""{"new_name":"b_huge_renamed"}""")
+                }
+            assertThat(hugeRename.status).isEqualTo(HttpStatusCode.UnprocessableEntity)
+            assertThat(fake.views).containsKey("reports" to "b_huge")
+            assertThat(fake.views).doesNotContainKey("reports" to "b_huge_renamed")
 
             val list1 =
                 mapper.readTree(
