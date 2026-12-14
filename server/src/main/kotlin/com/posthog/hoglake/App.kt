@@ -260,7 +260,7 @@ class App private constructor(
      * same predicate the refusal prices on, and stating it at this call
      * site is how the two could quietly diverge.
      */
-    private val cleanupService by lazy {
+    internal val cleanupService by lazy {
         CleanupService(jdbi, removalStore, cfg)
     }
 
@@ -421,7 +421,7 @@ class App private constructor(
             null -> if (postgresReady()) initializePostgresServices()
             MaintenanceService.COMPACTION -> compactionService
             MaintenanceService.EXPIRY -> Unit
-            MaintenanceService.CLEANUP -> cleanupService
+            MaintenanceService.CLEANUP -> Unit
             MaintenanceService.HYDRATOR -> hydrator
             MaintenanceService.RETIREMENT -> retirementService
             MaintenanceService.REINDEX -> reindexService
@@ -795,9 +795,6 @@ class App private constructor(
         }
         loops.register("hydrator", cfg.hydratorIntervalMs) { hydrator.runOnce() }
         MaintenanceService.entries.forEach { it.register(this, loops) }
-        loops.register("cleanup", cfg.cleanupIntervalMs) {
-            cleanupService.runOnceAllCatalogs(cfg.cleanupBatchSize)
-        }
         // Default interval 0 = off for now; the manual trigger stays live.
         // The ONE jittered loop: N maintenance pods whose sweeps end
         // together must not re-plan together (BackgroundLoops.Jitter has
