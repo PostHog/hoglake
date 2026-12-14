@@ -87,7 +87,12 @@ class HogliteReadParityIntegrationTest {
                     start()
                 }
             proxyClient = HogliteClient(standardUrl = "http://127.0.0.1:${proxy.address.port}", sleeper = {})
-            val capturedStore = HogliteCatalogStore(proxyClient, HogliteConformanceEngine.TENANTS)
+            val capturedStore =
+                HogliteCatalogStore(
+                    proxyClient,
+                    HogliteConformanceEngine.TENANTS,
+                    dataPathTemplate = HogliteConformanceEngine.DATA_PATH_TEMPLATE,
+                )
             store = capturedStore
             alters = HogliteAlters(capturedStore)
         } else {

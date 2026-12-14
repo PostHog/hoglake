@@ -255,7 +255,12 @@ class HogliteWriteReplayIntegrationTest {
         }
         relay.start()
         val client = HogliteClient("http://127.0.0.1:${relay.address.port}", sleeper = {})
-        val store = HogliteCatalogStore(client, HogliteConformanceEngine.TENANTS)
+        val store =
+            HogliteCatalogStore(
+                client,
+                HogliteConformanceEngine.TENANTS,
+                dataPathTemplate = HogliteConformanceEngine.DATA_PATH_TEMPLATE,
+            )
         try {
             val catalog = HogliteConformanceEngine.uniqueName("replay")
             store.createCatalog(catalog, "s3://hoglake-it/$catalog")

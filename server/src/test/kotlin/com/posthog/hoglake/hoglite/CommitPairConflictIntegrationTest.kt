@@ -79,6 +79,7 @@ class CommitPairConflictIntegrationTest {
                         engine.client,
                         HogliteConformanceEngine.TENANTS,
                         collidingNames = CollidingNames.ACCEPT,
+                        dataPathTemplate = HogliteConformanceEngine.DATA_PATH_TEMPLATE,
                     )
                 store = accepting
                 alters = HogliteAlters(accepting)

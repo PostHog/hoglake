@@ -239,6 +239,7 @@ class HogliteCleanupLifecycleIntegrationTest {
                     defaultBackend = "none",
                     backendsFile = file.toString(),
                     authMode = "enforce",
+                    hogliteDataPathTemplate = HogliteConformanceEngine.DATA_PATH_TEMPLATE,
                     jdbcUrl = "jdbc:no-such-driver:must-not-open",
                 )
             val pair = TestTokens.keyPair()

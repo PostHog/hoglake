@@ -72,7 +72,14 @@ class HogliteCatalogLifecycleIntegrationTest {
         assertThatThrownBy { checked.getCatalog(c) }.isInstanceOf(HoglakeException.NotFound::class.java)
 
         // A disjoint data_path creates as before.
-        assertThat(checked.createCatalog(c, "s3://hoglake-it/$c", null, null).dataPath).isEqualTo("s3://hoglake-it/$c")
+        val placed =
+            HogliteCatalogStore(
+                engine.client,
+                HogliteConformanceEngine.TENANTS,
+                peerCatalogs = { peers },
+                dataPathTemplate = HogliteConformanceEngine.DATA_PATH_TEMPLATE,
+            )
+        assertThat(placed.createCatalog(c, "s3://hoglake-it/$c", null, null).dataPath).isEqualTo("s3://hoglake-it/$c")
     }
 
     @Test

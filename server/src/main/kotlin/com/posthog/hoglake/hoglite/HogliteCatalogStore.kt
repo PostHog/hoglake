@@ -4717,7 +4717,7 @@ class HogliteCatalogStore(
                 placed != null -> {
                     val candidate = if (served != null) servedDataPath(catalog, rowDataPath, served) else rowDataPath
                     if (candidate.trimEnd('/') == placed) {
-                        placed to true
+                        candidate to true
                     } else {
                         candidate to false
                     }

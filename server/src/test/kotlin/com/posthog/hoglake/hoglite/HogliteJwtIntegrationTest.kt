@@ -79,6 +79,7 @@ class HogliteJwtIntegrationTest {
                     authPredicateFields = "team_id",
                     readSessionProfile = "example.aws-session",
                     readSessionRemoteTargets = "remote:events,remote:imports",
+                    hogliteDataPathTemplate = "s3://example-customer/{catalog}",
                     jdbcUrl = "jdbc:no-driver:must-not-open",
                     dbUser = "",
                     dbPassword = "",
