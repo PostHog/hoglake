@@ -214,7 +214,9 @@ path. Scans read one more column from rows they already fetch.
   survivor count does not mark its output `true`.
 - [ ] Reader tests: a scan with one `true` file and one explicit
   `false` file reads the files; an all-`true` scan answers from
-  metadata.
+  metadata; an all-`true` scan over replaceable, unversioned paths
+  reads the files; an all-`true` scan with one object the caller cannot
+  open fails with an access error.
 - [ ] Wire tests: the field on `.../scan`, `.../scan/pages` and the
   served read-session scan; a mount relaying to a new host passes it
   through, and a relay to an old host omits it. A reader given the
