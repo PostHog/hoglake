@@ -932,7 +932,7 @@ class HogliteJwtIntegrationTest {
                     proxy.createContext("/") { ex ->
                         val bodyBytes = ex.requestBody.readAllBytes()
                         if (ex.requestURI.path.endsWith("/tx") &&
-                            String(bodyBytes).contains("\"txid\":\"truncate-") &&
+                            String(bodyBytes).contains("\"txid\":\"truncate:") &&
                             renamedOnTx.compareAndSet(false, true)
                         ) {
                             store.alters.alterTable(

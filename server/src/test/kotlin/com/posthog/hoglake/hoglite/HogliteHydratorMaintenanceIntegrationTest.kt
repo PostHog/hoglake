@@ -826,13 +826,25 @@ class HogliteHydratorMaintenanceIntegrationTest {
         putParquet(foreign, listOf(7))
         write(c, "UPDATE meta SET data_path = 's3://hoglake-it/victim-$c' WHERE id = 1")
         write(c, "UPDATE files SET path = '$foreign' WHERE id = 1")
-        // Rewriting meta.data_path away from the configured placement fails the sweep closed unread.
-        assertThatThrownBy { hydrator().hydratePending(c, null) }
-            .hasMessageContaining("HOGLAKE_HOGLITE_DATA_PATH_TEMPLATE")
-        val row = fileRow(c, 1)
-        assertThat(row[0]).isEqualTo("pending")
-        assertThat(row[1]).isNull()
-        assertThat(lastRun(c).take(3)).containsExactly("hydrator", "manual", "failed")
+        // With a legacy engine serving X-Hoglite-Data-Path, the manifest prefix overrides the tampered
+        // meta row and the foreign file is failed unread. With a dumb-DB engine (no header), the tampered
+        // meta row fails the placement-template check before any footer read starts.
+        val servedHeader =
+            engine.client.query(HogliteConformanceEngine.TENANTS.tenantFor(c), "SELECT 1").dataPath != null
+        if (servedHeader) {
+            assertThat(hydrator().hydratePending(c, null).failed).isEqualTo(1)
+            val row = fileRow(c, 1)
+            assertThat(row[0]).isEqualTo("failed")
+            assertThat(row[1]).isNull()
+            assertThat(lastRun(c).take(3)).containsExactly("hydrator", "manual", "ok")
+        } else {
+            assertThatThrownBy { hydrator().hydratePending(c, null) }
+                .hasMessageContaining("HOGLAKE_HOGLITE_DATA_PATH_TEMPLATE")
+            val row = fileRow(c, 1)
+            assertThat(row[0]).isEqualTo("pending")
+            assertThat(row[1]).isNull()
+            assertThat(lastRun(c).take(3)).containsExactly("hydrator", "manual", "failed")
+        }
     }
 
     @Test
@@ -931,18 +943,33 @@ class HogliteHydratorMaintenanceIntegrationTest {
         putParquet(foreign, listOf(7))
         write(c, "UPDATE meta SET data_path = 's3://hoglake-it/victim-$c' WHERE id = 1")
         write(c, "UPDATE files SET path = '$foreign' WHERE id = 1")
-        // A rewritten meta.data_path fails closed before asking the broker for any session.
+        // With a legacy engine serving X-Hoglite-Data-Path, the broker is asked for the manifest prefix
+        // (never the rewritten row) and the foreign file is failed unread. With a dumb-DB engine (no header),
+        // the rewritten meta.data_path fails closed before asking the broker for any session.
+        val servedHeader =
+            engine.client.query(HogliteConformanceEngine.TENANTS.tenantFor(c), "SELECT 1").dataPath != null
         val asked = mutableListOf<Pair<String, String>>()
-        brokered(asked).use { scoped ->
-            assertThatThrownBy {
-                HogliteHydrator(store, { scoped }, dataPathTemplate = TEMPLATE).hydratePending(c, null)
-            }.hasMessageContaining("HOGLAKE_HOGLITE_DATA_PATH_TEMPLATE")
+        if (servedHeader) {
+            brokered(asked).use { scoped ->
+                assertThat(HogliteHydrator(store, { scoped }).hydratePending(c, null).failed).isEqualTo(1)
+            }
+            assertThat(asked).containsExactly(c to "s3://hoglake-it/$c")
+            val row = fileRow(c, 1)
+            assertThat(row[0]).isEqualTo("failed")
+            assertThat(row[1]).isNull()
+            assertThat(lastRun(c).take(3)).containsExactly("hydrator", "manual", "ok")
+        } else {
+            brokered(asked).use { scoped ->
+                assertThatThrownBy {
+                    HogliteHydrator(store, { scoped }, dataPathTemplate = TEMPLATE).hydratePending(c, null)
+                }.hasMessageContaining("HOGLAKE_HOGLITE_DATA_PATH_TEMPLATE")
+            }
+            assertThat(asked).isEmpty()
+            val row = fileRow(c, 1)
+            assertThat(row[0]).isEqualTo("pending")
+            assertThat(row[1]).isNull()
+            assertThat(lastRun(c).take(3)).containsExactly("hydrator", "manual", "failed")
         }
-        assertThat(asked).isEmpty()
-        val row = fileRow(c, 1)
-        assertThat(row[0]).isEqualTo("pending")
-        assertThat(row[1]).isNull()
-        assertThat(lastRun(c).take(3)).containsExactly("hydrator", "manual", "failed")
     }
 
     @Test

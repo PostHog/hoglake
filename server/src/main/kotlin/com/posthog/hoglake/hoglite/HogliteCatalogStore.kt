@@ -396,17 +396,18 @@ class HogliteCatalogStore(
                 if (before is TenantProbe.Bootstrapped) throw alreadyExists(name, dataPath, before.dataPath)
                 val createdTenant =
                     try {
-                        backendCall(name) { client.createTenant(tenantId, dataPath) }
+                        // When adopting an already-existing unbootstrapped tenant, omit data_path so a legacy
+                        // engine does not reject with data_path_mismatch if the empty tenant had no manifest
+                        // data_path; any existing legacy manifest data_path is still echoed in the header and
+                        // validated below.
+                        val createDataPath = if (before is TenantProbe.Unbootstrapped) null else dataPath
+                        backendCall(name) { client.createTenant(tenantId, createDataPath) }
                     } catch (r: HogliteRejected) {
                         throw createRefusal(name, dataPath, r)
                     }
                 val servedPath = createdTenant.dataPath
                 if (servedPath != null && servedPath.trimEnd('/') != dataPath.trimEnd('/')) {
-                    throw HoglakeException.Validation(
-                        "tenant '$tenantId' already holds legacy manifest data_path " +
-                            "'${Identifiers.cap(servedPath)}', which does not match requested " +
-                            "data_path '${Identifiers.cap(dataPath)}'",
-                    )
+                    throw alreadyExists(name, dataPath, servedPath)
                 }
                 if (dataPathTemplate == null && servedPath == null) {
                     // Never delete the tenant here: `before is TenantProbe.Absent` only observed state before

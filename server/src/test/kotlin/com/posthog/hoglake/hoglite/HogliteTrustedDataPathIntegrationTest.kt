@@ -186,12 +186,30 @@ class HogliteTrustedDataPathIntegrationTest {
     fun `unverified tenant without placement template fails closed on create, uploads, and cleanup`() {
         val untemplated = HogliteCatalogStore(client, HogliteConformanceEngine.TENANTS)
         val fresh = HogliteConformanceEngine.uniqueName("no-template")
+        // Pre-create an empty tenant with no manifest data_path so both legacy and dumb-DB engines return no
+        // X-Hoglite-Data-Path header.
+        val freshPut =
+            http.send(
+                HttpRequest.newBuilder(URI.create("${engine.url()}/v1/tenants/${tenantOf(fresh)}"))
+                    .header("Content-Type", "application/json")
+                    .PUT(HttpRequest.BodyPublishers.ofString("{}")).build(),
+                HttpResponse.BodyHandlers.ofString(),
+            )
+        assertThat(freshPut.statusCode()).isEqualTo(200)
         assertThatThrownBy {
             untemplated.createCatalog(fresh, dataPathOf(fresh), null, null)
         }.isInstanceOf(HoglakeException.BackendUnavailable::class.java)
             .hasMessageContaining("HOGLAKE_HOGLITE_DATA_PATH_TEMPLATE")
 
         val cat = HogliteConformanceEngine.uniqueName("unverified")
+        val catPut =
+            http.send(
+                HttpRequest.newBuilder(URI.create("${engine.url()}/v1/tenants/${tenantOf(cat)}"))
+                    .header("Content-Type", "application/json")
+                    .PUT(HttpRequest.BodyPublishers.ofString("{}")).build(),
+                HttpResponse.BodyHandlers.ofString(),
+            )
+        assertThat(catPut.statusCode()).isEqualTo(200)
         store.createCatalog(cat, dataPathOf(cat), null, null)
 
         assertThatThrownBy {
