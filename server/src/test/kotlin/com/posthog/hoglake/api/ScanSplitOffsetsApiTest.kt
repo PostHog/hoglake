@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.ObjectMapper
 import com.posthog.hoglake.App
 import com.posthog.hoglake.Config
 import com.posthog.hoglake.persistence.getBigintListOrNull
+import com.posthog.hoglake.testing.OpenApiResponseAssertions.bodyMatchingSpec
 import com.posthog.hoglake.testing.PgTestSupport
 import io.ktor.client.HttpClient
 import io.ktor.client.request.get
@@ -74,6 +75,12 @@ class ScanSplitOffsetsApiTest {
 
     private suspend fun body(response: HttpResponse): JsonNode = json.readTree(response.bodyAsText())
 
+    /** GET a scan plan, validated against the planScan response in openapi/hoglake.yaml. */
+    private suspend fun planScan(
+        client: HttpClient,
+        url: String,
+    ): JsonNode = json.readTree(client.get(url).bodyMatchingSpec("planScan"))
+
     /** Create a one-column table; returns the column's field id. */
     private suspend fun createTable(
         client: HttpClient,
@@ -132,11 +139,11 @@ class ScanSplitOffsetsApiTest {
             assertThat(storedOffsets(without)).isNull()
 
             // Opt-in: a plain scan carries it for no file.
-            val plain = body(client.get("$tablesUrl/served/scan"))
+            val plain = planScan(client, "$tablesUrl/served/scan")
             assertThat(plain).hasSize(3)
             assertThat(plain.map { it["data_file"].has("split_offsets") }).containsOnly(false)
 
-            val scan = body(client.get("$tablesUrl/served/scan?include=split_offsets"))
+            val scan = planScan(client, "$tablesUrl/served/scan?include=split_offsets")
             assertThat(scan.scanFile(withOffsets)["split_offsets"].longs()).containsExactly(4L, 1000L, 5000L)
             // No stored list: the property is ABSENT, never [] or null.
             assertThat(scan.scanFile(without).has("split_offsets")).isFalse()
@@ -148,7 +155,7 @@ class ScanSplitOffsetsApiTest {
 
             // Combined, in one occurrence or two: both parts.
             for (query in listOf("include=column_stats,split_offsets", "include=column_stats&include=split_offsets")) {
-                val both = body(client.get("$tablesUrl/served/scan?$query"))
+                val both = planScan(client, "$tablesUrl/served/scan?$query")
                 val file = both.scanFile(withOffsets)
                 assertThat(file["split_offsets"].longs()).describedAs(query).containsExactly(4L, 1000L, 5000L)
                 assertThat(
@@ -157,7 +164,7 @@ class ScanSplitOffsetsApiTest {
                 assertThat(both.scanFile(without).has("split_offsets")).isFalse()
             }
             // column_stats alone does not bring the offsets along.
-            val statsOnly = body(client.get("$tablesUrl/served/scan?include=column_stats"))
+            val statsOnly = planScan(client, "$tablesUrl/served/scan?include=column_stats")
             assertThat(statsOnly.map { it["data_file"].has("split_offsets") }).containsOnly(false)
 
             // The listing and the changefeed embed the same DataFile
@@ -165,7 +172,10 @@ class ScanSplitOffsetsApiTest {
             val listed = body(client.get("$tablesUrl/served/files"))
             assertThat(listed).hasSize(3)
             assertThat(listed.map { it.has("split_offsets") }).containsOnly(false)
-            val changes = body(client.get("$tablesUrl/served/changes?from_snapshot=0"))
+            val changes =
+                json.readTree(
+                    client.get("$tablesUrl/served/changes?from_snapshot=0").bodyMatchingSpec("getChanges"),
+                )
             assertThat(changes["files"]).hasSize(3)
             assertThat(changes["files"].map { it.has("split_offsets") }).containsOnly(false)
         }
@@ -269,7 +279,7 @@ class ScanSplitOffsetsApiTest {
             val ok = publish(okPath, "$okWrite/f.parquet", "[4, 500]")
             assertThat(ok.status).describedAs(ok.bodyAsText()).isEqualTo(HttpStatusCode.OK)
             assertThat(body(ok)["state"].asText()).isEqualTo("committed")
-            val scan = body(client.get("$tablesUrl/created_ok/scan?include=split_offsets"))
+            val scan = planScan(client, "$tablesUrl/created_ok/scan?include=split_offsets")
             assertThat(scan.single()["data_file"]["split_offsets"].longs()).containsExactly(4L, 500L)
         }
 }

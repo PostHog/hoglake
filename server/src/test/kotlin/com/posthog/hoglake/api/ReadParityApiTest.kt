@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.ObjectMapper
 import com.posthog.hoglake.App
 import com.posthog.hoglake.Config
 import com.posthog.hoglake.service.ViewService
+import com.posthog.hoglake.testing.OpenApiResponseAssertions.bodyMatchingSpec
 import com.posthog.hoglake.testing.PgTestSupport
 import io.ktor.client.HttpClient
 import io.ktor.client.request.delete
@@ -67,10 +68,11 @@ class ReadParityApiTest {
         response: HttpResponse,
         status: HttpStatusCode,
         code: String,
+        operationId: String? = null,
     ): JsonNode {
         assertThat(response.status).isEqualTo(status)
         assertThat(response.contentType()?.contentSubtype).isEqualTo("json")
-        val node = body(response)
+        val node = operationId?.let { json.readTree(response.bodyMatchingSpec(it)) } ?: body(response)
         assertThat(node["error"].asText()).isEqualTo(code)
         return node
     }
@@ -106,7 +108,12 @@ class ReadParityApiTest {
             """,
             )
 
-            val plan = body(client.get("/v1/catalogs/cf/namespaces/ns/tables/t/changes?from_snapshot=0"))
+            val plan =
+                json.readTree(
+                    client.get(
+                        "/v1/catalogs/cf/namespaces/ns/tables/t/changes?from_snapshot=0",
+                    ).bodyMatchingSpec("getChanges"),
+                )
             assertThat(plan["from_snapshot"].asLong()).isEqualTo(0)
             assertThat(plan["to_snapshot"].asLong()).isEqualTo(4)
             assertThat(plan["files"]).hasSize(1)
@@ -123,8 +130,10 @@ class ReadParityApiTest {
 
             // from is exclusive for both lists: (3, 4] has the DV but not the append.
             val tail =
-                body(
-                    client.get("/v1/catalogs/cf/namespaces/ns/tables/t/changes?from_snapshot=3"),
+                json.readTree(
+                    client.get(
+                        "/v1/catalogs/cf/namespaces/ns/tables/t/changes?from_snapshot=3",
+                    ).bodyMatchingSpec("getChanges"),
                 )
             assertThat(tail["files"]).isEmpty()
             assertThat(tail["delete_files"]).hasSize(1)
@@ -203,6 +212,7 @@ class ReadParityApiTest {
                     client.get("/v1/catalogs/ex/namespaces/ns/tables/t/changes?from_snapshot=0"),
                     HttpStatusCode.Gone,
                     "expired",
+                    "getChanges",
                 )
             assertThat(gone["detail"].asText()).contains("earliest retained snapshot is 2")
 
@@ -220,6 +230,7 @@ class ReadParityApiTest {
                 client.get("/v1/catalogs/ex/namespaces/ns/tables/t/scan?snapshot=1"),
                 HttpStatusCode.Gone,
                 "expired",
+                "planScan",
             )
             // Head reads and retained snapshots still serve.
             assertThat(client.get("/v1/catalogs/ex/namespaces/ns/tables/t").status)
