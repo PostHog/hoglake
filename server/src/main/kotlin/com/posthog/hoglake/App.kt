@@ -413,7 +413,19 @@ class App private constructor(
     }
 
     init {
-        if (postgresReady()) initializePostgresServices()
+        // Validate the selected service synchronously. A constructor failure inside a
+        // loop would otherwise leave a permanently idle worker answering /healthz.
+        when (cfg.maintenanceService) {
+            null -> if (postgresReady()) initializePostgresServices()
+            MaintenanceService.COMPACTION -> compactionService
+            MaintenanceService.EXPIRY -> expiryService
+            MaintenanceService.CLEANUP -> cleanupService
+            MaintenanceService.HYDRATOR -> hydrator
+            MaintenanceService.RETIREMENT -> retirementService
+            MaintenanceService.REINDEX -> reindexService
+            MaintenanceService.MAINTENANCE_SUMMARY -> maintenanceSummarySampler
+            MaintenanceService.METRICS -> catalogMetrics
+        }
     }
 
     /** Keep eager-mode service construction and gauges at boot, as before. */
@@ -758,7 +770,7 @@ class App private constructor(
      */
     private fun startHogliteBackground(): AutoCloseable {
         val loops = BackgroundLoops()
-        if (hogliteBackendHealth.backendIds.isNotEmpty()) {
+        if (cfg.maintenanceService == null && hogliteBackendHealth.backendIds.isNotEmpty()) {
             loops.register("hoglite_health", cfg.hogliteHealthIntervalMs) { hogliteBackendHealth.sample() }
         }
         return loops
@@ -815,7 +827,7 @@ class App private constructor(
         loops.register("metrics", cfg.metricsIntervalMs) { metricsTick() }
         return AutoCloseable {
             loops.close()
-            removalStore.close()
+            if (removalStoreResource.isInitialized()) removalStore.close()
             closeObjectStore()
         }
     }
