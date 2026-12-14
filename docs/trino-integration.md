@@ -165,7 +165,9 @@ or deletes). Otherwise read the files.
   where storage guarantees that the path keeps resolving to the
   verified object for the life of the snapshot (no writer can put a new
   version or a delete marker at that key), or where the scan pins the
-  exact object version the server verified. Locking the verified
+  exact object version the server verified and storage retains that
+  version for the life of the snapshot (no lifecycle rule can expire
+  it while a snapshot references it). Locking the verified
   version alone is not enough: on a versioned bucket a new version or a
   delete marker can still become current at the same key. Where neither
   holds, such as writers that hold their own storage credentials and
@@ -190,8 +192,10 @@ path. Scans read one more column from rows they already fetch.
 
 **Checklist.**
 
-- [ ] Migration on PostgreSQL; the column in its scan queries and in
-  the mount relay.
+- [ ] Migration on PostgreSQL; the column in its scan queries. The
+  mount relay needs no change: `MountHostClient` streams scan responses
+  and rewrites no field of them, so the new field passes through (the
+  wire test below checks it).
 - [ ] Hoglite: a tenant upgrade path first, then the column through it.
 - [ ] Footer verification: overflow-checked, non-negative row-group sum;
   the object's actual length from the read response equals
