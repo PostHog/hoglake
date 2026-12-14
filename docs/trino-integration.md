@@ -134,7 +134,12 @@ too. The connector's unfiltered `count(*)` above has this gap today.
   true regardless of `stats_state`. A later hydration that ends
   `failed` clears it: `markFailed` sets the flag false in the same
   update, compaction output or not, because a failed read is evidence
-  against the count. The field is false on a writer's registration,
+  against the count. Scans also report the field as the stored flag
+  and `stats_state <> 'failed'`, so a failed file never scans `true`
+  even when the stored flag is still set. That covers a rolling deploy:
+  an older hydrator can claim a `pending` output that a new compactor
+  inserted with the flag set, and its `markFailed` changes only
+  `stats_state`. No deploy ordering or switch is needed. The field is false on a writer's registration,
   with or without stats, after any `failed` outcome, and on every row
   that exists before the column does.
 - Storage is one `NOT NULL DEFAULT false` column on `hog_data_file`,
@@ -244,7 +249,7 @@ path. Scans read one more column from rows they already fetch.
   that cancels part of a positive one, so the sum matches
   `record_count` without overflowing, scans `false`; for both the
   overflow and the negative row-group count, a hydration that otherwise
-  succeeds scans `provided` with the flag `false`; a compaction whose appended row-group counts overflow to the
+  succeeds scans `provided` with the flag `false`; a `failed` row whose stored flag is still `true`, as an older hydrator's `markFailed` leaves it, scans `false`; a compaction whose appended row-group counts overflow to the
   survivor count does not mark its output `true`.
 - [ ] Reader tests: a scan with one `true` file and one explicit
   `false` file whose registered count differs from its Parquet row
