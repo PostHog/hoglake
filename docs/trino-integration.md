@@ -61,6 +61,97 @@ The native connector lives in `PostHog/trino` (`plugin/trino-hoglake`);
   NULL. `renameColumnEvadesTheFieldIdGuardViaInlineStats` in the Trino
   harness is that blind spot end to end.
 
+### Verified record counts
+
+**Status: PROPOSED, not implemented.** Nothing below exists on the wire
+or in either catalog store yet.
+
+**Problem.** A reader that answers an aggregate from metadata trusts
+each scan file's `record_count`, and for `MIN`/`MAX` its column
+bounds. The scan response does not say whether the server ever checked
+that count against the object, and today it often has not:
+
+- A commit registers a file `provided` when the writer ships column
+  stats and `pending` when it does not (`CommitService`). The hydrator
+  compares the footer's row count with `record_count` only for
+  `pending` files and marks a mismatch `failed` (`FooterHydration`).
+- A file registered with client-shipped stats is never claimed and
+  never checked (#445). Its `record_count` is the writer's claim.
+- Scans return live files in every `stats_state`, `pending` and
+  `failed` included.
+
+So `provided` means "footer-checked" for one file and "never read" for
+another, and a reader cannot tell which. A metadata answer over such a
+file can be wrong, and it is given without opening the object, so a
+reader that checks storage access per object would skip that check
+too. The connector's unfiltered `count(*)` above has this gap today.
+
+**Proposal.**
+
+- `DataFile` in every scan response (`.../scan`, `.../scan/pages`, the
+  served read-session scan, and the scans a mount relays) gains
+  `record_count_verified: boolean`. It is true only when the server
+  itself established that the object holds `record_count` rows: it read
+  the Parquet footer and the counts matched, or it wrote the object.
+  Absent means false, so a reader that sees an older server falls back
+  to reading the files.
+- The server sets it in statements that already record those facts.
+  The hydrator's flip to `provided`, on PostgreSQL and on Hoglite, sets
+  it true. A compaction output also gets true, because
+  `CompactionExecutor` refuses to commit unless the rows it wrote equal
+  the survivor count it registers, and both backends use that executor.
+  It is false on registration with client-shipped stats, on `pending`
+  and `failed`, and on every row that exists before the column does.
+- Storage is one `NOT NULL DEFAULT false` column on `hog_data_file` and
+  on Hoglite's `files`. The migration adds it with no backfill, so every
+  existing file starts unverified. That is correct but means no file
+  written before the change is verified until something reads its
+  footer (see the open questions).
+- Neither the commit routes nor any request body changes. A writer
+  cannot set the field; only a footer read by the server sets it.
+
+**Reader rule** (for a connector that adopts it): answer an aggregate
+from metadata only when every file in the pinned scan has
+`record_count_verified: true`, and keep the refusals it already has
+(any deletion vector it has not validated, any predicate, staged files
+or deletes). Otherwise read the files.
+
+**Hoglite.** The same column and the same rule. Hoglite has no
+background hydrator loop, so its files are verified only by the bounded
+sweep that `/maintenance/rehydrate` runs and by compaction outputs.
+Until that changes, most Hoglite files stay unverified and readers keep
+reading them.
+
+**Scale.** The field is written inside statements that already update
+the file row: no extra statement, lock, or object read on the commit
+path. Scans read one more column from rows they already fetch.
+
+**Checklist.**
+
+- [ ] Migration on PostgreSQL and on Hoglite; the column in the scan
+  queries of both stores and of the mount relay.
+- [ ] Set it in the hydrator's `provided` flip (both stores) and in the
+  compaction output's insert (both stores).
+- [ ] `DataFile.record_count_verified` in `openapi/hoglake.yaml`, the
+  pyhoglake model, and the DuckDB client's wire struct.
+- [ ] Tests: a client-stats registration scans `false`; a hydrated
+  `pending` file scans `true`; a footer-count mismatch scans `false`
+  (`failed`); a compaction output scans `true`; an older row scans
+  `false`; the same answers on Hoglite.
+
+**Open questions.**
+
+- How do files registered with client-shipped stats become verified:
+  never, the hydrator also claims them (a footer read per file on a
+  path that today reads none), or a footer read on commit? The first
+  keeps today's cost and leaves those files on the scan path.
+- Should one flag also cover column bounds? Hydrator and compaction
+  stats come from the footer; client-shipped bounds do not. One flag
+  meaning "count and stats are footer-derived" is simpler for readers,
+  and two flags say exactly what was checked.
+- Should a `failed` file that `/maintenance/rehydrate` requeues keep
+  `false` until its next successful read? This proposal says yes.
+
 ## 1. Reads: everything rides the Iceberg connector
 
 Today the native connector (§0) is the read path. Once the facade
