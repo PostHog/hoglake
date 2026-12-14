@@ -21,12 +21,51 @@ jobs:
         with:
           distribution: temurin
           java-version: "25"
-          cache: gradle
+
+      # Per-job Gradle cache, saved only from main: see server-unit-lint in
+      # server.yml (#820). Keyed on reusable workflow `python-live` rather than
+      # caller `github.workflow` so Server, CI python, Bench image, and
+      # Millrace image share one entry for `:installDist`.
+      - name: Restore Gradle wrapper cache
+        id: gradle-wrapper-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.gradle/wrapper
+          key: gradle-wrapper-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('**/gradle-wrapper.properties') }}
+          restore-keys: |
+            gradle-wrapper-${{ runner.os }}-${{ runner.arch }}-
+            setup-java-${{ runner.os }}-${{ runner.arch }}-gradle-wrapper-
+
+      - name: Restore Gradle cache
+        id: gradle-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.gradle/caches
+          key: gradle-${{ runner.os }}-${{ runner.arch }}-python-live-${{ github.job }}-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties', '**/gradle/libs.versions.toml') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-${{ runner.arch }}-python-live-${{ github.job }}-
+            gradle-${{ runner.os }}-${{ runner.arch }}-
+            setup-java-${{ runner.os }}-${{ runner.arch }}-gradle-
+
+      - name: Warn on a Gradle cache miss
+        if: steps.gradle-cache.outputs.cache-matched-key == ''
+        run: >-
+          echo "::warning title=Gradle cache miss::No Gradle cache for this job yet,
+          so dependencies come from Maven Central. A 429 (Too Many Requests) from
+          repo.maven.apache.org in the Gradle step is a cold-cache flake, not a code
+          problem: re-run the job. See the Gradle cache comment in server.yml (#820)."
 
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
 
       - name: Live client suites
         run: bash ci/live-python.sh
+
+      - name: Save Gradle cache
+        if: success() && github.ref == 'refs/heads/main' && steps.gradle-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.gradle/caches
+          key: ${{ steps.gradle-cache.outputs.cache-primary-key }}
 
       - name: Test reports and service logs
         if: always()
@@ -42,10 +81,16 @@ jobs:
   # caller (server.yml's server-checks gate, pyhoglake-checks.yml under
   # python-checks, bench-image.yml's publish gate) fans it in with no new
   # required-check name — "require the gate, not the leaf" (AGENTS.md), and
-  # no suite lives outside CI. Fails on skips the same as live-python.sh.
+  # no suite lives outside CI. Sharded deterministically across 2 runners
+  # via MILLRACE_LIVE_SHARD=<k>/2 (ci/select_live_millrace_shard.py); each
+  # shard fails closed on empty/skipped reports via ci/check_live_results.py.
   live-millrace:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     env:
       UV_PYTHON: "3.13"
     steps:
@@ -57,18 +102,57 @@ jobs:
         with:
           distribution: temurin
           java-version: "25"
-          cache: gradle
+
+      # Per-job Gradle cache, shared across shards and saved only from main
+      # by shard 1: see server-unit-lint in server.yml (#820).
+      - name: Restore Gradle wrapper cache
+        id: gradle-wrapper-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.gradle/wrapper
+          key: gradle-wrapper-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('**/gradle-wrapper.properties') }}
+          restore-keys: |
+            gradle-wrapper-${{ runner.os }}-${{ runner.arch }}-
+            setup-java-${{ runner.os }}-${{ runner.arch }}-gradle-wrapper-
+
+      - name: Restore Gradle cache
+        id: gradle-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.gradle/caches
+          key: gradle-${{ runner.os }}-${{ runner.arch }}-python-live-${{ github.job }}-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties', '**/gradle/libs.versions.toml') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-${{ runner.arch }}-python-live-${{ github.job }}-
+            gradle-${{ runner.os }}-${{ runner.arch }}-
+            setup-java-${{ runner.os }}-${{ runner.arch }}-gradle-
+
+      - name: Warn on a Gradle cache miss
+        if: steps.gradle-cache.outputs.cache-matched-key == ''
+        run: >-
+          echo "::warning title=Gradle cache miss::No Gradle cache for this job yet,
+          so dependencies come from Maven Central. A 429 (Too Many Requests) from
+          repo.maven.apache.org in the Gradle step is a cold-cache flake, not a code
+          problem: re-run the job. See the Gradle cache comment in server.yml (#820)."
 
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
 
-      - name: Live millrace suite
+      - name: Live millrace suite (shard ${{ matrix.shard }}/2)
+        env:
+          MILLRACE_LIVE_SHARD: ${{ matrix.shard }}/2
         run: bash ci/live-millrace.sh
+
+      - name: Save Gradle cache
+        if: success() && github.ref == 'refs/heads/main' && matrix.shard == 1 && steps.gradle-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.gradle/caches
+          key: ${{ steps.gradle-cache.outputs.cache-primary-key }}
 
       - name: Test reports and service logs
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: live-millrace-${{ github.workflow }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: live-millrace-shard-${{ matrix.shard }}-${{ github.workflow }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: .artifacts/live-millrace/
           include-hidden-files: true
           if-no-files-found: error

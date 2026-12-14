@@ -1,3 +1,6 @@
+import java.lang.reflect.Modifier
+import java.net.URLClassLoader
+
 plugins {
     kotlin("jvm") version "2.4.21"
     application
@@ -112,7 +115,7 @@ dependencies {
     // Tests
     testImplementation(kotlin("test"))
     testImplementation("org.junit.jupiter:junit-jupiter:6.1.3")
-    testRuntimeOnly("org.junit.platform:junit-platform-launcher")
+    testImplementation("org.junit.platform:junit-platform-launcher")
     testImplementation("org.assertj:assertj-core:3.27.7")
     testImplementation("org.testcontainers:testcontainers:$testcontainersVersion")
     testImplementation("org.testcontainers:postgresql:$testcontainersVersion")
@@ -193,6 +196,175 @@ application {
         )
 }
 
+val isUnitOnly = project.hasProperty("unitOnly")
+val isIntegrationOnly = project.hasProperty("integrationOnly")
+if (isUnitOnly && isIntegrationOnly) {
+    throw GradleException("Cannot combine -PunitOnly and -PintegrationOnly")
+}
+
+val testShardSpec: Pair<Int, Int>? =
+    if (project.hasProperty("testShard")) {
+        val raw = (project.findProperty("testShard") as String?).orEmpty()
+        val match =
+            Regex("""^([1-9][0-9]*)/([1-9][0-9]*)$""").matchEntire(raw)
+                ?: throw GradleException(
+                    "Invalid -PtestShard='$raw': expected '<index>/<total>' " +
+                        "with 1 <= index <= total (e.g. -PtestShard=1/4)",
+                )
+        val index = match.groupValues[1].toInt()
+        val total = match.groupValues[2].toInt()
+        if (index > total) {
+            throw GradleException("Invalid -PtestShard='$raw': shard index $index exceeds total shards $total")
+        }
+        index to total
+    } else {
+        null
+    }
+
+fun isJunitTestableAnnotation(
+    annotation: Annotation,
+    visited: MutableSet<Class<*>> = mutableSetOf(),
+): Boolean {
+    val type = annotation.annotationClass.java
+    if (!visited.add(type)) return false
+    if (type.name == "org.junit.platform.commons.annotation.Testable") return true
+    return type.annotations.any { isJunitTestableAnnotation(it, visited) }
+}
+
+fun extractJunitTags(annotations: Array<Annotation>): Set<String> {
+    val tags = linkedSetOf<String>()
+    for (ann in annotations) {
+        val type = ann.annotationClass.java
+        when (type.name) {
+            "org.junit.jupiter.api.Tag" -> {
+                tags.add(type.getMethod("value").invoke(ann) as String)
+            }
+            "org.junit.jupiter.api.Tags" -> {
+                @Suppress("UNCHECKED_CAST")
+                val nested = type.getMethod("value").invoke(ann) as Array<Annotation>
+                tags.addAll(extractJunitTags(nested))
+            }
+        }
+    }
+    return tags
+}
+
+fun countTestableMethodsAndTags(cls: Class<*>): Pair<Int, Set<String>> {
+    var count = 0
+    val methodTags = linkedSetOf<String>()
+    var cur: Class<*>? = cls
+    while (cur != null && cur != Any::class.java) {
+        for (method in cur.declaredMethods) {
+            val annotations = method.annotations
+            if (annotations.any { isJunitTestableAnnotation(it) }) {
+                count++
+                methodTags.addAll(extractJunitTags(annotations))
+            }
+        }
+        for (nested in cur.declaredClasses) {
+            val isNested = nested.annotations.any { it.annotationClass.java.name == "org.junit.jupiter.api.Nested" }
+            if (isNested) {
+                val (nestedCount, nestedTags) = countTestableMethodsAndTags(nested)
+                count += nestedCount
+                methodTags.addAll(nestedTags)
+                methodTags.addAll(extractJunitTags(nested.annotations))
+            }
+        }
+        cur = cur.superclass
+    }
+    return count to methodTags
+}
+
+fun collectClassHierarchyTags(cls: Class<*>): Set<String> {
+    val tags = linkedSetOf<String>()
+    var cur: Class<*>? = cls
+    while (cur != null && cur != Any::class.java) {
+        tags.addAll(extractJunitTags(cur.declaredAnnotations))
+        cur = cur.superclass
+    }
+    return tags
+}
+
+fun globMatches(
+    pattern: String,
+    value: String,
+): Boolean {
+    val regex = "^" + pattern.split('*').joinToString(".*") { Regex.escape(it) } + "$"
+    return Regex(regex).matches(value)
+}
+
+fun matchesGradleTestPattern(
+    fqcn: String,
+    pattern: String,
+): Boolean {
+    if (globMatches(pattern, fqcn)) return true
+    if ('.' !in pattern) {
+        return globMatches(pattern, fqcn.substringAfterLast('.'))
+    }
+    // Support method-level `--tests com.example.FooTest.bar` filters by also
+    // accepting an exact match on the class portion before the final dot.
+    return globMatches(pattern.substringBeforeLast('.'), fqcn)
+}
+
+fun extractCliTestPatterns(requests: List<TaskExecutionRequest>): List<String> {
+    val patterns = mutableListOf<String>()
+    for (req in requests) {
+        val args = req.args
+        var i = 0
+        while (i < args.size) {
+            val arg = args[i]
+            when {
+                arg == "--tests" && i + 1 < args.size -> {
+                    patterns.add(args[i + 1])
+                    i += 2
+                }
+                arg.startsWith("--tests=") -> {
+                    patterns.add(arg.removePrefix("--tests="))
+                    i += 1
+                }
+                else -> i += 1
+            }
+        }
+    }
+    return patterns
+}
+
+data class TestShardCandidate(
+    val fqcn: String,
+    val weight: Int,
+)
+
+fun partitionTestShard(
+    candidates: List<TestShardCandidate>,
+    shardIndex: Int,
+    shardTotal: Int,
+): List<TestShardCandidate> {
+    // Deterministic Longest Processing Time first (LPT) partition keyed on
+    // compiler-independent testable method count, tie-broken by FQCN. Every
+    // runner on the same commit produces the exact same disjoint partition.
+    val ordered =
+        candidates.sortedWith(
+            compareByDescending<TestShardCandidate> { it.weight }.thenBy { it.fqcn },
+        )
+    val weights = IntArray(shardTotal)
+    val counts = IntArray(shardTotal)
+    val buckets = Array(shardTotal) { mutableListOf<TestShardCandidate>() }
+    for (candidate in ordered) {
+        var target = 0
+        for (i in 1 until shardTotal) {
+            if (weights[i] < weights[target] ||
+                (weights[i] == weights[target] && counts[i] < counts[target])
+            ) {
+                target = i
+            }
+        }
+        buckets[target].add(candidate)
+        weights[target] += candidate.weight
+        counts[target] += 1
+    }
+    return buckets[shardIndex - 1]
+}
+
 tasks.test {
     // Integration tests need Docker (Testcontainers). `gradle :test
     // -PunitOnly` excludes them by TAG, through the JUnit Platform's own
@@ -202,9 +374,17 @@ tasks.test {
     // form set a `junit.jupiter.tags.exclude` system property, which is
     // not a JUnit configuration parameter; it filtered nothing, and
     // -PunitOnly ran every tagged class that lacked the name, #181.)
+    //
+    // `-PintegrationOnly` is the exact complement (`includeTags("integration")`).
+    // TestShardingGateTest verifies on the compiled test classpath that
+    // `unitOnly ∪ integrationOnly == all tests` and `unitOnly ∩ integrationOnly == ∅`.
     useJUnitPlatform {
-        if (project.hasProperty("unitOnly")) excludeTags("integration")
+        if (isUnitOnly) excludeTags("integration")
+        if (isIntegrationOnly) includeTags("integration")
     }
+    inputs.property("unitOnly", isUnitOnly)
+    inputs.property("integrationOnly", isIntegrationOnly)
+    inputs.property("testShard", testShardSpec?.let { "${it.first}/${it.second}" } ?: "")
     // Rehearse a Postgres major-version move against the whole suite:
     // `./gradlew :test -PpgImage=postgres:19`. Unset, the harness pins
     // the version production runs.
@@ -212,8 +392,81 @@ tasks.test {
     // `just server contract-vectors`: regenerate oauth/contract-vectors.json
     // (ContractVectorsGenerator), which every other run only checks.
     if (project.hasProperty("updateContractVectors")) systemProperty("hoglake.updateContractVectors", "true")
-    if (project.hasProperty("unitOnly")) {
+    if (isUnitOnly) {
         exclude("**/*IntegrationTest*")
+    }
+    if (testShardSpec != null) {
+        val (shardIndex, shardTotal) = testShardSpec
+        val cliPatterns = extractCliTestPatterns(gradle.startParameter.taskRequests)
+        doFirst {
+            val activePatterns = (cliPatterns + filter.includePatterns).distinct()
+            val urls = classpath.files.map { it.toURI().toURL() }.toTypedArray()
+            val candidates =
+                URLClassLoader(urls, ClassLoader.getPlatformClassLoader()).use { loader ->
+                    val found = mutableListOf<TestShardCandidate>()
+                    val seen = mutableSetOf<String>()
+                    for (rootDir in testClassesDirs.files) {
+                        if (!rootDir.isDirectory) continue
+                        val rootPath = rootDir.toPath()
+                        rootDir.walkTopDown()
+                            .filter { it.isFile && it.name.endsWith(".class") && '$' !in it.name }
+                            .sortedBy { rootPath.relativize(it.toPath()).toString() }
+                            .forEach { classFile ->
+                                val rel = rootPath.relativize(classFile.toPath()).toString()
+                                val fqcn = rel.removeSuffix(".class").replace(File.separatorChar, '.')
+                                if (!seen.add(fqcn)) return@forEach
+                                val cls = Class.forName(fqcn, false, loader)
+                                if (cls.isInterface || cls.isEnum || cls.isAnnotation ||
+                                    Modifier.isAbstract(cls.modifiers)
+                                ) {
+                                    return@forEach
+                                }
+                                val (testCount, methodTags) = countTestableMethodsAndTags(cls)
+                                if (testCount == 0) return@forEach
+                                val classTags = collectClassHierarchyTags(cls)
+                                val hasIntegrationTag = "integration" in classTags || "integration" in methodTags
+                                val isPureIntegrationClass = "integration" in classTags
+                                if (isUnitOnly && (isPureIntegrationClass || "IntegrationTest" in fqcn)) {
+                                    return@forEach
+                                }
+                                if (isIntegrationOnly && !hasIntegrationTag) {
+                                    return@forEach
+                                }
+                                if (activePatterns.isNotEmpty() &&
+                                    activePatterns.none { matchesGradleTestPattern(fqcn, it) }
+                                ) {
+                                    return@forEach
+                                }
+                                found.add(TestShardCandidate(fqcn = fqcn, weight = testCount))
+                            }
+                    }
+                    found
+                }
+            val selected = partitionTestShard(candidates, shardIndex, shardTotal)
+            if (selected.isEmpty()) {
+                throw GradleException(
+                    "testShard $shardIndex/$shardTotal resolved to 0 test classes " +
+                        "(candidates=${candidates.size}, unitOnly=$isUnitOnly, " +
+                        "integrationOnly=$isIntegrationOnly, patterns=$activePatterns)",
+                )
+            }
+            val selectedWeight = selected.sumOf { it.weight }
+            val totalWeight = candidates.sumOf { it.weight }
+            logger.lifecycle(
+                "testShard {}/{}: selected {}/{} test classes ({}/{} testable methods)",
+                shardIndex,
+                shardTotal,
+                selected.size,
+                candidates.size,
+                selectedWeight,
+                totalWeight,
+            )
+            for (candidate in selected) {
+                val basePath = candidate.fqcn.replace('.', '/')
+                include("$basePath.class")
+                include("$basePath\$*.class")
+            }
+        }
     }
     // The cross-language vector files the parity tests read from the
     // Python tree (QeBoundsVectorsTest, VariantShreddingVectorFileTest).

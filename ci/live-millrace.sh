@@ -43,11 +43,16 @@ compose=(docker compose -p "$project"
     -f "$repo_dir/server/docker-compose.yml"
     -f "$repo_dir/ci/docker-compose.live-millrace.yml")
 server_pid=
+compose_pid=
 
 # shellcheck disable=SC2329 # Called by the EXIT trap.
 cleanup() {
     result=$?
     trap - EXIT
+    if [[ -n "$compose_pid" ]]; then
+        kill "$compose_pid" 2>/dev/null || true
+        wait "$compose_pid" 2>/dev/null || true
+    fi
     if [[ -n "$server_pid" ]]; then
         kill "$server_pid" 2>/dev/null || true
         wait "$server_pid" 2>/dev/null || true
@@ -61,16 +66,57 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 # Delete old reports before setup, so a failed build cannot leave stale test evidence.
-rm -f "$report_dir/millrace.xml" "$report_dir/millrace.log"
+rm -f "$report_dir/millrace.xml" "$report_dir/millrace.log" "$report_dir/compose-up.log"
 
 # Keep the report checker dependency out of the client environments.
 ci_python=(uv run --no-project --with defusedxml==0.7.1 python)
 "${ci_python[@]}" -m unittest discover -s "$repo_dir/ci" -p 'test_*.py'
+
+# Resolve shard test files before starting the stack so an invalid shard fails fast.
+shard_pytest_targets=()
+if [[ -n "${MILLRACE_LIVE_SHARD:-}" ]]; then
+    shard_output=$(
+        python3 "$repo_dir/ci/select_live_millrace_shard.py" \
+            --shard "$MILLRACE_LIVE_SHARD" \
+            --tests-dir "$repo_dir/millrace/tests/live" \
+            --relative-to "$repo_dir/millrace"
+    )
+    while IFS= read -r target; do
+        [[ -n "$target" ]] && shard_pytest_targets+=("$target")
+    done <<< "$shard_output"
+    if [[ ${#shard_pytest_targets[@]} -eq 0 ]]; then
+        echo "MILLRACE_LIVE_SHARD=$MILLRACE_LIVE_SHARD resolved to 0 test files" >&2
+        exit 1
+    fi
+    echo "live-millrace shard $MILLRACE_LIVE_SHARD: ${#shard_pytest_targets[@]} test files (${shard_pytest_targets[*]})"
+fi
+
+# Overlap container image pulls + healthchecks with the Gradle server build.
+"${compose[@]}" up -d --wait --wait-timeout 120 postgres minio kafka toxiproxy \
+    > "$report_dir/compose-up.log" 2>&1 &
+compose_pid=$!
+
+build_status=0
 (
     cd "$repo_dir/server"
     ./gradlew --no-daemon :installDist -x test -x ktlintCheck --console=plain
-) 2>&1 | tee "$report_dir/build.log"
-"${compose[@]}" up -d --wait --wait-timeout 120 postgres minio kafka toxiproxy
+) 2>&1 | tee "$report_dir/build.log" || build_status=$?
+
+if [[ "$build_status" -ne 0 ]]; then
+    kill "$compose_pid" 2>/dev/null || true
+    wait "$compose_pid" 2>/dev/null || true
+    compose_pid=
+    cat "$report_dir/compose-up.log" || true
+    exit "$build_status"
+fi
+
+compose_status=0
+wait "$compose_pid" || compose_status=$?
+compose_pid=
+cat "$report_dir/compose-up.log"
+if [[ "$compose_status" -ne 0 ]]; then
+    exit "$compose_status"
+fi
 
 # The maintenance loops the suite drives by hand stay off; the hydrator
 # runs because the deferred-stats flush path (age-triggered flushes ship
@@ -114,6 +160,7 @@ result=0
 if ! (
     cd "$repo_dir/millrace"
     uv run --locked pytest -m live -q --junitxml="$report_dir/millrace.xml" \
+        ${shard_pytest_targets[@]+"${shard_pytest_targets[@]}"} \
         ${extra_pytest_args[@]+"${extra_pytest_args[@]}"}
 ) 2>&1 | tee "$report_dir/millrace.log"; then
     result=1

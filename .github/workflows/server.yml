@@ -15,7 +15,7 @@ permissions:
 
 jobs:
   # EVERY PR AND MAIN PUSH RUNS THIS WORKFLOW; the path filter lives in
-  # this job, not on the trigger. The main ruleset requires `server-test`
+  # this job, not on the trigger. The main ruleset requires `server-checks`
   # on every PR, and a required check has to be PRODUCED on every PR: a
   # workflow that path-filters itself out leaves the check "expected"
   # forever and the PR cannot merge (#301 moved the migration gate out
@@ -56,7 +56,7 @@ jobs:
     uses: ./.github/workflows/python-live.yml
 
   # Deployment requires every suite. Run this gate only for server
-  # changes. THIS is the check the ruleset requires, not `server-test`:
+  # changes. THIS is the check the ruleset requires, not any leaf job:
   # requiring the leaf let #304 merge with python-live red (two hours
   # of red main until #306). A required gate is what makes a gate.
   # Runs (and fails) when `changes` itself failed: a skipped gate
@@ -66,31 +66,36 @@ jobs:
   # advisory (its Docker build flakes), and a main push does not run it.
   server-checks:
     if: always() && (needs.changes.result != 'success' || needs.changes.outputs.server == 'true')
-    needs: [changes, server-test, python-live, hoglite-live, image]
+    needs: [changes, server-unit-lint, server-integration, python-live, hoglite-live, image]
     runs-on: ubuntu-latest
     steps:
       - name: Require every suite
         env:
           EVENT: ${{ github.event_name }}
           CHANGES_RESULT: ${{ needs.changes.result }}
-          SERVER_RESULT: ${{ needs.server-test.result }}
+          UNIT_LINT_RESULT: ${{ needs.server-unit-lint.result }}
+          INTEGRATION_RESULT: ${{ needs.server-integration.result }}
           LIVE_RESULT: ${{ needs.python-live.result }}
           HOGLITE_RESULT: ${{ needs.hoglite-live.result }}
           IMAGE_RESULT: ${{ needs.image.result }}
         run: |
           test "$CHANGES_RESULT" = success &&
-            test "$SERVER_RESULT" = success &&
+            test "$UNIT_LINT_RESULT" = success &&
+            test "$INTEGRATION_RESULT" = success &&
             test "$LIVE_RESULT" = success &&
             test "$HOGLITE_RESULT" = success &&
             { test "$EVENT" != merge_group || test "$IMAGE_RESULT" = success; }
 
-  server-test:
+  # Fast unit tests + ktlint + OpenAPI version gate (no Docker).
+  # TestShardingGateTest verifies on the compiled test classpath that
+  # `-PunitOnly` and `-PintegrationOnly` partition 100% of discovered tests.
+  server-unit-lint:
     needs: changes
     if: needs.changes.outputs.server == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 20
     concurrency:
-      group: server-test-${{ github.ref }}
+      group: server-unit-lint-${{ github.ref }}
       cancel-in-progress: true
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -101,28 +106,83 @@ jobs:
         with:
           distribution: temurin
           java-version: "25"
-          cache: gradle
 
-      # Docker required (Testcontainers: postgres:18 + pgsty/silo, the
-      # MinIO build — both unauthenticated Docker Hub pulls, the usual
-      # rate-limit flake source). :test includes the schema-equivalence gate
-      # (fold(migrations) == schema.sql).
-      - name: Server tests + ktlint
+      # Per-job Gradle cache, saved only from main (#820): setup-java's
+      # `cache: gradle` shared one immutable key across all Java jobs, so
+      # whichever finished first (e.g. live-millrace) saved an incomplete
+      # cache and the others hit Maven Central 429s. Wrapper and dependency
+      # caches stay separate single-path entries so the ~128 MiB wrapper is
+      # shared across jobs without duplication and existing setup-java cache
+      # entries warm rollouts on first run.
+      - name: Restore Gradle wrapper cache
+        id: gradle-wrapper-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.gradle/wrapper
+          key: gradle-wrapper-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('**/gradle-wrapper.properties') }}
+          restore-keys: |
+            gradle-wrapper-${{ runner.os }}-${{ runner.arch }}-
+            setup-java-${{ runner.os }}-${{ runner.arch }}-gradle-wrapper-
+
+      - name: Restore Gradle cache
+        id: gradle-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.gradle/caches
+          key: gradle-${{ runner.os }}-${{ runner.arch }}-${{ github.workflow }}-${{ github.job }}-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties', '**/gradle/libs.versions.toml') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-${{ runner.arch }}-${{ github.workflow }}-${{ github.job }}-
+            gradle-${{ runner.os }}-${{ runner.arch }}-
+            setup-java-${{ runner.os }}-${{ runner.arch }}-gradle-
+
+      - name: Warn on a Gradle cache miss
+        if: steps.gradle-cache.outputs.cache-matched-key == ''
+        run: >-
+          echo "::warning title=Gradle cache miss::No Gradle cache for this job yet,
+          so dependencies come from Maven Central. A 429 (Too Many Requests) from
+          repo.maven.apache.org in the Gradle step is a cold-cache flake, not a code
+          problem: re-run the job. See the Gradle cache comment in server.yml (#820)."
+
+      - name: Server unit tests + ktlint
         working-directory: server
-        run: ./gradlew --no-daemon :test :ktlintCheck :checkOpenapiVersion
+        run: ./gradlew --no-daemon -PunitOnly :test :ktlintCheck :checkOpenapiVersion
 
-  # The hoglite adapter's live tests, against the newest tested hoglited
-  # build (ci/fetch-hoglited.sh): no pin, so an engine change that breaks
-  # the adapter turns this job red on the next run. HOGLITE_REQUIRED=1
-  # makes a missing engine a failure, never a skip. server-test runs the
-  # same classes without an engine, so there they skip.
-  hoglite-live:
+      - name: Save Gradle wrapper cache
+        if: success() && github.ref == 'refs/heads/main' && steps.gradle-wrapper-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.gradle/wrapper
+          key: ${{ steps.gradle-wrapper-cache.outputs.cache-primary-key }}
+
+      - name: Save Gradle cache
+        if: success() && github.ref == 'refs/heads/main' && steps.gradle-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.gradle/caches
+          key: ${{ steps.gradle-cache.outputs.cache-primary-key }}
+
+      - name: Upload test reports
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: server-unit-lint-reports
+          path: server/build/reports/tests/test
+          retention-days: 7
+
+  # Docker-backed integration tests, sharded deterministically across 4
+  # runners via -PintegrationOnly -PtestShard=<k>/4 (LPT by testable method
+  # count). Includes the schema-equivalence gate (fold(migrations) == schema.sql).
+  server-integration:
     needs: changes
     if: needs.changes.outputs.server == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
     concurrency:
-      group: hoglite-live-${{ github.ref }}
+      group: server-integration-${{ github.ref }}-${{ matrix.shard }}
       cancel-in-progress: true
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -133,7 +193,119 @@ jobs:
         with:
           distribution: temurin
           java-version: "25"
-          cache: gradle
+
+      # Per-job Gradle cache, shared across shards and saved only from main
+      # by shard 1: see server-unit-lint above (#820).
+      - name: Restore Gradle wrapper cache
+        id: gradle-wrapper-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.gradle/wrapper
+          key: gradle-wrapper-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('**/gradle-wrapper.properties') }}
+          restore-keys: |
+            gradle-wrapper-${{ runner.os }}-${{ runner.arch }}-
+            setup-java-${{ runner.os }}-${{ runner.arch }}-gradle-wrapper-
+
+      - name: Restore Gradle cache
+        id: gradle-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.gradle/caches
+          key: gradle-${{ runner.os }}-${{ runner.arch }}-${{ github.workflow }}-${{ github.job }}-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties', '**/gradle/libs.versions.toml') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-${{ runner.arch }}-${{ github.workflow }}-${{ github.job }}-
+            gradle-${{ runner.os }}-${{ runner.arch }}-
+            setup-java-${{ runner.os }}-${{ runner.arch }}-gradle-
+
+      - name: Warn on a Gradle cache miss
+        if: steps.gradle-cache.outputs.cache-matched-key == ''
+        run: >-
+          echo "::warning title=Gradle cache miss::No Gradle cache for this job yet,
+          so dependencies come from Maven Central. A 429 (Too Many Requests) from
+          repo.maven.apache.org in the Gradle step is a cold-cache flake, not a code
+          problem: re-run the job. See the Gradle cache comment in server.yml (#820)."
+
+      # Docker required (Testcontainers: postgres:18 + pgsty/silo, the
+      # MinIO build — both unauthenticated Docker Hub pulls, the usual
+      # rate-limit flake source).
+      - name: Server integration tests (shard ${{ matrix.shard }}/4)
+        working-directory: server
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: ./gradlew --no-daemon -PintegrationOnly -PtestShard="${SHARD}/4" :test
+
+      - name: Save Gradle cache
+        if: success() && github.ref == 'refs/heads/main' && matrix.shard == 1 && steps.gradle-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.gradle/caches
+          key: ${{ steps.gradle-cache.outputs.cache-primary-key }}
+
+      - name: Upload test reports
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: server-integration-reports-shard-${{ matrix.shard }}
+          path: server/build/reports/tests/test
+          retention-days: 7
+
+  # The hoglite adapter's live tests, against the newest tested hoglited
+  # build (ci/fetch-hoglited.sh): no pin, so an engine change that breaks
+  # the adapter turns this job red on the next run. HOGLITE_REQUIRED=1
+  # makes a missing engine a failure, never a skip. server-integration runs
+  # the same classes without an engine, so the Hoglite half skips there.
+  hoglite-live:
+    needs: changes
+    if: needs.changes.outputs.server == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    concurrency:
+      group: hoglite-live-${{ github.ref }}-${{ matrix.shard }}
+      cancel-in-progress: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "25"
+
+      # Per-job Gradle cache, shared across shards and saved only from main
+      # by shard 1: see server-unit-lint above (#820).
+      - name: Restore Gradle wrapper cache
+        id: gradle-wrapper-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.gradle/wrapper
+          key: gradle-wrapper-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('**/gradle-wrapper.properties') }}
+          restore-keys: |
+            gradle-wrapper-${{ runner.os }}-${{ runner.arch }}-
+            setup-java-${{ runner.os }}-${{ runner.arch }}-gradle-wrapper-
+
+      - name: Restore Gradle cache
+        id: gradle-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.gradle/caches
+          key: gradle-${{ runner.os }}-${{ runner.arch }}-${{ github.workflow }}-${{ github.job }}-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties', '**/gradle/libs.versions.toml') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-${{ runner.arch }}-${{ github.workflow }}-${{ github.job }}-
+            gradle-${{ runner.os }}-${{ runner.arch }}-
+            setup-java-${{ runner.os }}-${{ runner.arch }}-gradle-
+
+      - name: Warn on a Gradle cache miss
+        if: steps.gradle-cache.outputs.cache-matched-key == ''
+        run: >-
+          echo "::warning title=Gradle cache miss::No Gradle cache for this job yet,
+          so dependencies come from Maven Central. A 429 (Too Many Requests) from
+          repo.maven.apache.org in the Gradle step is a cold-cache flake, not a code
+          problem: re-run the job. See the Gradle cache comment in server.yml (#820)."
 
       - name: Fetch the newest hoglited build
         env:
@@ -141,14 +313,22 @@ jobs:
         run: ci/fetch-hoglited.sh "$RUNNER_TEMP/hoglite"
 
       # Docker required (Testcontainers: pgsty/silo, the MinIO build).
-      - name: hoglite live tests
+      - name: hoglite live tests (shard ${{ matrix.shard }}/2)
         working-directory: server
         env:
           HOGLITE_REQUIRED: "1"
-        run: ./gradlew --no-daemon :test --tests 'com.posthog.hoglake.hoglite.*IntegrationTest'
+          SHARD: ${{ matrix.shard }}
+        run: ./gradlew --no-daemon -PtestShard="${SHARD}/2" :test --tests 'com.posthog.hoglake.hoglite.*IntegrationTest'
 
-      # The fail-closed proof: the live classes ran, and none skipped. The
-      # same script closes the local run (ci/hoglite-live-local.sh).
+      - name: Save Gradle cache
+        if: success() && github.ref == 'refs/heads/main' && matrix.shard == 1 && steps.gradle-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.gradle/caches
+          key: ${{ steps.gradle-cache.outputs.cache-primary-key }}
+
+      # The fail-closed proof: this shard's live classes ran, and none skipped.
+      # The same script closes the local run (ci/hoglite-live-local.sh).
       - name: Require executed live tests
         run: ci/check-hoglite-live.sh
 
@@ -156,7 +336,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: hoglite-live-reports
+          name: hoglite-live-reports-shard-${{ matrix.shard }}
           path: server/build/reports/tests/test
           retention-days: 7
 
@@ -178,7 +358,37 @@ jobs:
         with:
           distribution: temurin
           java-version: "25"
-          cache: gradle
+
+      # Per-job Gradle cache, saved only from main: see server-unit-lint above
+      # (#820).
+      - name: Restore Gradle wrapper cache
+        id: gradle-wrapper-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.gradle/wrapper
+          key: gradle-wrapper-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('**/gradle-wrapper.properties') }}
+          restore-keys: |
+            gradle-wrapper-${{ runner.os }}-${{ runner.arch }}-
+            setup-java-${{ runner.os }}-${{ runner.arch }}-gradle-wrapper-
+
+      - name: Restore Gradle cache
+        id: gradle-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.gradle/caches
+          key: gradle-${{ runner.os }}-${{ runner.arch }}-${{ github.workflow }}-${{ github.job }}-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties', '**/gradle/libs.versions.toml') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-${{ runner.arch }}-${{ github.workflow }}-${{ github.job }}-
+            gradle-${{ runner.os }}-${{ runner.arch }}-
+            setup-java-${{ runner.os }}-${{ runner.arch }}-gradle-
+
+      - name: Warn on a Gradle cache miss
+        if: steps.gradle-cache.outputs.cache-matched-key == ''
+        run: >-
+          echo "::warning title=Gradle cache miss::No Gradle cache for this job yet,
+          so dependencies come from Maven Central. A 429 (Too Many Requests) from
+          repo.maven.apache.org in the Gradle step is a cold-cache flake, not a code
+          problem: re-run the job. See the Gradle cache comment in server.yml (#820)."
 
       # The HOGLAKE_TRINO_IMAGE repository variable overrides the default.
       # Otherwise, select the greatest release tag from the public GHCR mirror.
@@ -206,6 +416,20 @@ jobs:
         env:
           HOGLAKE_TRINO_IMAGE: ${{ steps.image.outputs.ref }}
         run: ./gradlew --no-daemon :trino:test
+
+      - name: Save Gradle wrapper cache
+        if: success() && github.ref == 'refs/heads/main' && steps.gradle-wrapper-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.gradle/wrapper
+          key: ${{ steps.gradle-wrapper-cache.outputs.cache-primary-key }}
+
+      - name: Save Gradle cache
+        if: success() && github.ref == 'refs/heads/main' && steps.gradle-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.gradle/caches
+          key: ${{ steps.gradle-cache.outputs.cache-primary-key }}
 
   image:
     # The deployable image must assemble and BOOT from every PR —
