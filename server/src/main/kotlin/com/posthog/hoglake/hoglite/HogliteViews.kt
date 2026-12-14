@@ -10,6 +10,7 @@ import com.posthog.hoglake.service.CollidingNames
 import com.posthog.hoglake.service.Identifiers
 import com.posthog.hoglake.service.NameResolution
 import com.posthog.hoglake.service.ViewBackend
+import com.posthog.hoglake.service.ViewPage
 import com.posthog.hoglake.service.requireOperationMetadata
 import com.posthog.hoglake.store.NamespaceFence
 import java.util.UUID
@@ -389,7 +390,7 @@ internal class HogliteViews(
         limit: Int,
         namespaceFence: NamespaceFence?,
         maxResponseBytes: Int?,
-    ): Pair<List<ViewInfo>, Boolean> =
+    ): ViewPage =
         store.catalogOperation(catalog) {
             var pageSize = limit.coerceIn(1, VIEW_PAGE_SIZE)
             if (namespaceFence != null) {
@@ -469,26 +470,26 @@ internal class HogliteViews(
                         if (liveNs.name != namespace || liveNs.containment != namespaceFence.expectedContainment) {
                             throw HoglakeException.NotFound("namespace")
                         }
+                        val rawRows = results[2].rows
+                        val totalCount = results[3].firstRow()?.get(0)?.asLong() ?: 0L
+                        if (rawRows.size == 1 && rawRows[0][4] == null) {
+                            val skippedName = rawRows[0][2].asString()
+                            val hasMore = totalCount > 1L
+                            return ViewPage(emptyList(), hasMore, if (hasMore) skippedName else null)
+                        }
                         val page =
-                            results[2].rows.map { row ->
-                                val sqlText =
-                                    row[4]?.asString()
-                                        ?: throw HoglakeException.BackendResultTooLarge(
-                                            "view metadata exceeds the dedicated read budget " +
-                                                "($maxResponseBytes bytes)",
-                                        )
+                            rawRows.map { row ->
                                 ViewInfo(
                                     viewId = row[0].asLong(),
                                     viewUuid = UUID.fromString(row[1].asString()),
                                     namespace = liveNs.name,
                                     name = row[2].asString(),
                                     dialect = row[3].asString(),
-                                    sql = sqlText,
+                                    sql = row[4].asString(),
                                 )
                             }
-                        val totalCount = results[3].firstRow()?.get(0)?.asLong() ?: 0L
                         val hasMore = totalCount > page.size.toLong()
-                        return page to hasMore
+                        return ViewPage(page, hasMore, if (hasMore) page.lastOrNull()?.name else null)
                     } catch (e: HoglakeException.BackendResultTooLarge) {
                         if (maxResponseBytes != null || pageSize <= 1) throw e
                         pageSize = maxOf(1, pageSize / 2)
@@ -535,7 +536,7 @@ internal class HogliteViews(
                             )
                         }
                     val hasMore = (results[1].firstRow()?.get(0)?.asLong() ?: 0L) != 0L
-                    return page to hasMore
+                    return ViewPage(page, hasMore, if (hasMore) page.lastOrNull()?.name else null)
                 } catch (e: HoglakeException.BackendResultTooLarge) {
                     if (pageSize <= 1) throw e
                     pageSize = maxOf(1, pageSize / 2)

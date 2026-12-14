@@ -505,19 +505,17 @@ internal object LocalOnlyMetadataService {
         Identifiers.validate("namespace", name)
         if (isProtectedSchemaLifecycle(name, cfg)) throw HoglakeException.Forbidden("access denied")
         val mark = creationContainment(caller, allowedFields)
-        val existing = store.listNamespaces(catalog)
-        val colliding = existing.firstOrNull { Identifiers.foldEquals(it.name, name) }
+        val colliding =
+            try {
+                store.getNamespace(catalog, name)
+            } catch (_: HoglakeException.NotFound) {
+                null
+            }
         if (colliding != null) {
             if (isContainmentAllowed(caller, catalog, colliding.containment, allowedFields)) {
                 throw HoglakeException.AlreadyExists("namespace '$name' already exists")
             }
             throw HoglakeException.Forbidden("access denied")
-        }
-        if (mark != null) {
-            val ownedCount = existing.count { it.containment == mark }
-            if (ownedCount >= MAX_LIVE_NAMESPACES_PER_TEAM) {
-                throw HoglakeException.Forbidden("live namespace limit reached")
-            }
         }
         val created =
             store.createNamespace(
@@ -919,7 +917,7 @@ internal object LocalOnlyMetadataService {
         withScopedReadDeadline {
             val ns = requireVisibleNamespace(store, catalog, namespace, caller, allowedFields, cfg, "namespace")
             val fence = NamespaceFence(ns.namespaceId, ns.containment)
-            val (page, hasMore) =
+            val viewPage =
                 views.listPage(
                     catalog,
                     ns.name,
@@ -928,8 +926,8 @@ internal object LocalOnlyMetadataService {
                     namespaceFence = fence,
                     maxResponseBytes = SCOPED_TABLE_MAX_BYTES,
                 )
-            var kept = page
-            var truncated = hasMore
+            var kept = viewPage.views
+            var nextAfter = viewPage.nextAfter
             var encoded: String
             while (true) {
                 val resp =
@@ -937,7 +935,7 @@ internal object LocalOnlyMetadataService {
                         namespaceId = ns.namespaceId,
                         namespace = ns.name,
                         views = kept.map { it.toLocalViewResp() },
-                        nextAfter = if (truncated) kept.lastOrNull()?.name else null,
+                        nextAfter = nextAfter,
                     )
                 val bytes = wireJson.writeValueAsBytes(resp)
                 if (bytes.size <= SCOPED_TABLE_MAX_BYTES) {
@@ -945,12 +943,19 @@ internal object LocalOnlyMetadataService {
                     break
                 }
                 if (kept.size <= 1) {
-                    throw HoglakeException.BackendResultTooLarge(
-                        "view metadata exceeds the dedicated read budget ($SCOPED_TABLE_MAX_BYTES bytes)",
-                    )
+                    val skippedCursor = if (viewPage.hasMore) kept.firstOrNull()?.name else null
+                    val skippedResp =
+                        LocalViewsResp(
+                            namespaceId = ns.namespaceId,
+                            namespace = ns.name,
+                            views = emptyList(),
+                            nextAfter = skippedCursor,
+                        )
+                    encoded = wireJson.writeValueAsString(skippedResp)
+                    break
                 }
                 kept = kept.dropLast(1)
-                truncated = true
+                nextAfter = kept.lastOrNull()?.name
             }
             LocalOnlyResult(200, encoded)
         }

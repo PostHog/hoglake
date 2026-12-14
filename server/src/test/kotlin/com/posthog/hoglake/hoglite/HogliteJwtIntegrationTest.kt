@@ -380,6 +380,28 @@ class HogliteJwtIntegrationTest {
                     assertThat(scanResp.status).isEqualTo(HttpStatusCode.OK)
                     assertThat(json.readTree(scanResp.bodyAsText())).hasSize(1)
 
+                    // Local-only /commit appends a second file under namespace containment and advances snapshot.
+                    val commitResp =
+                        client.post("$base/namespaces/team_work/tables/t1/commit") {
+                            header(HttpHeaders.Authorization, "Bearer $rwSession")
+                            setBody(
+                                """{"table_uuid":"$tblUuid","base_snapshot_id":$tblSnap,""" +
+                                    """"add_files":[{"path":"s3://example-customer/lake/data/team_work/f2.parquet",""" +
+                                    """"record_count":4,"file_size_bytes":512}]}""",
+                            )
+                        }
+                    assertThat(commitResp.status).isEqualTo(HttpStatusCode.OK)
+                    val committedSnap = json.readTree(commitResp.bodyAsText())["snapshot_id"].asLong()
+                    assertThat(committedSnap).isGreaterThan(tblSnap)
+                    val scanAfterCommit =
+                        client.get(
+                            "$base/namespaces/team_work/tables/t1/scan?snapshot=$committedSnap&table_uuid=$tblUuid",
+                        ) {
+                            header(HttpHeaders.Authorization, "Bearer $rwSession")
+                        }
+                    assertThat(scanAfterCommit.status).isEqualTo(HttpStatusCode.OK)
+                    assertThat(json.readTree(scanAfterCommit.bodyAsText())).hasSize(2)
+
                     val alterResp =
                         client.post("$base/namespaces/team_work/tables/t1/alter") {
                             header(HttpHeaders.Authorization, "Bearer $rwSession")

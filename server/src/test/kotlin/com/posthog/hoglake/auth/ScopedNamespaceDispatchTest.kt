@@ -30,6 +30,7 @@ import com.posthog.hoglake.observability.Metrics
 import com.posthog.hoglake.service.AlterBackend
 import com.posthog.hoglake.service.Identifiers
 import com.posthog.hoglake.service.ViewBackend
+import com.posthog.hoglake.service.ViewPage
 import com.posthog.hoglake.store.CatalogStore
 import com.posthog.hoglake.store.CatalogStoreSelector
 import com.posthog.hoglake.store.MountHostResolver
@@ -266,8 +267,14 @@ class ScopedNamespaceDispatchTest {
                     "createNamespace" -> {
                         val name = args!![1] as String
                         val containment = args[4] as NamespaceContainment?
+                        val maxLive = args[5] as Int?
                         if (namespaces.values.any { Identifiers.foldEquals(it.name, name) }) {
                             throw HoglakeException.AlreadyExists("namespace '$name' already exists")
+                        }
+                        if (containment != null && maxLive != null &&
+                            namespaces.values.count { it.containment == containment } >= maxLive
+                        ) {
+                            throw HoglakeException.Forbidden("live namespace limit reached")
                         }
                         val info = NamespaceInfo(nextNsId.incrementAndGet(), name, containment)
                         namespaces[name] = info
@@ -700,7 +707,7 @@ class ScopedNamespaceDispatchTest {
                     limit: Int,
                     namespaceFence: NamespaceFence?,
                     maxResponseBytes: Int?,
-                ): Pair<List<ViewInfo>, Boolean> {
+                ): ViewPage {
                     callCount++
                     usedKeysetListing = true
                     lastViewMaxResponseBytes = maxResponseBytes
@@ -717,7 +724,9 @@ class ScopedNamespaceDispatchTest {
                         views.values.filter { it.namespace == nsInfo.name }.sortedBy { it.name }
                             .let { l -> if (after != null) l.filter { it.name > after } else l }
                     if (maxResponseBytes == null) {
-                        return filtered.take(limit) to (filtered.size > limit)
+                        val page = filtered.take(limit)
+                        val hasMore = filtered.size > limit
+                        return ViewPage(page, hasMore, if (hasMore) page.lastOrNull()?.name else null)
                     }
                     val budget = (maxResponseBytes - 256).coerceAtLeast(1)
                     val chosen = mutableListOf<ViewInfo>()
@@ -725,11 +734,15 @@ class ScopedNamespaceDispatchTest {
                     for (v in filtered.take(limit)) {
                         val est = v.name.length + v.dialect.length + v.sql.length + 160
                         if (chosen.isNotEmpty() && used + est > budget) break
-                        if (est > budget) throw HoglakeException.BackendResultTooLarge("view exceeds budget")
+                        if (est > budget) {
+                            val hasMore = filtered.size > 1
+                            return ViewPage(emptyList(), hasMore, if (hasMore) v.name else null)
+                        }
                         chosen += v
                         used += est
                     }
-                    return chosen to (filtered.size > chosen.size)
+                    val hasMore = filtered.size > chosen.size
+                    return ViewPage(chosen, hasMore, if (hasMore) chosen.lastOrNull()?.name else null)
                 }
 
                 override fun drop(
@@ -1495,13 +1508,48 @@ class ScopedNamespaceDispatchTest {
             assertThat(page1Json["views"].map { it["name"].asText() }).containsExactly("v_a", "v_b")
             assertThat(page1Json["next_after"].asText()).isEqualTo("v_b")
 
-            // Single-view GET also enforces the 256 KiB dedicated read budget.
+            // Single-view GET enforces the 256 KiB dedicated read budget, while view listing advances past an
+            // oversized view so small views on both sides remain reachable.
+            fake.views.entries.removeIf { it.key.first == "reports" }
             val hugeSql = "SELECT '" + "x".repeat(300 * 1024) + "'"
-            fake.views["reports" to "huge_v"] = ViewInfo(904L, UUID.randomUUID(), "reports", "huge_v", "trino", hugeSql)
+            fake.views["reports" to "a_small"] =
+                ViewInfo(904L, UUID.randomUUID(), "reports", "a_small", "trino", "SELECT 1")
+            fake.views["reports" to "b_huge"] =
+                ViewInfo(905L, UUID.randomUUID(), "reports", "b_huge", "trino", hugeSql)
+            fake.views["reports" to "c_small"] =
+                ViewInfo(906L, UUID.randomUUID(), "reports", "c_small", "trino", "SELECT 2")
+
             val hugeGet =
-                client.get("$base/namespaces/reports/views/huge_v") {
+                client.get("$base/namespaces/reports/views/b_huge") {
                     header(HttpHeaders.Authorization, "Bearer $rwTok")
                 }
             assertThat(hugeGet.status).isEqualTo(HttpStatusCode.UnprocessableEntity)
+
+            val list1 =
+                mapper.readTree(
+                    client.get("$base/namespaces/reports/views") {
+                        header(HttpHeaders.Authorization, "Bearer $rwTok")
+                    }.bodyAsText(),
+                )
+            assertThat(list1["views"].map { it["name"].asText() }).containsExactly("a_small")
+            assertThat(list1["next_after"].asText()).isEqualTo("a_small")
+
+            val list2 =
+                mapper.readTree(
+                    client.get("$base/namespaces/reports/views?after=a_small") {
+                        header(HttpHeaders.Authorization, "Bearer $rwTok")
+                    }.bodyAsText(),
+                )
+            assertThat(list2["views"]).isEmpty()
+            assertThat(list2["next_after"].asText()).isEqualTo("b_huge")
+
+            val list3 =
+                mapper.readTree(
+                    client.get("$base/namespaces/reports/views?after=b_huge") {
+                        header(HttpHeaders.Authorization, "Bearer $rwTok")
+                    }.bodyAsText(),
+                )
+            assertThat(list3["views"].map { it["name"].asText() }).containsExactly("c_small")
+            assertThat(list3.get("next_after")).isNull()
         }
 }

@@ -40,6 +40,7 @@ import com.posthog.hoglake.service.TableCreationDefinition
 import com.posthog.hoglake.service.UploadBackend
 import com.posthog.hoglake.service.UploadClaim
 import com.posthog.hoglake.service.ViewBackend
+import com.posthog.hoglake.service.ViewPage
 import java.util.UUID
 
 /*
@@ -224,7 +225,7 @@ internal class BoundViews(
         limit: Int,
         namespaceFence: NamespaceFence?,
         maxResponseBytes: Int?,
-    ): Pair<List<ViewInfo>, Boolean> {
+    ): ViewPage {
         val stored = grant.read(catalog, namespace)
         return inner.listPage(catalog, stored, after, limit, namespaceFence, maxResponseBytes)
     }

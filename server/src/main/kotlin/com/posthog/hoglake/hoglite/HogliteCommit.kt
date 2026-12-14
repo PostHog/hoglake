@@ -241,10 +241,7 @@ internal object HogliteCommit {
         val resolved = LinkedHashMap<String, HogliteCatalogStore.TableRow>()
         for (t in order.values) {
             if (namespaceFence != null) {
-                val ns =
-                    plan.resolvedNamespace(t)
-                        ?: throw HoglakeException.NotFound("namespace '${t.namespace}' in catalog '$catalog'")
-                namespaceFence.check(ns)
+                namespaceFence.check(plan.resolveNamespace(t))
             }
             val row =
                 try {
@@ -1476,12 +1473,17 @@ internal object HogliteCommit {
          * resolved one whenever this returns; an ambiguous name throws
          * here, before any of them is read.
          */
-        fun table(t: Touched): HogliteCatalogStore.TableRow {
+        fun resolveNamespace(t: Touched): NamespaceInfo {
             val key = key(t.namespace, t.table)
-            val ns =
+            return namespaceRows.getOrPut(key) {
                 store.resolveNamespace(t.namespace, results[namespaceAt.getValue(key)].rows)
                     ?: throw HoglakeException.NotFound("namespace '${t.namespace}' in catalog '$catalog'")
-            namespaceRows[key] = ns
+            }
+        }
+
+        fun table(t: Touched): HogliteCatalogStore.TableRow {
+            val key = key(t.namespace, t.table)
+            val ns = resolveNamespace(t)
             val row =
                 store.resolveTable(ns.name, t.table, results[tableAt.getValue(key)].rows)
                     ?: throw HoglakeException.NotFound("table '${t.namespace}.${t.table}' in catalog '$catalog'")

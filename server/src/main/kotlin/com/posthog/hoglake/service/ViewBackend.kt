@@ -1,10 +1,16 @@
 package com.posthog.hoglake.service
 
 import com.posthog.hoglake.model.CommitResult
-import com.posthog.hoglake.model.HoglakeException
 import com.posthog.hoglake.model.ViewInfo
 import com.posthog.hoglake.store.NamespaceFence
 import java.util.UUID
+
+/** One keyset page of live views plus its continuation cursor (which may advance past a skipped oversized entry). */
+data class ViewPage(
+    val views: List<ViewInfo>,
+    val hasMore: Boolean,
+    val nextAfter: String? = if (hasMore) views.lastOrNull()?.name else null,
+)
 
 /**
  * The views seam. The Postgres implementation is [ViewService]; the
@@ -46,14 +52,15 @@ interface ViewBackend {
         limit: Int = 100,
         namespaceFence: NamespaceFence? = null,
         maxResponseBytes: Int? = null,
-    ): Pair<List<ViewInfo>, Boolean> {
+    ): ViewPage {
         val filtered =
             list(catalog, namespace)
                 .sortedBy { it.name }
                 .let { list -> if (after != null) list.filter { it.name > after } else list }
         if (maxResponseBytes == null) {
+            val page = filtered.take(limit)
             val hasMore = filtered.size > limit
-            return filtered.take(limit) to hasMore
+            return ViewPage(page, hasMore, if (hasMore) page.lastOrNull()?.name else null)
         }
         val budget = (maxResponseBytes - 256).coerceAtLeast(1)
         val chosen = mutableListOf<ViewInfo>()
@@ -66,14 +73,14 @@ interface ViewBackend {
                     160L
             if (chosen.isNotEmpty() && used + est > budget) break
             if (est > budget) {
-                throw HoglakeException.BackendResultTooLarge(
-                    "view metadata exceeds the dedicated read budget ($maxResponseBytes bytes)",
-                )
+                val hasMore = filtered.size > 1
+                return ViewPage(emptyList(), hasMore, if (hasMore) v.name else null)
             }
             chosen += v
             used += est
         }
-        return chosen to (filtered.size > chosen.size)
+        val hasMore = filtered.size > chosen.size
+        return ViewPage(chosen, hasMore, if (hasMore) chosen.lastOrNull()?.name else null)
     }
 
     fun drop(

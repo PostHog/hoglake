@@ -244,7 +244,7 @@ class ViewService(
         limit: Int,
         namespaceFence: NamespaceFence?,
         maxResponseBytes: Int?,
-    ): Pair<List<ViewInfo>, Boolean> =
+    ): ViewPage =
         jdbi.inTransactionUnchecked(TransactionIsolationLevel.REPEATABLE_READ) { h ->
             val cat = requireCatalog(h, catalog)
             val ns = requireNamespace(h, cat.catalogId, catalog, namespace)
@@ -262,7 +262,7 @@ class ViewService(
                 val sizes =
                     h.createQuery(
                         """
-                        SELECT octet_length(name) + octet_length(dialect) + octet_length(sql) AS est_bytes
+                        SELECT name, octet_length(name) + octet_length(dialect) + octet_length(sql) AS est_bytes
                         FROM hog_view
                         WHERE catalog_id = :catalogId AND namespace_id = :namespaceId
                           AND end_snapshot IS NULL
@@ -275,18 +275,21 @@ class ViewService(
                         .bind("namespaceId", ns.namespaceId)
                         .also { if (after != null) it.bind("after", after) }
                         .bind("limit", bounded + 1)
-                        .map { rs, _ -> rs.getLong("est_bytes") }
+                        .map { rs, _ -> rs.getString("name") to rs.getLong("est_bytes") }
                         .list()
-                if (sizes.isEmpty()) return@inTransactionUnchecked emptyList<ViewInfo>() to false
+                if (sizes.isEmpty()) return@inTransactionUnchecked ViewPage(emptyList(), false, null)
                 val budget = (maxResponseBytes - 256).coerceAtLeast(1).toLong()
                 var used = 0L
                 var fit = 0
-                for (estRaw in sizes.take(bounded)) {
+                for ((viewName, estRaw) in sizes.take(bounded)) {
                     val est = estRaw + 160L
                     if (fit > 0 && used + est > budget) break
                     if (est > budget) {
-                        throw HoglakeException.BackendResultTooLarge(
-                            "view metadata exceeds the dedicated read budget ($maxResponseBytes bytes)",
+                        val hasMore = sizes.size > 1
+                        return@inTransactionUnchecked ViewPage(
+                            emptyList(),
+                            hasMore,
+                            if (hasMore) viewName else null,
                         )
                     }
                     used += est
@@ -321,7 +324,9 @@ class ViewService(
                         )
                     }
                     .list()
-            rows.take(bounded) to (if (maxResponseBytes != null) extraAfterBudget else rows.size > bounded)
+            val page = rows.take(bounded)
+            val hasMore = if (maxResponseBytes != null) extraAfterBudget else rows.size > bounded
+            ViewPage(page, hasMore, if (hasMore) page.lastOrNull()?.name else null)
         }
 
     override fun drop(
