@@ -228,6 +228,11 @@ path. Scans read one more column from rows they already fetch.
   (change plans, manifest exports, partition file lookups) omit it, so
   no mapper that skips the column can report a default `false` for a
   verified file.
+- [ ] The Trino connector: decode the field from scan responses and
+  gate its metadata count path on the reader rule. Until a connector
+  image carries both, the server field alone leaves the connector's
+  current catalog-count path in place. Run the reader tests against a
+  connector image that includes the change.
 - [ ] Stored-value tests: a client-stats registration scans `false`;
   a hydrated `pending` file scans `true`; a footer-count mismatch scans
   `false` (`failed`); a compaction output scans `true`, both when it
