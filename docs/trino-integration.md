@@ -244,8 +244,10 @@ path. Scans read one more column from rows they already fetch.
 - [ ] Reader tests: a scan with one `true` file and one explicit
   `false` file whose registered count differs from its Parquet row
   count reads the files, and `count(*)` returns the physical total; an
-  all-`true` scan with an otherwise valid deletion vector whose largest
-  position equals `record_count` reads the files; an unverified file
+  all-`true` scan over a file whose physical row count equals its
+  verified `record_count`, with an otherwise valid deletion vector
+  whose largest position equals `record_count`, reads the files and
+  `count(*)` fails with an invalid deletion-vector error; an unverified file
   with 10 Parquet rows registered as 8, with a one-entry deletion vector
   at position 8, reads the file and `count(*)` returns 9; an all-`true`
   scan answers from
