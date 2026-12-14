@@ -43,6 +43,13 @@ internal object PartitionListingCodec {
         /** Cached (decoded, raw) tuple so comparator avoids repeated allocations. */
         val sortKey: List<Pair<String?, String?>> = group.values.map { it.decoded to it.raw }
 
+        /**
+         * Match all filters against this group's partition values.
+         *
+         * A group lacking `f.keyIndex` (e.g. an unpartitioned or lower-arity spec group)
+         * matches nothing — even an empty-text null filter (`k:`) — so missing keys are
+         * never conflated with explicit NULL partition values.
+         */
         fun matches(filters: List<PartitionListingService.Filter>): Boolean =
             filters.all { f ->
                 val value = group.values.getOrNull(f.keyIndex) ?: return@all false
@@ -213,6 +220,9 @@ internal object PartitionListingCodec {
         if (sort == PartitionListingService.SortColumn.PARTITION) {
             return if (descending) tuple.reversed() else tuple
         }
+        // A NULL measure (ROWS / LAST_WRITTEN when `measured == false`) is all-or-nothing per
+        // response because `measured` is gated at generation scope above, so no nulls-last arm
+        // is needed: every group maps to 0L and ties break deterministically by partition tuple.
         val measure =
             Comparator<DecodedGroup> { a, b ->
                 val x = measureOf(sort, a) ?: 0L

@@ -205,8 +205,9 @@ class TableCreationService(
                     return@operationTransaction operation
                 }
                 if (operation.state == "aborted") return@operationTransaction operation
-                // Keep the deeper path containment check on registerInitialFiles after receipt
-                // state checks so stale/changed targets still record a durable `rejected` receipt.
+                // Check startsWith here and re-check normalized pathStaysUnder below after receipt-state
+                // checks so stale/changed/invalid targets still record a durable `rejected` receipt while
+                // live publishes refuse `..` traversal outside operation.writePath with 422.
                 TableCreationProtocol.validatePublishFiles(files, operation.writePath, checkPathStaysUnder = false)
                 h.createUpdate(
                     """
@@ -358,6 +359,11 @@ class TableCreationService(
                             return@operationTransaction load(h, cat.catalogId, operationId)
                         }
                     check(table.columns == operation.columns)
+                    for (file in files) {
+                        if (!com.posthog.hoglake.model.pathStaysUnder(file.path, operation.writePath)) {
+                            throw HoglakeException.Validation("file path must stay under ${operation.writePath}")
+                        }
+                    }
                     val published = CatalogRepo.require(h, catalog)
                     commits.registerInitialFiles(
                         h,
