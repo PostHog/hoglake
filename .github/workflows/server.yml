@@ -101,7 +101,23 @@ jobs:
         with:
           distribution: temurin
           java-version: "25"
-          cache: gradle
+
+      # The Gradle cache is per job, not setup-java's `cache: gradle`: that
+      # keys only on OS, arch and the Gradle files, so every Java job shared
+      # one immutable entry, saved by whichever job finished first, and the
+      # others re-downloaded what it lacked from Maven Central (429 flakes,
+      # #820). Each job restores its own entry (or its newest older one) and
+      # saves only from main, after the Gradle step succeeds and only when
+      # the key is new; PR and merge-queue runs read main's entries.
+      - name: Restore Gradle cache
+        id: gradle-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ runner.arch }}-${{ github.workflow }}-${{ github.job }}-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties', '**/gradle/libs.versions.toml') }}
+          restore-keys: gradle-${{ runner.os }}-${{ runner.arch }}-${{ github.workflow }}-${{ github.job }}-
 
       # Docker required (Testcontainers: postgres:18 + pgsty/silo, the
       # MinIO build — both unauthenticated Docker Hub pulls, the usual
@@ -110,6 +126,15 @@ jobs:
       - name: Server tests + ktlint
         working-directory: server
         run: ./gradlew --no-daemon :test :ktlintCheck :checkOpenapiVersion
+
+      - name: Save Gradle cache
+        if: success() && github.ref == 'refs/heads/main' && steps.gradle-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ steps.gradle-cache.outputs.cache-primary-key }}
 
   # The hoglite adapter's live tests, against the newest tested hoglited
   # build (ci/fetch-hoglited.sh): no pin, so an engine change that breaks
@@ -133,7 +158,18 @@ jobs:
         with:
           distribution: temurin
           java-version: "25"
-          cache: gradle
+
+      # Per-job Gradle cache, saved only from main: see server-test above
+      # (#820).
+      - name: Restore Gradle cache
+        id: gradle-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ runner.arch }}-${{ github.workflow }}-${{ github.job }}-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties', '**/gradle/libs.versions.toml') }}
+          restore-keys: gradle-${{ runner.os }}-${{ runner.arch }}-${{ github.workflow }}-${{ github.job }}-
 
       - name: Fetch the newest hoglited build
         env:
@@ -146,6 +182,15 @@ jobs:
         env:
           HOGLITE_REQUIRED: "1"
         run: ./gradlew --no-daemon :test --tests 'com.posthog.hoglake.hoglite.*IntegrationTest'
+
+      - name: Save Gradle cache
+        if: success() && github.ref == 'refs/heads/main' && steps.gradle-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ steps.gradle-cache.outputs.cache-primary-key }}
 
       # The fail-closed proof: the live classes ran, and none skipped. The
       # same script closes the local run (ci/hoglite-live-local.sh).
@@ -178,7 +223,18 @@ jobs:
         with:
           distribution: temurin
           java-version: "25"
-          cache: gradle
+
+      # Per-job Gradle cache, saved only from main: see server-test above
+      # (#820).
+      - name: Restore Gradle cache
+        id: gradle-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ runner.arch }}-${{ github.workflow }}-${{ github.job }}-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties', '**/gradle/libs.versions.toml') }}
+          restore-keys: gradle-${{ runner.os }}-${{ runner.arch }}-${{ github.workflow }}-${{ github.job }}-
 
       # The HOGLAKE_TRINO_IMAGE repository variable overrides the default.
       # Otherwise, select the greatest release tag from the public GHCR mirror.
@@ -206,6 +262,15 @@ jobs:
         env:
           HOGLAKE_TRINO_IMAGE: ${{ steps.image.outputs.ref }}
         run: ./gradlew --no-daemon :trino:test
+
+      - name: Save Gradle cache
+        if: success() && github.ref == 'refs/heads/main' && steps.gradle-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ steps.gradle-cache.outputs.cache-primary-key }}
 
   image:
     # The deployable image must assemble and BOOT from every PR —
