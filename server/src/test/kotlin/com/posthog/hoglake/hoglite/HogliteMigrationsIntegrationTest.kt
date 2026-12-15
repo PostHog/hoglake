@@ -20,6 +20,7 @@ import com.posthog.hoglake.model.SortDirection
 import com.posthog.hoglake.model.SortFieldDef
 import com.posthog.hoglake.model.TableAppend
 import com.posthog.hoglake.model.TableDeletes
+import com.posthog.hoglake.model.TableFileEnds
 import com.posthog.hoglake.model.Transform
 import com.posthog.hoglake.service.PatchField
 import com.posthog.hoglake.service.TableCreationDefinition
@@ -34,6 +35,9 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.time.Instant
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Live hoglited rehearsal for [HogliteMigrations] and [HogliteMetadataDb]:
@@ -833,6 +837,198 @@ class HogliteMigrationsIntegrationTest {
             ).singleRow()
         assertThat(migratedBounds.bytesOrNull("lower_bound")).isEqualTo(expectedLongLow)
         assertThat(migratedBounds.bytesOrNull("upper_bound")).isEqualTo(expectedLongHigh)
+    }
+
+    @Test
+    fun `paused migrator with buffered live file cannot overwrite verified ended file before cutover`() {
+        val catalog = "mig-epoch-${UUID.randomUUID().toString().take(8)}"
+        val tenant = HogliteConformanceEngine.TENANTS.tenantFor(catalog)
+        val dataPath = "s3://${HogliteConformanceEngine.DATA_BUCKET}/$catalog"
+
+        engine.store.createCatalog(catalog, dataPath, "alice", "create")
+        engine.store.createNamespace(catalog, "ns", "alice", "ns")
+        val table =
+            engine.store.createOrReplaceTable(
+                catalog = catalog,
+                namespace = "ns",
+                name = "t",
+                columns = listOf(ColumnDef("id", ColType.LONG, nullable = false)),
+                comment = null,
+                author = "alice",
+                message = "create t",
+            )
+        engine.store.commit(
+            catalog = catalog,
+            request =
+                CommitRequest(
+                    appends =
+                        listOf(
+                            TableAppend(
+                                namespace = "ns",
+                                table = "t",
+                                files =
+                                    listOf(
+                                        FileRegistration(
+                                            path = "$dataPath/data/ns/t/f1.parquet",
+                                            recordCount = 5L,
+                                            fileSizeBytes = 500L,
+                                        ),
+                                    ),
+                            ),
+                        ),
+                    author = "alice",
+                    message = "append f1",
+                ),
+        )
+        val file1Id =
+            engine.client.query(tenant, "SELECT id FROM files WHERE path LIKE '%f1.parquet'")
+                .firstRow()!![0].asLong()
+
+        val aHoldingLiveFile = CountDownLatch(1)
+        val releaseA = CountDownLatch(1)
+        val aStartedAttempt2 = CountDownLatch(1)
+        val releaseAAttempt2 = CountDownLatch(1)
+        val aOutcome = AtomicReference<MigrationOutcome?>()
+        val aError = AtomicReference<Throwable?>()
+        var aMaxAttempt = 0
+        var bMaxAttempt = 0
+
+        val migratorAThread =
+            Thread {
+                try {
+                    aOutcome.set(
+                        HogliteMigrations.migrateLegacyToV1(
+                            client = engine.client,
+                            tenant = tenant,
+                            pageSize = 1,
+                            afterCatalogCopy = { attempt ->
+                                aMaxAttempt = attempt
+                                if (attempt == 2) {
+                                    aStartedAttempt2.countDown()
+                                    assertThat(releaseAAttempt2.await(30, TimeUnit.SECONDS)).isTrue()
+                                }
+                            },
+                            beforeFileWrite = { attempt ->
+                                if (attempt == 1) {
+                                    // Migrator A has read f1 with end_snapshot = NULL at epoch 1 and
+                                    // pauses before executing its buffered mig-v1-files batch.
+                                    aHoldingLiveFile.countDown()
+                                    assertThat(releaseA.await(30, TimeUnit.SECONDS)).isTrue()
+                                }
+                            },
+                        ),
+                    )
+                } catch (t: Throwable) {
+                    aError.set(t)
+                    aHoldingLiveFile.countDown()
+                    aStartedAttempt2.countDown()
+                }
+            }
+        migratorAThread.start()
+
+        val legacyEndSnap: Long
+        val bOutcome: MigrationOutcome
+        try {
+            assertThat(aHoldingLiveFile.await(30, TimeUnit.SECONDS)).isTrue()
+            assertThat(aError.get()).isNull()
+
+            // Legacy ends f1 and appends replacement f2 while Migrator A holds buffered live f1.
+            val replaceRes =
+                engine.store.commit(
+                    catalog = catalog,
+                    request =
+                        CommitRequest(
+                            appends =
+                                listOf(
+                                    TableAppend(
+                                        namespace = "ns",
+                                        table = "t",
+                                        files =
+                                            listOf(
+                                                FileRegistration(
+                                                    path = "$dataPath/data/ns/t/f2.parquet",
+                                                    recordCount = 5L,
+                                                    fileSizeBytes = 500L,
+                                                ),
+                                            ),
+                                    ),
+                                ),
+                            fileEnds =
+                                listOf(
+                                    TableFileEnds(
+                                        namespace = "ns",
+                                        table = "t",
+                                        expectedTableUuid = table.tableUuid,
+                                        allFiles = true,
+                                    ),
+                                ),
+                            author = "alice",
+                            message = "replace f1 with f2",
+                        ),
+                )
+            legacyEndSnap = replaceRes.snapshotId
+
+            // Migrator B claims epoch 2, copies ended f1 + live f2, verifies them, and right before
+            // cutover releases Migrator A so A submits its buffered epoch-1 live-file upsert.
+            bOutcome =
+                HogliteMigrations.migrateLegacyToV1(
+                    client = engine.client,
+                    tenant = tenant,
+                    pageSize = 1,
+                    afterVerify = { attempt ->
+                        bMaxAttempt = attempt
+                        if (attempt == 1) {
+                            releaseA.countDown()
+                            assertThat(aStartedAttempt2.await(30, TimeUnit.SECONDS)).isTrue()
+                            // A's buffered epoch-1 write was rejected by the epoch fence; f1 must still
+                            // be ended in hog_data_file and cutover has not happened yet.
+                            val f1End =
+                                engine.client.query(
+                                    tenant,
+                                    "SELECT end_snapshot FROM hog_data_file WHERE catalog_id = 1 AND data_file_id = ?",
+                                    listOf(file1Id),
+                                ).firstRow()!![0].asLongOrNull()
+                            assertThat(f1End).isEqualTo(legacyEndSnap)
+                            val migRows =
+                                engine.client.query(tenant, "SELECT COUNT(*) FROM hog_schema_migrations")
+                                    .firstRow()!![0].asLong()
+                            assertThat(migRows).isZero()
+                        }
+                    },
+                )
+        } finally {
+            releaseA.countDown()
+            releaseAAttempt2.countDown()
+            migratorAThread.join(30_000)
+        }
+
+        assertThat(aError.get()).isNull()
+        assertThat(aMaxAttempt).isEqualTo(2)
+        assertThat(bMaxAttempt).isEqualTo(2)
+        assertThat(bOutcome).isEqualTo(MigrationOutcome.MIGRATED_FROM_LEGACY)
+        assertThat(aOutcome.get()).isEqualTo(MigrationOutcome.ALREADY_CURRENT)
+
+        // Verify final converged state preserved f1's end_snapshot and dropped hog_migration_epoch.
+        val db = HogliteMetadataDb(engine.client, HogliteConformanceEngine.TENANTS)
+        val f1Row =
+            db.query(
+                catalog,
+                "SELECT end_snapshot FROM hog_data_file WHERE catalog_id = 1 AND data_file_id = :id",
+                mapOf("id" to file1Id),
+            ).singleRow()
+        assertThat(f1Row.longOrNull("end_snapshot")).isEqualTo(legacyEndSnap)
+        val livePaths =
+            db.query(
+                catalog,
+                "SELECT path FROM hog_data_file WHERE catalog_id = 1 AND end_snapshot IS NULL",
+            ).rows.map { it.string("path") }
+        assertThat(livePaths).containsExactly("$dataPath/data/ns/t/f2.parquet")
+        val epochTableExists =
+            engine.client.query(
+                tenant,
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'hog_migration_epoch'",
+            ).firstRow()!![0].asLong()
+        assertThat(epochTableExists).isZero()
     }
 
     @Test

@@ -85,6 +85,11 @@ internal object HogliteMigrations {
     private const val MAX_BATCH_EST_BYTES: Int = 4 shl 20 // 4 MiB soft cap, well under hoglited's 64 MiB limit
     private const val MAX_CONCURRENT_SYNC_ATTEMPTS: Int = 5
     private const val CID: Long = HogliteConvergedSchema.CATALOG_ID
+    private const val EPOCH_TABLE_DDL: String =
+        "CREATE TABLE IF NOT EXISTS hog_migration_epoch(" +
+            "id INTEGER PRIMARY KEY CHECK (id = 1), " +
+            "epoch INTEGER NOT NULL DEFAULT 0)"
+    private val activeEpoch = ThreadLocal<Long?>()
 
     private class ConcurrentLegacyWriteException(message: String) : RuntimeException(message)
 
@@ -212,9 +217,16 @@ internal object HogliteMigrations {
         afterCatalogCopy: ((attempt: Int) -> Unit)? = null,
         afterSnapshotsCopy: ((attempt: Int) -> Unit)? = null,
         afterDvPage: ((attempt: Int, page: Int) -> Unit)? = null,
+        beforeFileWrite: ((attempt: Int) -> Unit)? = null,
         beforeFileStatsWrite: ((attempt: Int) -> Unit)? = null,
+        afterVerify: ((attempt: Int) -> Unit)? = null,
     ): MigrationOutcome {
-        ensureConvergedDdl(client, tenant)
+        try {
+            ensureConvergedDdl(client, tenant)
+        } catch (_: AlreadyMigratedByPeerException) {
+            log.info { "hoglite tenant '$tenant' was already migrated to v$LATEST_VERSION by another replica" }
+            return MigrationOutcome.ALREADY_CURRENT
+        }
 
         val legacyTables = existingLegacyTables(client, tenant)
         if ("meta" !in legacyTables) {
@@ -227,14 +239,20 @@ internal object HogliteMigrations {
         val colsByTable = legacyTables.associateWith { tableColumns(client, tenant, it) }
 
         for (attempt in 1..MAX_CONCURRENT_SYNC_ATTEMPTS) {
+            val prevEpoch = activeEpoch.get()
             try {
                 if (attempt > 1 && inspectState(client, tenant) is TenantSchemaState.Current) {
                     return MigrationOutcome.ALREADY_CURRENT
                 }
+                // Claim a monotonic fencing epoch so no earlier paused migrator can overwrite
+                // destination rows copied or verified by this attempt.
+                val epoch = claimMigrationEpoch(client, tenant)
+                activeEpoch.set(epoch)
+
                 // Always prune stale destination rows before copying (including attempt 1 on a resumed
                 // migration) so rows expired in legacy (e.g. a dropped & expired view whose name was
                 // reused) cannot collide on unique live-name indexes before finalization.
-                pruneOrphanedConvergedRows(client, tenant, legacyTables)
+                pruneOrphanedConvergedRows(client, tenant, legacyTables, pageSize)
 
                 copyCatalog(client, tenant, colsByTable)
                 afterCatalogCopy?.invoke(attempt)
@@ -254,6 +272,7 @@ internal object HogliteMigrations {
                     legacyTables,
                     colsByTable,
                     pageSize,
+                    beforeFileWrite = beforeFileWrite?.let { hook -> { hook(attempt) } },
                     beforeStatsWrite = beforeFileStatsWrite?.let { hook -> { hook(attempt) } },
                 )
                 copyDeleteFiles(client, tenant, legacyTables, pageSize) { page ->
@@ -272,8 +291,9 @@ internal object HogliteMigrations {
 
                 val manifestWatermark = readManifestWatermark(client, tenant, legacyTables)
                 verifyFilesAndDvsPaged(client, tenant, legacyTables, colsByTable, pageSize)
+                afterVerify?.invoke(attempt)
 
-                finalizeMigrationToV1(client, tenant, legacyTables, colsByTable, manifestWatermark)
+                finalizeMigrationToV1(client, tenant, legacyTables, colsByTable, manifestWatermark, epoch)
                 log.info {
                     "migrated hoglite tenant '$tenant' to converged schema v$LATEST_VERSION (attempt $attempt)"
                 }
@@ -313,26 +333,83 @@ internal object HogliteMigrations {
                             "attempts due to concurrent legacy writes: ${e.message}",
                     )
                 }
+            } finally {
+                if (prevEpoch == null) activeEpoch.remove() else activeEpoch.set(prevEpoch)
             }
         }
         error("unreachable")
     }
 
-    /** Phase A: create all `hog_*` tables and indexes idempotently in one `/tx`. */
+    /** Phase A: create all `hog_*` tables, indexes, and the temporary migration epoch fence idempotently. */
     internal fun ensureConvergedDdl(
         client: HogliteClient,
         tenant: String,
     ) {
-        val tx = HogliteTx()
-        tx.expectOne(HogliteCatalogStore.FOREIGN_KEYS_PROBE_SQL) {
-            HoglakeException.BackendUnavailable(
-                "hoglite tenant '$tenant' does not enforce PRAGMA foreign_keys; refusing to migrate",
+        val statements = mutableListOf<HogliteStatement>()
+        // Guard on legacy `meta` still existing so a lagging migrator cannot recreate
+        // `hog_migration_epoch` on a tenant another replica has already finalized to v1.
+        statements +=
+            HogliteStatement(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'meta'",
+                expectScalarInt = 1L,
             )
-        }
+        statements +=
+            HogliteStatement(
+                HogliteCatalogStore.FOREIGN_KEYS_PROBE_SQL,
+                expectScalarInt = 1L,
+            )
         for (ddl in HogliteConvergedSchema.DDL) {
-            tx.add(ddl)
+            statements += HogliteStatement(ddl)
         }
-        runMigrationTx(client, tenant, "mig-v1-ddl", tx, fenceMigrationLedger = false)
+        statements += HogliteStatement(EPOCH_TABLE_DDL)
+        statements +=
+            HogliteStatement(
+                "INSERT INTO hog_migration_epoch(id, epoch) VALUES (1, 0) ON CONFLICT(id) DO NOTHING",
+            )
+        try {
+            client.tx(tenant, "mig-v1-ddl-${UUID.randomUUID()}", null, statements)
+        } catch (g: HogliteGuardFailure) {
+            when (g.statementIndex) {
+                0 -> {
+                    if (inspectState(client, tenant) is TenantSchemaState.Current) {
+                        throw AlreadyMigratedByPeerException()
+                    }
+                    throw HoglakeException.BackendUnavailable(
+                        "tenant '$tenant' lost legacy meta table before migration DDL",
+                    )
+                }
+                1 ->
+                    throw HoglakeException.BackendUnavailable(
+                        "hoglite tenant '$tenant' does not enforce PRAGMA foreign_keys; refusing to migrate",
+                    )
+                else -> throw g
+            }
+        }
+    }
+
+    /** Atomically advance and return the monotonic fencing epoch for this migration attempt. */
+    private fun claimMigrationEpoch(
+        client: HogliteClient,
+        tenant: String,
+    ): Long {
+        val statements =
+            listOf(
+                HogliteStatement(
+                    "SELECT COUNT(*) FROM hog_schema_migrations WHERE version = ?",
+                    listOf(LATEST_VERSION),
+                    expectScalarInt = 0L,
+                ),
+                HogliteStatement("UPDATE hog_migration_epoch SET epoch = epoch + 1 WHERE id = 1"),
+                HogliteStatement("SELECT epoch FROM hog_migration_epoch WHERE id = 1"),
+            )
+        val res =
+            try {
+                client.tx(tenant, "mig-v1-epoch-${UUID.randomUUID()}", null, statements)
+            } catch (g: HogliteGuardFailure) {
+                if (g.statementIndex == 0) throw AlreadyMigratedByPeerException()
+                throw ConcurrentLegacyWriteException("failed to claim migration epoch: ${g.message}")
+            }
+        return res[2].firstRow()!![0].asLong()
     }
 
     private fun isMissingLegacyTableRejection(r: HogliteRejected): Boolean =
@@ -465,7 +542,6 @@ internal object HogliteMigrations {
     ) {
         if ("snapshots" !in legacyTables) return
         var cursor = Long.MIN_VALUE
-        var page = 0
         while (true) {
             val rows =
                 client.query(
@@ -943,6 +1019,7 @@ internal object HogliteMigrations {
         colsByTable: Map<String, Set<String>>,
         pageSize: Int,
         maxPages: Int = Int.MAX_VALUE,
+        beforeFileWrite: (() -> Unit)? = null,
         beforeStatsWrite: (() -> Unit)? = null,
     ) {
         if ("files" !in legacyTables) return
@@ -991,6 +1068,7 @@ internal object HogliteMigrations {
                 val splits = r[15] as? String
                 val rowEstBytes = 512 + path.length + (splits?.length ?: 0)
                 if (fileTx.size > 0 && fileTxEstBytes + rowEstBytes > MAX_BATCH_EST_BYTES) {
+                    beforeFileWrite?.invoke()
                     runMigrationTx(client, tenant, "mig-v1-files", fileTx)
                     fileTx = HogliteTx()
                     fileTxEstBytes = 0
@@ -1047,6 +1125,7 @@ internal object HogliteMigrations {
             }
 
             if (fileTx.size > 0) {
+                beforeFileWrite?.invoke()
                 runMigrationTx(client, tenant, "mig-v1-files", fileTx)
             }
 
@@ -1306,7 +1385,6 @@ internal object HogliteMigrations {
         val claimedByExpr = if ("claimed_by" in rCols) "claimed_by" else "NULL"
 
         var cursor = Long.MIN_VALUE
-        var page = 0
         while (true) {
             val rows =
                 client.query(
@@ -1359,7 +1437,6 @@ internal object HogliteMigrations {
     ) {
         if ("maintenance_runs" !in legacyTables) return
         var cursor = Long.MIN_VALUE
-        var page = 0
         while (true) {
             val rows =
                 client.query(
@@ -1555,20 +1632,72 @@ internal object HogliteMigrations {
         client: HogliteClient,
         tenant: String,
         legacyTables: Set<String>,
+        pageSize: Int,
     ) {
-        val tx = HogliteTx()
+        val pruneLimit = pageSize.coerceAtLeast(1).toLong()
+        // Page the unbounded manifest tables (hog_delete_file, hog_data_file) by destination
+        // key range so large resumed migrations never cross hoglited's write deadline.
         if ("dvs" in legacyTables) {
-            tx.add(
-                "DELETE FROM hog_delete_file WHERE catalog_id = 1 " +
-                    "AND delete_file_id NOT IN (SELECT delete_file_id FROM dvs)",
-            )
+            var cursor = Long.MIN_VALUE
+            while (true) {
+                val rows =
+                    client.query(
+                        tenant,
+                        "SELECT hdf.delete_file_id, " +
+                            "EXISTS (SELECT 1 FROM dvs d WHERE d.delete_file_id = hdf.delete_file_id) " +
+                            "FROM hog_delete_file hdf " +
+                            "WHERE hdf.catalog_id = 1 AND hdf.delete_file_id > ? " +
+                            "ORDER BY hdf.delete_file_id LIMIT ?",
+                        listOf(cursor, pruneLimit),
+                    ).rows
+                if (rows.isEmpty()) break
+                val orphanIds = rows.filter { it[1].asLong() == 0L }.map { it[0].asLong() }
+                if (orphanIds.isNotEmpty()) {
+                    val dvTx = HogliteTx()
+                    dvTx.add(
+                        "DELETE FROM hog_delete_file WHERE catalog_id = 1 AND delete_file_id BETWEEN ? AND ? " +
+                            "AND NOT EXISTS (SELECT 1 FROM dvs d " +
+                            "WHERE d.delete_file_id = hog_delete_file.delete_file_id)",
+                        orphanIds.first(),
+                        orphanIds.last(),
+                    )
+                    runMigrationTx(client, tenant, "mig-v1-prune-dvs", dvTx)
+                }
+                cursor = rows.last()[0].asLong()
+                if (rows.size < pruneLimit) break
+            }
         }
         if ("files" in legacyTables) {
-            tx.add(
-                "DELETE FROM hog_data_file WHERE catalog_id = 1 " +
-                    "AND data_file_id NOT IN (SELECT id FROM files)",
-            )
+            var cursor = Long.MIN_VALUE
+            while (true) {
+                val rows =
+                    client.query(
+                        tenant,
+                        "SELECT df.data_file_id, " +
+                            "EXISTS (SELECT 1 FROM files f WHERE f.id = df.data_file_id) " +
+                            "FROM hog_data_file df " +
+                            "WHERE df.catalog_id = 1 AND df.data_file_id > ? " +
+                            "ORDER BY df.data_file_id LIMIT ?",
+                        listOf(cursor, pruneLimit),
+                    ).rows
+                if (rows.isEmpty()) break
+                val orphanIds = rows.filter { it[1].asLong() == 0L }.map { it[0].asLong() }
+                if (orphanIds.isNotEmpty()) {
+                    val fileTx = HogliteTx()
+                    fileTx.add(
+                        "DELETE FROM hog_data_file WHERE catalog_id = 1 AND data_file_id BETWEEN ? AND ? " +
+                            "AND NOT EXISTS (SELECT 1 FROM files f WHERE f.id = hog_data_file.data_file_id)",
+                        orphanIds.first(),
+                        orphanIds.last(),
+                    )
+                    runMigrationTx(client, tenant, "mig-v1-prune-files", fileTx)
+                }
+                cursor = rows.last()[0].asLong()
+                if (rows.size < pruneLimit) break
+            }
         }
+
+        val tx = HogliteTx()
         if ("table_versions" in legacyTables) {
             tx.add(
                 "DELETE FROM hog_table_version WHERE catalog_id = 1 " +
@@ -1882,6 +2011,7 @@ internal object HogliteMigrations {
         legacyTables: Set<String>,
         colsByTable: Map<String, Set<String>>,
         manifestWatermark: ManifestWatermark,
+        epoch: Long,
     ) {
         val statements = mutableListOf<HogliteStatement>()
         val guardHandlers = mutableMapOf<Int, () -> RuntimeException>()
@@ -1901,6 +2031,12 @@ internal object HogliteMigrations {
             expected = 0L,
             args = listOf(LATEST_VERSION),
         ) { AlreadyMigratedByPeerException() }
+
+        addGuard(
+            "SELECT COUNT(*) FROM hog_migration_epoch WHERE id = 1 AND epoch = ?",
+            expected = 1L,
+            args = listOf(epoch),
+        ) { ConcurrentLegacyWriteException("superseded by a competing migration epoch before finalization") }
 
         // 1. Verify catalog counters AND mutable options/fences match meta verbatim.
         val metaCols = colsByTable["meta"] ?: emptySet()
@@ -2167,10 +2303,11 @@ internal object HogliteMigrations {
                 listOf(LATEST_VERSION),
             )
 
-        // Drop all legacy tables in strict child-before-parent order inside the same atomic tx.
+        // Drop all legacy tables in strict child-before-parent order plus the temporary epoch fence.
         for (legacy in HogliteConvergedSchema.LEGACY_TABLES_DROP_ORDER) {
             statements += HogliteStatement("DROP TABLE IF EXISTS $legacy")
         }
+        statements += HogliteStatement("DROP TABLE IF EXISTS hog_migration_epoch")
 
         try {
             client.tx(tenant, "mig-v1-finalize-${UUID.randomUUID()}", null, statements)
@@ -2186,10 +2323,12 @@ internal object HogliteMigrations {
         prefix: String,
         tx: HogliteTx,
         fenceMigrationLedger: Boolean = true,
+        fenceEpoch: Boolean = true,
         requiredSchemaVersion: Long? = null,
     ) {
         val guardStmts = mutableListOf<HogliteStatement>()
         val ledgerIdx: Int?
+        val epochIdx: Int?
         val schemaIdx: Int?
         if (fenceMigrationLedger) {
             ledgerIdx = guardStmts.size
@@ -2201,6 +2340,18 @@ internal object HogliteMigrations {
                 )
         } else {
             ledgerIdx = null
+        }
+        val expectedEpoch = if (fenceEpoch) activeEpoch.get() else null
+        if (expectedEpoch != null) {
+            epochIdx = guardStmts.size
+            guardStmts +=
+                HogliteStatement(
+                    "SELECT COUNT(*) FROM hog_migration_epoch WHERE id = 1 AND epoch = ?",
+                    listOf(expectedEpoch),
+                    expectScalarInt = 1L,
+                )
+        } else {
+            epochIdx = null
         }
         if (requiredSchemaVersion != null) {
             schemaIdx = guardStmts.size
@@ -2219,6 +2370,10 @@ internal object HogliteMigrations {
         } catch (g: HogliteGuardFailure) {
             when (g.statementIndex) {
                 ledgerIdx -> throw AlreadyMigratedByPeerException()
+                epochIdx ->
+                    throw ConcurrentLegacyWriteException(
+                        "superseded by a competing migration epoch (expected $expectedEpoch)",
+                    )
                 schemaIdx ->
                     throw ConcurrentLegacyWriteException(
                         "meta.schema_version changed from $requiredSchemaVersion before stats write landed",
