@@ -130,6 +130,9 @@ sealed interface SqlDialect {
 
     /** UTF-8 byte length expression (`octet_length(expr)` on PG, `length(CAST(expr AS BLOB))` on SQLite). */
     fun byteLength(expr: String): String
+
+    /** Element count of a `bigint[]` / JSON array column, returning 0 for NULL. */
+    fun longListLength(expr: String): String
 }
 
 /** PostgreSQL implementation of [SqlDialect]. */
@@ -219,6 +222,8 @@ object PostgresSqlDialect : SqlDialect {
     override fun jsonParam(param: String): String = "CAST(:$param AS jsonb)"
 
     override fun byteLength(expr: String): String = "octet_length($expr)"
+
+    override fun longListLength(expr: String): String = "COALESCE(cardinality($expr), 0)"
 }
 
 /** SQLite / Hoglite implementation of [SqlDialect]. */
@@ -316,4 +321,6 @@ object SqliteSqlDialect : SqlDialect {
     override fun jsonParam(param: String): String = ":$param"
 
     override fun byteLength(expr: String): String = "length(CAST($expr AS BLOB))"
+
+    override fun longListLength(expr: String): String = "COALESCE(json_array_length($expr), 0)"
 }
