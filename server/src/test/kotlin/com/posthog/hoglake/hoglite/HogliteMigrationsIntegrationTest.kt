@@ -165,6 +165,18 @@ class HogliteMigrationsIntegrationTest {
             ).singleRow().bool("consumer_floor")
         assertThat(stillTrue).isTrue()
 
+        // Mismatched catalog name routed to this tenant is refused inside the same read snapshot.
+        val misroutedDb = HogliteMetadataDb(engine.client) { tenant }
+        assertThatThrownBy {
+            misroutedDb.query("other-catalog", "SELECT catalog_id FROM hog_catalog WHERE catalog_id = 1")
+        }.isInstanceOf(HoglakeException.NotFound::class.java)
+        assertThatThrownBy {
+            misroutedDb.readBatch("other-catalog") {
+                query("SELECT catalog_id FROM hog_catalog WHERE catalog_id = 1")
+                query("SELECT COUNT(*) FROM hog_namespace WHERE catalog_id = 1")
+            }
+        }.isInstanceOf(HoglakeException.NotFound::class.java)
+
         // Catalog drop fence: setting dropping = 1 refuses ordinary writes cleanly without applying them.
         db.writeBatch(catalog, "mdb-set-drop", fenced = false) {
             execute("UPDATE hog_catalog SET dropping = 1 WHERE catalog_id = :cid", mapOf("cid" to cid))
@@ -465,6 +477,124 @@ class HogliteMigrationsIntegrationTest {
         assertThat(outcome).isEqualTo(MigrationOutcome.ALREADY_CURRENT)
         assertThat(HogliteMigrations.inspectState(engine.client, tenant))
             .isEqualTo(TenantSchemaState.Current(HogliteMigrations.LATEST_VERSION))
+    }
+
+    @Test
+    fun `concurrent legacy commit between copySnapshots and copyChanges retries cleanly without FK error`() {
+        val catalog = "mig-snaprace-${UUID.randomUUID().toString().take(8)}"
+        val tenant = HogliteConformanceEngine.TENANTS.tenantFor(catalog)
+        val dataPath = "s3://${HogliteConformanceEngine.DATA_BUCKET}/$catalog"
+
+        populateRichLegacyTenant(catalog, tenant, dataPath)
+        var attempts = 0
+        val outcome =
+            HogliteMigrations.migrateLegacyToV1(
+                client = engine.client,
+                tenant = tenant,
+                pageSize = 2,
+                afterSnapshotsCopy = { attempt ->
+                    attempts = attempt
+                    if (attempt == 1) {
+                        // A legacy commit creates a new snapshot + change row after copySnapshots already ran.
+                        engine.store.viewsBackend().create(
+                            catalog = catalog,
+                            namespace = "team_42",
+                            name = "late_view",
+                            sql = "SELECT 1",
+                            dialect = "trino",
+                            author = "alice",
+                            message = "late view commit",
+                        )
+                    }
+                },
+            )
+
+        assertThat(outcome).isEqualTo(MigrationOutcome.MIGRATED_FROM_LEGACY)
+        assertThat(attempts).isEqualTo(2)
+        val db = HogliteMetadataDb(engine.client, HogliteConformanceEngine.TENANTS)
+        assertThat(
+            db.query(
+                catalog,
+                "SELECT COUNT(*) FROM hog_view WHERE catalog_id = 1 AND name = 'late_view'",
+            ).singleRow().long(0),
+        ).isEqualTo(1L)
+    }
+
+    @Test
+    fun `reused sort spec id after legacy expiry refreshes begin_snapshot and full sort fields`() {
+        val catalog = "mig-sortreuse-${UUID.randomUUID().toString().take(8)}"
+        val tenant = HogliteConformanceEngine.TENANTS.tenantFor(catalog)
+        val dataPath = "s3://${HogliteConformanceEngine.DATA_BUCKET}/$catalog"
+
+        populateRichLegacyTenant(catalog, tenant, dataPath)
+        // Evolve sort order once so spec_id=2 exists, then end spec_id=2 by clearing sort order.
+        engine.store.altersBackend().alterTable(
+            catalog = catalog,
+            namespace = "team_42",
+            table = "events",
+            ops = listOf(AlterOp.SetSortOrder(listOf(SortFieldDef(2L, SortDirection.DESC, NullOrder.NULLS_FIRST)))),
+            author = "alice",
+            message = "sort v2",
+        )
+        engine.store.altersBackend().alterTable(
+            catalog = catalog,
+            namespace = "team_42",
+            table = "events",
+            ops = listOf(AlterOp.SetSortOrder(emptyList())),
+            author = "alice",
+            message = "clear sort",
+        )
+
+        var attempts = 0
+        val outcome =
+            HogliteMigrations.migrateLegacyToV1(
+                client = engine.client,
+                tenant = tenant,
+                pageSize = 2,
+                beforeFinalize = { attempt ->
+                    attempts = attempt
+                    if (attempt == 1) {
+                        // Simulate legacy expiry removing the highest ended sort spec (spec_id=2),
+                        // then a new alter allocating MAX(spec_id)+1 = 2 with a different sort field.
+                        engine.client.tx(
+                            tenant,
+                            "expire-sort-${UUID.randomUUID()}",
+                            null,
+                            listOf(
+                                HogliteStatement(
+                                    "DELETE FROM sort_specs WHERE spec_id = 2 AND end_snapshot IS NOT NULL",
+                                ),
+                            ),
+                        )
+                        engine.store.altersBackend().alterTable(
+                            catalog = catalog,
+                            namespace = "team_42",
+                            table = "events",
+                            ops =
+                                listOf(
+                                    AlterOp.SetSortOrder(
+                                        listOf(SortFieldDef(3L, SortDirection.ASC, NullOrder.NULLS_LAST)),
+                                    ),
+                                ),
+                            author = "alice",
+                            message = "reuse sort id 2",
+                        )
+                    }
+                },
+            )
+
+        assertThat(outcome).isEqualTo(MigrationOutcome.MIGRATED_FROM_LEGACY)
+        assertThat(attempts).isEqualTo(2)
+        val db = HogliteMetadataDb(engine.client, HogliteConformanceEngine.TENANTS)
+        val fieldRow =
+            db.query(
+                catalog,
+                "SELECT source_field_id, direction, null_order FROM hog_sort_field " +
+                    "WHERE catalog_id = 1 AND sort_id = 2 ORDER BY key_index",
+            ).singleRow()
+        assertThat(fieldRow.long("source_field_id")).isEqualTo(3L)
+        assertThat(fieldRow.string("direction")).isEqualTo("asc")
+        assertThat(fieldRow.string("null_order")).isEqualTo("nulls_last")
     }
 
     @Test

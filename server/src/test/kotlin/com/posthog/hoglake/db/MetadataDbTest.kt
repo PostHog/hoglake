@@ -130,4 +130,14 @@ class MetadataDbTest {
         assertThat(SqliteSqlDialect.readBytes(converted)).isEqualTo(raw)
         assertThat(HogliteMigrations.hexFingerprintToBase64(null)).isNull()
     }
+
+    @Test
+    fun `normalizePlainSelect normalizes multiline SELECT and rejects CTEs and DML`() {
+        assertThat(normalizePlainSelect("\n  SELECT\n  catalog_id FROM hog_catalog"))
+            .isEqualTo("SELECT catalog_id FROM hog_catalog")
+        assertThatThrownBy { normalizePlainSelect("WITH cte AS (SELECT 1) SELECT * FROM cte") }
+            .isInstanceOf(IllegalArgumentException::class.java)
+        assertThatThrownBy { normalizePlainSelect("DELETE FROM hog_catalog") }
+            .isInstanceOf(IllegalArgumentException::class.java)
+    }
 }

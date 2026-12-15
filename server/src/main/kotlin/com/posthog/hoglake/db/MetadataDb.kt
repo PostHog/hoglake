@@ -287,7 +287,13 @@ internal data class MetadataStatement(
     val onGuardFailure: (() -> HoglakeException)? = null,
 )
 
-/** Consistent multi-SELECT snapshot batch builder. */
+/**
+ * Consistent multi-SELECT snapshot batch builder.
+ *
+ * Every statement must be a plain `SELECT` query (no leading `WITH` CTEs or
+ * DML) so execution is identical across PostgreSQL `REPEATABLE READ` and
+ * Hoglite single-snapshot `readTx` batches regardless of batch size.
+ */
 class MetadataReadBatch {
     internal val statements = mutableListOf<MetadataStatement>()
 
@@ -295,11 +301,23 @@ class MetadataReadBatch {
         sql: String,
         params: Map<String, Any?> = emptyMap(),
     ): Int {
-        statements += MetadataStatement(sql = sql, params = params, returnsRows = true)
+        val normalized = normalizePlainSelect(sql)
+        statements += MetadataStatement(sql = normalized, params = params, returnsRows = true)
         return statements.lastIndex
     }
 
     val size: Int get() = statements.size
+}
+
+private val PLAIN_SELECT_PREFIX = Regex("^\\s*SELECT\\s+", RegexOption.IGNORE_CASE)
+
+/** Validate and normalize a plain `SELECT` statement consistently across engines and batch sizes. */
+internal fun normalizePlainSelect(sql: String): String {
+    val match = PLAIN_SELECT_PREFIX.find(sql)
+    require(match != null) {
+        "MetadataDb read statements must begin with a plain SELECT (CTEs and DML are not permitted): $sql"
+    }
+    return "SELECT " + sql.substring(match.range.last + 1)
 }
 
 /**
@@ -453,7 +471,10 @@ class PostgresMetadataDb(
         catalog: String,
         sql: String,
         params: Map<String, Any?>,
-    ): MetadataResult = jdbi.withHandleUnchecked { h -> executeQuery(h, sql, params) }
+    ): MetadataResult {
+        val normalized = normalizePlainSelect(sql)
+        return jdbi.withHandleUnchecked { h -> executeQuery(h, normalized, params) }
+    }
 
     override fun readBatch(
         catalog: String,
@@ -597,18 +618,7 @@ class HogliteMetadataDb(
         catalog: String,
         sql: String,
         params: Map<String, Any?>,
-    ): MetadataResult =
-        client.underRequestPermit("query on catalog '$catalog'") {
-            val tenant = tenants.tenantFor(catalog)
-            val compiled = NamedSql.compilePositional(sql, params)
-            val raw =
-                try {
-                    client.query(tenant, compiled.sql, compiled.args)
-                } catch (r: HogliteRejected) {
-                    throw mapRejection(catalog, r)
-                }
-            raw.toMetadataResult()
-        }
+    ): MetadataResult = readBatch(catalog) { query(sql, params) }.single()
 
     override fun readBatch(
         catalog: String,
@@ -618,22 +628,23 @@ class HogliteMetadataDb(
         require(batch.size > 0) { "readBatch requires at least one statement" }
         return client.underRequestPermit("read batch on catalog '$catalog'") {
             val tenant = tenants.tenantFor(catalog)
-            val statements =
+            val callerStatements =
                 batch.statements.map { st ->
                     val compiled = NamedSql.compilePositional(st.sql, st.params)
                     HogliteStatement(compiled.sql, compiled.args)
                 }
+            val guarded = listOf(HogliteStatement(CATALOG_NAME_GUARD_SQL, listOf(catalog))) + callerStatements
             val raw =
                 try {
-                    if (statements.size == 1) {
-                        listOf(client.query(tenant, statements[0].sql, statements[0].args))
-                    } else {
-                        client.readTx(tenant, statements)
-                    }
+                    client.readTx(tenant, guarded)
                 } catch (r: HogliteRejected) {
                     throw mapRejection(catalog, r)
                 }
-            raw.map { it.toMetadataResult() }
+            val matchedCatalog = (raw[0].firstRow()?.get(0) as? Number)?.toLong() == 1L
+            if (!matchedCatalog) {
+                throw HoglakeException.NotFound("catalog '$catalog'")
+            }
+            raw.subList(1, raw.size).map { it.toMetadataResult() }
         }
     }
 
