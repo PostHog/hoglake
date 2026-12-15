@@ -598,6 +598,139 @@ class HogliteMigrationsIntegrationTest {
     }
 
     @Test
+    fun `resumed migration prunes stale expired view before copying recreated same-named view`() {
+        val catalog = "mig-viewreuse-${UUID.randomUUID().toString().take(8)}"
+        val tenant = HogliteConformanceEngine.TENANTS.tenantFor(catalog)
+        val dataPath = "s3://${HogliteConformanceEngine.DATA_BUCKET}/$catalog"
+
+        populateRichLegacyTenant(catalog, tenant, dataPath)
+        // Simulate an interrupted first migration that already copied catalog, namespaces, and the live view.
+        HogliteMigrations.ensureConvergedDdl(engine.client, tenant)
+        engine.client.tx(
+            tenant,
+            "partial-view-${UUID.randomUUID()}",
+            null,
+            listOf(
+                HogliteStatement(
+                    "INSERT INTO hog_catalog(catalog_id, name, data_path, last_snapshot_id, schema_version, " +
+                        "next_table_id, next_file_id, next_namespace_id, consumer_floor, earliest_snapshot_id, " +
+                        "next_view_id, created_at, dropping) " +
+                        "SELECT 1, name, data_path, next_snapshot - 1, schema_version, next_table_id, " +
+                        "next_file_id, next_namespace_id, consumer_floor, earliest_snapshot_id, " +
+                        "next_view_id, ${HogliteSchema.NOW_SQL}, dropping FROM meta WHERE id = 1",
+                ),
+                HogliteStatement(
+                    "INSERT INTO hog_namespace(catalog_id, namespace_id, name, dropped, created_at) " +
+                        "SELECT 1, id, name, CASE WHEN dropped_snapshot IS NOT NULL THEN 1 ELSE 0 END, " +
+                        "${HogliteSchema.NOW_SQL} FROM namespaces",
+                ),
+                HogliteStatement(
+                    "INSERT INTO hog_view(catalog_id, view_id, view_uuid, namespace_id, name, dialect, sql, " +
+                        "begin_snapshot, end_snapshot) " +
+                        "SELECT 1, id, view_uuid, namespace_id, name, dialect, sql_text, " +
+                        "created_snapshot, dropped_snapshot FROM views",
+                ),
+            ),
+        )
+
+        // Legacy drops & expires the old view and creates a brand-new live view with the exact same name.
+        engine.store.viewsBackend().drop(catalog, "team_42", "events_v", "alice", "drop old view")
+        engine.client.tx(
+            tenant,
+            "expire-view-${UUID.randomUUID()}",
+            null,
+            listOf(HogliteStatement("DELETE FROM views WHERE dropped_snapshot IS NOT NULL")),
+        )
+        engine.store.viewsBackend().create(
+            catalog = catalog,
+            namespace = "team_42",
+            name = "events_v",
+            sql = "SELECT id FROM events",
+            dialect = "trino",
+            author = "alice",
+            message = "recreate view",
+        )
+
+        // Resuming must prune the stale hog_view row on attempt 1 before copying the new live view.
+        val outcome = HogliteMigrations.ensureMigrated(engine.client, tenant, pageSize = 2)
+        assertThat(outcome).isEqualTo(MigrationOutcome.MIGRATED_FROM_LEGACY)
+        val db = HogliteMetadataDb(engine.client, HogliteConformanceEngine.TENANTS)
+        val row =
+            db.query(
+                catalog,
+                "SELECT sql FROM hog_view WHERE catalog_id = 1 AND name = 'events_v' AND end_snapshot IS NULL",
+            ).singleRow()
+        assertThat(row.string("sql")).isEqualTo("SELECT id FROM events")
+    }
+
+    @Test
+    fun `deletion vector superseded between copy pages reconciles predecessor cleanly`() {
+        val catalog = "mig-dvpage-${UUID.randomUUID().toString().take(8)}"
+        val tenant = HogliteConformanceEngine.TENANTS.tenantFor(catalog)
+        val dataPath = "s3://${HogliteConformanceEngine.DATA_BUCKET}/$catalog"
+
+        populateRichLegacyTenant(catalog, tenant, dataPath)
+        val firstFileId =
+            engine.client.query(tenant, "SELECT MIN(id) FROM files").firstRow()!![0].asLong()
+
+        var superseded = false
+        val outcome =
+            HogliteMigrations.migrateLegacyToV1(
+                client = engine.client,
+                tenant = tenant,
+                pageSize = 1,
+                afterDvPage = { attempt, page ->
+                    if (attempt == 1 && page == 1 && !superseded) {
+                        superseded = true
+                        val head =
+                            engine.client.query(tenant, "SELECT next_snapshot - 1 FROM meta WHERE id = 1")
+                                .firstRow()!![0].asLong()
+                        // Supersede the first DV after page 1 already copied it as live.
+                        engine.store.commit(
+                            catalog = catalog,
+                            request =
+                                CommitRequest(
+                                    readSnapshot = head,
+                                    deletes =
+                                        listOf(
+                                            TableDeletes(
+                                                namespace = "team_42",
+                                                table = "events",
+                                                files =
+                                                    listOf(
+                                                        DeleteFileRegistration(
+                                                            dataFileId = firstFileId,
+                                                            path =
+                                                                "$dataPath/data/team_42/events/team_id=42/dv2.puffin",
+                                                            deleteCount = 4L,
+                                                            fileSizeBytes = 96L,
+                                                        ),
+                                                    ),
+                                            ),
+                                        ),
+                                    author = "alice",
+                                    message = "supersede dv",
+                                ),
+                        )
+                    }
+                },
+            )
+
+        assertThat(outcome).isEqualTo(MigrationOutcome.MIGRATED_FROM_LEGACY)
+        assertThat(superseded).isTrue()
+        val db = HogliteMetadataDb(engine.client, HogliteConformanceEngine.TENANTS)
+        val liveDv =
+            db.query(
+                catalog,
+                "SELECT path, delete_count FROM hog_delete_file " +
+                    "WHERE catalog_id = 1 AND data_file_id = :fid AND end_snapshot IS NULL",
+                mapOf("fid" to firstFileId),
+            ).singleRow()
+        assertThat(liveDv.string("path")).endsWith("/dv2.puffin")
+        assertThat(liveDv.long("delete_count")).isEqualTo(4L)
+    }
+
+    @Test
     fun `unsupported future schema version fails closed`() {
         val catalog = "mig-future-${UUID.randomUUID().toString().take(8)}"
         val tenant = HogliteConformanceEngine.TENANTS.tenantFor(catalog)
