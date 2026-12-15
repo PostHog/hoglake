@@ -30,6 +30,8 @@ import org.junit.jupiter.api.BeforeAll
 import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.TestInstance
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.time.Instant
 import java.util.UUID
 
@@ -728,6 +730,109 @@ class HogliteMigrationsIntegrationTest {
             ).singleRow()
         assertThat(liveDv.string("path")).endsWith("/dv2.puffin")
         assertThat(liveDv.long("delete_count")).isEqualTo(4L)
+    }
+
+    @Test
+    fun `paused migrator with pre-promotion INT bounds cannot overwrite widened LONG bounds`() {
+        val catalog = "mig-promote-${UUID.randomUUID().toString().take(8)}"
+        val tenant = HogliteConformanceEngine.TENANTS.tenantFor(catalog)
+        val dataPath = "s3://${HogliteConformanceEngine.DATA_BUCKET}/$catalog"
+
+        engine.store.createCatalog(catalog, dataPath, "alice", "create")
+        engine.store.createNamespace(catalog, "ns", "alice", "ns")
+        engine.store.createTable(
+            catalog = catalog,
+            namespace = "ns",
+            name = "metrics",
+            columns = listOf(ColumnDef("counter", ColType.INT, nullable = false)),
+            author = "alice",
+            message = "create int table",
+        )
+        val intLow = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(10).array()
+        val intHigh = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(99).array()
+        engine.store.commit(
+            catalog = catalog,
+            request =
+                CommitRequest(
+                    appends =
+                        listOf(
+                            TableAppend(
+                                namespace = "ns",
+                                table = "metrics",
+                                files =
+                                    listOf(
+                                        FileRegistration(
+                                            path = "$dataPath/data/ns/metrics/f1.parquet",
+                                            recordCount = 5L,
+                                            fileSizeBytes = 500L,
+                                            columnStats =
+                                                listOf(
+                                                    ColumnStats(
+                                                        fieldId = 1L,
+                                                        valueCount = 5L,
+                                                        nullCount = 0L,
+                                                        nanCount = null,
+                                                        sizeBytes = 64L,
+                                                        lowerBound = intLow,
+                                                        upperBound = intHigh,
+                                                    ),
+                                                ),
+                                        ),
+                                    ),
+                            ),
+                        ),
+                    author = "alice",
+                    message = "append int stats",
+                ),
+        )
+
+        var attempts = 0
+        val outcome =
+            HogliteMigrations.migrateLegacyToV1(
+                client = engine.client,
+                tenant = tenant,
+                pageSize = 2,
+                beforeFileStatsWrite = { attempt ->
+                    attempts = attempt
+                    if (attempt == 1) {
+                        // While migrator A holds buffered 4-byte INT bounds (and before cutover),
+                        // legacy promotes counter INT -> LONG and migrator B writes the widened
+                        // 8-byte LONG bounds into hog_file_column_stats. Migrator A's stale stats
+                        // write must be rejected by the schema_version guard instead of overwriting them.
+                        engine.store.altersBackend().alterTable(
+                            catalog = catalog,
+                            namespace = "ns",
+                            table = "metrics",
+                            ops = listOf(AlterOp.PromoteColumn("counter", ColType.LONG)),
+                            author = "alice",
+                            message = "promote int to long",
+                        )
+                        HogliteMigrations.copyFilesAndNormalizedChildren(
+                            client = engine.client,
+                            tenant = tenant,
+                            legacyTables = setOf("files"),
+                            colsByTable =
+                                mapOf(
+                                    "files" to setOf("missing_field_ids", "prefix_quarantined", "split_offsets_json"),
+                                ),
+                            pageSize = 2,
+                        )
+                    }
+                },
+            )
+
+        assertThat(attempts).isEqualTo(2)
+        assertThat(outcome).isEqualTo(MigrationOutcome.MIGRATED_FROM_LEGACY)
+        val expectedLongLow = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putLong(10L).array()
+        val expectedLongHigh = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putLong(99L).array()
+        val db = HogliteMetadataDb(engine.client, HogliteConformanceEngine.TENANTS)
+        val migratedBounds =
+            db.query(
+                catalog,
+                "SELECT lower_bound, upper_bound FROM hog_file_column_stats WHERE catalog_id = 1 AND field_id = 1",
+            ).singleRow()
+        assertThat(migratedBounds.bytesOrNull("lower_bound")).isEqualTo(expectedLongLow)
+        assertThat(migratedBounds.bytesOrNull("upper_bound")).isEqualTo(expectedLongHigh)
     }
 
     @Test

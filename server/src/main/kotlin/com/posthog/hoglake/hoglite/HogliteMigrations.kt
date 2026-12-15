@@ -212,6 +212,7 @@ internal object HogliteMigrations {
         afterCatalogCopy: ((attempt: Int) -> Unit)? = null,
         afterSnapshotsCopy: ((attempt: Int) -> Unit)? = null,
         afterDvPage: ((attempt: Int, page: Int) -> Unit)? = null,
+        beforeFileStatsWrite: ((attempt: Int) -> Unit)? = null,
     ): MigrationOutcome {
         ensureConvergedDdl(client, tenant)
 
@@ -247,7 +248,14 @@ internal object HogliteMigrations {
                 copyPartitionSpecs(client, tenant, legacyTables, pageSize)
                 copySortSpecs(client, tenant, legacyTables, pageSize)
                 copyTableLayouts(client, tenant, legacyTables)
-                copyFilesAndNormalizedChildren(client, tenant, legacyTables, colsByTable, pageSize)
+                copyFilesAndNormalizedChildren(
+                    client,
+                    tenant,
+                    legacyTables,
+                    colsByTable,
+                    pageSize,
+                    beforeStatsWrite = beforeFileStatsWrite?.let { hook -> { hook(attempt) } },
+                )
                 copyDeleteFiles(client, tenant, legacyTables, pageSize) { page ->
                     afterDvPage?.invoke(attempt, page)
                 }
@@ -262,7 +270,10 @@ internal object HogliteMigrations {
 
                 beforeFinalize?.invoke(attempt)
 
-                finalizeMigrationToV1(client, tenant, legacyTables, colsByTable)
+                val manifestWatermark = readManifestWatermark(client, tenant, legacyTables)
+                verifyFilesAndDvsPaged(client, tenant, legacyTables, colsByTable, pageSize)
+
+                finalizeMigrationToV1(client, tenant, legacyTables, colsByTable, manifestWatermark)
                 log.info {
                     "migrated hoglite tenant '$tenant' to converged schema v$LATEST_VERSION (attempt $attempt)"
                 }
@@ -329,6 +340,33 @@ internal object HogliteMigrations {
 
     private fun isForeignKeyRejection(r: HogliteRejected): Boolean =
         r.status in setOf(409, 422) && r.body.contains("FOREIGN KEY constraint failed", ignoreCase = true)
+
+    internal fun isResultTooLargeRejection(r: HogliteRejected): Boolean =
+        r.body.contains("result_too_large", ignoreCase = true)
+
+    /** Adaptive page-size shrinker for reads that hit hoglited's 64 MiB response limit. */
+    internal fun <T> readWithShrinkingPage(
+        initialLimit: Int,
+        fetch: (limit: Int) -> T,
+    ): Pair<T, Int> {
+        var limit = initialLimit.coerceAtLeast(1)
+        while (true) {
+            try {
+                return fetch(limit) to limit
+            } catch (r: HogliteRejected) {
+                if (isResultTooLargeRejection(r)) {
+                    if (limit <= 1) {
+                        throw HoglakeException.BackendResultTooLarge(
+                            "legacy file row exceeds hoglite response limit even at page size 1: ${r.body}",
+                        )
+                    }
+                    limit = (limit / 2).coerceAtLeast(1)
+                    continue
+                }
+                throw r
+            }
+        }
+    }
 
     /**
      * Legacy `receipts.fingerprint` stores lowercase hex of the 32-byte SHA-256
@@ -905,6 +943,7 @@ internal object HogliteMigrations {
         colsByTable: Map<String, Set<String>>,
         pageSize: Int,
         maxPages: Int = Int.MAX_VALUE,
+        beforeStatsWrite: (() -> Unit)? = null,
     ) {
         if ("files" !in legacyTables) return
         val fCols = colsByTable["files"] ?: emptySet()
@@ -912,22 +951,33 @@ internal object HogliteMigrations {
         val quarantinedExpr = if ("prefix_quarantined" in fCols) "f.prefix_quarantined" else "0"
         val splitOffsetsExpr = if ("split_offsets_json" in fCols) "f.split_offsets_json" else "NULL"
 
+        val pageSql =
+            "SELECT f.id, f.table_id, f.begin_snapshot, f.end_snapshot, f.record_count, f.file_size_bytes, " +
+                "f.footer_size, f.row_id_start, f.spec_id, f.explicit_row_ids, " +
+                "$missingExpr, $quarantinedExpr, f.file_format, f.stats_state, f.path, " +
+                "$splitOffsetsExpr, f.partition_values_json, f.stats_json " +
+                "FROM files f WHERE f.id > ? " +
+                "AND EXISTS (SELECT 1 FROM hog_table ht " +
+                "WHERE ht.catalog_id = 1 AND ht.table_id = f.table_id) " +
+                "ORDER BY f.id LIMIT ?"
+
         var cursor = Long.MIN_VALUE
+        var currentLimit = pageSize.coerceAtLeast(1)
         var pagesCopied = 0
         while (pagesCopied < maxPages) {
-            val rows =
-                client.query(
-                    tenant,
-                    "SELECT f.id, f.table_id, f.begin_snapshot, f.end_snapshot, f.record_count, f.file_size_bytes, " +
-                        "f.footer_size, f.row_id_start, f.spec_id, f.explicit_row_ids, " +
-                        "$missingExpr, $quarantinedExpr, f.file_format, f.stats_state, f.path, " +
-                        "$splitOffsetsExpr, f.partition_values_json, f.stats_json " +
-                        "FROM files f WHERE f.id > ? " +
-                        "AND EXISTS (SELECT 1 FROM hog_table ht " +
-                        "WHERE ht.catalog_id = 1 AND ht.table_id = f.table_id) " +
-                        "ORDER BY f.id LIMIT ?",
-                    listOf(cursor, pageSize.toLong()),
-                ).rows
+            val (readResults, usedLimit) =
+                readWithShrinkingPage(currentLimit) { lim ->
+                    client.readTx(
+                        tenant,
+                        listOf(
+                            HogliteStatement("SELECT schema_version FROM meta WHERE id = 1"),
+                            HogliteStatement(pageSql, listOf(cursor, lim.toLong())),
+                        ),
+                    )
+                }
+            currentLimit = usedLimit
+            val pageSchemaVersion = readResults[0].firstRow()!![0].asLong()
+            val rows = readResults[1].rows
             if (rows.isEmpty()) break
 
             var fileTx = HogliteTx()
@@ -1016,6 +1066,10 @@ internal object HogliteMigrations {
                 runMigrationTx(client, tenant, "mig-v1-file-parts", partTx)
             }
 
+            if (pendingStatRows.isNotEmpty()) {
+                beforeStatsWrite?.invoke()
+            }
+
             var statsTx = HogliteTx()
             var statsTxBytes = 0
             for ((fileId, cs) in pendingStatRows) {
@@ -1025,7 +1079,15 @@ internal object HogliteMigrations {
                 if (statsTx.size >= MAX_CHILD_ROWS_PER_TX ||
                     (statsTx.size > 0 && statsTxBytes + est > MAX_BATCH_EST_BYTES)
                 ) {
-                    runMigrationTx(client, tenant, "mig-v1-file-stats", statsTx)
+                    // Guard on the source schema_version captured with this page so a paused
+                    // migrator holding pre-promotion bounds cannot overwrite widened bounds.
+                    runMigrationTx(
+                        client,
+                        tenant,
+                        "mig-v1-file-stats",
+                        statsTx,
+                        requiredSchemaVersion = pageSchemaVersion,
+                    )
                     statsTx = HogliteTx()
                     statsTxBytes = 0
                 }
@@ -1054,12 +1116,18 @@ internal object HogliteMigrations {
                 statsTxBytes += est
             }
             if (statsTx.size > 0) {
-                runMigrationTx(client, tenant, "mig-v1-file-stats", statsTx)
+                runMigrationTx(
+                    client,
+                    tenant,
+                    "mig-v1-file-stats",
+                    statsTx,
+                    requiredSchemaVersion = pageSchemaVersion,
+                )
             }
 
             cursor = rows.last()[0].asLong()
             pagesCopied++
-            if (rows.size < pageSize) break
+            if (rows.size < usedLimit) break
         }
     }
 
@@ -1600,17 +1668,220 @@ internal object HogliteMigrations {
     }
 
     /**
+     * O(1) indexed manifest watermark captured before [verifyFilesAndDvsPaged]
+     * and re-checked inside [finalizeMigrationToV1] so the final cutover
+     * transaction never scans `files` or `dvs`.
+     */
+    private data class ManifestWatermark(
+        val pendingFiles: Long,
+        val failedFiles: Long,
+        val endedFiles: Long,
+        val minFileId: Long,
+        val maxFileId: Long,
+        val endedDvs: Long,
+        val maxDvId: Long,
+    )
+
+    private fun readManifestWatermark(
+        client: HogliteClient,
+        tenant: String,
+        legacyTables: Set<String>,
+    ): ManifestWatermark {
+        val statements = mutableListOf<HogliteStatement>()
+        val hasFiles = "files" in legacyTables
+        val hasDvs = "dvs" in legacyTables
+        if (hasFiles) {
+            statements +=
+                HogliteStatement(
+                    "SELECT " +
+                        "(SELECT COUNT(*) FROM files WHERE end_snapshot IS NULL AND stats_state = 'pending'), " +
+                        "(SELECT COUNT(*) FROM files WHERE end_snapshot IS NULL AND stats_state = 'failed'), " +
+                        "(SELECT COUNT(*) FROM files WHERE end_snapshot IS NOT NULL), " +
+                        "(SELECT COALESCE(MIN(id), 0) FROM files), " +
+                        "(SELECT COALESCE(MAX(id), 0) FROM files)",
+                )
+        }
+        if (hasDvs) {
+            statements +=
+                HogliteStatement(
+                    "SELECT " +
+                        "(SELECT COUNT(*) FROM dvs WHERE end_snapshot IS NOT NULL), " +
+                        "(SELECT COALESCE(MAX(delete_file_id), 0) FROM dvs)",
+                )
+        }
+        if (statements.isEmpty()) {
+            return ManifestWatermark(0L, 0L, 0L, 0L, 0L, 0L, 0L)
+        }
+        val res = client.readTx(tenant, statements)
+        var idx = 0
+        val fileRow = if (hasFiles) res[idx++].firstRow()!! else null
+        val dvRow = if (hasDvs) res[idx].firstRow()!! else null
+        return ManifestWatermark(
+            pendingFiles = fileRow?.get(0)?.asLong() ?: 0L,
+            failedFiles = fileRow?.get(1)?.asLong() ?: 0L,
+            endedFiles = fileRow?.get(2)?.asLong() ?: 0L,
+            minFileId = fileRow?.get(3)?.asLong() ?: 0L,
+            maxFileId = fileRow?.get(4)?.asLong() ?: 0L,
+            endedDvs = dvRow?.get(0)?.asLong() ?: 0L,
+            maxDvId = dvRow?.get(1)?.asLong() ?: 0L,
+        )
+    }
+
+    /**
+     * Verify full row-level parity of `files` <-> `hog_data_file` and
+     * `dvs` <-> `hog_delete_file` in bounded [pageSize] pages outside the final
+     * cutover transaction, so large manifests never exceed hoglited's write timeout.
+     */
+    private fun verifyFilesAndDvsPaged(
+        client: HogliteClient,
+        tenant: String,
+        legacyTables: Set<String>,
+        colsByTable: Map<String, Set<String>>,
+        pageSize: Int,
+    ) {
+        val verifyPageSize = pageSize.coerceAtLeast(1).toLong()
+        if ("files" in legacyTables) {
+            val fCols = colsByTable["files"] ?: emptySet()
+            val missingDiff =
+                if ("missing_field_ids" in fCols) " OR h.missing_field_ids IS NOT f.missing_field_ids" else ""
+            val quarDiff =
+                if ("prefix_quarantined" in fCols) " OR h.prefix_quarantined IS NOT f.prefix_quarantined" else ""
+            val splitDiff =
+                if ("split_offsets_json" in fCols) " OR h.split_offsets IS NOT f.split_offsets_json" else ""
+            var cursor = Long.MIN_VALUE
+            while (true) {
+                val res =
+                    client.query(
+                        tenant,
+                        """SELECT COUNT(*), COALESCE(MAX(id), ?),
+                                  SUM(CASE WHEN mismatch THEN 1 ELSE 0 END)
+                             FROM (
+                                 SELECT f.id,
+                                        (h.data_file_id IS NULL
+                                         OR h.end_snapshot IS NOT f.end_snapshot
+                                         OR h.stats_state IS NOT f.stats_state
+                                         OR h.footer_size IS NOT f.footer_size$missingDiff$quarDiff$splitDiff)
+                                        AS mismatch
+                                   FROM files f
+                                   LEFT JOIN hog_data_file h
+                                     ON h.catalog_id = 1 AND h.data_file_id = f.id
+                                  WHERE f.id > ?
+                                  ORDER BY f.id LIMIT ?
+                             )""",
+                        listOf(cursor, cursor, verifyPageSize),
+                    ).firstRow()!!
+                val count = res[0].asLong()
+                if (count == 0L) break
+                val mismatches = res[2].asLongOrNull() ?: 0L
+                if (mismatches > 0L) {
+                    throw ConcurrentLegacyWriteException("files drift detected during paged verification")
+                }
+                cursor = res[1].asLong()
+                if (count < verifyPageSize) break
+            }
+
+            var destCursor = Long.MIN_VALUE
+            while (true) {
+                val res =
+                    client.query(
+                        tenant,
+                        """SELECT COUNT(*), COALESCE(MAX(data_file_id), ?),
+                                  SUM(CASE WHEN missing THEN 1 ELSE 0 END)
+                             FROM (
+                                 SELECT h.data_file_id,
+                                        (f.id IS NULL) AS missing
+                                   FROM hog_data_file h
+                                   LEFT JOIN files f ON f.id = h.data_file_id
+                                  WHERE h.catalog_id = 1 AND h.data_file_id > ?
+                                  ORDER BY h.data_file_id LIMIT ?
+                             )""",
+                        listOf(destCursor, destCursor, verifyPageSize),
+                    ).firstRow()!!
+                val count = res[0].asLong()
+                if (count == 0L) break
+                val extras = res[2].asLongOrNull() ?: 0L
+                if (extras > 0L) {
+                    throw ConcurrentLegacyWriteException("extra hog_data_file rows detected during paged verification")
+                }
+                destCursor = res[1].asLong()
+                if (count < verifyPageSize) break
+            }
+        }
+
+        if ("dvs" in legacyTables) {
+            var cursor = Long.MIN_VALUE
+            while (true) {
+                val res =
+                    client.query(
+                        tenant,
+                        """SELECT COUNT(*), COALESCE(MAX(delete_file_id), ?),
+                                  SUM(CASE WHEN mismatch THEN 1 ELSE 0 END)
+                             FROM (
+                                 SELECT d.delete_file_id,
+                                        (h.delete_file_id IS NULL
+                                         OR h.end_snapshot IS NOT d.end_snapshot) AS mismatch
+                                   FROM dvs d
+                                   LEFT JOIN hog_delete_file h
+                                     ON h.catalog_id = 1 AND h.delete_file_id = d.delete_file_id
+                                  WHERE d.delete_file_id > ?
+                                  ORDER BY d.delete_file_id LIMIT ?
+                             )""",
+                        listOf(cursor, cursor, verifyPageSize),
+                    ).firstRow()!!
+                val count = res[0].asLong()
+                if (count == 0L) break
+                val mismatches = res[2].asLongOrNull() ?: 0L
+                if (mismatches > 0L) {
+                    throw ConcurrentLegacyWriteException("dvs drift detected during paged verification")
+                }
+                cursor = res[1].asLong()
+                if (count < verifyPageSize) break
+            }
+
+            var destCursor = Long.MIN_VALUE
+            while (true) {
+                val res =
+                    client.query(
+                        tenant,
+                        """SELECT COUNT(*), COALESCE(MAX(delete_file_id), ?),
+                                  SUM(CASE WHEN missing THEN 1 ELSE 0 END)
+                             FROM (
+                                 SELECT h.delete_file_id,
+                                        (d.delete_file_id IS NULL) AS missing
+                                   FROM hog_delete_file h
+                                   LEFT JOIN dvs d ON d.delete_file_id = h.delete_file_id
+                                  WHERE h.catalog_id = 1 AND h.delete_file_id > ?
+                                  ORDER BY h.delete_file_id LIMIT ?
+                             )""",
+                        listOf(destCursor, destCursor, verifyPageSize),
+                    ).firstRow()!!
+                val count = res[0].asLong()
+                if (count == 0L) break
+                val extras = res[2].asLongOrNull() ?: 0L
+                if (extras > 0L) {
+                    throw ConcurrentLegacyWriteException(
+                        "extra hog_delete_file rows detected during paged verification",
+                    )
+                }
+                destCursor = res[1].asLong()
+                if (count < verifyPageSize) break
+            }
+        }
+    }
+
+    /**
      * Phase D: in ONE atomic transaction, verify that no legacy table changed
-     * (including in-place updates to options, offsets, uploads, removals,
-     * creations, claims, hydrator states, or drops), record `version = 1` in
-     * `hog_schema_migrations`, and drop all legacy tables in strict
-     * child-before-parent order.
+     * (using O(1) indexed watermarks for the unbounded `files` and `dvs`
+     * manifests after [verifyFilesAndDvsPaged], plus exact parity on the
+     * bounded metadata tables), record `version = 1` in `hog_schema_migrations`,
+     * and drop all legacy tables in strict child-before-parent order.
      */
     private fun finalizeMigrationToV1(
         client: HogliteClient,
         tenant: String,
         legacyTables: Set<String>,
         colsByTable: Map<String, Set<String>>,
+        manifestWatermark: ManifestWatermark,
     ) {
         val statements = mutableListOf<HogliteStatement>()
         val guardHandlers = mutableMapOf<Int, () -> RuntimeException>()
@@ -1658,7 +1929,7 @@ internal object HogliteMigrations {
             expected = 1L,
         ) { ConcurrentLegacyWriteException("meta counters or options changed during migration") }
 
-        // 2. Verify exact row-count parity for every legacy table present.
+        // 2. Verify exact row-count parity for bounded metadata tables (files/dvs are verified paged).
         val parityPairs =
             listOf(
                 "snapshots" to "hog_snapshot",
@@ -1670,8 +1941,6 @@ internal object HogliteMigrations {
                 "partition_specs" to "hog_partition_spec",
                 "sort_specs" to "hog_sort_spec",
                 "table_layouts" to "hog_table_layout",
-                "files" to "hog_data_file",
-                "dvs" to "hog_delete_file",
                 "views" to "hog_view",
                 "offsets" to "hog_consumer_offset",
                 "removals" to "hog_file_removal",
@@ -1765,20 +2034,36 @@ internal object HogliteMigrations {
             ) { ConcurrentLegacyWriteException("namespaces changed during migration") }
         }
         if ("files" in legacyTables) {
+            // O(1) indexed watermark checks (partial indexes files_live_stats, files_ended + PK bounds);
+            // full row-level parity was verified in bounded pages by verifyFilesAndDvsPaged.
             addGuard(
-                """SELECT COUNT(*) FROM files f
-                   LEFT JOIN hog_data_file h ON h.catalog_id = 1 AND h.data_file_id = f.id
-                   WHERE h.end_snapshot IS NOT f.end_snapshot OR h.stats_state IS NOT f.stats_state""",
-                expected = 0L,
-            ) { ConcurrentLegacyWriteException("files changed during migration") }
+                "SELECT CASE WHEN " +
+                    "(SELECT COUNT(*) FROM files WHERE end_snapshot IS NULL AND stats_state = 'pending') = ? " +
+                    "AND (SELECT COUNT(*) FROM files WHERE end_snapshot IS NULL AND stats_state = 'failed') = ? " +
+                    "AND (SELECT COUNT(*) FROM files WHERE end_snapshot IS NOT NULL) = ? " +
+                    "AND (SELECT COALESCE(MIN(id), 0) FROM files) = ? " +
+                    "AND (SELECT COALESCE(MAX(id), 0) FROM files) = ? " +
+                    "THEN 1 ELSE 0 END",
+                expected = 1L,
+                args =
+                    listOf(
+                        manifestWatermark.pendingFiles,
+                        manifestWatermark.failedFiles,
+                        manifestWatermark.endedFiles,
+                        manifestWatermark.minFileId,
+                        manifestWatermark.maxFileId,
+                    ),
+            ) { ConcurrentLegacyWriteException("files manifest watermark changed during verification") }
         }
         if ("dvs" in legacyTables) {
             addGuard(
-                """SELECT COUNT(*) FROM dvs d
-                   LEFT JOIN hog_delete_file h ON h.catalog_id = 1 AND h.delete_file_id = d.delete_file_id
-                   WHERE h.end_snapshot IS NOT d.end_snapshot""",
-                expected = 0L,
-            ) { ConcurrentLegacyWriteException("dvs changed during migration") }
+                "SELECT CASE WHEN " +
+                    "(SELECT COUNT(*) FROM dvs WHERE end_snapshot IS NOT NULL) = ? " +
+                    "AND (SELECT COALESCE(MAX(delete_file_id), 0) FROM dvs) = ? " +
+                    "THEN 1 ELSE 0 END",
+                expected = 1L,
+                args = listOf(manifestWatermark.endedDvs, manifestWatermark.maxDvId),
+            ) { ConcurrentLegacyWriteException("dvs manifest watermark changed during verification") }
         }
         if ("maintenance_runs" in legacyTables) {
             addGuard(
@@ -1901,25 +2186,46 @@ internal object HogliteMigrations {
         prefix: String,
         tx: HogliteTx,
         fenceMigrationLedger: Boolean = true,
+        requiredSchemaVersion: Long? = null,
     ) {
-        val statements =
-            if (fenceMigrationLedger) {
-                listOf(
-                    HogliteStatement(
-                        "SELECT COUNT(*) FROM hog_schema_migrations WHERE version = ?",
-                        listOf(LATEST_VERSION),
-                        expectScalarInt = 0L,
-                    ),
-                ) + tx.statements()
-            } else {
-                tx.statements()
-            }
+        val guardStmts = mutableListOf<HogliteStatement>()
+        val ledgerIdx: Int?
+        val schemaIdx: Int?
+        if (fenceMigrationLedger) {
+            ledgerIdx = guardStmts.size
+            guardStmts +=
+                HogliteStatement(
+                    "SELECT COUNT(*) FROM hog_schema_migrations WHERE version = ?",
+                    listOf(LATEST_VERSION),
+                    expectScalarInt = 0L,
+                )
+        } else {
+            ledgerIdx = null
+        }
+        if (requiredSchemaVersion != null) {
+            schemaIdx = guardStmts.size
+            guardStmts +=
+                HogliteStatement(
+                    "SELECT COUNT(*) FROM meta WHERE id = 1 AND schema_version = ?",
+                    listOf(requiredSchemaVersion),
+                    expectScalarInt = 1L,
+                )
+        } else {
+            schemaIdx = null
+        }
+        val statements = guardStmts + tx.statements()
         try {
             client.tx(tenant, "$prefix-${UUID.randomUUID()}", null, statements)
         } catch (g: HogliteGuardFailure) {
-            if (fenceMigrationLedger) {
-                if (g.statementIndex == 0) throw AlreadyMigratedByPeerException()
-                throw tx.classify(HogliteGuardFailure(g.statementIndex - 1, g.message ?: "guard failed"))
+            when (g.statementIndex) {
+                ledgerIdx -> throw AlreadyMigratedByPeerException()
+                schemaIdx ->
+                    throw ConcurrentLegacyWriteException(
+                        "meta.schema_version changed from $requiredSchemaVersion before stats write landed",
+                    )
+            }
+            if (guardStmts.isNotEmpty()) {
+                throw tx.classify(HogliteGuardFailure(g.statementIndex - guardStmts.size, g.message ?: "guard failed"))
             }
             throw tx.classify(g)
         }

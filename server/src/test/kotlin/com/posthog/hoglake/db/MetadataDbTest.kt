@@ -1,6 +1,8 @@
 package com.posthog.hoglake.db
 
 import com.posthog.hoglake.hoglite.HogliteMigrations
+import com.posthog.hoglake.hoglite.HogliteRejected
+import com.posthog.hoglake.model.HoglakeException
 import org.assertj.core.api.Assertions.assertThat
 import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.junit.jupiter.api.Test
@@ -139,5 +141,27 @@ class MetadataDbTest {
             .isInstanceOf(IllegalArgumentException::class.java)
         assertThatThrownBy { normalizePlainSelect("DELETE FROM hog_catalog") }
             .isInstanceOf(IllegalArgumentException::class.java)
+    }
+
+    @Test
+    fun `readWithShrinkingPage halves page limit on result_too_large and fails closed at 1`() {
+        val seenLimits = mutableListOf<Int>()
+        val (result, usedLimit) =
+            HogliteMigrations.readWithShrinkingPage(200) { lim ->
+                seenLimits += lim
+                if (lim > 25) {
+                    throw HogliteRejected(422, """{"error":"result_too_large"}""")
+                }
+                "ok-$lim"
+            }
+        assertThat(result).isEqualTo("ok-25")
+        assertThat(usedLimit).isEqualTo(25)
+        assertThat(seenLimits).containsExactly(200, 100, 50, 25)
+
+        assertThatThrownBy {
+            HogliteMigrations.readWithShrinkingPage(2) {
+                throw HogliteRejected(422, """{"error":"result_too_large"}""")
+            }
+        }.isInstanceOf(HoglakeException.BackendResultTooLarge::class.java)
     }
 }
