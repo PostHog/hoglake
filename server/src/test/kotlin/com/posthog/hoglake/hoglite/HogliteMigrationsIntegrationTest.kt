@@ -219,9 +219,9 @@ class HogliteMigrationsIntegrationTest {
                     HogliteConvergedSchema.LEGACY_TABLES_DROP_ORDER.joinToString(",") { "'$it'" } + ")",
             ).rows.map { it[0].asString() }
         assertThat(remainingLegacy).isEmpty()
-        val metaFenceDropping =
-            engine.client.query(tenant, "SELECT dropping FROM meta WHERE id = 1").firstRow()!![0].asLong()
-        assertThat(metaFenceDropping).isEqualTo(2L)
+        val metaFenceRows =
+            engine.client.query(tenant, "SELECT COUNT(*) FROM meta").firstRow()!![0].asLong()
+        assertThat(metaFenceRows).isZero()
 
         val db = HogliteMetadataDb(engine.client, HogliteConformanceEngine.TENANTS)
         val catRow =
@@ -1101,10 +1101,27 @@ class HogliteMigrationsIntegrationTest {
                         // Simulate an older legacy hydrator swapping states (fA: failed -> pending,
                         // fB: pending -> failed) before the write freeze, leaving counts and ID bounds
                         // identical and without updating maintenance_runs.
-                        val swapTx = HogliteTx()
-                        swapTx.add("UPDATE files SET stats_state = 'pending' WHERE id = ?", fileAId)
-                        swapTx.add("UPDATE files SET stats_state = 'failed' WHERE id = ?", fileBId)
-                        engine.store.runTx(catalog, "older-hydrator-swap-${UUID.randomUUID()}", null, swapTx)
+                        engine.client.tx(
+                            tenant,
+                            "older-hydrator-swap-${UUID.randomUUID()}",
+                            null,
+                            listOf(
+                                HogliteStatement(
+                                    HogliteCatalogStore.NAME_GUARD_SQL,
+                                    listOf(catalog),
+                                    expectScalarInt = 1L,
+                                ),
+                                HogliteStatement(HogliteCatalogStore.DROP_FENCE_SQL, expectScalarInt = 1L),
+                                HogliteStatement(
+                                    "UPDATE files SET stats_state = 'pending' WHERE id = ?",
+                                    listOf(fileAId),
+                                ),
+                                HogliteStatement(
+                                    "UPDATE files SET stats_state = 'failed' WHERE id = ?",
+                                    listOf(fileBId),
+                                ),
+                            ),
+                        )
                     }
                 },
                 afterVerify = { attempt ->
@@ -1113,9 +1130,7 @@ class HogliteMigrationsIntegrationTest {
                         // mutate files (hydrator or commit) is refused at the database level by
                         // HogliteCatalogStore.DROP_FENCE_SQL before cutover.
                         assertThatThrownBy {
-                            val staleHydrate = HogliteTx()
-                            staleHydrate.add("UPDATE files SET stats_state = 'provided' WHERE id = ?", fileAId)
-                            engine.store.runTx(catalog, "older-hydrator-post-verify", null, staleHydrate)
+                            engine.store.hydratorMaintenance.rehydrateFailed(catalog, null, null)
                         }.isInstanceOf(HoglakeException.NotFound::class.java)
                             .hasMessageContaining("being dropped")
                         olderHydratorRefused = true
@@ -1376,8 +1391,71 @@ class HogliteMigrationsIntegrationTest {
             ).rows
         assertThat(afterResume).isEmpty()
         assertThat(
-            engine.client.query(tenant, "SELECT dropping FROM meta WHERE id = 1").firstRow()!![0].asLong(),
-        ).isEqualTo(2L)
+            engine.client.query(tenant, "SELECT COUNT(*) FROM meta").firstRow()!![0].asLong(),
+        ).isZero()
+    }
+
+    @Test
+    fun `ambiguous cutover response keeps legacy fence intact and refuses legacy reads writes and drop`() {
+        val catalog = "mig-ambig-${UUID.randomUUID().toString().take(8)}"
+        val tenant = HogliteConformanceEngine.TENANTS.tenantFor(catalog)
+        val dataPath = "s3://${HogliteConformanceEngine.DATA_BUCKET}/$catalog"
+
+        engine.store.createCatalog(catalog, dataPath, "alice", "create")
+
+        // Simulate CommitOutcomeUnknown right after finalizeMigrationToV1 actually committed:
+        // finalized stays false, so finally invokes unfreezeAndReleaseLease().
+        assertThatThrownBy {
+            HogliteMigrations.migrateLegacyToV1(
+                client = engine.client,
+                tenant = tenant,
+                pageSize = 2,
+                reclaimLegacy = false,
+                afterFinalizeBeforeMark = {
+                    throw HoglakeException.CommitOutcomeUnknown(
+                        txid = "mig-v1-finalize-lost",
+                        detail = "simulated lost cutover response",
+                    )
+                },
+            )
+        }.isInstanceOf(HoglakeException.CommitOutcomeUnknown::class.java)
+
+        // Cutover stayed durable at v1, meta has 0 rows, and legacy create/write/read/drop are all refused
+        // even before post-cutover reclamation runs (on an empty catalog that would otherwise pass legacy drop checks).
+        assertThat(HogliteMigrations.inspectState(engine.client, tenant))
+            .isEqualTo(TenantSchemaState.Current(HogliteMigrations.LATEST_VERSION))
+        assertThat(
+            engine.client.query(tenant, "SELECT COUNT(*) FROM meta").firstRow()!![0].asLong(),
+        ).isZero()
+        assertThatThrownBy {
+            engine.store.createCatalog(catalog, dataPath, "alice", "replay")
+        }.isInstanceOf(HoglakeException.AlreadyExists::class.java)
+        assertThatThrownBy {
+            engine.store.createNamespace(catalog, "ns_late", "alice", "late write")
+        }.isInstanceOf(HoglakeException.NotFound::class.java)
+        assertThatThrownBy {
+            engine.store.dropCatalog(catalog, "alice", "stale legacy drop")
+        }.isInstanceOf(HoglakeException.BackendUnavailable::class.java)
+
+        // Also verify legacy listSnapshots is refused between reclamation batches (after changes is deleted
+        // while snapshots still exists) instead of serving a snapshot page with missing changes.
+        engine.client.tx(
+            tenant,
+            "partial-reclaim-changes-${UUID.randomUUID()}",
+            null,
+            listOf(HogliteStatement("DELETE FROM changes")),
+        )
+        assertThatThrownBy {
+            engine.store.listSnapshots(catalog, 0L, 10, null)
+        }.isInstanceOf(HoglakeException.NotFound::class.java)
+
+        // Converged catalog remains 100% intact and ensureMigrated finishes post-cutover reclamation cleanly.
+        assertThat(HogliteMigrations.ensureMigrated(engine.client, tenant, pageSize = 2))
+            .isEqualTo(MigrationOutcome.ALREADY_CURRENT)
+        val db = HogliteMetadataDb(engine.client, HogliteConformanceEngine.TENANTS)
+        val catRow = db.query(catalog, "SELECT name, dropping FROM hog_catalog WHERE catalog_id = 1").singleRow()
+        assertThat(catRow.string("name")).isEqualTo(catalog)
+        assertThat(catRow.long("dropping")).isZero()
     }
 
     @Test

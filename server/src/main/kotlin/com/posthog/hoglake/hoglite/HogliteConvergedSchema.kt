@@ -543,10 +543,11 @@ internal object HogliteConvergedSchema {
         )
 
     /**
-     * One-row legacy fence table retained with `dropping = 2` on both migrated
-     * and freshly bootstrapped v1 tenants so older legacy replicas refuse both
-     * `createCatalog` retries (`META_TABLE_EXISTS_SQL`) and legacy writes
-     * (`DROP_FENCE_SQL`).
+     * Empty legacy `meta` table (0 rows) retained on both migrated and freshly
+     * bootstrapped v1 tenants so older legacy replicas refuse `createCatalog`
+     * retries (`META_TABLE_EXISTS_SQL`), `dropCatalog` (empty `meta` refused),
+     * legacy writes (`NAME_GUARD_SQL` / `DROP_FENCE_SQL`), and legacy reads
+     * (0 rows) before reading or mutating any legacy data table.
      */
     const val LEGACY_FENCE_TABLE: String = "meta"
 
