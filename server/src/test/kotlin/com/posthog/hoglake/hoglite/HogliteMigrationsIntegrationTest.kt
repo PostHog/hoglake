@@ -1198,6 +1198,107 @@ class HogliteMigrationsIntegrationTest {
     }
 
     @Test
+    fun `crash skipping finally leaves freeze active until recoverExpiredFreeze clears expired lease`() {
+        val catalog = "mig-crash-${UUID.randomUUID().toString().take(8)}"
+        val tenant = HogliteConformanceEngine.TENANTS.tenantFor(catalog)
+        val dataPath = "s3://${HogliteConformanceEngine.DATA_BUCKET}/$catalog"
+
+        engine.store.createCatalog(catalog, dataPath, "alice", "create")
+        engine.store.createNamespace(catalog, "ns", "alice", "ns")
+
+        // Simulate a hard process crash (SIGKILL / OOM) right after freezing meta.dropping = 2:
+        // DDL + active lease + meta.dropping = 2 are committed, and finally never runs.
+        HogliteMigrations.ensureConvergedDdl(engine.client, tenant)
+        engine.client.tx(
+            tenant,
+            "sim-crash-freeze-${UUID.randomUUID()}",
+            null,
+            listOf(
+                HogliteStatement(
+                    "UPDATE hog_migration_epoch SET epoch = 1, owner_id = 'crashed-replica', " +
+                        "lease_expires_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '+60 seconds') WHERE id = 1",
+                ),
+                HogliteStatement("UPDATE meta SET dropping = 2 WHERE id = 1"),
+            ),
+        )
+
+        // While the lease is live, legacy writes stay fenced and recovery refuses to interfere.
+        assertThatThrownBy {
+            engine.store.createNamespace(catalog, "ns_blocked", "alice", "blocked")
+        }.isInstanceOf(HoglakeException.NotFound::class.java)
+            .hasMessageContaining("being dropped")
+        assertThat(HogliteMigrations.recoverExpiredFreeze(engine.client, tenant)).isFalse()
+        assertThat(
+            engine.client.query(tenant, "SELECT dropping FROM meta WHERE id = 1").firstRow()!![0].asLong(),
+        ).isEqualTo(2L)
+
+        // Once the crashed replica's lease expires, recoverExpiredFreeze atomically advances
+        // epoch (fencing the dead owner) and restores meta.dropping = 0.
+        engine.client.tx(
+            tenant,
+            "expire-crashed-lease-${UUID.randomUUID()}",
+            null,
+            listOf(
+                HogliteStatement(
+                    "UPDATE hog_migration_epoch SET lease_expires_at = '2000-01-01T00:00:00.000Z' WHERE id = 1",
+                ),
+            ),
+        )
+        assertThat(HogliteMigrations.recoverExpiredFreeze(engine.client, tenant)).isTrue()
+        val epochRow =
+            engine.client.query(
+                tenant,
+                "SELECT epoch, owner_id, lease_expires_at FROM hog_migration_epoch WHERE id = 1",
+            )
+                .firstRow()!!
+        assertThat(epochRow[0].asLong()).isEqualTo(2L)
+        assertThat(epochRow[1]).isNull()
+        assertThat(epochRow[2]).isNull()
+        assertThat(
+            engine.client.query(tenant, "SELECT dropping FROM meta WHERE id = 1").firstRow()!![0].asLong(),
+        ).isZero()
+
+        // Idempotent: a second call is a no-op and does not advance epoch further.
+        assertThat(HogliteMigrations.recoverExpiredFreeze(engine.client, tenant)).isFalse()
+        assertThat(
+            engine.client.query(tenant, "SELECT epoch FROM hog_migration_epoch WHERE id = 1").firstRow()!![0].asLong(),
+        ).isEqualTo(2L)
+
+        // Legacy writes immediately succeed again, and a later migration completes cleanly.
+        engine.store.createNamespace(catalog, "ns_after_crash", "alice", "resumed")
+        assertThat(HogliteMigrations.ensureMigrated(engine.client, tenant))
+            .isEqualTo(MigrationOutcome.MIGRATED_FROM_LEGACY)
+        val db = HogliteMetadataDb(engine.client, HogliteConformanceEngine.TENANTS)
+        val namespaces =
+            db.query(catalog, "SELECT name FROM hog_namespace WHERE catalog_id = 1 ORDER BY name")
+                .rows.map { it.string("name") }
+        assertThat(namespaces).containsExactly("ns", "ns_after_crash")
+
+        // Real dropCatalog (meta.dropping = 1) must never be cleared by recoverExpiredFreeze.
+        val dropCat = "mig-realdrop-${UUID.randomUUID().toString().take(8)}"
+        val dropTenant = HogliteConformanceEngine.TENANTS.tenantFor(dropCat)
+        val dropDataPath = "s3://${HogliteConformanceEngine.DATA_BUCKET}/$dropCat"
+        engine.store.createCatalog(dropCat, dropDataPath, "alice", "create")
+        HogliteMigrations.ensureConvergedDdl(engine.client, dropTenant)
+        engine.client.tx(
+            dropTenant,
+            "sim-real-drop-${UUID.randomUUID()}",
+            null,
+            listOf(
+                HogliteStatement(
+                    "UPDATE hog_migration_epoch SET epoch = 1, owner_id = 'old', " +
+                        "lease_expires_at = '2000-01-01T00:00:00.000Z' WHERE id = 1",
+                ),
+                HogliteStatement("UPDATE meta SET dropping = 1 WHERE id = 1"),
+            ),
+        )
+        assertThat(HogliteMigrations.recoverExpiredFreeze(engine.client, dropTenant)).isFalse()
+        assertThat(
+            engine.client.query(dropTenant, "SELECT dropping FROM meta WHERE id = 1").firstRow()!![0].asLong(),
+        ).isEqualTo(1L)
+    }
+
+    @Test
     fun `concurrent peer waits for active migration lease without stealing epoch`() {
         val catalog = "mig-lease-${UUID.randomUUID().toString().take(8)}"
         val tenant = HogliteConformanceEngine.TENANTS.tenantFor(catalog)

@@ -59,15 +59,23 @@ internal enum class MigrationOutcome {
  *      `receipts.fingerprint` digests to base64 to match `SqliteSqlDialect`, and
  *      joins `table_totals` + `tables.next_row_id` -> `hog_table_stats` and
  *      `receipts` + `receipt_ended` -> `hog_commit_receipt`.
- *   4. Verifies exact counter, row-count, AND in-place mutable-field parity
- *      (options, offsets, uploads, table creations, removals, compaction claims,
- *      namespaces, tables, files, DVs, views, maintenance runs) inside one
- *      atomic finalization `/tx` that records `version = 1` in
- *      `hog_schema_migrations` and drops all legacy tables in child-before-parent
- *      order. If a concurrent legacy write or expiry landed during the copy,
- *      retries with orphan pruning across all tables and delta sync. If a peer
- *      replica finalized mid-copy, detects the completed migration and returns
- *      [MigrationOutcome.ALREADY_CURRENT].
+ *   4. Acquires an exclusive, lease-backed monotonic epoch (`hog_migration_epoch`)
+ *      so competing replicas wait for the active owner instead of stealing work
+ *      or overwriting destination rows.
+ *   5. Freezes legacy writers at the database level (`meta.dropping = 2`, enforced
+ *      by every legacy writer via `HogliteCatalogStore.DROP_FENCE_SQL` including
+ *      older replicas predating this migration) before verifying parity across
+ *      all tables in bounded pages (renewing the lease periodically during
+ *      read-only passes). If a concurrent legacy write landed during the online
+ *      bulk copy before the freeze, catches up while frozen and re-verifies.
+ *   6. Finalizes in one O(1) atomic `/tx` checking only the lease epoch,
+ *      `meta.dropping = 2`, single-row `hog_catalog <-> meta` parity, and
+ *      `PRAGMA foreign_keys = 1`, recording `version = 1` in
+ *      `hog_schema_migrations`, and dropping all legacy tables plus
+ *      `hog_migration_epoch`. On non-finalizing exit, atomically unfreezes
+ *      `meta.dropping = 0` and releases the lease; if a migrator crashes hard
+ *      skipping `finally`, [recoverExpiredFreeze] atomically advances the epoch
+ *      and clears the stale freeze once the lease expires.
  */
 internal object HogliteMigrations {
     private val log = KotlinLogging.logger {}
@@ -333,7 +341,7 @@ internal object HogliteMigrations {
                     // guaranteed; released atomically in finally on non-finalizing exit.
                     freezeLegacyWrites(client, tenant, colsByTable, lease)
 
-                    verifyManifestAndRemovalsPaged(
+                    verifyFrozenParityPaged(
                         client = client,
                         tenant = tenant,
                         legacyTables = legacyTables,
@@ -343,7 +351,7 @@ internal object HogliteMigrations {
                     )
                     afterVerify?.invoke(attempt)
 
-                    finalizeMigrationToV1(client, tenant, legacyTables, colsByTable, lease)
+                    finalizeMigrationToV1(client, tenant, colsByTable, lease)
                     finalized = true
                     log.info {
                         "migrated hoglite tenant '$tenant' to converged schema v$LATEST_VERSION (attempt $attempt)"
@@ -534,7 +542,7 @@ internal object HogliteMigrations {
 
     /**
      * Renew the active migration lease during long read-only passes (such as
-     * [verifyFilesAndDvsPaged] or zero-orphan prune scans) once a third of its TTL
+     * [verifyFrozenParityPaged] or zero-orphan prune scans) once a third of its TTL
      * has elapsed, so an active owner is never preempted while making progress.
      */
     private fun maybeRenewLease(
@@ -629,6 +637,64 @@ internal object HogliteMigrations {
                     )
             }
             throw g
+        }
+    }
+
+    /**
+     * Recover a legacy tenant left frozen (`meta.dropping = 2`) by a migrator
+     * process that crashed hard after freezing and skipped `finally`.
+     *
+     * Atomically verifies that the migration has not finalized, that the
+     * previous owner's lease has expired (or is unowned), advances the monotonic
+     * fencing `epoch` so the dead process can never land a late write or cutover
+     * if it wakes up, clears `owner_id`/`lease_expires_at`, and restores
+     * `meta.dropping = 0` ONLY when `meta.dropping = 2` (never touching a real
+     * `dropCatalog` holding `dropping = 1` or an active unexpired migration lease).
+     *
+     * @return `true` if a stale migration freeze was recovered; `false` if no
+     *         stale freeze was present or an active lease/real drop owns the tenant.
+     */
+    internal fun recoverExpiredFreeze(
+        client: HogliteClient,
+        tenant: String,
+    ): Boolean {
+        val statements =
+            listOf(
+                HogliteStatement(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'meta'",
+                    expectScalarInt = 1L,
+                ),
+                HogliteStatement(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'hog_migration_epoch'",
+                    expectScalarInt = 1L,
+                ),
+                HogliteStatement(
+                    "SELECT COUNT(*) FROM hog_schema_migrations WHERE version = ?",
+                    listOf(LATEST_VERSION),
+                    expectScalarInt = 0L,
+                ),
+                HogliteStatement(
+                    "UPDATE hog_migration_epoch " +
+                        "SET epoch = epoch + 1, owner_id = NULL, lease_expires_at = NULL " +
+                        "WHERE id = 1 " +
+                        "AND (owner_id IS NULL OR lease_expires_at IS NULL " +
+                        "OR lease_expires_at <= ${HogliteSchema.NOW_SQL})",
+                    expectAffected = 1L,
+                ),
+                HogliteStatement(
+                    "UPDATE meta SET dropping = 0 WHERE id = 1 AND dropping = ?",
+                    listOf(MIGRATING_DROP_FENCE),
+                    expectAffected = 1L,
+                ),
+            )
+        return try {
+            client.tx(tenant, "mig-v1-recover-freeze-${UUID.randomUUID()}", null, statements)
+            log.warn { "recovered expired migration write freeze (meta.dropping = 2 -> 0) on hoglite tenant '$tenant'" }
+            true
+        } catch (_: HogliteGuardFailure) {
+            false
+        } catch (r: HogliteRejected) {
+            if (isMissingLegacyTableRejection(r)) false else throw r
         }
     }
 
@@ -2123,6 +2189,110 @@ internal object HogliteMigrations {
                 if (rows.size < pruneLimit) break
             }
         }
+        if ("snapshots" in legacyTables) {
+            var cursor = Long.MIN_VALUE
+            while (true) {
+                val rows =
+                    client.query(
+                        tenant,
+                        "SELECT hs.snapshot_id, " +
+                            "EXISTS (SELECT 1 FROM snapshots s WHERE s.id = hs.snapshot_id) " +
+                            "FROM hog_snapshot hs " +
+                            "WHERE hs.catalog_id = 1 AND hs.snapshot_id > ? " +
+                            "ORDER BY hs.snapshot_id LIMIT ?",
+                        listOf(cursor, pruneLimit),
+                    ).rows
+                if (rows.isEmpty()) break
+                maybeRenewLease(client, tenant)
+                val orphanIds = rows.filter { it[1].asLong() == 0L }.map { it[0].asLong() }
+                if (orphanIds.isNotEmpty()) {
+                    val snapTx = HogliteTx()
+                    snapTx.add(
+                        "DELETE FROM hog_snapshot WHERE catalog_id = 1 AND snapshot_id BETWEEN ? AND ? " +
+                            "AND NOT EXISTS (SELECT 1 FROM snapshots s WHERE s.id = hog_snapshot.snapshot_id)",
+                        orphanIds.first(),
+                        orphanIds.last(),
+                    )
+                    runMigrationTx(client, tenant, "mig-v1-prune-snapshots", snapTx)
+                }
+                cursor = rows.last()[0].asLong()
+                if (rows.size < pruneLimit) break
+            }
+        }
+        if ("maintenance_runs" in legacyTables) {
+            var cursor = Long.MIN_VALUE
+            while (true) {
+                val rows =
+                    client.query(
+                        tenant,
+                        "SELECT hmr.run_id, " +
+                            "EXISTS (SELECT 1 FROM maintenance_runs mr WHERE mr.id = hmr.run_id) " +
+                            "FROM hog_maintenance_run hmr " +
+                            "WHERE hmr.catalog_id = 1 AND hmr.run_id > ? " +
+                            "ORDER BY hmr.run_id LIMIT ?",
+                        listOf(cursor, pruneLimit),
+                    ).rows
+                if (rows.isEmpty()) break
+                maybeRenewLease(client, tenant)
+                val orphanIds = rows.filter { it[1].asLong() == 0L }.map { it[0].asLong() }
+                if (orphanIds.isNotEmpty()) {
+                    val mrTx = HogliteTx()
+                    mrTx.add(
+                        "DELETE FROM hog_maintenance_run WHERE catalog_id = 1 AND run_id BETWEEN ? AND ? " +
+                            "AND NOT EXISTS (SELECT 1 FROM maintenance_runs mr " +
+                            "WHERE mr.id = hog_maintenance_run.run_id)",
+                        orphanIds.first(),
+                        orphanIds.last(),
+                    )
+                    runMigrationTx(client, tenant, "mig-v1-prune-maint-runs", mrTx)
+                }
+                cursor = rows.last()[0].asLong()
+                if (rows.size < pruneLimit) break
+            }
+        }
+        if ("receipts" in legacyTables) {
+            var cursor: String? = null
+            while (true) {
+                val rows =
+                    if (cursor == null) {
+                        client.query(
+                            tenant,
+                            "SELECT hcr.idempotency_key, " +
+                                "EXISTS (SELECT 1 FROM receipts r WHERE r.idempotency_key = hcr.idempotency_key) " +
+                                "FROM hog_commit_receipt hcr " +
+                                "WHERE hcr.catalog_id = 1 ORDER BY hcr.idempotency_key LIMIT ?",
+                            listOf(pruneLimit),
+                        ).rows
+                    } else {
+                        client.query(
+                            tenant,
+                            "SELECT hcr.idempotency_key, " +
+                                "EXISTS (SELECT 1 FROM receipts r WHERE r.idempotency_key = hcr.idempotency_key) " +
+                                "FROM hog_commit_receipt hcr " +
+                                "WHERE hcr.catalog_id = 1 AND hcr.idempotency_key > ? " +
+                                "ORDER BY hcr.idempotency_key LIMIT ?",
+                            listOf(cursor, pruneLimit),
+                        ).rows
+                    }
+                if (rows.isEmpty()) break
+                maybeRenewLease(client, tenant)
+                val orphanKeys = rows.filter { it[1].asLong() == 0L }.map { it[0].asString() }
+                if (orphanKeys.isNotEmpty()) {
+                    val rcTx = HogliteTx()
+                    rcTx.add(
+                        "DELETE FROM hog_commit_receipt WHERE catalog_id = 1 " +
+                            "AND idempotency_key BETWEEN ? AND ? " +
+                            "AND NOT EXISTS (SELECT 1 FROM receipts r " +
+                            "WHERE r.idempotency_key = hog_commit_receipt.idempotency_key)",
+                        orphanKeys.first(),
+                        orphanKeys.last(),
+                    )
+                    runMigrationTx(client, tenant, "mig-v1-prune-receipts", rcTx)
+                }
+                cursor = rows.last()[0].asString()
+                if (rows.size < pruneLimit) break
+            }
+        }
 
         val tx = HogliteTx()
         if ("table_versions" in legacyTables) {
@@ -2172,24 +2342,12 @@ internal object HogliteMigrations {
         if ("tables" in legacyTables) {
             tx.add("DELETE FROM hog_table WHERE catalog_id = 1 AND table_id NOT IN (SELECT id FROM tables)")
         }
-        if ("snapshots" in legacyTables) {
-            tx.add(
-                "DELETE FROM hog_snapshot WHERE catalog_id = 1 " +
-                    "AND snapshot_id NOT IN (SELECT id FROM snapshots)",
-            )
-        }
         if ("offsets" in legacyTables) {
             tx.add(
                 "DELETE FROM hog_consumer_offset WHERE catalog_id = 1 " +
                     "AND NOT EXISTS (SELECT 1 FROM offsets o " +
                     "WHERE o.consumer_id = hog_consumer_offset.consumer_id " +
                     "AND o.table_uuid = hog_consumer_offset.table_uuid)",
-            )
-        }
-        if ("maintenance_runs" in legacyTables) {
-            tx.add(
-                "DELETE FROM hog_maintenance_run WHERE catalog_id = 1 " +
-                    "AND run_id NOT IN (SELECT id FROM maintenance_runs)",
             )
         }
         if ("table_creations" in legacyTables) {
@@ -2200,12 +2358,6 @@ internal object HogliteMigrations {
         }
         if ("uploads" in legacyTables) {
             tx.add("DELETE FROM hog_upload WHERE catalog_id = 1 AND upload_id NOT IN (SELECT upload_id FROM uploads)")
-        }
-        if ("receipts" in legacyTables) {
-            tx.add(
-                "DELETE FROM hog_commit_receipt WHERE catalog_id = 1 " +
-                    "AND idempotency_key NOT IN (SELECT idempotency_key FROM receipts)",
-            )
         }
         if ("compaction_claims" in legacyTables) {
             tx.add(
@@ -2221,13 +2373,16 @@ internal object HogliteMigrations {
     }
 
     /**
-     * Verify full row-level parity of the unbounded manifest and queue tables
-     * (`files` <-> `hog_data_file`, `dvs` <-> `hog_delete_file`, and
-     * `removals` <-> `hog_file_removal`) in bounded [pageSize] pages while
-     * legacy writes are frozen (`meta.dropping = 2`), renewing the active lease
-     * periodically so long read-only passes are never preempted by waiting peers.
+     * Phase 3: verify full row-level parity across every legacy table while
+     * legacy writes are frozen (`meta.dropping = 2`), so [finalizeMigrationToV1]
+     * stays strictly O(1).
+     *
+     * Every growable table (`files`, `dvs`, `removals`, `snapshots`, `changes`,
+     * `receipts`, `maintenance_runs`) is verified in bounded [pageSize] pages
+     * with periodic lease renewal; bounded metadata tables are verified via
+     * read-only queries under the same freeze.
      */
-    private fun verifyManifestAndRemovalsPaged(
+    private fun verifyFrozenParityPaged(
         client: HogliteClient,
         tenant: String,
         legacyTables: Set<String>,
@@ -2444,20 +2599,498 @@ internal object HogliteMigrations {
                 if (count < verifyPageSize) break
             }
         }
+
+        if ("snapshots" in legacyTables) {
+            var cursor = Long.MIN_VALUE
+            while (true) {
+                maybeRenewLease(client, tenant)
+                val res =
+                    client.query(
+                        tenant,
+                        """SELECT COUNT(*), COALESCE(MAX(id), ?),
+                                  SUM(CASE WHEN mismatch THEN 1 ELSE 0 END)
+                             FROM (
+                                 SELECT s.id,
+                                        (h.snapshot_id IS NULL
+                                         OR h.snapshot_time IS NOT s.ts
+                                         OR h.schema_version IS NOT s.schema_version
+                                         OR h.author IS NOT s.author
+                                         OR h.commit_message IS NOT s.message) AS mismatch
+                                   FROM snapshots s
+                                   LEFT JOIN hog_snapshot h
+                                     ON h.catalog_id = 1 AND h.snapshot_id = s.id
+                                  WHERE s.id > ?
+                                  ORDER BY s.id LIMIT ?
+                             )""",
+                        listOf(cursor, cursor, verifyPageSize),
+                    ).firstRow()!!
+                val count = res[0].asLong()
+                if (count == 0L) break
+                val mismatches = res[2].asLongOrNull() ?: 0L
+                if (mismatches > 0L) {
+                    throw ConcurrentLegacyWriteException("snapshots drift detected during paged verification")
+                }
+                onVerifyPage?.invoke()
+                cursor = res[1].asLong()
+                if (count < verifyPageSize) break
+            }
+
+            var destCursor = Long.MIN_VALUE
+            while (true) {
+                maybeRenewLease(client, tenant)
+                val res =
+                    client.query(
+                        tenant,
+                        """SELECT COUNT(*), COALESCE(MAX(snapshot_id), ?),
+                                  SUM(CASE WHEN missing THEN 1 ELSE 0 END)
+                             FROM (
+                                 SELECT h.snapshot_id,
+                                        (s.id IS NULL) AS missing
+                                   FROM hog_snapshot h
+                                   LEFT JOIN snapshots s ON s.id = h.snapshot_id
+                                  WHERE h.catalog_id = 1 AND h.snapshot_id > ?
+                                  ORDER BY h.snapshot_id LIMIT ?
+                             )""",
+                        listOf(destCursor, destCursor, verifyPageSize),
+                    ).firstRow()!!
+                val count = res[0].asLong()
+                if (count == 0L) break
+                val extras = res[2].asLongOrNull() ?: 0L
+                if (extras > 0L) {
+                    throw ConcurrentLegacyWriteException("extra hog_snapshot rows detected during paged verification")
+                }
+                onVerifyPage?.invoke()
+                destCursor = res[1].asLong()
+                if (count < verifyPageSize) break
+            }
+        }
+
+        if ("changes" in legacyTables) {
+            var snapCursor = Long.MIN_VALUE
+            while (true) {
+                maybeRenewLease(client, tenant)
+                val snapIds =
+                    client.query(
+                        tenant,
+                        "SELECT DISTINCT snapshot_id FROM changes WHERE snapshot_id > ? " +
+                            "ORDER BY snapshot_id LIMIT ?",
+                        listOf(snapCursor, verifyPageSize),
+                    ).rows.map { it[0].asLong() }
+                if (snapIds.isEmpty()) break
+                val lo = snapIds.first()
+                val hi = snapIds.last()
+                val diff =
+                    client.query(
+                        tenant,
+                        """SELECT
+                               (SELECT COUNT(*) FROM changes WHERE snapshot_id BETWEEN ? AND ?) -
+                               (SELECT COUNT(*) FROM hog_snapshot_change
+                                 WHERE catalog_id = 1 AND snapshot_id BETWEEN ? AND ?),
+                               (SELECT COUNT(*) FROM (
+                                   SELECT snapshot_id, kind, object_id, COUNT(*) AS n
+                                     FROM changes WHERE snapshot_id BETWEEN ? AND ?
+                                    GROUP BY snapshot_id, kind, object_id
+                                   EXCEPT
+                                   SELECT snapshot_id, kind, object_id, COUNT(*) AS n
+                                     FROM hog_snapshot_change
+                                    WHERE catalog_id = 1 AND snapshot_id BETWEEN ? AND ?
+                                    GROUP BY snapshot_id, kind, object_id
+                               ))""",
+                        listOf(lo, hi, lo, hi, lo, hi, lo, hi),
+                    ).firstRow()!!
+                if (diff[0].asLong() != 0L || diff[1].asLong() != 0L) {
+                    throw ConcurrentLegacyWriteException("changes drift detected during paged verification")
+                }
+                onVerifyPage?.invoke()
+                snapCursor = hi
+                if (snapIds.size < verifyPageSize) break
+            }
+
+            var destSnapCursor = Long.MIN_VALUE
+            while (true) {
+                maybeRenewLease(client, tenant)
+                val destSnaps =
+                    client.query(
+                        tenant,
+                        "SELECT DISTINCT snapshot_id FROM hog_snapshot_change " +
+                            "WHERE catalog_id = 1 AND snapshot_id > ? ORDER BY snapshot_id LIMIT ?",
+                        listOf(destSnapCursor, verifyPageSize),
+                    ).rows.map { it[0].asLong() }
+                if (destSnaps.isEmpty()) break
+                val lo = destSnaps.first()
+                val hi = destSnaps.last()
+                val extraSnaps =
+                    client.query(
+                        tenant,
+                        "SELECT COUNT(*) FROM (" +
+                            "SELECT DISTINCT snapshot_id FROM hog_snapshot_change " +
+                            "WHERE catalog_id = 1 AND snapshot_id BETWEEN ? AND ? " +
+                            "EXCEPT SELECT DISTINCT snapshot_id FROM changes WHERE snapshot_id BETWEEN ? AND ?)",
+                        listOf(lo, hi, lo, hi),
+                    ).firstRow()!![0].asLong()
+                if (extraSnaps > 0L) {
+                    throw ConcurrentLegacyWriteException(
+                        "extra hog_snapshot_change rows detected during paged verification",
+                    )
+                }
+                onVerifyPage?.invoke()
+                destSnapCursor = hi
+                if (destSnaps.size < verifyPageSize) break
+            }
+        }
+
+        if ("receipts" in legacyTables) {
+            var cursor: String? = null
+            while (true) {
+                maybeRenewLease(client, tenant)
+                val res =
+                    if (cursor == null) {
+                        client.query(
+                            tenant,
+                            """SELECT COUNT(*), MAX(idempotency_key),
+                                      SUM(CASE WHEN mismatch THEN 1 ELSE 0 END)
+                                 FROM (
+                                     SELECT r.idempotency_key,
+                                            (h.idempotency_key IS NULL
+                                             OR h.snapshot_id IS NOT r.snapshot_id
+                                             OR h.schema_version IS NOT r.schema_version
+                                             OR h.created_at IS NOT r.created_at) AS mismatch
+                                       FROM receipts r
+                                       LEFT JOIN hog_commit_receipt h
+                                         ON h.catalog_id = 1 AND h.idempotency_key = r.idempotency_key
+                                      ORDER BY r.idempotency_key LIMIT ?
+                                 )""",
+                            listOf(verifyPageSize),
+                        ).firstRow()!!
+                    } else {
+                        client.query(
+                            tenant,
+                            """SELECT COUNT(*), MAX(idempotency_key),
+                                      SUM(CASE WHEN mismatch THEN 1 ELSE 0 END)
+                                 FROM (
+                                     SELECT r.idempotency_key,
+                                            (h.idempotency_key IS NULL
+                                             OR h.snapshot_id IS NOT r.snapshot_id
+                                             OR h.schema_version IS NOT r.schema_version
+                                             OR h.created_at IS NOT r.created_at) AS mismatch
+                                       FROM receipts r
+                                       LEFT JOIN hog_commit_receipt h
+                                         ON h.catalog_id = 1 AND h.idempotency_key = r.idempotency_key
+                                      WHERE r.idempotency_key > ?
+                                      ORDER BY r.idempotency_key LIMIT ?
+                                 )""",
+                            listOf(cursor, verifyPageSize),
+                        ).firstRow()!!
+                    }
+                val count = res[0].asLong()
+                if (count == 0L) break
+                val mismatches = res[2].asLongOrNull() ?: 0L
+                if (mismatches > 0L) {
+                    throw ConcurrentLegacyWriteException("receipts drift detected during paged verification")
+                }
+                onVerifyPage?.invoke()
+                cursor = res[1].asString()
+                if (count < verifyPageSize) break
+            }
+
+            var destCursor: String? = null
+            while (true) {
+                maybeRenewLease(client, tenant)
+                val res =
+                    if (destCursor == null) {
+                        client.query(
+                            tenant,
+                            """SELECT COUNT(*), MAX(idempotency_key),
+                                      SUM(CASE WHEN missing THEN 1 ELSE 0 END)
+                                 FROM (
+                                     SELECT h.idempotency_key,
+                                            (r.idempotency_key IS NULL) AS missing
+                                       FROM hog_commit_receipt h
+                                       LEFT JOIN receipts r ON r.idempotency_key = h.idempotency_key
+                                      WHERE h.catalog_id = 1
+                                      ORDER BY h.idempotency_key LIMIT ?
+                                 )""",
+                            listOf(verifyPageSize),
+                        ).firstRow()!!
+                    } else {
+                        client.query(
+                            tenant,
+                            """SELECT COUNT(*), MAX(idempotency_key),
+                                      SUM(CASE WHEN missing THEN 1 ELSE 0 END)
+                                 FROM (
+                                     SELECT h.idempotency_key,
+                                            (r.idempotency_key IS NULL) AS missing
+                                       FROM hog_commit_receipt h
+                                       LEFT JOIN receipts r ON r.idempotency_key = h.idempotency_key
+                                      WHERE h.catalog_id = 1 AND h.idempotency_key > ?
+                                      ORDER BY h.idempotency_key LIMIT ?
+                                 )""",
+                            listOf(destCursor, verifyPageSize),
+                        ).firstRow()!!
+                    }
+                val count = res[0].asLong()
+                if (count == 0L) break
+                val extras = res[2].asLongOrNull() ?: 0L
+                if (extras > 0L) {
+                    throw ConcurrentLegacyWriteException(
+                        "extra hog_commit_receipt rows detected during paged verification",
+                    )
+                }
+                onVerifyPage?.invoke()
+                destCursor = res[1].asString()
+                if (count < verifyPageSize) break
+            }
+        }
+
+        if ("maintenance_runs" in legacyTables) {
+            var cursor = Long.MIN_VALUE
+            while (true) {
+                maybeRenewLease(client, tenant)
+                val res =
+                    client.query(
+                        tenant,
+                        """SELECT COUNT(*), COALESCE(MAX(id), ?),
+                                  SUM(CASE WHEN mismatch THEN 1 ELSE 0 END)
+                             FROM (
+                                 SELECT mr.id,
+                                        (h.run_id IS NULL
+                                         OR h.task IS NOT mr.task
+                                         OR h.started_at IS NOT mr.started_at
+                                         OR h.status IS NOT mr.status) AS mismatch
+                                   FROM maintenance_runs mr
+                                   LEFT JOIN hog_maintenance_run h
+                                     ON h.catalog_id = 1 AND h.run_id = mr.id
+                                  WHERE mr.id > ?
+                                  ORDER BY mr.id LIMIT ?
+                             )""",
+                        listOf(cursor, cursor, verifyPageSize),
+                    ).firstRow()!!
+                val count = res[0].asLong()
+                if (count == 0L) break
+                val mismatches = res[2].asLongOrNull() ?: 0L
+                if (mismatches > 0L) {
+                    throw ConcurrentLegacyWriteException("maintenance_runs drift detected during paged verification")
+                }
+                onVerifyPage?.invoke()
+                cursor = res[1].asLong()
+                if (count < verifyPageSize) break
+            }
+
+            var destCursor = Long.MIN_VALUE
+            while (true) {
+                maybeRenewLease(client, tenant)
+                val res =
+                    client.query(
+                        tenant,
+                        """SELECT COUNT(*), COALESCE(MAX(run_id), ?),
+                                  SUM(CASE WHEN missing THEN 1 ELSE 0 END)
+                             FROM (
+                                 SELECT h.run_id,
+                                        (mr.id IS NULL) AS missing
+                                   FROM hog_maintenance_run h
+                                   LEFT JOIN maintenance_runs mr ON mr.id = h.run_id
+                                  WHERE h.catalog_id = 1 AND h.run_id > ?
+                                  ORDER BY h.run_id LIMIT ?
+                             )""",
+                        listOf(destCursor, destCursor, verifyPageSize),
+                    ).firstRow()!!
+                val count = res[0].asLong()
+                if (count == 0L) break
+                val extras = res[2].asLongOrNull() ?: 0L
+                if (extras > 0L) {
+                    throw ConcurrentLegacyWriteException(
+                        "extra hog_maintenance_run rows detected during paged verification",
+                    )
+                }
+                onVerifyPage?.invoke()
+                destCursor = res[1].asLong()
+                if (count < verifyPageSize) break
+            }
+        }
+
+        // Verify bounded metadata tables in read-only queries under the active write freeze.
+        verifyBoundedMetadataTables(client, tenant, legacyTables, colsByTable)
+    }
+
+    private fun verifyBoundedMetadataTables(
+        client: HogliteClient,
+        tenant: String,
+        legacyTables: Set<String>,
+        colsByTable: Map<String, Set<String>>,
+    ) {
+        fun checkZero(
+            sql: String,
+            reason: String,
+        ) {
+            maybeRenewLease(client, tenant)
+            val n = client.query(tenant, sql).firstRow()!![0].asLong()
+            if (n != 0L) throw ConcurrentLegacyWriteException(reason)
+        }
+
+        val boundedPairs =
+            listOf(
+                "namespaces" to "hog_namespace",
+                "tables" to "hog_table",
+                "table_versions" to "hog_table_version",
+                "columns" to "hog_column",
+                "partition_specs" to "hog_partition_spec",
+                "sort_specs" to "hog_sort_spec",
+                "table_layouts" to "hog_table_layout",
+                "views" to "hog_view",
+                "offsets" to "hog_consumer_offset",
+                "table_creations" to "hog_table_creation",
+                "uploads" to "hog_upload",
+                "compaction_claims" to "hog_compaction_claim",
+            )
+        for ((legacy, converged) in boundedPairs) {
+            if (legacy in legacyTables) {
+                checkZero(
+                    "SELECT CASE WHEN (SELECT COUNT(*) FROM $legacy) = " +
+                        "(SELECT COUNT(*) FROM $converged WHERE catalog_id = 1) THEN 0 ELSE 1 END",
+                    "row count mismatch between $legacy and $converged",
+                )
+            }
+        }
+        if ("offsets" in legacyTables) {
+            checkZero(
+                """SELECT COUNT(*) FROM offsets o
+                   LEFT JOIN hog_consumer_offset h
+                     ON h.catalog_id = 1 AND h.consumer_id = o.consumer_id AND h.table_uuid = o.table_uuid
+                   WHERE h.committed_snapshot IS NOT o.committed_snapshot
+                      OR h.updated_at IS NOT o.updated_at""",
+                "consumer offsets changed during migration",
+            )
+        }
+        if ("uploads" in legacyTables) {
+            checkZero(
+                """SELECT COUNT(*) FROM uploads u
+                   LEFT JOIN hog_upload h ON h.catalog_id = 1 AND h.upload_id = u.upload_id
+                   WHERE h.state IS NOT u.state
+                      OR h.expires_at IS NOT u.expires_at
+                      OR h.last_scheduled_at IS NOT u.scheduled_at""",
+                "uploads changed during migration",
+            )
+        }
+        if ("table_creations" in legacyTables) {
+            checkZero(
+                """SELECT COUNT(*) FROM table_creations tc
+                   LEFT JOIN hog_table_creation h ON h.catalog_id = 1 AND h.operation_id = tc.operation
+                   WHERE h.state IS NOT tc.state
+                      OR h.snapshot_id IS NOT tc.snapshot_id
+                      OR h.reason IS NOT tc.reason
+                      OR h.files IS NOT tc.files_json""",
+                "table_creations changed during migration",
+            )
+        }
+        if ("compaction_claims" in legacyTables) {
+            checkZero(
+                """SELECT COUNT(*) FROM compaction_claims cc
+                   LEFT JOIN hog_compaction_claim h
+                     ON h.catalog_id = 1 AND h.table_id = cc.table_id AND h.group_key = cc.group_key
+                   WHERE h.claimant IS NOT cc.claimant OR h.expires_at IS NOT cc.expires_at""",
+                "compaction_claims changed during migration",
+            )
+        }
+        if ("namespaces" in legacyTables) {
+            val nsCols = colsByTable["namespaces"] ?: emptySet()
+            val containDiff =
+                if ("contained_field" in nsCols && "contained_value" in nsCols) {
+                    " OR h.contained_field IS NOT n.contained_field OR h.contained_value IS NOT n.contained_value"
+                } else {
+                    ""
+                }
+            checkZero(
+                """SELECT COUNT(*) FROM namespaces n
+                   LEFT JOIN hog_namespace h ON h.catalog_id = 1 AND h.namespace_id = n.id
+                   WHERE h.dropped IS NOT (CASE WHEN n.dropped_snapshot IS NOT NULL THEN 1 ELSE 0 END)$containDiff""",
+                "namespaces changed during migration",
+            )
+        }
+        if ("sort_specs" in legacyTables) {
+            checkZero(
+                """SELECT COUNT(*) FROM sort_specs ss
+                   LEFT JOIN hog_sort_spec h
+                     ON h.catalog_id = 1 AND h.table_id = ss.table_id AND h.sort_id = ss.spec_id
+                   WHERE h.begin_snapshot IS NOT ss.begin_snapshot
+                      OR h.end_snapshot IS NOT ss.end_snapshot""",
+                "sort_specs changed or reused id during migration",
+            )
+            checkZero(
+                "SELECT CASE WHEN COALESCE((SELECT SUM(json_array_length(fields_json)) FROM sort_specs), 0) = " +
+                    "(SELECT COUNT(*) FROM hog_sort_field WHERE catalog_id = 1) THEN 0 ELSE 1 END",
+                "hog_sort_field count mismatch during migration",
+            )
+        }
+        if ("partition_specs" in legacyTables) {
+            checkZero(
+                """SELECT COUNT(*) FROM partition_specs ps
+                   LEFT JOIN hog_partition_spec h
+                     ON h.catalog_id = 1 AND h.table_id = ps.table_id AND h.spec_id = ps.spec_id
+                   WHERE h.begin_snapshot IS NOT ps.begin_snapshot
+                      OR h.end_snapshot IS NOT ps.end_snapshot""",
+                "partition_specs changed or reused id during migration",
+            )
+            checkZero(
+                "SELECT CASE WHEN COALESCE((SELECT SUM(json_array_length(fields_json)) FROM partition_specs), 0) = " +
+                    "(SELECT COUNT(*) FROM hog_partition_field WHERE catalog_id = 1) THEN 0 ELSE 1 END",
+                "hog_partition_field count mismatch during migration",
+            )
+        }
+        if ("table_versions" in legacyTables) {
+            checkZero(
+                """SELECT COUNT(*) FROM table_versions tv
+                   LEFT JOIN hog_table_version h
+                     ON h.catalog_id = 1 AND h.table_id = tv.table_id AND h.begin_snapshot = tv.begin_snapshot
+                   WHERE h.end_snapshot IS NOT tv.end_snapshot""",
+                "table_versions changed during migration",
+            )
+        }
+        if ("columns" in legacyTables) {
+            checkZero(
+                """SELECT COUNT(*) FROM columns c
+                   LEFT JOIN hog_column h
+                     ON h.catalog_id = 1 AND h.table_id = c.table_id
+                    AND h.field_id = c.field_id AND h.begin_snapshot = c.begin_snapshot
+                   WHERE h.end_snapshot IS NOT c.end_snapshot""",
+                "columns changed during migration",
+            )
+        }
+        if ("table_layouts" in legacyTables) {
+            checkZero(
+                """SELECT COUNT(*) FROM table_layouts tl
+                   LEFT JOIN hog_table_layout h
+                     ON h.catalog_id = 1 AND h.table_id = tl.table_id AND h.begin_snapshot = tl.begin_snapshot
+                   WHERE h.end_snapshot IS NOT tl.end_snapshot""",
+                "table_layouts changed during migration",
+            )
+        }
+        if ("views" in legacyTables) {
+            checkZero(
+                """SELECT COUNT(*) FROM views v
+                   LEFT JOIN hog_view h ON h.catalog_id = 1 AND h.view_id = v.id
+                   WHERE h.end_snapshot IS NOT v.dropped_snapshot""",
+                "views changed during migration",
+            )
+        }
     }
 
     /**
-     * Phase D: in ONE atomic transaction while legacy writes remain frozen
-     * (`meta.dropping = 2`), verify that our lease and write fence stayed intact
-     * (after [verifyManifestAndRemovalsPaged] verified `files`, `dvs`, and `removals`
-     * in bounded pages, plus exact parity on the bounded metadata tables), record
-     * `version = 1` in `hog_schema_migrations`, and drop all legacy tables in strict
-     * child-before-parent order.
+     * Phase 4: strictly O(1) atomic cutover transaction while legacy writes
+     * remain frozen (`meta.dropping = 2`).
+     *
+     * Checks only:
+     *  - `hog_schema_migrations` has no v1 row,
+     *  - our `(epoch, owner_id)` lease still owns `hog_migration_epoch`,
+     *  - `meta.dropping = 2` (proving the write freeze held continuously across
+     *    [verifyFrozenParityPaged] and was not replaced by `dropCatalog`),
+     *  - single-row `hog_catalog <-> meta` counter/option parity (`c.dropping = 0`),
+     *  - `PRAGMA foreign_keys = 1`,
+     * then records `version = 1` in `hog_schema_migrations` and drops all legacy
+     * tables plus `hog_migration_epoch`.
      */
     private fun finalizeMigrationToV1(
         client: HogliteClient,
         tenant: String,
-        legacyTables: Set<String>,
         colsByTable: Map<String, Set<String>>,
         lease: ActiveLease,
     ) {
@@ -2502,7 +3135,7 @@ internal object HogliteMigrations {
             }
         }
 
-        // 1. Verify catalog counters AND mutable options match meta verbatim (with hog_catalog.dropping = 0).
+        // Single-row O(1) parity guard on hog_catalog <-> meta (with hog_catalog.dropping = 0).
         val metaCols = colsByTable["meta"] ?: emptySet()
         val metaChecks =
             buildString {
@@ -2529,182 +3162,7 @@ internal object HogliteMigrations {
             expected = 1L,
         ) { ConcurrentLegacyWriteException("meta counters or options changed during migration") }
 
-        // 2. Verify exact row-count parity for bounded metadata tables
-        //    (files, dvs, and removals are verified in bounded pages under meta.dropping = 2).
-        val parityPairs =
-            listOf(
-                "snapshots" to "hog_snapshot",
-                "changes" to "hog_snapshot_change",
-                "namespaces" to "hog_namespace",
-                "tables" to "hog_table",
-                "table_versions" to "hog_table_version",
-                "columns" to "hog_column",
-                "partition_specs" to "hog_partition_spec",
-                "sort_specs" to "hog_sort_spec",
-                "table_layouts" to "hog_table_layout",
-                "views" to "hog_view",
-                "offsets" to "hog_consumer_offset",
-                "maintenance_runs" to "hog_maintenance_run",
-                "table_creations" to "hog_table_creation",
-                "receipts" to "hog_commit_receipt",
-                "uploads" to "hog_upload",
-                "compaction_claims" to "hog_compaction_claim",
-            )
-        for ((legacy, converged) in parityPairs) {
-            if (legacy in legacyTables) {
-                addGuard(
-                    "SELECT CASE WHEN (SELECT COUNT(*) FROM $legacy) = " +
-                        "(SELECT COUNT(*) FROM $converged WHERE catalog_id = 1) THEN 1 ELSE 0 END",
-                    expected = 1L,
-                ) { ConcurrentLegacyWriteException("row count mismatch between $legacy and $converged") }
-            }
-        }
-
-        // 3. Verify in-place mutable values on legacy tables did not drift after copy.
-        if ("offsets" in legacyTables) {
-            addGuard(
-                """SELECT COUNT(*) FROM offsets o
-                   LEFT JOIN hog_consumer_offset h
-                     ON h.catalog_id = 1 AND h.consumer_id = o.consumer_id AND h.table_uuid = o.table_uuid
-                   WHERE h.committed_snapshot IS NOT o.committed_snapshot
-                      OR h.updated_at IS NOT o.updated_at""",
-                expected = 0L,
-            ) { ConcurrentLegacyWriteException("consumer offsets changed during migration") }
-        }
-        if ("uploads" in legacyTables) {
-            addGuard(
-                """SELECT COUNT(*) FROM uploads u
-                   LEFT JOIN hog_upload h ON h.catalog_id = 1 AND h.upload_id = u.upload_id
-                   WHERE h.state IS NOT u.state
-                      OR h.expires_at IS NOT u.expires_at
-                      OR h.last_scheduled_at IS NOT u.scheduled_at""",
-                expected = 0L,
-            ) { ConcurrentLegacyWriteException("uploads changed during migration") }
-        }
-        if ("table_creations" in legacyTables) {
-            addGuard(
-                """SELECT COUNT(*) FROM table_creations tc
-                   LEFT JOIN hog_table_creation h ON h.catalog_id = 1 AND h.operation_id = tc.operation
-                   WHERE h.state IS NOT tc.state
-                      OR h.snapshot_id IS NOT tc.snapshot_id
-                      OR h.reason IS NOT tc.reason
-                      OR h.files IS NOT tc.files_json""",
-                expected = 0L,
-            ) { ConcurrentLegacyWriteException("table_creations changed during migration") }
-        }
-        if ("compaction_claims" in legacyTables) {
-            addGuard(
-                """SELECT COUNT(*) FROM compaction_claims cc
-                   LEFT JOIN hog_compaction_claim h
-                     ON h.catalog_id = 1 AND h.table_id = cc.table_id AND h.group_key = cc.group_key
-                   WHERE h.claimant IS NOT cc.claimant OR h.expires_at IS NOT cc.expires_at""",
-                expected = 0L,
-            ) { ConcurrentLegacyWriteException("compaction_claims changed during migration") }
-        }
-        if ("namespaces" in legacyTables) {
-            val nsCols = colsByTable["namespaces"] ?: emptySet()
-            val containDiff =
-                if ("contained_field" in nsCols && "contained_value" in nsCols) {
-                    " OR h.contained_field IS NOT n.contained_field OR h.contained_value IS NOT n.contained_value"
-                } else {
-                    ""
-                }
-            addGuard(
-                """SELECT COUNT(*) FROM namespaces n
-                   LEFT JOIN hog_namespace h ON h.catalog_id = 1 AND h.namespace_id = n.id
-                   WHERE h.dropped IS NOT (CASE WHEN n.dropped_snapshot IS NOT NULL THEN 1 ELSE 0 END)$containDiff""",
-                expected = 0L,
-            ) { ConcurrentLegacyWriteException("namespaces changed during migration") }
-        }
-        if ("maintenance_runs" in legacyTables) {
-            addGuard(
-                """SELECT COUNT(*) FROM maintenance_runs mr
-                   LEFT JOIN hog_maintenance_run h ON h.run_id = mr.id
-                   WHERE h.task IS NOT mr.task
-                      OR h.started_at IS NOT mr.started_at
-                      OR h.status IS NOT mr.status""",
-                expected = 0L,
-            ) { ConcurrentLegacyWriteException("maintenance_runs changed during migration") }
-        }
-        if ("sort_specs" in legacyTables) {
-            addGuard(
-                """SELECT COUNT(*) FROM sort_specs ss
-                   LEFT JOIN hog_sort_spec h
-                     ON h.catalog_id = 1 AND h.table_id = ss.table_id AND h.sort_id = ss.spec_id
-                   WHERE h.begin_snapshot IS NOT ss.begin_snapshot
-                      OR h.end_snapshot IS NOT ss.end_snapshot""",
-                expected = 0L,
-            ) { ConcurrentLegacyWriteException("sort_specs changed or reused id during migration") }
-            addGuard(
-                "SELECT CASE WHEN COALESCE((SELECT SUM(json_array_length(fields_json)) FROM sort_specs), 0) = " +
-                    "(SELECT COUNT(*) FROM hog_sort_field WHERE catalog_id = 1) THEN 1 ELSE 0 END",
-                expected = 1L,
-            ) { ConcurrentLegacyWriteException("hog_sort_field count mismatch during migration") }
-        }
-        if ("partition_specs" in legacyTables) {
-            addGuard(
-                """SELECT COUNT(*) FROM partition_specs ps
-                   LEFT JOIN hog_partition_spec h
-                     ON h.catalog_id = 1 AND h.table_id = ps.table_id AND h.spec_id = ps.spec_id
-                   WHERE h.begin_snapshot IS NOT ps.begin_snapshot
-                      OR h.end_snapshot IS NOT ps.end_snapshot""",
-                expected = 0L,
-            ) { ConcurrentLegacyWriteException("partition_specs changed or reused id during migration") }
-            addGuard(
-                "SELECT CASE WHEN COALESCE((SELECT SUM(json_array_length(fields_json)) FROM partition_specs), 0) = " +
-                    "(SELECT COUNT(*) FROM hog_partition_field WHERE catalog_id = 1) THEN 1 ELSE 0 END",
-                expected = 1L,
-            ) { ConcurrentLegacyWriteException("hog_partition_field count mismatch during migration") }
-        }
-        if ("receipts" in legacyTables) {
-            addGuard(
-                """SELECT COUNT(*) FROM receipts r
-                   LEFT JOIN hog_commit_receipt h
-                     ON h.catalog_id = 1 AND h.idempotency_key = r.idempotency_key
-                   WHERE h.snapshot_id IS NOT r.snapshot_id
-                      OR h.schema_version IS NOT r.schema_version
-                      OR h.created_at IS NOT r.created_at""",
-                expected = 0L,
-            ) { ConcurrentLegacyWriteException("receipts changed or reused key during migration") }
-        }
-        if ("table_versions" in legacyTables) {
-            addGuard(
-                """SELECT COUNT(*) FROM table_versions tv
-                   LEFT JOIN hog_table_version h
-                     ON h.catalog_id = 1 AND h.table_id = tv.table_id AND h.begin_snapshot = tv.begin_snapshot
-                   WHERE h.end_snapshot IS NOT tv.end_snapshot""",
-                expected = 0L,
-            ) { ConcurrentLegacyWriteException("table_versions changed during migration") }
-        }
-        if ("columns" in legacyTables) {
-            addGuard(
-                """SELECT COUNT(*) FROM columns c
-                   LEFT JOIN hog_column h
-                     ON h.catalog_id = 1 AND h.table_id = c.table_id
-                    AND h.field_id = c.field_id AND h.begin_snapshot = c.begin_snapshot
-                   WHERE h.end_snapshot IS NOT c.end_snapshot""",
-                expected = 0L,
-            ) { ConcurrentLegacyWriteException("columns changed during migration") }
-        }
-        if ("table_layouts" in legacyTables) {
-            addGuard(
-                """SELECT COUNT(*) FROM table_layouts tl
-                   LEFT JOIN hog_table_layout h
-                     ON h.catalog_id = 1 AND h.table_id = tl.table_id AND h.begin_snapshot = tl.begin_snapshot
-                   WHERE h.end_snapshot IS NOT tl.end_snapshot""",
-                expected = 0L,
-            ) { ConcurrentLegacyWriteException("table_layouts changed during migration") }
-        }
-        if ("views" in legacyTables) {
-            addGuard(
-                """SELECT COUNT(*) FROM views v
-                   LEFT JOIN hog_view h ON h.catalog_id = 1 AND h.view_id = v.id
-                   WHERE h.end_snapshot IS NOT v.dropped_snapshot""",
-                expected = 0L,
-            ) { ConcurrentLegacyWriteException("views changed during migration") }
-        }
-
-        // 4. Verify foreign-key enforcement is active on this connection before dropping legacy tables.
+        // Verify foreign-key enforcement is active on this connection before dropping legacy tables.
         addGuard(HogliteCatalogStore.FOREIGN_KEYS_PROBE_SQL, expected = 1L) {
             HoglakeException.BackendUnavailable(
                 "hoglite tenant '$tenant' does not enforce PRAGMA foreign_keys; refusing to finalize migration",
