@@ -611,9 +611,6 @@ internal class HogliteTableCreations(
                     tx.add(
                         "UPDATE tables SET next_row_id = next_row_id + $rowOffset WHERE id = $newIdSql",
                     )
-                    if (files.isNotEmpty()) {
-                        HogliteMigrations.bumpLegacyManifestRev(tx)
-                    }
                     tx.add(
                         "UPDATE table_totals SET record_count = ?, file_count = ?, file_size_bytes = ? " +
                             "WHERE table_id = $newIdSql",

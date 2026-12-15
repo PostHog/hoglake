@@ -876,9 +876,6 @@ internal class HogliteAlters(
                 }
             }
         }
-        if (writes.isNotEmpty()) {
-            HogliteMigrations.bumpLegacyManifestRev(tx)
-        }
     }
 
     /**

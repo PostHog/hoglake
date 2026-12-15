@@ -447,7 +447,6 @@ internal class HogliteExpiry(
                             "AND end_snapshot IS NOT NULL AND end_snapshot <= ?",
                         floor,
                     )
-                HogliteMigrations.bumpLegacyManifestRev(tx)
                 val results = store.runTx(catalog, HogliteCatalogStore.freshTxid("expiry-purge-dv"), null, tx)
                 deleteRows += results[deleted].affected
             }.onFailure {
@@ -535,7 +534,6 @@ internal class HogliteExpiry(
                             "AND end_snapshot IS NOT NULL AND end_snapshot <= ?",
                         floor,
                     )
-                HogliteMigrations.bumpLegacyManifestRev(tx)
                 val results = store.runTx(catalog, HogliteCatalogStore.freshTxid("expiry-purge-data"), null, tx)
                 deleteRows += results[deletedDvs].affected
                 dataRows += results[deleted].affected

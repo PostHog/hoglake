@@ -1020,14 +1020,13 @@ class HogliteMigrationsIntegrationTest {
         val tempTables =
             engine.client.query(
                 tenant,
-                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' " +
-                    "AND name IN ('hog_migration_epoch', 'hog_legacy_manifest_rev')",
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'hog_migration_epoch'",
             ).firstRow()!![0].asLong()
         assertThat(tempTables).isZero()
     }
 
     @Test
-    fun `same-count hydrator state swap after verification is caught at cutover`() {
+    fun `same-count hydrator swap is reconciled and older-replica writes after verify are fenced`() {
         val catalog = "mig-swap-${UUID.randomUUID().toString().take(8)}"
         val tenant = HogliteConformanceEngine.TENANTS.tenantFor(catalog)
         val dataPath = "s3://${HogliteConformanceEngine.DATA_BUCKET}/$catalog"
@@ -1078,38 +1077,80 @@ class HogliteMigrationsIntegrationTest {
             engine.client.query(tenant, "SELECT id FROM files WHERE path LIKE '%fB.parquet'")
                 .firstRow()!![0].asLong()
         // Initial states: fA = failed, fB = pending (1 failed, 1 pending).
-        val initTx = HogliteTx()
-        initTx.add("UPDATE files SET stats_state = 'failed' WHERE id = ?", fileAId)
-        HogliteMigrations.bumpLegacyManifestRev(initTx)
-        engine.client.tx(tenant, "seed-failed-${UUID.randomUUID()}", null, initTx.statements())
+        engine.client.tx(
+            tenant,
+            "seed-failed-${UUID.randomUUID()}",
+            null,
+            listOf(HogliteStatement("UPDATE files SET stats_state = 'failed' WHERE id = ?", listOf(fileAId))),
+        )
 
         var attempts = 0
+        var olderHydratorRefused = false
+        var olderCommitRefused = false
         val outcome =
             HogliteMigrations.migrateLegacyToV1(
                 client = engine.client,
                 tenant = tenant,
                 pageSize = 1,
-                afterVerify = { attempt ->
+                beforeFinalize = { attempt ->
                     attempts = attempt
                     if (attempt == 1) {
-                        // Simulate legacy hydrator requeuing failed file A -> pending and marking
-                        // pending file B -> failed BEFORE maintenance_runs is written.
-                        // Pending count (1), failed count (1), and file ID bounds remain identical;
-                        // only hog_legacy_manifest_rev advances.
-                        val requeueTx = HogliteTx()
-                        requeueTx.add("UPDATE files SET stats_state = 'pending' WHERE id = ?", fileAId)
-                        HogliteMigrations.bumpLegacyManifestRev(requeueTx)
-                        engine.client.tx(tenant, "swap-requeue-${UUID.randomUUID()}", null, requeueTx.statements())
+                        // Simulate an older legacy hydrator swapping states (fA: failed -> pending,
+                        // fB: pending -> failed) before the write freeze, leaving counts and ID bounds
+                        // identical and without updating maintenance_runs.
+                        val swapTx = HogliteTx()
+                        swapTx.add("UPDATE files SET stats_state = 'pending' WHERE id = ?", fileAId)
+                        swapTx.add("UPDATE files SET stats_state = 'failed' WHERE id = ?", fileBId)
+                        engine.store.runTx(catalog, "older-hydrator-swap-${UUID.randomUUID()}", null, swapTx)
+                    }
+                },
+                afterVerify = { attempt ->
+                    if (attempt == 2) {
+                        // Once frozen (meta.dropping = 2), any older legacy replica attempting to
+                        // mutate files (hydrator or commit) is refused at the database level by
+                        // HogliteCatalogStore.DROP_FENCE_SQL before cutover.
+                        assertThatThrownBy {
+                            val staleHydrate = HogliteTx()
+                            staleHydrate.add("UPDATE files SET stats_state = 'provided' WHERE id = ?", fileAId)
+                            engine.store.runTx(catalog, "older-hydrator-post-verify", null, staleHydrate)
+                        }.isInstanceOf(HoglakeException.NotFound::class.java)
+                            .hasMessageContaining("being dropped")
+                        olderHydratorRefused = true
 
-                        val failTx = HogliteTx()
-                        failTx.add("UPDATE files SET stats_state = 'failed' WHERE id = ?", fileBId)
-                        HogliteMigrations.bumpLegacyManifestRev(failTx)
-                        engine.client.tx(tenant, "swap-fail-${UUID.randomUUID()}", null, failTx.statements())
+                        assertThatThrownBy {
+                            engine.store.commit(
+                                catalog = catalog,
+                                request =
+                                    CommitRequest(
+                                        appends =
+                                            listOf(
+                                                TableAppend(
+                                                    namespace = "ns",
+                                                    table = "t",
+                                                    files =
+                                                        listOf(
+                                                            FileRegistration(
+                                                                path = "$dataPath/data/ns/t/fC.parquet",
+                                                                recordCount = 1L,
+                                                                fileSizeBytes = 100L,
+                                                            ),
+                                                        ),
+                                                ),
+                                            ),
+                                        author = "alice",
+                                        message = "late commit",
+                                    ),
+                            )
+                        }.isInstanceOf(HoglakeException.NotFound::class.java)
+                            .hasMessageContaining("being dropped")
+                        olderCommitRefused = true
                     }
                 },
             )
 
         assertThat(attempts).isEqualTo(2)
+        assertThat(olderHydratorRefused).isTrue()
+        assertThat(olderCommitRefused).isTrue()
         assertThat(outcome).isEqualTo(MigrationOutcome.MIGRATED_FROM_LEGACY)
         val db = HogliteMetadataDb(engine.client, HogliteConformanceEngine.TENANTS)
         val states =
@@ -1118,6 +1159,42 @@ class HogliteMigrationsIntegrationTest {
                 "SELECT data_file_id, stats_state FROM hog_data_file WHERE catalog_id = 1 ORDER BY data_file_id",
             ).rows.associate { it.long("data_file_id") to it.string("stats_state") }
         assertThat(states).containsEntry(fileAId, "pending").containsEntry(fileBId, "failed")
+        val convergedDropping =
+            db.query(catalog, "SELECT dropping FROM hog_catalog WHERE catalog_id = 1").singleRow().long("dropping")
+        assertThat(convergedDropping).isZero()
+    }
+
+    @Test
+    fun `aborted migration unfreezes legacy write fence so writes resume cleanly`() {
+        val catalog = "mig-unfreeze-${UUID.randomUUID().toString().take(8)}"
+        val tenant = HogliteConformanceEngine.TENANTS.tenantFor(catalog)
+        val dataPath = "s3://${HogliteConformanceEngine.DATA_BUCKET}/$catalog"
+
+        engine.store.createCatalog(catalog, dataPath, "alice", "create")
+        engine.store.createNamespace(catalog, "ns", "alice", "ns")
+
+        assertThatThrownBy {
+            HogliteMigrations.migrateLegacyToV1(
+                client = engine.client,
+                tenant = tenant,
+                afterVerify = {
+                    // Confirm the freeze is active during verification, then abort before cutover.
+                    val frozen =
+                        engine.client.query(tenant, "SELECT dropping FROM meta WHERE id = 1")
+                            .firstRow()!![0].asLong()
+                    assertThat(frozen).isEqualTo(2L)
+                    throw IllegalStateException("simulated crash after verify")
+                },
+            )
+        }.isInstanceOf(IllegalStateException::class.java)
+
+        // Finally must have restored meta.dropping = 0 so legacy writes immediately work again.
+        val droppingAfterAbort =
+            engine.client.query(tenant, "SELECT dropping FROM meta WHERE id = 1").firstRow()!![0].asLong()
+        assertThat(droppingAfterAbort).isZero()
+        engine.store.createNamespace(catalog, "ns2", "alice", "after abort")
+        assertThat(HogliteMigrations.ensureMigrated(engine.client, tenant))
+            .isEqualTo(MigrationOutcome.MIGRATED_FROM_LEGACY)
     }
 
     @Test

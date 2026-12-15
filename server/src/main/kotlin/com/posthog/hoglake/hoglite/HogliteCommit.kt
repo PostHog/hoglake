@@ -1190,9 +1190,6 @@ internal object HogliteCommit {
                 }
             }
         }
-        if (ends.isNotEmpty() || plannedAppends.isNotEmpty() || plannedDeletes.any { it.refusal == null }) {
-            HogliteMigrations.bumpLegacyManifestRev(tx)
-        }
 
         // 7. Upload claim settlement (the decision was pre-flight).
         // The settle re-asserts the FULL claim predicate — active AND
