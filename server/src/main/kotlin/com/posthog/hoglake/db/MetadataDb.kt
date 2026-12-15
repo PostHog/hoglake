@@ -565,6 +565,7 @@ class PostgresMetadataDb(
         require(tx.size > 0) { "writeBatch requires at least one statement" }
         return try {
             jdbi.inTransactionUnchecked { h ->
+                applyPgDeadline(h)
                 if (commitLock != null || promoteStatsFence) {
                     val cat = CatalogRepo.require(h, catalog)
                     if (commitLock != null) {
@@ -593,7 +594,10 @@ class PostgresMetadataDb(
         when (path) {
             CommitLockPath.DDL -> acquireDdlCommitLock(handle, catalogId, catalog)
             CommitLockPath.DROP -> acquireDropCommitLock(handle, catalogId, catalog)
-            else -> throw UnsupportedOperationException("MetadataDb commit lock path not yet wired: $path")
+            CommitLockPath.COMMIT -> acquireCommitCommitLock(handle, catalogId, catalog)
+            CommitLockPath.COMPACTION -> acquireCompactionCommitLock(handle, catalogId, catalog)
+            CommitLockPath.EXPIRY -> acquireExpiryCommitLock(handle, catalogId, catalog)
+            CommitLockPath.RETIREMENT -> acquireRetirementCommitLock(handle, catalogId, catalog)
         }
     }
 
@@ -608,6 +612,30 @@ class PostgresMetadataDb(
         catalogId: Long,
         catalog: String,
     ) = Locks.acquireCatalogCommitLock(handle, catalogId, catalog, CommitLockPath.DROP)
+
+    private fun acquireCommitCommitLock(
+        handle: Handle,
+        catalogId: Long,
+        catalog: String,
+    ) = Locks.acquireCatalogCommitLock(handle, catalogId, catalog, CommitLockPath.COMMIT)
+
+    private fun acquireCompactionCommitLock(
+        handle: Handle,
+        catalogId: Long,
+        catalog: String,
+    ) = Locks.acquireCatalogCommitLock(handle, catalogId, catalog, CommitLockPath.COMPACTION)
+
+    private fun acquireExpiryCommitLock(
+        handle: Handle,
+        catalogId: Long,
+        catalog: String,
+    ) = Locks.acquireCatalogCommitLock(handle, catalogId, catalog, CommitLockPath.EXPIRY)
+
+    private fun acquireRetirementCommitLock(
+        handle: Handle,
+        catalogId: Long,
+        catalog: String,
+    ) = Locks.acquireCatalogCommitLock(handle, catalogId, catalog, CommitLockPath.RETIREMENT)
 
     /**
      * Execute a [MetadataTxBuilder] on an already-open JDBI [Handle] (for callers
