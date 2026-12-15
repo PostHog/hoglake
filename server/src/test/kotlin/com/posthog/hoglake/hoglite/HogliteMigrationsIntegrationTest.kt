@@ -14,6 +14,7 @@ import com.posthog.hoglake.model.FileRegistration
 import com.posthog.hoglake.model.HoglakeException
 import com.posthog.hoglake.model.NamespaceContainment
 import com.posthog.hoglake.model.NullOrder
+import com.posthog.hoglake.model.ObjectPrefix
 import com.posthog.hoglake.model.PartitionFieldDef
 import com.posthog.hoglake.model.SortDirection
 import com.posthog.hoglake.model.SortFieldDef
@@ -239,8 +240,9 @@ class HogliteMigrationsIntegrationTest {
         assertThat(statsRow.long("value_count")).isEqualTo(10L)
         assertThat(statsRow.long("null_count")).isEqualTo(1L)
         assertThat(statsRow.bytesOrNull("lower_bound"))
-            .isEqualTo(byteArrayOf(0x00, 0x01, 0x80.toByte(), 0xFF.toByte()))
-        assertThat(statsRow.bytesOrNull("upper_bound")).isEqualTo(byteArrayOf(0x7F, 0x00, 0xAA.toByte()))
+            .isEqualTo(byteArrayOf(0x00, 0x01, 0x7F, 0x80.toByte(), 0xFF.toByte(), 0x10, 0x20, 0x30))
+        assertThat(statsRow.bytesOrNull("upper_bound"))
+            .isEqualTo(byteArrayOf(0x7F, 0x00, 0xAA.toByte(), 0xFE.toByte(), 0x01, 0x02, 0x03, 0x40))
 
         // Migrated receipt fingerprint decodes via bytesOrNull to the exact original SHA-256 digest.
         val receiptRow =
@@ -541,7 +543,7 @@ class HogliteMigrationsIntegrationTest {
                     AlterOp.SetPartitionSpec(
                         listOf(
                             PartitionFieldDef(1L, Transform.BUCKET, 16),
-                            PartitionFieldDef(2L, Transform.DAY, null),
+                            PartitionFieldDef(3L, Transform.IDENTITY, null),
                         ),
                     ),
                     AlterOp.SetSortOrder(listOf(SortFieldDef(1L, SortDirection.ASC, NullOrder.NULLS_LAST))),
@@ -551,8 +553,9 @@ class HogliteMigrationsIntegrationTest {
             message = "configure table",
         )
 
-        val boundsLower = byteArrayOf(0x00, 0x01, 0x80.toByte(), 0xFF.toByte())
-        val boundsUpper = byteArrayOf(0x7F, 0x00, 0xAA.toByte())
+        val boundsLower = byteArrayOf(0x00, 0x01, 0x7F, 0x80.toByte(), 0xFF.toByte(), 0x10, 0x20, 0x30)
+        val boundsUpper = byteArrayOf(0x7F, 0x00, 0xAA.toByte(), 0xFE.toByte(), 0x01, 0x02, 0x03, 0x40)
+        val teamBound = ObjectPrefix.expectedBound(ColType.LONG, 42L)
         val files =
             (1..3).map { i ->
                 FileRegistration(
@@ -571,8 +574,17 @@ class HogliteMigrationsIntegrationTest {
                                 lowerBound = boundsLower,
                                 upperBound = boundsUpper,
                             ),
+                            ColumnStats(
+                                fieldId = 3L,
+                                valueCount = 10L,
+                                nullCount = 0L,
+                                nanCount = 0L,
+                                sizeBytes = 80L,
+                                lowerBound = teamBound,
+                                upperBound = teamBound,
+                            ),
                         ),
-                    partitionValues = listOf("$i", "2026-12-1$i"),
+                    partitionValues = listOf("$i", "42"),
                     splitOffsets = listOf(4L, 512L),
                 )
             }
