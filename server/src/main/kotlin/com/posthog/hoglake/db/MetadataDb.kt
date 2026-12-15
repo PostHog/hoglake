@@ -705,15 +705,33 @@ class HogliteMetadataDb(
     private val client: HogliteClient,
     private val tenants: HogliteTenantResolver,
 ) : MetadataDb {
+    private val pinnedTenant = ThreadLocal<Pair<String, String>?>()
+
     override val dialect: SqlDialect = SqliteSqlDialect
 
     override fun resolveCatalogId(catalog: String): Long = SINGLE_TENANT_CATALOG_ID
+
+    private fun resolveTenant(catalog: String): String {
+        val pinned = pinnedTenant.get()
+        if (pinned != null && pinned.first == catalog) return pinned.second
+        return tenants.tenantFor(catalog)
+    }
 
     override fun <T> inOperation(
         catalog: String,
         description: String,
         block: () -> T,
-    ): T = client.underRequestPermit("$description on catalog '$catalog'", block)
+    ): T =
+        client.underRequestPermit("$description on catalog '$catalog'") {
+            val prev = pinnedTenant.get()
+            val tid = if (prev != null && prev.first == catalog) prev.second else tenants.tenantFor(catalog)
+            pinnedTenant.set(catalog to tid)
+            try {
+                block()
+            } finally {
+                if (prev == null) pinnedTenant.remove() else pinnedTenant.set(prev)
+            }
+        }
 
     override fun <T> withDeadline(
         deadlineNanos: Long,
@@ -733,7 +751,7 @@ class HogliteMetadataDb(
         val batch = MetadataReadBatch().apply(block)
         require(batch.size > 0) { "readBatch requires at least one statement" }
         return client.underRequestPermit("read batch on catalog '$catalog'") {
-            val tenant = tenants.tenantFor(catalog)
+            val tenant = resolveTenant(catalog)
             val callerStatements =
                 batch.statements.map { st ->
                     val compiled = NamedSql.compilePositional(st.sql, st.params)
@@ -765,7 +783,7 @@ class HogliteMetadataDb(
         val tx = MetadataTxBuilder().apply(block)
         require(tx.size > 0) { "writeBatch requires at least one statement" }
         return client.underRequestPermit("write batch on catalog '$catalog'") {
-            val tenant = tenants.tenantFor(catalog)
+            val tenant = resolveTenant(catalog)
             val hogliteTx = HogliteTx()
             for (st in tx.statements) {
                 val compiled = NamedSql.compilePositional(st.sql, st.params)

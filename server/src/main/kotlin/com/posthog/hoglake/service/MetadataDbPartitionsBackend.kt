@@ -436,6 +436,7 @@ class MetadataDbPartitionsBackend(
                 mutableMapOf<String, Any?>(
                     "catalogId" to catalogId,
                     "at" to at,
+                    "snapshot" to at,
                     "afterTableId" to afterTableId,
                     "pageSize" to TABLE_PAGE_SIZE,
                 )
@@ -467,7 +468,7 @@ class MetadataDbPartitionsBackend(
                       JOIN hog_namespace ns
                         ON ns.catalog_id = tv.catalog_id
                        AND ns.namespace_id = tv.namespace_id
-                       AND ns.dropped = ${d.boolLit(false)}
+                       AND ${MetadataDbCatalogReader.namespaceVisibleAtPredicate(d, "ns")}
                      WHERE ${predicates.joinToString(" AND ")}
                      ORDER BY t.table_id ASC
                      LIMIT :pageSize

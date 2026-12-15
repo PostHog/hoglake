@@ -270,6 +270,8 @@ class MetadataDbScanService(
                                         entry.file
                                     }
                                 accepted += finalized
+                            } else {
+                                skipLeft--
                             }
                         } else {
                             skipLeft--

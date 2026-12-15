@@ -302,25 +302,17 @@ class MetadataDbCatalogReader(
         val batch =
             db.readBatch(catalog) {
                 if (namespaceFence != null) {
+                    // A namespace-fenced read requires the authorized namespace ID to remain
+                    // LIVE with matching containment even when resolving a historical snapshot.
                     query(
                         """
                         SELECT namespace_id, name, contained_field, contained_value, contained_org
                           FROM hog_namespace
                          WHERE catalog_id = :catalogId
                            AND namespace_id = :nsId
-                           AND ${if (headRead) {
-                            "dropped = ${d.boolLit(
-                                false,
-                            )}"
-                        } else {
-                            namespaceVisibleAtPredicate(d, "hog_namespace")
-                        }}
+                           AND dropped = ${d.boolLit(false)}
                         """,
-                        buildMap {
-                            put("catalogId", catalogId)
-                            put("nsId", ns.namespaceId)
-                            if (!headRead) put("snapshot", snapshot)
-                        },
+                        mapOf("catalogId" to catalogId, "nsId" to ns.namespaceId),
                     )
                 }
                 query(
@@ -502,8 +494,17 @@ class MetadataDbCatalogReader(
     ): Map<Pair<Long, Long>, List<PartitionFieldLabels.Field>> {
         val distinct = tableIds.distinct()
         if (distinct.isEmpty()) return emptyMap()
-        val paths = loadColumnPaths(catalog, catalogId, distinct)
-        val out = mutableMapOf<Pair<Long, Long>, MutableList<PartitionFieldLabels.Field>>()
+
+        data class RawField(
+            val tableId: Long,
+            val specId: Long,
+            val keyIndex: Int,
+            val transform: String,
+            val transformParam: Int?,
+            val sourceFieldId: Long,
+        )
+
+        val rawFields = mutableListOf<RawField>()
         for (chunk in distinct.chunked(IN_CHUNK_SIZE)) {
             val params =
                 buildMap<String, Any?>(chunk.size + 1) {
@@ -523,55 +524,103 @@ class MetadataDbCatalogReader(
                     params,
                 ).rows
             for (r in rows) {
-                val tableId = r.long("table_id")
-                val sourceFieldId = r.long("source_field_id")
-                val colPath = paths[tableId to sourceFieldId] ?: "field_$sourceFieldId"
-                val transform = r.string("transform")
-                out.getOrPut(tableId to r.long("spec_id")) { mutableListOf() } +=
-                    PartitionFieldLabels.Field(
+                rawFields +=
+                    RawField(
+                        tableId = r.long("table_id"),
+                        specId = r.long("spec_id"),
                         keyIndex = r.int("key_index"),
-                        name = if (transform == "identity") colPath else "${colPath}_$transform",
-                        transform = transform,
+                        transform = r.string("transform"),
                         transformParam = r.intOrNull("transform_param"),
-                        sourceFieldId = sourceFieldId,
+                        sourceFieldId = r.long("source_field_id"),
                     )
             }
+        }
+        if (rawFields.isEmpty()) return emptyMap()
+        val paths =
+            loadColumnPathsForFields(
+                catalog = catalog,
+                catalogId = catalogId,
+                requestedFields = rawFields.map { it.tableId to it.sourceFieldId }.distinct(),
+            )
+        val out = mutableMapOf<Pair<Long, Long>, MutableList<PartitionFieldLabels.Field>>()
+        for (f in rawFields) {
+            val colPath = paths[f.tableId to f.sourceFieldId] ?: "field_${f.sourceFieldId}"
+            out.getOrPut(f.tableId to f.specId) { mutableListOf() } +=
+                PartitionFieldLabels.Field(
+                    keyIndex = f.keyIndex,
+                    name = if (f.transform == "identity") colPath else "${colPath}_${f.transform}",
+                    transform = f.transform,
+                    transformParam = f.transformParam,
+                    sourceFieldId = f.sourceFieldId,
+                )
         }
         return out.mapValues { (_, list) -> list.sortedBy { it.keyIndex } }
     }
 
-    private fun loadColumnPaths(
+    /**
+     * Resolve dotted column paths ONLY for the requested `(table_id, field_id)`
+     * pairs (and their ancestor `parent_field_id` chain up to [MAX_COLUMN_NESTING_DEPTH]),
+     * avoiding full-table column fetches on wide tables.
+     */
+    private fun loadColumnPathsForFields(
         catalog: String,
         catalogId: Long,
-        tableIds: List<Long>,
+        requestedFields: List<Pair<Long, Long>>,
     ): Map<Pair<Long, Long>, String> {
         data class ColEntry(val name: String, val parentFieldId: Long?)
         val latest = mutableMapOf<Pair<Long, Long>, ColEntry>()
-        for (chunk in tableIds.chunked(IN_CHUNK_SIZE)) {
-            val params =
-                buildMap<String, Any?>(chunk.size + 1) {
-                    put("catalogId", catalogId)
-                    chunk.forEachIndexed { i, id -> put("t$i", id) }
+        var frontier = requestedFields.toSet()
+        var hops = 0
+        while (frontier.isNotEmpty() && hops <= MAX_COLUMN_NESTING_DEPTH) {
+            hops++
+            val byTable = frontier.groupBy({ it.first }, { it.second })
+            val nextFrontier = mutableSetOf<Pair<Long, Long>>()
+            for ((tableId, fieldIds) in byTable) {
+                for (chunk in fieldIds.distinct().chunked(IN_CHUNK_SIZE)) {
+                    val params =
+                        buildMap<String, Any?>(chunk.size + 2) {
+                            put("catalogId", catalogId)
+                            put("tableId", tableId)
+                            chunk.forEachIndexed { i, fid -> put("f$i", fid) }
+                        }
+                    val placeholders = chunk.indices.joinToString(", ") { ":f$it" }
+                    // Fetch only the newest (live-first) version per requested field_id.
+                    val rows =
+                        db.query(
+                            catalog,
+                            """
+                            SELECT c.field_id, c.parent_field_id, c.name
+                              FROM hog_column c
+                             WHERE c.catalog_id = :catalogId
+                               AND c.table_id = :tableId
+                               AND c.field_id IN ($placeholders)
+                               AND NOT EXISTS (
+                                   SELECT 1 FROM hog_column c2
+                                    WHERE c2.catalog_id = c.catalog_id
+                                      AND c2.table_id = c.table_id
+                                      AND c2.field_id = c.field_id
+                                      AND (
+                                          (c2.end_snapshot IS NULL AND c.end_snapshot IS NOT NULL)
+                                          OR (
+                                              (c2.end_snapshot IS NULL) = (c.end_snapshot IS NULL)
+                                              AND c2.begin_snapshot > c.begin_snapshot
+                                          )
+                                      )
+                               )
+                            """,
+                            params,
+                        ).rows
+                    for (r in rows) {
+                        val fid = r.long("field_id")
+                        val parentId = r.longOrNull("parent_field_id")
+                        latest.putIfAbsent(tableId to fid, ColEntry(r.string("name"), parentId))
+                        if (parentId != null && (tableId to parentId) !in latest) {
+                            nextFrontier += tableId to parentId
+                        }
+                    }
                 }
-            val placeholders = chunk.indices.joinToString(", ") { ":t$it" }
-            // Order live rows first, then newest begin_snapshot — keep first seen per (table_id, field_id).
-            val rows =
-                db.query(
-                    catalog,
-                    """
-                    SELECT table_id, field_id, parent_field_id, name
-                      FROM hog_column
-                     WHERE catalog_id = :catalogId AND table_id IN ($placeholders)
-                     ORDER BY table_id, field_id,
-                              CASE WHEN end_snapshot IS NULL THEN 0 ELSE 1 END ASC,
-                              begin_snapshot DESC
-                    """,
-                    params,
-                ).rows
-            for (r in rows) {
-                val key = r.long("table_id") to r.long("field_id")
-                latest.putIfAbsent(key, ColEntry(r.string("name"), r.longOrNull("parent_field_id")))
             }
+            frontier = nextFrontier
         }
         val cache = mutableMapOf<Pair<Long, Long>, String>()
 
@@ -592,7 +641,7 @@ class MetadataDbCatalogReader(
             cache[key] = result
             return result
         }
-        for ((tableId, fieldId) in latest.keys) {
+        for ((tableId, fieldId) in requestedFields) {
             resolve(tableId, fieldId, 0)
         }
         return cache

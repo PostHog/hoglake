@@ -9,7 +9,9 @@ import com.posthog.hoglake.model.PartitionLookupStatsState
 import com.posthog.hoglake.model.PartitionLookupTotals
 import com.posthog.hoglake.model.StatsState
 import com.posthog.hoglake.persistence.MetadataDbCatalogReader
+import com.posthog.hoglake.persistence.Pg
 import com.posthog.hoglake.store.NamespaceFence
+import java.sql.SQLException
 import java.util.concurrent.TimeUnit
 
 /**
@@ -59,20 +61,31 @@ class MetadataDbPartitionLookupBackend(
                 release = { admission.release(key) },
                 deadline = deadline,
             ) {
-                db.withDeadline(deadline) {
-                    executeLookup(
-                        catalog = catalog,
-                        namespace = namespace,
-                        table = table,
-                        specId = specId,
-                        values = values,
-                        snapshot = snapshot,
-                        continuation = continuation,
-                        effectiveLimit = effectiveLimit,
-                        deadline = deadline,
-                        allowedTableUuids = allowedTableUuids,
-                        namespaceFence = namespaceFence,
-                    )
+                try {
+                    db.withDeadline(deadline) {
+                        executeLookup(
+                            catalog = catalog,
+                            namespace = namespace,
+                            table = table,
+                            specId = specId,
+                            values = values,
+                            snapshot = snapshot,
+                            continuation = continuation,
+                            effectiveLimit = effectiveLimit,
+                            deadline = deadline,
+                            allowedTableUuids = allowedTableUuids,
+                            namespaceFence = namespaceFence,
+                        )
+                    }
+                } catch (e: RuntimeException) {
+                    val state =
+                        generateSequence<Throwable>(e) { it.cause }
+                            .filterIsInstance<SQLException>()
+                            .firstOrNull()?.sqlState
+                    if (state == Pg.QUERY_CANCELED || state == "25P04") {
+                        PartitionLookupExecutor.timeout()
+                    }
+                    throw e
                 }
             }
         }
