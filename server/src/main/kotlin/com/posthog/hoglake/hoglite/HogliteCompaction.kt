@@ -862,6 +862,7 @@ internal class HogliteCompaction(
             outputBytes,
         )
         endSnapshotInputs(tx, ctx, ids, group)
+        HogliteMigrations.bumpLegacyManifestRev(tx)
         tx.affectOne(
             "UPDATE removals SET drained_at = ?, drained_outcome = 'registered', last_attempt_at = ? " +
                 "WHERE id = ? AND drained_at IS NULL AND claimed_at IS NULL AND attempts = 0",

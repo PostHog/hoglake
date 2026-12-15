@@ -150,6 +150,7 @@ internal class HogliteHydrator(
                     *(if (tableId != null) arrayOf(tableId) else emptyArray()),
                 )
                 val count = tx.add("SELECT changes()")
+                HogliteMigrations.bumpLegacyManifestRev(tx)
                 val requeued =
                     store.runTx(
                         catalog,
@@ -552,6 +553,7 @@ internal class HogliteHydrator(
             file.schemaVersion,
         )
         val changed = tx.add("SELECT changes()")
+        HogliteMigrations.bumpLegacyManifestRev(tx)
         val flipped =
             store.runTx(catalog, HogliteCatalogStore.freshTxid("hydrate"), null, tx)[changed]
                 .firstRow()!![0].asLong() == 1L
@@ -620,6 +622,7 @@ internal class HogliteHydrator(
             file.schemaVersion,
         )
         val changed = tx.add("SELECT changes()")
+        HogliteMigrations.bumpLegacyManifestRev(tx)
         val marked =
             store.runTx(ctx.catalog, HogliteCatalogStore.freshTxid("hydrate-failed"), null, tx)[changed]
                 .firstRow()!![0].asLong() == 1L

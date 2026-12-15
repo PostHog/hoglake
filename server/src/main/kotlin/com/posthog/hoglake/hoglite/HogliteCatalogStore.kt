@@ -2479,6 +2479,9 @@ internal class HogliteCatalogStore(
                     }
                 }
                 tx.add("UPDATE tables SET next_row_id = next_row_id + $rowOffset WHERE id = $newIdSql")
+                if (sanitizedFiles.isNotEmpty()) {
+                    HogliteMigrations.bumpLegacyManifestRev(tx)
+                }
                 tx.add(
                     "UPDATE table_totals SET record_count = ?, file_count = ?, file_size_bytes = ? " +
                         "WHERE table_id = $newIdSql",
@@ -3472,6 +3475,7 @@ internal class HogliteCatalogStore(
                 "UPDATE files SET end_snapshot = ${HogliteSchema.HEAD_SQL} WHERE table_id = ? AND end_snapshot IS NULL",
                 t.tableId,
             )
+            HogliteMigrations.bumpLegacyManifestRev(tx)
             tx.add(
                 "UPDATE table_totals SET record_count = 0, file_count = 0, file_size_bytes = 0 WHERE table_id = ?",
                 t.tableId,

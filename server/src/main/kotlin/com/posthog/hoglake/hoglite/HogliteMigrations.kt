@@ -84,14 +84,44 @@ internal object HogliteMigrations {
     private const val MAX_CHILD_ROWS_PER_TX: Int = 400
     private const val MAX_BATCH_EST_BYTES: Int = 4 shl 20 // 4 MiB soft cap, well under hoglited's 64 MiB limit
     private const val MAX_CONCURRENT_SYNC_ATTEMPTS: Int = 5
+    private const val DEFAULT_LEASE_TTL_SECONDS: Long = 30L
+    private const val DEFAULT_LEASE_WAIT_TIMEOUT_MS: Long = 45_000L
     private const val CID: Long = HogliteConvergedSchema.CATALOG_ID
     private const val EPOCH_TABLE_DDL: String =
         "CREATE TABLE IF NOT EXISTS hog_migration_epoch(" +
             "id INTEGER PRIMARY KEY CHECK (id = 1), " +
-            "epoch INTEGER NOT NULL DEFAULT 0)"
-    private val activeEpoch = ThreadLocal<Long?>()
+            "epoch INTEGER NOT NULL DEFAULT 0, " +
+            "owner_id TEXT, " +
+            "lease_expires_at TEXT)"
+    internal const val MANIFEST_REV_TABLE_DDL: String =
+        "CREATE TABLE IF NOT EXISTS hog_legacy_manifest_rev(" +
+            "id INTEGER PRIMARY KEY CHECK (id = 1), " +
+            "rev INTEGER NOT NULL DEFAULT 0)"
+
+    private data class ActiveLease(
+        val epoch: Long,
+        val ownerId: String,
+        val leaseTtlSeconds: Long,
+    )
+
+    private val activeLease = ThreadLocal<ActiveLease?>()
+
+    /**
+     * Advance the legacy manifest revision inside the same atomic write transaction as
+     * any legacy `files` or `dvs` mutation so an in-flight migration can fence manifest
+     * changes in O(1) at cutover (including same-count hydrator state swaps).
+     */
+    internal fun bumpLegacyManifestRev(tx: HogliteTx) {
+        tx.add(MANIFEST_REV_TABLE_DDL)
+        tx.add(
+            "INSERT INTO hog_legacy_manifest_rev(id, rev) VALUES (1, 1) " +
+                "ON CONFLICT(id) DO UPDATE SET rev = rev + 1",
+        )
+    }
 
     private class ConcurrentLegacyWriteException(message: String) : RuntimeException(message)
+
+    private class SupersededEpochException(message: String) : RuntimeException(message)
 
     private class AlreadyMigratedByPeerException : RuntimeException("already migrated by peer")
 
@@ -213,6 +243,8 @@ internal object HogliteMigrations {
         client: HogliteClient,
         tenant: String,
         pageSize: Int = DEFAULT_PAGE_SIZE,
+        leaseTtlSeconds: Long = DEFAULT_LEASE_TTL_SECONDS,
+        leaseWaitTimeoutMs: Long = DEFAULT_LEASE_WAIT_TIMEOUT_MS,
         beforeFinalize: ((attempt: Int) -> Unit)? = null,
         afterCatalogCopy: ((attempt: Int) -> Unit)? = null,
         afterSnapshotsCopy: ((attempt: Int) -> Unit)? = null,
@@ -237,107 +269,144 @@ internal object HogliteMigrations {
         }
 
         val colsByTable = legacyTables.associateWith { tableColumns(client, tenant, it) }
+        val ownerId = UUID.randomUUID().toString()
+        val effectiveLeaseTtl = leaseTtlSeconds.coerceAtLeast(1L)
+        val prevLease = activeLease.get()
+        var currentLease: ActiveLease? = null
+        var finalized = false
 
-        for (attempt in 1..MAX_CONCURRENT_SYNC_ATTEMPTS) {
-            val prevEpoch = activeEpoch.get()
-            try {
-                if (attempt > 1 && inspectState(client, tenant) is TenantSchemaState.Current) {
-                    return MigrationOutcome.ALREADY_CURRENT
-                }
-                // Claim a monotonic fencing epoch so no earlier paused migrator can overwrite
-                // destination rows copied or verified by this attempt.
-                val epoch = claimMigrationEpoch(client, tenant)
-                activeEpoch.set(epoch)
-
-                // Always prune stale destination rows before copying (including attempt 1 on a resumed
-                // migration) so rows expired in legacy (e.g. a dropped & expired view whose name was
-                // reused) cannot collide on unique live-name indexes before finalization.
-                pruneOrphanedConvergedRows(client, tenant, legacyTables, pageSize)
-
-                copyCatalog(client, tenant, colsByTable)
-                afterCatalogCopy?.invoke(attempt)
-                copySnapshots(client, tenant, legacyTables, pageSize)
-                afterSnapshotsCopy?.invoke(attempt)
-                copyChanges(client, tenant, legacyTables, pageSize)
-                copyNamespaces(client, tenant, legacyTables, colsByTable)
-                copyTablesAndStats(client, tenant, legacyTables, colsByTable)
-                copyTableVersions(client, tenant, legacyTables)
-                copyColumns(client, tenant, legacyTables)
-                copyPartitionSpecs(client, tenant, legacyTables, pageSize)
-                copySortSpecs(client, tenant, legacyTables, pageSize)
-                copyTableLayouts(client, tenant, legacyTables)
-                copyFilesAndNormalizedChildren(
-                    client,
-                    tenant,
-                    legacyTables,
-                    colsByTable,
-                    pageSize,
-                    beforeFileWrite = beforeFileWrite?.let { hook -> { hook(attempt) } },
-                    beforeStatsWrite = beforeFileStatsWrite?.let { hook -> { hook(attempt) } },
-                )
-                copyDeleteFiles(client, tenant, legacyTables, pageSize) { page ->
-                    afterDvPage?.invoke(attempt, page)
-                }
-                copyViews(client, tenant, legacyTables)
-                copyOffsets(client, tenant, legacyTables)
-                copyRemovals(client, tenant, legacyTables, colsByTable, pageSize)
-                copyMaintenanceRuns(client, tenant, legacyTables, pageSize)
-                copyTableCreations(client, tenant, legacyTables)
-                copyCommitReceipts(client, tenant, legacyTables, pageSize)
-                copyUploads(client, tenant, legacyTables)
-                copyCompactionClaims(client, tenant, legacyTables)
-
-                beforeFinalize?.invoke(attempt)
-
-                val manifestWatermark = readManifestWatermark(client, tenant, legacyTables)
-                verifyFilesAndDvsPaged(client, tenant, legacyTables, colsByTable, pageSize)
-                afterVerify?.invoke(attempt)
-
-                finalizeMigrationToV1(client, tenant, legacyTables, colsByTable, manifestWatermark, epoch)
-                log.info {
-                    "migrated hoglite tenant '$tenant' to converged schema v$LATEST_VERSION (attempt $attempt)"
-                }
-                return MigrationOutcome.MIGRATED_FROM_LEGACY
-            } catch (_: AlreadyMigratedByPeerException) {
-                log.info { "hoglite tenant '$tenant' was already migrated to v$LATEST_VERSION by another replica" }
-                return MigrationOutcome.ALREADY_CURRENT
-            } catch (r: HogliteRejected) {
-                if (isMissingLegacyTableRejection(r) && inspectState(client, tenant) is TenantSchemaState.Current) {
-                    log.info {
-                        "hoglite tenant '$tenant' was finalized by a peer replica during copy attempt $attempt"
+        try {
+            for (attempt in 1..MAX_CONCURRENT_SYNC_ATTEMPTS) {
+                try {
+                    if (attempt > 1 && inspectState(client, tenant) is TenantSchemaState.Current) {
+                        return MigrationOutcome.ALREADY_CURRENT
                     }
+                    // Claim or renew our exclusive lease and monotonic fencing epoch. If another
+                    // replica holds an active lease, wait for it to finish instead of stealing it.
+                    val lease =
+                        claimMigrationLease(
+                            client = client,
+                            tenant = tenant,
+                            ownerId = ownerId,
+                            leaseTtlSeconds = effectiveLeaseTtl,
+                            waitTimeoutMs = leaseWaitTimeoutMs,
+                        )
+                    currentLease = lease
+                    activeLease.set(lease)
+
+                    // Always prune stale destination rows before copying (including attempt 1 on a resumed
+                    // migration) so rows expired in legacy (e.g. a dropped & expired view whose name was
+                    // reused) cannot collide on unique live-name indexes before finalization.
+                    pruneOrphanedConvergedRows(client, tenant, legacyTables, pageSize)
+
+                    copyCatalog(client, tenant, colsByTable)
+                    afterCatalogCopy?.invoke(attempt)
+                    copySnapshots(client, tenant, legacyTables, pageSize)
+                    afterSnapshotsCopy?.invoke(attempt)
+                    copyChanges(client, tenant, legacyTables, pageSize)
+                    copyNamespaces(client, tenant, legacyTables, colsByTable)
+                    copyTablesAndStats(client, tenant, legacyTables, colsByTable)
+                    copyTableVersions(client, tenant, legacyTables)
+                    copyColumns(client, tenant, legacyTables)
+                    copyPartitionSpecs(client, tenant, legacyTables, pageSize)
+                    copySortSpecs(client, tenant, legacyTables, pageSize)
+                    copyTableLayouts(client, tenant, legacyTables)
+                    copyFilesAndNormalizedChildren(
+                        client,
+                        tenant,
+                        legacyTables,
+                        colsByTable,
+                        pageSize,
+                        beforeFileWrite = beforeFileWrite?.let { hook -> { hook(attempt) } },
+                        beforeStatsWrite = beforeFileStatsWrite?.let { hook -> { hook(attempt) } },
+                    )
+                    copyDeleteFiles(client, tenant, legacyTables, pageSize) { page ->
+                        afterDvPage?.invoke(attempt, page)
+                    }
+                    copyViews(client, tenant, legacyTables)
+                    copyOffsets(client, tenant, legacyTables)
+                    copyRemovals(client, tenant, legacyTables, colsByTable, pageSize)
+                    copyMaintenanceRuns(client, tenant, legacyTables, pageSize)
+                    copyTableCreations(client, tenant, legacyTables)
+                    copyCommitReceipts(client, tenant, legacyTables, pageSize)
+                    copyUploads(client, tenant, legacyTables)
+                    copyCompactionClaims(client, tenant, legacyTables)
+
+                    beforeFinalize?.invoke(attempt)
+
+                    val manifestWatermark = readManifestWatermark(client, tenant, legacyTables)
+                    verifyFilesAndDvsPaged(client, tenant, legacyTables, colsByTable, pageSize)
+                    afterVerify?.invoke(attempt)
+
+                    finalizeMigrationToV1(client, tenant, legacyTables, colsByTable, manifestWatermark, lease)
+                    finalized = true
+                    log.info {
+                        "migrated hoglite tenant '$tenant' to converged schema v$LATEST_VERSION (attempt $attempt)"
+                    }
+                    return MigrationOutcome.MIGRATED_FROM_LEGACY
+                } catch (_: AlreadyMigratedByPeerException) {
+                    currentLease = null
+                    log.info { "hoglite tenant '$tenant' was already migrated to v$LATEST_VERSION by another replica" }
                     return MigrationOutcome.ALREADY_CURRENT
-                }
-                if (isForeignKeyRejection(r)) {
+                } catch (e: SupersededEpochException) {
+                    // Another replica legally took over after our lease expired. Clear our lease
+                    // handle and let the next iteration wait for the new owner to finish.
+                    currentLease = null
+                    log.info {
+                        "hoglite tenant '$tenant' migration lease was superseded on attempt " +
+                            "$attempt/$MAX_CONCURRENT_SYNC_ATTEMPTS: ${e.message}"
+                    }
+                    if (attempt == MAX_CONCURRENT_SYNC_ATTEMPTS) {
+                        if (inspectState(client, tenant) is TenantSchemaState.Current) {
+                            return MigrationOutcome.ALREADY_CURRENT
+                        }
+                        throw HoglakeException.BackendUnavailable(
+                            "migration of tenant '$tenant' was superseded after $MAX_CONCURRENT_SYNC_ATTEMPTS " +
+                                "attempts: ${e.message}",
+                        )
+                    }
+                } catch (r: HogliteRejected) {
+                    if (isMissingLegacyTableRejection(r) && inspectState(client, tenant) is TenantSchemaState.Current) {
+                        currentLease = null
+                        log.info {
+                            "hoglite tenant '$tenant' was finalized by a peer replica during copy attempt $attempt"
+                        }
+                        return MigrationOutcome.ALREADY_CURRENT
+                    }
+                    if (isForeignKeyRejection(r)) {
+                        log.warn {
+                            "hoglite tenant '$tenant' hit FK drift during migration attempt " +
+                                "$attempt/$MAX_CONCURRENT_SYNC_ATTEMPTS: ${r.body}"
+                        }
+                        if (attempt == MAX_CONCURRENT_SYNC_ATTEMPTS) {
+                            throw HoglakeException.BackendUnavailable(
+                                "migration of tenant '$tenant' could not finalize after " +
+                                    "$MAX_CONCURRENT_SYNC_ATTEMPTS attempts due to concurrent legacy writes: ${r.body}",
+                            )
+                        }
+                        continue
+                    }
+                    throw r
+                } catch (e: ConcurrentLegacyWriteException) {
                     log.warn {
-                        "hoglite tenant '$tenant' hit FK drift during migration attempt " +
-                            "$attempt/$MAX_CONCURRENT_SYNC_ATTEMPTS: ${r.body}"
+                        "hoglite tenant '$tenant' changed during migration attempt " +
+                            "$attempt/$MAX_CONCURRENT_SYNC_ATTEMPTS: ${e.message}"
                     }
                     if (attempt == MAX_CONCURRENT_SYNC_ATTEMPTS) {
                         throw HoglakeException.BackendUnavailable(
-                            "migration of tenant '$tenant' could not finalize after $MAX_CONCURRENT_SYNC_ATTEMPTS " +
-                                "attempts due to concurrent legacy writes: ${r.body}",
+                            "migration of tenant '$tenant' could not finalize after " +
+                                "$MAX_CONCURRENT_SYNC_ATTEMPTS attempts due to concurrent legacy writes: ${e.message}",
                         )
                     }
-                    continue
                 }
-                throw r
-            } catch (e: ConcurrentLegacyWriteException) {
-                log.warn {
-                    "hoglite tenant '$tenant' changed during migration attempt " +
-                        "$attempt/$MAX_CONCURRENT_SYNC_ATTEMPTS: ${e.message}"
-                }
-                if (attempt == MAX_CONCURRENT_SYNC_ATTEMPTS) {
-                    throw HoglakeException.BackendUnavailable(
-                        "migration of tenant '$tenant' could not finalize after $MAX_CONCURRENT_SYNC_ATTEMPTS " +
-                            "attempts due to concurrent legacy writes: ${e.message}",
-                    )
-                }
-            } finally {
-                if (prevEpoch == null) activeEpoch.remove() else activeEpoch.set(prevEpoch)
             }
+            error("unreachable")
+        } finally {
+            if (!finalized) {
+                currentLease?.let { releaseMigrationLease(client, tenant, it) }
+            }
+            if (prevLease == null) activeLease.remove() else activeLease.set(prevLease)
         }
-        error("unreachable")
     }
 
     /** Phase A: create all `hog_*` tables, indexes, and the temporary migration epoch fence idempotently. */
@@ -366,6 +435,11 @@ internal object HogliteMigrations {
             HogliteStatement(
                 "INSERT INTO hog_migration_epoch(id, epoch) VALUES (1, 0) ON CONFLICT(id) DO NOTHING",
             )
+        statements += HogliteStatement(MANIFEST_REV_TABLE_DDL)
+        statements +=
+            HogliteStatement(
+                "INSERT INTO hog_legacy_manifest_rev(id, rev) VALUES (1, 0) ON CONFLICT(id) DO NOTHING",
+            )
         try {
             client.tx(tenant, "mig-v1-ddl-${UUID.randomUUID()}", null, statements)
         } catch (g: HogliteGuardFailure) {
@@ -387,29 +461,99 @@ internal object HogliteMigrations {
         }
     }
 
-    /** Atomically advance and return the monotonic fencing epoch for this migration attempt. */
-    private fun claimMigrationEpoch(
+    /**
+     * Atomically acquire or renew the exclusive migration lease and advance the monotonic
+     * fencing epoch. If another replica currently holds a live lease, wait for it to finish
+     * (returning via [AlreadyMigratedByPeerException]) or expire rather than stealing its epoch.
+     */
+    private fun claimMigrationLease(
         client: HogliteClient,
         tenant: String,
-    ): Long {
-        val statements =
-            listOf(
-                HogliteStatement(
-                    "SELECT COUNT(*) FROM hog_schema_migrations WHERE version = ?",
-                    listOf(LATEST_VERSION),
-                    expectScalarInt = 0L,
-                ),
-                HogliteStatement("UPDATE hog_migration_epoch SET epoch = epoch + 1 WHERE id = 1"),
-                HogliteStatement("SELECT epoch FROM hog_migration_epoch WHERE id = 1"),
-            )
-        val res =
+        ownerId: String,
+        leaseTtlSeconds: Long,
+        waitTimeoutMs: Long,
+    ): ActiveLease {
+        val deadlineNanos = System.nanoTime() + waitTimeoutMs.coerceAtLeast(1L) * 1_000_000L
+        var backoffMs = 50L
+        while (true) {
+            val statements =
+                listOf(
+                    HogliteStatement(
+                        "SELECT COUNT(*) FROM hog_schema_migrations WHERE version = ?",
+                        listOf(LATEST_VERSION),
+                        expectScalarInt = 0L,
+                    ),
+                    HogliteStatement(
+                        "UPDATE hog_migration_epoch " +
+                            "SET epoch = epoch + 1, " +
+                            "owner_id = ?, " +
+                            "lease_expires_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '+' || ? || ' seconds') " +
+                            "WHERE id = 1 " +
+                            "AND (owner_id IS NULL OR owner_id = ? " +
+                            "OR lease_expires_at IS NULL OR lease_expires_at <= ${HogliteSchema.NOW_SQL})",
+                        listOf(ownerId, leaseTtlSeconds, ownerId),
+                        expectAffected = 1L,
+                    ),
+                    HogliteStatement("SELECT epoch FROM hog_migration_epoch WHERE id = 1"),
+                )
             try {
-                client.tx(tenant, "mig-v1-epoch-${UUID.randomUUID()}", null, statements)
+                val res = client.tx(tenant, "mig-v1-lease-${UUID.randomUUID()}", null, statements)
+                val epoch = res[2].firstRow()!![0].asLong()
+                return ActiveLease(epoch = epoch, ownerId = ownerId, leaseTtlSeconds = leaseTtlSeconds)
             } catch (g: HogliteGuardFailure) {
                 if (g.statementIndex == 0) throw AlreadyMigratedByPeerException()
-                throw ConcurrentLegacyWriteException("failed to claim migration epoch: ${g.message}")
+                if (g.statementIndex == 1) {
+                    if (System.nanoTime() >= deadlineNanos) {
+                        if (inspectState(client, tenant) is TenantSchemaState.Current) {
+                            throw AlreadyMigratedByPeerException()
+                        }
+                        throw HoglakeException.BackendUnavailable(
+                            "timed out waiting for peer migration lease on tenant '$tenant'",
+                        )
+                    }
+                    try {
+                        Thread.sleep(backoffMs)
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        throw HoglakeException.BackendUnavailable(
+                            "interrupted while waiting for peer migration lease on tenant '$tenant'",
+                        )
+                    }
+                    backoffMs = (backoffMs * 2).coerceAtMost(250L)
+                    continue
+                }
+                throw ConcurrentLegacyWriteException("failed to claim migration lease: ${g.message}")
+            } catch (r: HogliteRejected) {
+                if (isMissingLegacyTableRejection(r) && inspectState(client, tenant) is TenantSchemaState.Current) {
+                    throw AlreadyMigratedByPeerException()
+                }
+                throw r
             }
-        return res[2].firstRow()!![0].asLong()
+        }
+    }
+
+    /** Best-effort explicit lease release on non-finalizing exit so waiting peers do not stall on TTL. */
+    private fun releaseMigrationLease(
+        client: HogliteClient,
+        tenant: String,
+        lease: ActiveLease,
+    ) {
+        try {
+            client.tx(
+                tenant,
+                "mig-v1-lease-release-${UUID.randomUUID()}",
+                null,
+                listOf(
+                    HogliteStatement(
+                        "UPDATE hog_migration_epoch SET owner_id = NULL, lease_expires_at = NULL " +
+                            "WHERE id = 1 AND epoch = ? AND owner_id = ?",
+                        listOf(lease.epoch, lease.ownerId),
+                    ),
+                ),
+            )
+        } catch (_: Exception) {
+            // Best-effort: table may already be dropped if a peer finalized.
+        }
     }
 
     private fun isMissingLegacyTableRejection(r: HogliteRejected): Boolean =
@@ -1218,19 +1362,42 @@ internal object HogliteMigrations {
         afterPage: ((page: Int) -> Unit)? = null,
     ) {
         if ("dvs" !in legacyTables) return
-        val endTx = HogliteTx()
-        endTx.add(
-            """UPDATE hog_delete_file SET end_snapshot = (
-                   SELECT d.end_snapshot FROM dvs d WHERE d.delete_file_id = hog_delete_file.delete_file_id
-               )
-               WHERE catalog_id = 1 AND end_snapshot IS NULL
-                 AND EXISTS (
-                     SELECT 1 FROM dvs d
-                      WHERE d.delete_file_id = hog_delete_file.delete_file_id
-                        AND d.end_snapshot IS NOT NULL
-                 )""",
-        )
-        runMigrationTx(client, tenant, "mig-v1-dvs-end", endTx)
+        val reconcileLimit = pageSize.coerceAtLeast(1).toLong()
+        var endCursor = Long.MIN_VALUE
+        while (true) {
+            val rows =
+                client.query(
+                    tenant,
+                    "SELECT hdf.delete_file_id, " +
+                        "(SELECT d.end_snapshot FROM dvs d WHERE d.delete_file_id = hdf.delete_file_id) " +
+                        "FROM hog_delete_file hdf " +
+                        "WHERE hdf.catalog_id = 1 AND hdf.end_snapshot IS NULL AND hdf.delete_file_id > ? " +
+                        "ORDER BY hdf.delete_file_id LIMIT ?",
+                    listOf(endCursor, reconcileLimit),
+                ).rows
+            if (rows.isEmpty()) break
+            val endedIds = rows.filter { it[1].asLongOrNull() != null }.map { it[0].asLong() }
+            if (endedIds.isNotEmpty()) {
+                val endTx = HogliteTx()
+                endTx.add(
+                    """UPDATE hog_delete_file SET end_snapshot = (
+                           SELECT d.end_snapshot FROM dvs d WHERE d.delete_file_id = hog_delete_file.delete_file_id
+                       )
+                       WHERE catalog_id = 1 AND end_snapshot IS NULL
+                         AND delete_file_id BETWEEN ? AND ?
+                         AND EXISTS (
+                             SELECT 1 FROM dvs d
+                              WHERE d.delete_file_id = hog_delete_file.delete_file_id
+                                AND d.end_snapshot IS NOT NULL
+                         )""",
+                    endedIds.first(),
+                    endedIds.last(),
+                )
+                runMigrationTx(client, tenant, "mig-v1-dvs-end", endTx)
+            }
+            endCursor = rows.last()[0].asLong()
+            if (rows.size < reconcileLimit) break
+        }
 
         var cursor = Long.MIN_VALUE
         var page = 0
@@ -1797,11 +1964,12 @@ internal object HogliteMigrations {
     }
 
     /**
-     * O(1) indexed manifest watermark captured before [verifyFilesAndDvsPaged]
-     * and re-checked inside [finalizeMigrationToV1] so the final cutover
-     * transaction never scans `files` or `dvs`.
+     * O(1) indexed manifest watermark and revision captured before
+     * [verifyFilesAndDvsPaged] and re-checked inside [finalizeMigrationToV1]
+     * so the final cutover transaction never scans `files` or `dvs`.
      */
     private data class ManifestWatermark(
+        val manifestRev: Long,
         val pendingFiles: Long,
         val failedFiles: Long,
         val endedFiles: Long,
@@ -1817,6 +1985,7 @@ internal object HogliteMigrations {
         legacyTables: Set<String>,
     ): ManifestWatermark {
         val statements = mutableListOf<HogliteStatement>()
+        statements += HogliteStatement("SELECT rev FROM hog_legacy_manifest_rev WHERE id = 1")
         val hasFiles = "files" in legacyTables
         val hasDvs = "dvs" in legacyTables
         if (hasFiles) {
@@ -1838,14 +2007,13 @@ internal object HogliteMigrations {
                         "(SELECT COALESCE(MAX(delete_file_id), 0) FROM dvs)",
                 )
         }
-        if (statements.isEmpty()) {
-            return ManifestWatermark(0L, 0L, 0L, 0L, 0L, 0L, 0L)
-        }
         val res = client.readTx(tenant, statements)
         var idx = 0
+        val manifestRev = res[idx++].firstRow()!![0].asLong()
         val fileRow = if (hasFiles) res[idx++].firstRow()!! else null
         val dvRow = if (hasDvs) res[idx].firstRow()!! else null
         return ManifestWatermark(
+            manifestRev = manifestRev,
             pendingFiles = fileRow?.get(0)?.asLong() ?: 0L,
             failedFiles = fileRow?.get(1)?.asLong() ?: 0L,
             endedFiles = fileRow?.get(2)?.asLong() ?: 0L,
@@ -2011,7 +2179,7 @@ internal object HogliteMigrations {
         legacyTables: Set<String>,
         colsByTable: Map<String, Set<String>>,
         manifestWatermark: ManifestWatermark,
-        epoch: Long,
+        lease: ActiveLease,
     ) {
         val statements = mutableListOf<HogliteStatement>()
         val guardHandlers = mutableMapOf<Int, () -> RuntimeException>()
@@ -2033,10 +2201,16 @@ internal object HogliteMigrations {
         ) { AlreadyMigratedByPeerException() }
 
         addGuard(
-            "SELECT COUNT(*) FROM hog_migration_epoch WHERE id = 1 AND epoch = ?",
+            "SELECT COUNT(*) FROM hog_migration_epoch WHERE id = 1 AND epoch = ? AND owner_id = ?",
             expected = 1L,
-            args = listOf(epoch),
-        ) { ConcurrentLegacyWriteException("superseded by a competing migration epoch before finalization") }
+            args = listOf(lease.epoch, lease.ownerId),
+        ) { SupersededEpochException("superseded by a competing migration epoch before finalization") }
+
+        addGuard(
+            "SELECT COUNT(*) FROM hog_legacy_manifest_rev WHERE id = 1 AND rev = ?",
+            expected = 1L,
+            args = listOf(manifestWatermark.manifestRev),
+        ) { ConcurrentLegacyWriteException("legacy manifest revision changed during verification") }
 
         // 1. Verify catalog counters AND mutable options/fences match meta verbatim.
         val metaCols = colsByTable["meta"] ?: emptySet()
@@ -2303,11 +2477,12 @@ internal object HogliteMigrations {
                 listOf(LATEST_VERSION),
             )
 
-        // Drop all legacy tables in strict child-before-parent order plus the temporary epoch fence.
+        // Drop all legacy tables in strict child-before-parent order plus temporary migration tables.
         for (legacy in HogliteConvergedSchema.LEGACY_TABLES_DROP_ORDER) {
             statements += HogliteStatement("DROP TABLE IF EXISTS $legacy")
         }
         statements += HogliteStatement("DROP TABLE IF EXISTS hog_migration_epoch")
+        statements += HogliteStatement("DROP TABLE IF EXISTS hog_legacy_manifest_rev")
 
         try {
             client.tx(tenant, "mig-v1-finalize-${UUID.randomUUID()}", null, statements)
@@ -2322,37 +2497,33 @@ internal object HogliteMigrations {
         tenant: String,
         prefix: String,
         tx: HogliteTx,
-        fenceMigrationLedger: Boolean = true,
-        fenceEpoch: Boolean = true,
         requiredSchemaVersion: Long? = null,
     ) {
         val guardStmts = mutableListOf<HogliteStatement>()
-        val ledgerIdx: Int?
+        val ledgerIdx = guardStmts.size
+        guardStmts +=
+            HogliteStatement(
+                "SELECT COUNT(*) FROM hog_schema_migrations WHERE version = ?",
+                listOf(LATEST_VERSION),
+                expectScalarInt = 0L,
+            )
+        val lease = activeLease.get()
         val epochIdx: Int?
-        val schemaIdx: Int?
-        if (fenceMigrationLedger) {
-            ledgerIdx = guardStmts.size
-            guardStmts +=
-                HogliteStatement(
-                    "SELECT COUNT(*) FROM hog_schema_migrations WHERE version = ?",
-                    listOf(LATEST_VERSION),
-                    expectScalarInt = 0L,
-                )
-        } else {
-            ledgerIdx = null
-        }
-        val expectedEpoch = if (fenceEpoch) activeEpoch.get() else null
-        if (expectedEpoch != null) {
+        if (lease != null) {
             epochIdx = guardStmts.size
+            // Atomically verify ownership/epoch and extend the active lease on every page write.
             guardStmts +=
                 HogliteStatement(
-                    "SELECT COUNT(*) FROM hog_migration_epoch WHERE id = 1 AND epoch = ?",
-                    listOf(expectedEpoch),
-                    expectScalarInt = 1L,
+                    "UPDATE hog_migration_epoch " +
+                        "SET lease_expires_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '+' || ? || ' seconds') " +
+                        "WHERE id = 1 AND epoch = ? AND owner_id = ?",
+                    listOf(lease.leaseTtlSeconds, lease.epoch, lease.ownerId),
+                    expectAffected = 1L,
                 )
         } else {
             epochIdx = null
         }
+        val schemaIdx: Int?
         if (requiredSchemaVersion != null) {
             schemaIdx = guardStmts.size
             guardStmts +=
@@ -2371,8 +2542,8 @@ internal object HogliteMigrations {
             when (g.statementIndex) {
                 ledgerIdx -> throw AlreadyMigratedByPeerException()
                 epochIdx ->
-                    throw ConcurrentLegacyWriteException(
-                        "superseded by a competing migration epoch (expected $expectedEpoch)",
+                    throw SupersededEpochException(
+                        "superseded by a competing migration epoch (expected ${lease?.epoch})",
                     )
                 schemaIdx ->
                     throw ConcurrentLegacyWriteException(

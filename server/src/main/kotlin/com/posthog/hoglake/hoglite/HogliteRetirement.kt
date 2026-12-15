@@ -323,6 +323,7 @@ internal class HogliteRetirement(
         val queuedFiles = tx.add("SELECT changes()")
         tx.add("DELETE FROM files WHERE id IN ($victims)")
         val deletedFiles = tx.add("SELECT changes()")
+        HogliteMigrations.bumpLegacyManifestRev(tx)
         val result =
             try {
                 store.runTx(catalog, HogliteCatalogStore.freshTxid("retire-batch"), null, tx)
