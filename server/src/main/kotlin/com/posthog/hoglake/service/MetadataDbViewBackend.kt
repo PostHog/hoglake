@@ -534,17 +534,17 @@ class MetadataDbViewBackend(
                     }
                     query(
                         """
-                        SELECT view_id, view_uuid, name, dialect,
-                               CASE WHEN cum_bytes <= :budget THEN sql ELSE NULL END AS sql,
-                               est_bytes, cum_bytes
+                        SELECT v.view_id, v.view_uuid, v.name, v.dialect,
+                               CASE WHEN sized.cum_bytes <= :budget THEN v.sql ELSE NULL END AS sql,
+                               sized.est_bytes, sized.cum_bytes
                           FROM (
-                              SELECT view_id, view_uuid, name, dialect, sql, est_bytes,
+                              SELECT view_id, name, est_bytes,
                                      SUM(est_bytes + :overhead) OVER (
                                          ORDER BY name ASC
                                          ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
                                      ) AS cum_bytes
                                 FROM (
-                                    SELECT view_id, view_uuid, name, dialect, sql,
+                                    SELECT view_id, name,
                                            $nameBytes + $dialectBytes + $sqlBytes AS est_bytes
                                       FROM hog_view
                                      WHERE catalog_id = :catalogId
@@ -555,7 +555,9 @@ class MetadataDbViewBackend(
                                      LIMIT :limit
                                 ) page_rows
                           ) sized
-                         ORDER BY name ASC
+                          JOIN hog_view v
+                            ON v.catalog_id = :catalogId AND v.view_id = sized.view_id
+                         ORDER BY sized.name ASC
                         """,
                         params,
                     )

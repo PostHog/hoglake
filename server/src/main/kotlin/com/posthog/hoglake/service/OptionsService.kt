@@ -108,10 +108,14 @@ internal class MetadataDbOptionsStorage(
         val results =
             db.writeBatch(catalog, "options-patch", replay = WriteReplay.UNCONDITIONAL) {
                 if (d.forUpdate().isNotEmpty()) {
-                    query(
-                        "SELECT catalog_id FROM hog_catalog WHERE name = :catalog${d.forUpdate()}",
+                    expectOne(
+                        """
+                        SELECT COUNT(*) FROM (
+                            SELECT catalog_id FROM hog_catalog WHERE name = :catalog${d.forUpdate()}
+                        ) locked
+                        """,
                         mapOf("catalog" to catalog),
-                    )
+                    ) { HoglakeException.NotFound("catalog '$catalog'") }
                 }
                 if (invalidMetadata != null && snapshotRetentionSeconds is PatchField.Set &&
                     snapshotRetentionSeconds.value != null

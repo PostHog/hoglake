@@ -52,16 +52,23 @@ class MetadataDbMaintenanceRunStore(
             )
             return result
         } catch (e: Throwable) {
-            record(
-                catalog = catalog,
-                task = task,
-                trigger = trigger,
-                startedAt = startedAt,
-                finishedAt = clock(),
-                status = MaintenanceRunStatus.FAILED,
-                error = MaintenanceRunStore.errorText(e),
-                result = (e as? PartialResult)?.partial,
-            )
+            try {
+                record(
+                    catalog = catalog,
+                    task = task,
+                    trigger = trigger,
+                    startedAt = startedAt,
+                    finishedAt = clock(),
+                    status = MaintenanceRunStatus.FAILED,
+                    error = MaintenanceRunStore.errorText(e),
+                    result = (e as? PartialResult)?.partial,
+                )
+            } catch (lapsed: HoglakeException.CommitOutcomeUnknown) {
+                if (lapsed.tokenLapsed) {
+                    lapsed.addSuppressed(e)
+                    throw lapsed
+                }
+            }
             throw e
         }
     }
@@ -106,6 +113,9 @@ class MetadataDbMaintenanceRunStore(
                 )
             }
         }.onFailure { e ->
+            if (e is HoglakeException.CommitOutcomeUnknown && e.tokenLapsed) {
+                throw e
+            }
             log.warn(e) { "maintenance ledger: failed to record $task run for catalog '$catalog'" }
         }
     }

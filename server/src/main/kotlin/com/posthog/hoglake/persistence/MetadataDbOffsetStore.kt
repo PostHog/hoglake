@@ -277,7 +277,8 @@ class MetadataDbOffsetStore(
     }
 
     private fun validateConsumerId(consumerId: String) {
-        if (consumerId.isEmpty() || consumerId.length > 128) {
+        val len = consumerId.codePointCount(0, consumerId.length)
+        if (len == 0 || len > 128) {
             throw HoglakeException.Validation("invalid consumer_id (length must be 1..128)")
         }
     }
