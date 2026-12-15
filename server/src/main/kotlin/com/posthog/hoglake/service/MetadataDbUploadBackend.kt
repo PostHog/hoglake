@@ -115,29 +115,43 @@ class MetadataDbUploadBackend(
                         "SELECT COUNT(*) FROM hog_catalog WHERE catalog_id = :catalogId AND name = :catalog",
                         mapOf("catalogId" to catalogId, "catalog" to catalog),
                     ) { HoglakeException.NotFound("catalog '$catalog'") }
-                    if (d.forUpdate().isNotEmpty()) {
-                        query(
-                            """
-                            SELECT upload_id FROM hog_upload
-                             WHERE catalog_id = :catalogId AND owner = :owner AND state = 'active'
-                             ORDER BY upload_id${d.forUpdate()}
-                            """,
-                            mapOf("catalogId" to catalogId, "owner" to boundOwner),
-                        )
-                    }
                     updateIdx =
-                        execute(
-                            """
-                            UPDATE hog_upload
-                               SET expires_at = ${d.nowPlusSecondsSql("ttl")}
-                             WHERE catalog_id = :catalogId AND owner = :owner AND state = 'active'
-                            """,
-                            mapOf(
-                                "catalogId" to catalogId,
-                                "owner" to boundOwner,
-                                "ttl" to CLAIM_TTL_SECONDS,
-                            ),
-                        )
+                        if (d.engine == DbEngine.POSTGRES) {
+                            // Lock active claims in upload_id order and update ONLY the locked
+                            // rows so newly inserted claims cannot be touched out of lock order.
+                            execute(
+                                """
+                                WITH locked AS (
+                                    SELECT upload_id FROM hog_upload
+                                     WHERE catalog_id = :catalogId AND owner = :owner AND state = 'active'
+                                     ORDER BY upload_id
+                                     FOR NO KEY UPDATE
+                                )
+                                UPDATE hog_upload u
+                                   SET expires_at = ${d.nowPlusSecondsSql("ttl")}
+                                  FROM locked
+                                 WHERE u.catalog_id = :catalogId AND u.upload_id = locked.upload_id
+                                """,
+                                mapOf(
+                                    "catalogId" to catalogId,
+                                    "owner" to boundOwner,
+                                    "ttl" to CLAIM_TTL_SECONDS,
+                                ),
+                            )
+                        } else {
+                            execute(
+                                """
+                                UPDATE hog_upload
+                                   SET expires_at = ${d.nowPlusSecondsSql("ttl")}
+                                 WHERE catalog_id = :catalogId AND owner = :owner AND state = 'active'
+                                """,
+                                mapOf(
+                                    "catalogId" to catalogId,
+                                    "owner" to boundOwner,
+                                    "ttl" to CLAIM_TTL_SECONDS,
+                                ),
+                            )
+                        }
                 }
             results[updateIdx].affected.toInt()
         }
@@ -170,33 +184,23 @@ class MetadataDbUploadBackend(
                     ) { HoglakeException.NotFound("catalog '$catalog'") }
                     if (d.engine == DbEngine.POSTGRES) {
                         // Lock all matching rows for the entire request in catalog-wide
-                        // upload_id order in one pass so multi-chunk requests cannot
-                        // deadlock with concurrent renew/register transactions.
-                        query(
-                            """
-                            SELECT upload_id FROM hog_upload
-                             WHERE catalog_id = :catalogId
-                               AND owner = :owner
-                               AND state = 'active'
-                               AND path = ANY(:paths)
-                             ORDER BY upload_id
-                             FOR NO KEY UPDATE
-                            """,
-                            mapOf(
-                                "catalogId" to catalogId,
-                                "owner" to boundOwner,
-                                "paths" to StringArrayParam(distinctPaths),
-                            ),
-                        )
+                        // upload_id order and update ONLY those locked rows in one statement.
                         updateIndices +=
                             execute(
                                 """
-                                UPDATE hog_upload
+                                WITH locked AS (
+                                    SELECT upload_id FROM hog_upload
+                                     WHERE catalog_id = :catalogId
+                                       AND owner = :owner
+                                       AND state = 'active'
+                                       AND path = ANY(:paths)
+                                     ORDER BY upload_id
+                                     FOR NO KEY UPDATE
+                                )
+                                UPDATE hog_upload u
                                    SET state = 'abandoned'
-                                 WHERE catalog_id = :catalogId
-                                   AND owner = :owner
-                                   AND state = 'active'
-                                   AND path = ANY(:paths)
+                                  FROM locked
+                                 WHERE u.catalog_id = :catalogId AND u.upload_id = locked.upload_id
                                 """,
                                 mapOf(
                                     "catalogId" to catalogId,

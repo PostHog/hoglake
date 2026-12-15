@@ -103,35 +103,26 @@ internal class MetadataDbOptionsStorage(
             } else {
                 null
             }
-        val catalogId = db.resolveCatalogId(catalog)
         val d = db.dialect
         var readback = -1
         val results =
             db.writeBatch(catalog, "options-patch", replay = WriteReplay.UNCONDITIONAL) {
                 if (d.forUpdate().isNotEmpty()) {
                     query(
-                        """
-                        SELECT catalog_id
-                          FROM hog_catalog
-                         WHERE catalog_id = :catalogId AND name = :catalog${d.forUpdate()}
-                        """,
-                        mapOf("catalogId" to catalogId, "catalog" to catalog),
+                        "SELECT catalog_id FROM hog_catalog WHERE name = :catalog${d.forUpdate()}",
+                        mapOf("catalog" to catalog),
                     )
                 }
-                expectOne(
-                    "SELECT COUNT(*) FROM hog_catalog WHERE catalog_id = :catalogId AND name = :catalog",
-                    mapOf("catalogId" to catalogId, "catalog" to catalog),
-                ) { HoglakeException.NotFound("catalog '$catalog'") }
                 if (invalidMetadata != null && snapshotRetentionSeconds is PatchField.Set &&
                     snapshotRetentionSeconds.value != null
                 ) {
                     expectZero(
                         """
                         SELECT COUNT(*) FROM hog_catalog
-                         WHERE catalog_id = :catalogId
+                         WHERE name = :catalog
                            AND (snapshot_retention_seconds IS NULL OR snapshot_retention_seconds > :v)
                         """,
-                        mapOf("catalogId" to catalogId, "v" to snapshotRetentionSeconds.value),
+                        mapOf("catalog" to catalog, "v" to snapshotRetentionSeconds.value),
                     ) { invalidMetadata }
                 }
                 if (snapshotRetentionSeconds is PatchField.Set) {
@@ -139,10 +130,10 @@ internal class MetadataDbOptionsStorage(
                         """
                         UPDATE hog_catalog
                            SET snapshot_retention_seconds = :v
-                         WHERE catalog_id = :catalogId
+                         WHERE name = :catalog
                         """,
                         mapOf(
-                            "catalogId" to catalogId,
+                            "catalog" to catalog,
                             "v" to (snapshotRetentionSeconds.value ?: TypedNull.BIGINT),
                         ),
                     ) { HoglakeException.NotFound("catalog '$catalog'") }
@@ -152,9 +143,9 @@ internal class MetadataDbOptionsStorage(
                         """
                         UPDATE hog_catalog
                            SET consumer_floor = :v
-                         WHERE catalog_id = :catalogId
+                         WHERE name = :catalog
                         """,
-                        mapOf("catalogId" to catalogId, "v" to d.bindBool(consumerFloor)),
+                        mapOf("catalog" to catalog, "v" to d.bindBool(consumerFloor)),
                     ) { HoglakeException.NotFound("catalog '$catalog'") }
                 }
                 readback =
@@ -162,9 +153,9 @@ internal class MetadataDbOptionsStorage(
                         """
                         SELECT snapshot_retention_seconds, consumer_floor, earliest_snapshot_id
                           FROM hog_catalog
-                         WHERE catalog_id = :catalogId
+                         WHERE name = :catalog
                         """,
-                        mapOf("catalogId" to catalogId),
+                        mapOf("catalog" to catalog),
                     )
             }
         val row = results[readback].singleRow()

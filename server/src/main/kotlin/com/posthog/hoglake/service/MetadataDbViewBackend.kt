@@ -81,7 +81,7 @@ class MetadataDbViewBackend(
                 db.writeBatch(
                     catalog,
                     "view-create",
-                    replay = WriteReplay.UNCONDITIONAL,
+                    replay = WriteReplay.DDL,
                     commitLock = CommitLockPath.DDL,
                 ) {
                     if (d.forUpdate().isNotEmpty()) {
@@ -679,7 +679,7 @@ class MetadataDbViewBackend(
                 db.writeBatch(
                     catalog,
                     "view-drop",
-                    replay = WriteReplay.UNCONDITIONAL,
+                    replay = WriteReplay.DDL,
                     commitLock = CommitLockPath.DROP,
                 ) {
                     if (d.forUpdate().isNotEmpty()) {
@@ -818,20 +818,43 @@ class MetadataDbViewBackend(
                         )
                     }
                 }
+            val findResults =
+                db.readBatch(catalog) {
+                    if (namespaceFence != null) {
+                        query(
+                            """
+                            SELECT namespace_id, name, contained_field, contained_value, contained_org
+                              FROM hog_namespace
+                             WHERE catalog_id = :catalogId
+                               AND namespace_id = :nsId
+                               AND dropped = ${d.boolLit(false)}
+                            """,
+                            mapOf("catalogId" to catalogId, "nsId" to ns.namespaceId),
+                        )
+                    }
+                    query(
+                        """
+                        SELECT view_id, view_uuid, name, dialect, $sqlCol
+                          FROM hog_view
+                         WHERE catalog_id = :catalogId
+                           AND namespace_id = :nsId
+                           AND ${d.foldedEquals("name", "name")}
+                           AND end_snapshot IS NULL
+                         ${d.exactFirstOrderBy("name", "name", NameResolution.CANDIDATE_LIMIT)}
+                        """,
+                        findParams,
+                    )
+                }
             val viewRows =
-                db.query(
-                    catalog,
-                    """
-                    SELECT view_id, view_uuid, name, dialect, $sqlCol
-                      FROM hog_view
-                     WHERE catalog_id = :catalogId
-                       AND namespace_id = :nsId
-                       AND ${d.foldedEquals("name", "name")}
-                       AND end_snapshot IS NULL
-                     ${d.exactFirstOrderBy("name", "name", NameResolution.CANDIDATE_LIMIT)}
-                    """,
-                    findParams,
-                ).rows
+                if (namespaceFence != null) {
+                    val rechecked =
+                        findResults[0].firstRow()?.let(MetadataDbFences::mapNamespace)
+                            ?: throw HoglakeException.Forbidden("access denied")
+                    namespaceFence.check(rechecked)
+                    findResults[1].rows
+                } else {
+                    findResults[0].rows
+                }
             val matched =
                 NameResolution.resolve("view", name, viewRows, NameResolution.inNamespace(ns.name)) {
                     it.string("name")
@@ -873,7 +896,7 @@ class MetadataDbViewBackend(
                 db.writeBatch(
                     catalog,
                     "view-rename",
-                    replay = WriteReplay.UNCONDITIONAL,
+                    replay = WriteReplay.DDL,
                     commitLock = CommitLockPath.DDL,
                 ) {
                     if (d.forUpdate().isNotEmpty()) {
