@@ -303,11 +303,11 @@ class HogliteMigrationsIntegrationTest {
                 HogliteStatement(
                     "INSERT INTO hog_snapshot(" +
                         "catalog_id, snapshot_id, snapshot_time, schema_version, author, commit_message" +
-                        ") SELECT 1, id, ts, schema_version, author, message FROM snapshots LIMIT 1",
+                        ") SELECT 1, id, ts, schema_version, author, message FROM snapshots ORDER BY id LIMIT 2",
                 ),
                 HogliteStatement(
                     "INSERT INTO hog_snapshot_change(catalog_id, snapshot_id, kind, object_id) " +
-                        "SELECT 1, snapshot_id, kind, object_id FROM changes LIMIT 1",
+                        "SELECT 1, snapshot_id, kind, object_id FROM changes ORDER BY snapshot_id LIMIT 1",
                 ),
             ),
         )
