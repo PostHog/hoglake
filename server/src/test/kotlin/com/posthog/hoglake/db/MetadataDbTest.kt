@@ -99,6 +99,20 @@ class MetadataDbTest {
         assertThat(SqliteSqlDialect.insertIgnorePrefix()).isEqualTo("INSERT INTO")
         assertThat(SqliteSqlDialect.insertIgnoreSuffix("catalog_id, upload_id"))
             .isEqualTo("ON CONFLICT (catalog_id, upload_id) DO NOTHING")
+        assertThat(PostgresSqlDialect.binaryByteLengthEquals("lower_bound", 4))
+            .isEqualTo("octet_length(lower_bound) = 4")
+        assertThat(SqliteSqlDialect.binaryByteLengthEquals("lower_bound", 4))
+            .isEqualTo("(length(lower_bound) = 8 AND substr(lower_bound, 7, 2) = '==')")
+        assertThat(SqliteSqlDialect.binaryByteLengthEquals("lower_bound", 5))
+            .isEqualTo(
+                "(length(lower_bound) = 8 AND substr(lower_bound, 8, 1) = '=' AND substr(lower_bound, 7, 1) != '=')",
+            )
+        assertThat(SqliteSqlDialect.binaryByteLengthEquals("lower_bound", 6))
+            .isEqualTo("(length(lower_bound) = 8 AND substr(lower_bound, 8, 1) != '=')")
+        assertThat(SqliteSqlDialect.binaryByteLengthEquals("lower_bound", 8))
+            .isEqualTo(
+                "(length(lower_bound) = 12 AND substr(lower_bound, 12, 1) = '=' AND substr(lower_bound, 11, 1) != '=')",
+            )
     }
 
     @Test

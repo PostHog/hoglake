@@ -55,6 +55,7 @@ class MetadataDbQueryServicesTest {
             replay: WriteReplay,
             fenced: Boolean,
             commitLock: CommitLockPath?,
+            promoteStatsFence: Boolean,
             block: MetadataTxBuilder.() -> Unit,
         ): List<MetadataResult> = emptyList()
     }
