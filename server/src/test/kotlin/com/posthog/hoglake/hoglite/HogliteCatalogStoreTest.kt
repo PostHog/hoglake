@@ -68,6 +68,13 @@ class HogliteCatalogStoreTest {
         /** The `meta` table exists but its row was deleted with raw SQL (with [name] null). */
         var metaRowDeleted = false
         var dropping = false
+
+        /**
+         * A converged-schema migration holds the tenant and has frozen its writes
+         * (`meta.dropping = 2`). False: a legacy tenant, whose migration probe the
+         * engine refuses (no `hog_catalog` table).
+         */
+        var migrationFrozen = false
         val namespaces = mutableListOf<Ns>()
 
         /** Namespace ids with a table version or a view row. */
@@ -117,6 +124,9 @@ class HogliteCatalogStoreTest {
 
     /** Runs once, before the next write /tx: a write that lands after the pre-flight reads. */
     private var beforeWrite: ((Tenant) -> Unit)? = null
+
+    /** Reads of [HogliteCatalogStore.MIGRATION_PROBE_SQL] the store sent. */
+    private var migrationProbes = 0
 
     /** When set, a containment scan read answers with this (status, body). */
     private var scanAnswer: Pair<Int, Map<String, Any?>>? = null
@@ -252,6 +262,14 @@ class HogliteCatalogStoreTest {
                         scanAnswer!!
                     } else if (probeRefusal != null && sql == HogliteCatalogStore.FOREIGN_KEYS_PROBE_SQL) {
                         probeRefusal!!
+                    } else if (sql == HogliteCatalogStore.MIGRATION_PROBE_SQL) {
+                        migrationProbes++
+                        val t = tenants[tenantId]!!
+                        if (t.migrationFrozen) {
+                            200 to result(listOf(2, t.name, t.name))
+                        } else {
+                            409 to mapOf("code" to "refused", "error" to "no such table: hog_catalog")
+                        }
                     } else {
                         200 to query(tenants[tenantId]!!, sql, body["args"])
                     }
@@ -377,7 +395,7 @@ class HogliteCatalogStoreTest {
             sql.contains("sqlite_master") && sql.contains("'meta'") -> if (t.name == null) 0 else 1
             sql == HogliteCatalogStore.FOREIGN_KEYS_PROBE_SQL -> foreignKeys
             sql == HogliteCatalogStore.NAME_GUARD_SQL -> if (t.name == args!![0].asText()) 1 else 0
-            sql == HogliteCatalogStore.DROP_FENCE_SQL -> if (t.dropping) 0 else 1
+            sql == HogliteCatalogStore.DROP_FENCE_SQL -> if (t.dropping || t.migrationFrozen) 0 else 1
             nonEmpty != null && sql.contains(nonEmpty!!.first) -> nonEmpty!!.second
             sql == "SELECT COUNT(*) FROM namespaces WHERE id = ? AND dropped_snapshot IS NULL" ->
                 if (nsArg().dropped) 0 else 1
@@ -688,13 +706,15 @@ class HogliteCatalogStoreTest {
         // A `meta` table WITHOUT its row is not an unbootstrapped tenant: the
         // bootstrap writes both at once, so only raw SQL leaves this shape.
         // Refused as damage; the tenant stays, with no fence and no delete.
+        // The third read is the refusal's migration probe (migrationRefusal):
+        // an empty `meta` is also what a converged-schema cutover leaves.
         tenants["t-y-1"] = Tenant().apply { metaRowDeleted = true }
         requests.clear()
         assertThatThrownBy { store.dropCatalog("y", null, null) }
             .isInstanceOf(HoglakeException.BackendUnavailable::class.java)
             .hasMessageContaining("no metadata row")
         assertThat(requests.map { it.substringBefore(" ::") })
-            .containsExactly("POST /v1/t/t-y-1/query", "POST /v1/t/t-y-1/query")
+            .containsExactly("POST /v1/t/t-y-1/query", "POST /v1/t/t-y-1/query", "POST /v1/t/t-y-1/query")
         assertThat(tenants).containsKey("t-y-1")
     }
 
@@ -1728,11 +1748,17 @@ class HogliteCatalogStoreTest {
         )
         assertThat(writes[0]).startsWith("POST /v1/t/t-wh-1/tx :: ${HogliteCatalogStore.NAME_GUARD_SQL}")
         // The fake passes a guard whose SQL it does not recognise, so
-        // pin the fence: its only statement naming `dropping` is the
-        // UPDATE. Any guard on `dropping` would refuse every retry.
+        // pin the fence: besides the UPDATE, its only statement naming
+        // `dropping` is the migration-freeze guard, which refuses 2 alone.
+        // A guard admitting only 0 would refuse every retry (#683); the
+        // retry against a real engine is HogliteCatalogLifecycleIntegrationTest's
+        // `a drop that fails after its fence is completed by a retry`.
         val fence = txStatements.single()
         assertThat(fence.filter { "dropping" in it })
-            .containsExactly("UPDATE meta SET dropping = 1 WHERE id = 1")
+            .containsExactly(
+                "SELECT COUNT(*) FROM meta WHERE id = 1 AND dropping = ${HogliteCatalogStore.MIGRATING_DROP_FENCE}",
+                "UPDATE meta SET dropping = 1 WHERE id = 1",
+            )
         assertThat(fence.last()).isEqualTo("UPDATE meta SET dropping = 1 WHERE id = 1")
     }
 
@@ -2283,6 +2309,55 @@ class HogliteCatalogStoreTest {
 
         assertThat(failure).isInstanceOf(HoglakeException.NotFound::class.java).hasMessageContaining("being dropped")
         assertThat(tenants["t-wh-1"]!!.namespaces).isEmpty()
+    }
+
+    /**
+     * The migration probe runs in front of both fence refusals; on a tenant no
+     * migration holds (the engine refuses the probe) each keeps its exact answer.
+     */
+    @Test
+    fun `fence refusals keep their exact 404 when the migration probe finds no migration`() {
+        seed("t-wh-1", "wh")
+        tenants["t-wh-1"]!!.dropping = true
+        val dropped = catchThrowable { store.createNamespace("wh", "ns", null, null) }
+        assertThat(dropped).isExactlyInstanceOf(HoglakeException.NotFound::class.java)
+            .hasMessage("catalog 'wh' (it is being dropped)")
+        assertThat(migrationProbes).isEqualTo(1)
+
+        seed("t-acme-1", "acme")
+        tenants["t-acme-1"]!!.namespaces += Ns(1, "ns")
+        beforeWrite = { it.name = "globex" }
+        val misrouted = catchThrowable { store.dropNamespace("acme", "ns", null, "me", "drop", true) }
+        assertThat(misrouted).isExactlyInstanceOf(HoglakeException.NotFound::class.java).hasMessage("catalog 'acme'")
+        assertThat(migrationProbes).isEqualTo(2)
+    }
+
+    @Test
+    fun `a write to a catalog a migration has frozen is a retryable 503, not the drop's 404`() {
+        seed("t-wh-1", "wh")
+        tenants["t-wh-1"]!!.migrationFrozen = true
+
+        val failure = catchThrowable { store.createNamespace("wh", "ns", null, null) }
+
+        assertThat(failure).isExactlyInstanceOf(HoglakeException.BackendUnavailable::class.java)
+            .hasMessageContaining("catalog 'wh' is being migrated")
+        assertThat(tenants["t-wh-1"]!!.namespaces).isEmpty()
+    }
+
+    /** The probe compares the tenant's catalog name: another catalog's freeze is not this one's. */
+    @Test
+    fun `a write routed to another catalog's frozen tenant keeps the name guard's 404`() {
+        seed("t-acme-1", "acme")
+        val t = tenants["t-acme-1"]!!.apply { namespaces += Ns(1, "ns") }
+        beforeWrite = {
+            it.name = "globex"
+            it.migrationFrozen = true
+        }
+
+        val failure = catchThrowable { store.dropNamespace("acme", "ns", null, "me", "drop", true) }
+
+        assertThat(failure).isExactlyInstanceOf(HoglakeException.NotFound::class.java).hasMessage("catalog 'acme'")
+        assertThat(t.byId(1).dropped).isFalse()
     }
 
     private companion object {

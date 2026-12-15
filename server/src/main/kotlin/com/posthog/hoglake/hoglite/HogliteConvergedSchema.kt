@@ -546,15 +546,17 @@ internal object HogliteConvergedSchema {
      * Empty legacy `meta` table (0 rows) retained on both migrated and freshly
      * bootstrapped v1 tenants so older legacy replicas refuse `createCatalog`
      * retries (`META_TABLE_EXISTS_SQL`), `dropCatalog` (empty `meta` refused),
-     * legacy writes (`NAME_GUARD_SQL` / `DROP_FENCE_SQL`), and legacy reads
-     * (0 rows) before reading or mutating any legacy data table.
+     * legacy writes (`NAME_GUARD_SQL` / `DROP_FENCE_SQL`), and legacy reads of
+     * `meta` (0 rows). Legacy reads that never touch `meta` are refused because
+     * no legacy data table exists under its name: a fresh tenant never had
+     * them, and a migration's cutover renames them for reclamation.
      */
     const val LEGACY_FENCE_TABLE: String = "meta"
 
     /**
      * All 21 legacy data/history tables in strict child-before-parent drop order
      * so post-cutover reclamation succeeds under `PRAGMA foreign_keys = ON`.
-     * [LEGACY_FENCE_TABLE] (`meta`) is intentionally retained as a 1-row legacy fence.
+     * [LEGACY_FENCE_TABLE] (`meta`) is intentionally retained, empty, as the legacy fence.
      */
     val LEGACY_TABLES_DROP_ORDER: List<String> =
         listOf(

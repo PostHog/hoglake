@@ -32,7 +32,10 @@ internal enum class MigrationOutcome {
     /** Tenant was already at [HogliteMigrations.LATEST_VERSION]. */
     ALREADY_CURRENT,
 
-    /** Legacy tenant was migrated in-place to [HogliteMigrations.LATEST_VERSION] and legacy tables were dropped. */
+    /**
+     * Legacy tenant was migrated in-place to [HogliteMigrations.LATEST_VERSION]; its legacy
+     * tables are renamed for reclaim, and dropped only if the caller asked for reclaim.
+     */
     MIGRATED_FROM_LEGACY,
 }
 
@@ -47,11 +50,21 @@ internal enum class MigrationOutcome {
  *   1. Creates all `hog_*` tables/indexes idempotently.
  *   2. Copies all rows in topological parent-before-child order using SQLite
  *      in-place `ON CONFLICT DO UPDATE` upserts (never `INSERT OR REPLACE` on
- *      FK parents, which would cascade deletes under `PRAGMA foreign_keys = ON`),
- *      paging large tables (`files`, `dvs`, `removals`, `maintenance_runs`,
- *      `snapshots`, `changes`, `partition_specs`, `sort_specs`, `receipts`) and
- *      bounding child-row batches so wide/large tenants never exceed `/tx` time
- *      or body-size limits.
+ *      FK parents, which would cascade deletes under `PRAGMA foreign_keys = ON`).
+ *      Paged: `files`, `dvs`, `removals`, `maintenance_runs`, `snapshots`,
+ *      `changes`, `partition_specs`, `sort_specs`, `receipts`, `uploads`
+ *      (key-cursor pages, child rows and estimated bytes capped per `/tx`),
+ *      `columns` (pages of whole tables) and `table_creations` (pages capped by
+ *      `files_json` + `definition_json` bytes). One server-side
+ *      `INSERT ... SELECT` each, so no request body, only hoglited's 5 s
+ *      deadline, bounds them: `namespaces`, `tables` (+ `table_totals`),
+ *      `table_versions`, `table_layouts`, `views`, `offsets` and
+ *      `compaction_claims`, whose rows number in the tables, namespaces,
+ *      consumers or in-flight compaction groups of one catalog: thousands, not
+ *      the 10^5 and more that `columns` (width x ALTER history) or a few
+ *      staged creates' `files_json` reach (not measured here; an estimate from
+ *      the row shapes). The same holds for their prune deletes and for the
+ *      bounded verification reads.
  *   3. Normalizes JSON columns (`files.stats_json` -> `hog_file_column_stats`,
  *      `files.partition_values_json` -> `hog_file_partition_value`,
  *      `partition_specs.fields_json` -> `hog_partition_field`,
@@ -65,29 +78,31 @@ internal enum class MigrationOutcome {
  *   5. Freezes legacy writers at the database level (`meta.dropping = 2`, enforced
  *      by every legacy writer via `HogliteCatalogStore.DROP_FENCE_SQL` including
  *      older replicas predating this migration) before verifying parity across
- *      all tables in bounded pages (renewing the lease periodically during
- *      read-only passes). If a concurrent legacy write landed during the online
- *      bulk copy before the freeze, catches up ONLY the changed/missing delta
- *      rows while frozen and re-verifies.
- *   6. Finalizes in one strictly O(1) atomic `/tx` checking only the lease epoch,
- *      `meta.dropping = 2`, single-row `hog_catalog <-> meta` parity, and
- *      `PRAGMA foreign_keys = 1`, recording `version = 1` in
- *      `hog_schema_migrations`, and deleting the single row from `meta`
- *      (`DELETE FROM meta WHERE id = 1`) while retaining the empty `meta` table
- *      as a permanent legacy-replica fence: legacy `createCatalog` refuses
- *      (`META_TABLE_EXISTS_SQL`), legacy `dropCatalog` refuses (`meta` empty ->
- *      `BackendUnavailable` / `NAME_GUARD_SQL`), legacy writes refuse, and legacy
- *      reads (`listSnapshots`, `getCatalog`, scans, etc.) refuse before reading
- *      any legacy data rows. On non-finalizing exit (including `CommitOutcomeUnknown`),
- *      [unfreezeAndReleaseLease] guards on `version = 1` still being absent
- *      before unfreezing `meta.dropping = 0` and releasing the lease; if a
- *      migrator crashes hard skipping `finally`, [recoverExpiredFreeze]
- *      atomically advances the epoch and clears the stale freeze once the lease
- *      expires.
- *   7. Reclaims all 21 legacy data/history tables plus `hog_migration_epoch`
- *      after cutover via [reclaimLegacyTables] in bounded resumable row-delete
- *      batches followed by empty-table `DROP TABLE IF EXISTS`, so SQLite B-tree
- *      page freeing never runs inside the cutover transaction.
+ *      all tables (renewing the lease periodically during read-only passes).
+ *      If a concurrent legacy write landed during the online bulk copy before
+ *      the freeze, catches up ONLY the changed/missing delta rows while frozen
+ *      and re-verifies. A freeze found on entry belongs to a migrator that died
+ *      before its `finally`: once this run owns the lease it lifts it
+ *      ([releaseStaleFreeze]) and copies online like any first attempt.
+ *   6. Finalizes in one atomic `/tx` whose cost is independent of the data
+ *      (O(schema)): it checks the lease epoch, `meta.dropping = 2`, single-row
+ *      `hog_catalog <-> meta` parity and `PRAGMA foreign_keys = 1`, records
+ *      `version = 1` in `hog_schema_migrations`, deletes the single `meta` row
+ *      and renames every legacy data table to [reclaimName]. The empty `meta`
+ *      table stays as the fence for legacy code: `createCatalog` refuses
+ *      (`META_TABLE_EXISTS_SQL`), writes fail `NAME_GUARD_SQL`, reads of `meta`
+ *      find no row, and every other legacy read fails to prepare on a renamed
+ *      table, so no legacy read is served from a table being reclaimed. This
+ *      server's store answers all of them 503 (`HogliteCatalogStore.migrationRefusal`).
+ *      A cutover whose answer is lost is resolved by reading the tenant
+ *      ([cutoverOwner]). On any other non-finalizing exit
+ *      [unfreezeAndReleaseLease] unfreezes (`meta.dropping = 0`) and releases
+ *      the lease, guarded on `version = 1` being absent and on our epoch.
+ *   7. Only when asked (`reclaimLegacy`, off by default, see [ensureMigrated]):
+ *      reclaims the renamed legacy tables plus `hog_migration_epoch` via
+ *      [reclaimLegacyTables] in bounded resumable row-delete batches followed
+ *      by empty-table `DROP TABLE IF EXISTS`, so SQLite B-tree page freeing
+ *      never runs inside the cutover transaction.
  */
 internal object HogliteMigrations {
     private val log = KotlinLogging.logger {}
@@ -108,13 +123,19 @@ internal object HogliteMigrations {
     private const val DEFAULT_LEASE_WAIT_TIMEOUT_MS: Long = 45_000L
     private const val CID: Long = HogliteConvergedSchema.CATALOG_ID
 
+    /** Prefix of a legacy data table's name between cutover and its reclamation. */
+    const val RECLAIM_PREFIX: String = "legacy_reclaim_"
+
     /**
      * Sentinel stored in legacy `meta.dropping` during the final catch-up,
      * verification, and cutover window. Every legacy writer (including older
      * replicas predating this migration) enforces `meta.dropping = 0` in
      * `HogliteCatalogStore.DROP_FENCE_SQL`, while a real `dropCatalog` uses `1`.
+     * This server's store answers such a write 503 rather than a drop's 404
+     * (`HogliteCatalogStore.migrationRefusal`) and refuses a drop; namespace-fenced
+     * reads keep serving, as unfenced ones do, since nothing changes under the freeze.
      */
-    private const val MIGRATING_DROP_FENCE: Long = 2L
+    private const val MIGRATING_DROP_FENCE: Long = HogliteCatalogStore.MIGRATING_DROP_FENCE
     private const val EPOCH_TABLE_DDL: String =
         "CREATE TABLE IF NOT EXISTS hog_migration_epoch(" +
             "id INTEGER PRIMARY KEY CHECK (id = 1), " +
@@ -182,9 +203,10 @@ internal object HogliteMigrations {
                 "VALUES (?, 'converged_hog_schema', ${HogliteSchema.NOW_SQL})",
             LATEST_VERSION,
         )
-        // Create the empty legacy `meta` fence table (0 rows) so an older legacy replica
-        // attempting createCatalog (META_TABLE_EXISTS_SQL), dropCatalog (empty meta refused),
-        // legacy writes (NAME_GUARD_SQL/DROP_FENCE_SQL), or legacy reads (0 rows) is refused.
+        // Create the empty legacy `meta` fence table (0 rows) so an older legacy replica's
+        // createCatalog (META_TABLE_EXISTS_SQL), dropCatalog (empty meta refused) and writes
+        // (NAME_GUARD_SQL/DROP_FENCE_SQL) are refused. Its reads of `meta` find no row, and its
+        // reads of any other legacy table fail to prepare: a fresh tenant has none.
         tx.add(
             "CREATE TABLE IF NOT EXISTS ${HogliteConvergedSchema.LEGACY_FENCE_TABLE}(" +
                 "id INTEGER PRIMARY KEY CHECK (id = 1), " +
@@ -234,17 +256,24 @@ internal object HogliteMigrations {
      * Ensure [tenant] is at [LATEST_VERSION], migrating it in-place from the
      * legacy 22-table schema if needed. Safe to retry after any interruption
      * and safe under concurrent calls from multiple replicas.
+     *
+     * Reclaiming the legacy tables is a separate, explicit step, off unless
+     * [reclaimLegacy] asks for it (here, or [reclaimLegacyTables] directly):
+     * no runtime reads the converged schema yet, and until reclaim runs the
+     * legacy data is intact under its `legacy_reclaim_*` names, so an operator
+     * can still undo a cutover. With [reclaimLegacy], a [TenantSchemaState.Current]
+     * tenant resumes an interrupted reclaim (a no-op when clean).
      */
     fun ensureMigrated(
         client: HogliteClient,
         tenant: String,
         pageSize: Int = DEFAULT_PAGE_SIZE,
+        reclaimLegacy: Boolean = false,
     ): MigrationOutcome {
         require(pageSize > 0) { "pageSize must be positive" }
         return when (val state = inspectState(client, tenant)) {
             is TenantSchemaState.Current -> {
-                // Resume any interrupted post-cutover legacy table reclamation (O(1) no-op when clean).
-                reclaimLegacyTables(client, tenant, pageSize)
+                if (reclaimLegacy) reclaimLegacyTables(client, tenant, pageSize)
                 MigrationOutcome.ALREADY_CURRENT
             }
             is TenantSchemaState.Unbootstrapped ->
@@ -254,16 +283,18 @@ internal object HogliteMigrations {
                     "tenant '$tenant' has schema version ${state.version}, " +
                         "newer than supported version $LATEST_VERSION",
                 )
-            is TenantSchemaState.Legacy -> migrateLegacyToV1(client, tenant, pageSize)
+            is TenantSchemaState.Legacy -> migrateLegacyToV1(client, tenant, pageSize, reclaimLegacy = reclaimLegacy)
         }
     }
 
     /**
      * Execute the legacy-to-V1 migration for [tenant].
      *
-     * Exposed `internal` with optional [beforeFinalize] and [afterCopyStep]
-     * test hooks so integration tests can deterministically rehearse in-place
-     * writes, legacy expiry deletes, and peer completion races mid-migration.
+     * Exposed `internal` with optional test hooks ([beforeFinalize],
+     * [afterCatalogCopy], [afterVerify] and the others) so integration tests
+     * can deterministically rehearse in-place writes, legacy expiry deletes,
+     * and peer completion races mid-migration. [reclaimLegacy] as in
+     * [ensureMigrated].
      */
     internal fun migrateLegacyToV1(
         client: HogliteClient,
@@ -281,7 +312,7 @@ internal object HogliteMigrations {
         onVerifyPage: ((attempt: Int) -> Unit)? = null,
         afterVerify: ((attempt: Int) -> Unit)? = null,
         afterFinalizeBeforeMark: (() -> Unit)? = null,
-        reclaimLegacy: Boolean = true,
+        reclaimLegacy: Boolean = false,
     ): MigrationOutcome {
         try {
             ensureConvergedDdl(client, tenant)
@@ -324,6 +355,7 @@ internal object HogliteMigrations {
                         )
                     currentLease = lease
                     activeLease.set(lease)
+                    if (!frozen) releaseStaleFreeze(client, tenant, colsByTable)
 
                     // On frozen catch-up attempts (attempt > 1 while meta.dropping = 2), copy ONLY
                     // rows missing or modified since Phase 1 so we never replay the entire bulk
@@ -356,7 +388,7 @@ internal object HogliteMigrations {
                     copyNamespaces(client, tenant, legacyTables, colsByTable)
                     copyTablesAndStats(client, tenant, legacyTables, colsByTable)
                     copyTableVersions(client, tenant, legacyTables)
-                    copyColumns(client, tenant, legacyTables)
+                    copyColumns(client, tenant, legacyTables, pageSize)
                     copyPartitionSpecs(client, tenant, legacyTables, pageSize)
                     copySortSpecs(client, tenant, legacyTables, pageSize)
                     copyTableLayouts(client, tenant, legacyTables)
@@ -378,7 +410,7 @@ internal object HogliteMigrations {
                     copyOffsets(client, tenant, legacyTables)
                     copyRemovals(client, tenant, legacyTables, colsByTable, pageSize, deltaOnly = deltaOnly)
                     copyMaintenanceRuns(client, tenant, legacyTables, pageSize, deltaOnly = deltaOnly)
-                    copyTableCreations(client, tenant, legacyTables)
+                    copyTableCreations(client, tenant, legacyTables, pageSize)
                     copyCommitReceipts(client, tenant, legacyTables, pageSize, deltaOnly = deltaOnly)
                     copyUploads(client, tenant, legacyTables, pageSize, deltaOnly = deltaOnly)
                     copyCompactionClaims(client, tenant, legacyTables)
@@ -402,8 +434,8 @@ internal object HogliteMigrations {
                     )
                     afterVerify?.invoke(attempt)
 
-                    finalizeMigrationToV1(client, tenant, colsByTable, lease)
-                    afterFinalizeBeforeMark?.invoke()
+                    val cutover =
+                        finalizeMigrationToV1(client, tenant, legacyTables, colsByTable, lease, afterFinalizeBeforeMark)
                     finalized = true
                     if (reclaimLegacy) {
                         try {
@@ -418,9 +450,10 @@ internal object HogliteMigrations {
                         }
                     }
                     log.info {
-                        "migrated hoglite tenant '$tenant' to converged schema v$LATEST_VERSION (attempt $attempt)"
+                        "migrated hoglite tenant '$tenant' to converged schema v$LATEST_VERSION " +
+                            "(attempt $attempt, $cutover)"
                     }
-                    return MigrationOutcome.MIGRATED_FROM_LEGACY
+                    return cutover
                 } catch (_: AlreadyMigratedByPeerException) {
                     currentLease = null
                     log.info { "hoglite tenant '$tenant' was already migrated to v$LATEST_VERSION by another replica" }
@@ -494,7 +527,7 @@ internal object HogliteMigrations {
         val statements = mutableListOf<HogliteStatement>()
         // Create the migration ledger first and guard version = 1 not applied so a lagging
         // migrator cannot recreate hog_migration_epoch on a tenant already at v1 (where the
-        // 1-row `meta` table is retained as the legacy-replica fence).
+        // empty `meta` table is retained as the legacy-replica fence).
         statements += HogliteStatement(HogliteConvergedSchema.DDL.first())
         statements +=
             HogliteStatement(
@@ -714,60 +747,31 @@ internal object HogliteMigrations {
     }
 
     /**
-     * Recover a legacy tenant left frozen (`meta.dropping = 2`) by a migrator
-     * process that crashed hard after freezing and skipped `finally`.
+     * Lift a write freeze (`meta.dropping = 2`) this run did not set, once it
+     * owns the lease: one left by a migrator that died between its freeze and
+     * its `finally`. The lease is ours, so whoever froze has lost it (its later
+     * writes and its cutover fail their epoch guards in [runMigrationTx] and
+     * [finalizeMigrationToV1]), and the freeze protects nothing; the bulk copy
+     * that follows is online, so legacy writers get their availability back for
+     * its whole length and the freeze is set again, by this run, only for
+     * verification and cutover. Copying under the stale freeze in delta mode
+     * would also be correct, but would keep the catalog refusing writes for the
+     * full copy of a tenant nobody had copied yet.
      *
-     * Atomically verifies that the migration has not finalized, that the
-     * previous owner's lease has expired (or is unowned), advances the monotonic
-     * fencing `epoch` so the dead process can never land a late write or cutover
-     * if it wakes up, clears `owner_id`/`lease_expires_at`, and restores
-     * `meta.dropping = 0` ONLY when `meta.dropping = 2` (never touching a real
-     * `dropCatalog` holding `dropping = 1` or an active unexpired migration lease).
-     *
-     * @return `true` if a stale migration freeze was recovered; `false` if no
-     *         stale freeze was present or an active lease/real drop owns the tenant.
+     * Same guards as every copy transaction (v1 not recorded, our epoch); the
+     * update touches only `dropping = 2`, never a real drop's `1`.
      */
-    internal fun recoverExpiredFreeze(
+    private fun releaseStaleFreeze(
         client: HogliteClient,
         tenant: String,
-    ): Boolean {
-        val statements =
-            listOf(
-                HogliteStatement(
-                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'meta'",
-                    expectScalarInt = 1L,
-                ),
-                HogliteStatement(
-                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'hog_migration_epoch'",
-                    expectScalarInt = 1L,
-                ),
-                HogliteStatement(
-                    "SELECT COUNT(*) FROM hog_schema_migrations WHERE version = ?",
-                    listOf(LATEST_VERSION),
-                    expectScalarInt = 0L,
-                ),
-                HogliteStatement(
-                    "UPDATE hog_migration_epoch " +
-                        "SET epoch = epoch + 1, owner_id = NULL, lease_expires_at = NULL " +
-                        "WHERE id = 1 " +
-                        "AND (owner_id IS NULL OR lease_expires_at IS NULL " +
-                        "OR lease_expires_at <= ${HogliteSchema.NOW_SQL})",
-                    expectAffected = 1L,
-                ),
-                HogliteStatement(
-                    "UPDATE meta SET dropping = 0 WHERE id = 1 AND dropping = ?",
-                    listOf(MIGRATING_DROP_FENCE),
-                    expectAffected = 1L,
-                ),
-            )
-        return try {
-            client.tx(tenant, "mig-v1-recover-freeze-${UUID.randomUUID()}", null, statements)
-            log.warn { "recovered expired migration write freeze (meta.dropping = 2 -> 0) on hoglite tenant '$tenant'" }
-            true
-        } catch (_: HogliteGuardFailure) {
-            false
-        } catch (r: HogliteRejected) {
-            if (isMissingLegacyTableRejection(r)) false else throw r
+        colsByTable: Map<String, Set<String>>,
+    ) {
+        if ("dropping" !in (colsByTable["meta"] ?: emptySet())) return
+        val tx = HogliteTx()
+        tx.add("UPDATE meta SET dropping = 0 WHERE id = 1 AND dropping = ?", MIGRATING_DROP_FENCE)
+        val res = runMigrationTx(client, tenant, "mig-v1-release-stale-freeze", tx)
+        if (res[0].affected > 0L) {
+            log.warn { "lifted a stale migration write freeze (meta.dropping = 2) on hoglite tenant '$tenant'" }
         }
     }
 
@@ -1261,12 +1265,40 @@ internal object HogliteMigrations {
         runMigrationTx(client, tenant, "mig-v1-table-versions", tx)
     }
 
+    /**
+     * Paged copy of `columns` -> `hog_column`, one transaction per page of
+     * [pageSize] table ids. `columns` holds a row per field per schema version
+     * of every table, so its row count grows with width times ALTER history.
+     *
+     * What this bounds: the number of TABLES per transaction, so the cost of a
+     * catalog with many tables is split. What it does not bound: the rows in a
+     * page (a page of [pageSize] wide tables with long histories is still one
+     * statement over all their column rows), and a single table is never
+     * split, however wide. That is deliberate: a page holds whole tables so
+     * the end-then-insert of a table's live rows never straddles two
+     * transactions; splitting a table would let a live row be inserted while
+     * the row whose ordinal it reuses is still live, which the live-ordinal
+     * unique index refuses. A table wide enough to cross hoglited's 5 s
+     * deadline alone fails this copy (a `query_timeout` rejection, not data
+     * loss); lower [pageSize] for a catalog of many wide tables.
+     */
     private fun copyColumns(
         client: HogliteClient,
         tenant: String,
         legacyTables: Set<String>,
+        pageSize: Int,
     ) {
         if ("columns" !in legacyTables) return
+        val distinct = "SELECT DISTINCT table_id FROM columns WHERE table_id > ?"
+        forEachTableIdPage(client, tenant, distinct, pageSize) { lo, hi -> copyColumnsPage(client, tenant, lo, hi) }
+    }
+
+    private fun copyColumnsPage(
+        client: HogliteClient,
+        tenant: String,
+        lo: Long,
+        hi: Long,
+    ) {
         val tx = HogliteTx()
         tx.add(
             """UPDATE hog_column SET end_snapshot = (
@@ -1275,7 +1307,7 @@ internal object HogliteMigrations {
                       AND c.field_id = hog_column.field_id
                       AND c.begin_snapshot = hog_column.begin_snapshot
                )
-               WHERE catalog_id = 1 AND end_snapshot IS NULL
+               WHERE catalog_id = 1 AND table_id BETWEEN ? AND ? AND end_snapshot IS NULL
                  AND EXISTS (
                      SELECT 1 FROM columns c
                       WHERE c.table_id = hog_column.table_id
@@ -1283,6 +1315,8 @@ internal object HogliteMigrations {
                         AND c.begin_snapshot = hog_column.begin_snapshot
                         AND c.end_snapshot IS NOT NULL
                  )""",
+            lo,
+            hi,
         )
         tx.add(
             """INSERT INTO hog_column(
@@ -1292,7 +1326,8 @@ internal object HogliteMigrations {
                SELECT 1, c.table_id, c.field_id, c.begin_snapshot, c.end_snapshot,
                       c.name, c.type, c.type_params_json, c.nullable, c.ordinal, c.parent_field_id, c.comment
                  FROM columns c
-                WHERE EXISTS (SELECT 1 FROM hog_table ht WHERE ht.catalog_id = 1 AND ht.table_id = c.table_id)
+                WHERE c.table_id BETWEEN ? AND ?
+                  AND EXISTS (SELECT 1 FROM hog_table ht WHERE ht.catalog_id = 1 AND ht.table_id = c.table_id)
                ON CONFLICT(catalog_id, table_id, field_id, begin_snapshot) DO UPDATE SET
                    end_snapshot = excluded.end_snapshot,
                    name = excluded.name,
@@ -1302,8 +1337,36 @@ internal object HogliteMigrations {
                    ordinal = excluded.ordinal,
                    parent_field_id = excluded.parent_field_id,
                    comment = excluded.comment""",
+            lo,
+            hi,
         )
         runMigrationTx(client, tenant, "mig-v1-columns", tx)
+    }
+
+    /**
+     * Walk the distinct `table_id`s [distinctSql] yields (one `?`, the
+     * exclusive cursor; it must read an index whose prefix is `table_id`) in
+     * pages of [pageSize], calling [block] with each page's inclusive range.
+     */
+    private fun forEachTableIdPage(
+        client: HogliteClient,
+        tenant: String,
+        distinctSql: String,
+        pageSize: Int,
+        block: (lo: Long, hi: Long) -> Unit,
+    ) {
+        val limit = pageSize.coerceAtLeast(1)
+        var cursor = Long.MIN_VALUE
+        while (true) {
+            maybeRenewLease(client, tenant)
+            val ids =
+                client.query(tenant, "$distinctSql ORDER BY table_id LIMIT ?", listOf(cursor, limit.toLong()))
+                    .rows.map { it[0].asLong() }
+            if (ids.isEmpty()) break
+            block(ids.first(), ids.last())
+            cursor = ids.last()
+            if (ids.size < limit) break
+        }
     }
 
     /**
@@ -2078,6 +2141,7 @@ internal object HogliteMigrations {
         deltaOnly: Boolean = false,
     ) {
         if ("removals" !in legacyTables) return
+        syncRemovalSequence(client, tenant)
         val rCols = colsByTable["removals"] ?: emptySet()
         val schedExpr =
             if ("scheduled_at" in rCols) "COALESCE(scheduled_at, queued_at)" else "queued_at"
@@ -2200,6 +2264,36 @@ internal object HogliteMigrations {
         }
     }
 
+    /**
+     * Carry `removals`' AUTOINCREMENT high-water mark (`sqlite_sequence`) to
+     * `hog_file_removal`, never lowering it. Copying rows with explicit ids
+     * leaves the destination's mark at the highest id COPIED, but the drained
+     * ledger purge deletes rows, the newest included, and a containment mark's
+     * race arm reads only ids above its watermark (`HogliteSchema`'s `removals`),
+     * so an id issued and purged before the migration must not be issued again.
+     * Rerun on every attempt (a frozen catch-up included);
+     * [verifyBoundedMetadataTables] checks it under the freeze. `removals` is
+     * the only legacy AUTOINCREMENT table: `maintenance_runs` reuses ids already,
+     * so there is no mark to carry for `hog_maintenance_run`.
+     */
+    private fun syncRemovalSequence(
+        client: HogliteClient,
+        tenant: String,
+    ) {
+        val tx = HogliteTx()
+        tx.add(
+            "UPDATE sqlite_sequence SET seq = (SELECT seq FROM sqlite_sequence WHERE name = 'removals') " +
+                "WHERE name = 'hog_file_removal' " +
+                "AND seq < (SELECT seq FROM sqlite_sequence WHERE name = 'removals')",
+        )
+        tx.add(
+            "INSERT INTO sqlite_sequence(name, seq) " +
+                "SELECT 'hog_file_removal', seq FROM sqlite_sequence WHERE name = 'removals' " +
+                "AND NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = 'hog_file_removal')",
+        )
+        runMigrationTx(client, tenant, "mig-v1-removal-seq", tx)
+    }
+
     private fun copyMaintenanceRuns(
         client: HogliteClient,
         tenant: String,
@@ -2317,12 +2411,63 @@ internal object HogliteMigrations {
         }
     }
 
+    /**
+     * Paged copy of `table_creations` -> `hog_table_creation`, keyed on
+     * `operation`. A staged create carries its whole file list in `files_json`
+     * (and its definition in `definition_json`), so a few rows can be many MiB:
+     * each transaction copies a run of operations whose summed lengths stay
+     * under [MAX_BATCH_EST_BYTES] (one oversized row goes alone), read from a
+     * key-only page of [pageSize] rows.
+     */
     private fun copyTableCreations(
         client: HogliteClient,
         tenant: String,
         legacyTables: Set<String>,
+        pageSize: Int,
     ) {
         if ("table_creations" !in legacyTables) return
+        val limit = pageSize.coerceAtLeast(1)
+        val keySql =
+            "SELECT operation, COALESCE(length(CAST(files_json AS BLOB)), 0) + " +
+                "COALESCE(length(CAST(definition_json AS BLOB)), 0) " +
+                "FROM table_creations"
+        var cursor: String? = null
+        while (true) {
+            maybeRenewLease(client, tenant)
+            val rows =
+                if (cursor == null) {
+                    client.query(tenant, "$keySql ORDER BY operation LIMIT ?", listOf(limit.toLong())).rows
+                } else {
+                    client.query(
+                        tenant,
+                        "$keySql WHERE operation > ? ORDER BY operation LIMIT ?",
+                        listOf(cursor, limit.toLong()),
+                    ).rows
+                }
+            if (rows.isEmpty()) break
+            var chunkStart = 0
+            var chunkBytes = 0L
+            for (i in rows.indices) {
+                val bytes = rows[i][1].asLong()
+                if (i > chunkStart && chunkBytes + bytes > MAX_BATCH_EST_BYTES) {
+                    copyTableCreationRange(client, tenant, rows[chunkStart][0].asString(), rows[i - 1][0].asString())
+                    chunkStart = i
+                    chunkBytes = 0L
+                }
+                chunkBytes += bytes
+            }
+            copyTableCreationRange(client, tenant, rows[chunkStart][0].asString(), rows.last()[0].asString())
+            cursor = rows.last()[0].asString()
+            if (rows.size < limit) break
+        }
+    }
+
+    private fun copyTableCreationRange(
+        client: HogliteClient,
+        tenant: String,
+        lo: String,
+        hi: String,
+    ) {
         val tx = HogliteTx()
         tx.add(
             """INSERT INTO hog_table_creation(
@@ -2331,7 +2476,7 @@ internal object HogliteMigrations {
                )
                SELECT 1, operation, namespace_id, definition_json, table_uuid, write_path,
                       state, expires_at, files_json, snapshot_id, schema_version, reason
-                 FROM table_creations WHERE 1 = 1
+                 FROM table_creations WHERE operation BETWEEN ? AND ?
                ON CONFLICT(catalog_id, operation_id) DO UPDATE SET
                    state = excluded.state,
                    expires_at = excluded.expires_at,
@@ -2339,6 +2484,8 @@ internal object HogliteMigrations {
                    snapshot_id = excluded.snapshot_id,
                    schema_version = excluded.schema_version,
                    reason = excluded.reason""",
+            lo,
+            hi,
         )
         runMigrationTx(client, tenant, "mig-v1-table-creations", tx)
     }
@@ -2911,6 +3058,28 @@ internal object HogliteMigrations {
             }
         }
 
+        if ("columns" in legacyTables) {
+            // Paged by table id like copyColumns, for the same reason (row count = width x history).
+            forEachTableIdPage(
+                client,
+                tenant,
+                "SELECT DISTINCT table_id FROM hog_column WHERE catalog_id = 1 AND table_id > ?",
+                pageSize,
+            ) { lo, hi ->
+                val colTx = HogliteTx()
+                colTx.add(
+                    "DELETE FROM hog_column WHERE catalog_id = 1 AND table_id BETWEEN ? AND ? " +
+                        "AND NOT EXISTS (SELECT 1 FROM columns c " +
+                        "WHERE c.table_id = hog_column.table_id " +
+                        "AND c.field_id = hog_column.field_id " +
+                        "AND c.begin_snapshot = hog_column.begin_snapshot)",
+                    lo,
+                    hi,
+                )
+                runMigrationTx(client, tenant, "mig-v1-prune-columns", colTx)
+            }
+        }
+
         val tx = HogliteTx()
         if ("table_versions" in legacyTables) {
             tx.add(
@@ -2918,15 +3087,6 @@ internal object HogliteMigrations {
                     "AND NOT EXISTS (SELECT 1 FROM table_versions tv " +
                     "WHERE tv.table_id = hog_table_version.table_id " +
                     "AND tv.begin_snapshot = hog_table_version.begin_snapshot)",
-            )
-        }
-        if ("columns" in legacyTables) {
-            tx.add(
-                "DELETE FROM hog_column WHERE catalog_id = 1 " +
-                    "AND NOT EXISTS (SELECT 1 FROM columns c " +
-                    "WHERE c.table_id = hog_column.table_id " +
-                    "AND c.field_id = hog_column.field_id " +
-                    "AND c.begin_snapshot = hog_column.begin_snapshot)",
             )
         }
         if ("partition_specs" in legacyTables) {
@@ -2987,14 +3147,16 @@ internal object HogliteMigrations {
     }
 
     /**
-     * Phase 3: verify full row-level parity across every legacy table while
-     * legacy writes are frozen (`meta.dropping = 2`), so [finalizeMigrationToV1]
-     * stays strictly O(1).
+     * Phase 3: verify parity across every legacy table while legacy writes are
+     * frozen (`meta.dropping = 2`), so [finalizeMigrationToV1] checks only the
+     * single `meta` row.
      *
      * Every growable table (`files`, `dvs`, `removals`, `snapshots`, `changes`,
-     * `receipts`, `maintenance_runs`) is verified in bounded [pageSize] pages
-     * with periodic lease renewal; bounded metadata tables are verified via
-     * read-only queries under the same freeze.
+     * `receipts`, `maintenance_runs`, `uploads`) is verified in both directions
+     * in bounded [pageSize] pages with periodic lease renewal, on the columns
+     * the copy can change; bounded metadata tables
+     * ([verifyBoundedMetadataTables]) by row count plus a column comparison
+     * per table, one read-only statement each.
      */
     private fun verifyFrozenParityPaged(
         client: HogliteClient,
@@ -3667,6 +3829,13 @@ internal object HogliteMigrations {
                 )
             }
         }
+        if ("removals" in legacyTables) {
+            checkZero(
+                "SELECT CASE WHEN COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'hog_file_removal'), 0) >= " +
+                    "COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'removals'), 0) THEN 0 ELSE 1 END",
+                "hog_file_removal id sequence is behind legacy removals",
+            )
+        }
         if ("offsets" in legacyTables) {
             checkZero(
                 """SELECT COUNT(*) FROM offsets o
@@ -3781,8 +3950,8 @@ internal object HogliteMigrations {
     }
 
     /**
-     * Phase 4: strictly O(1) atomic cutover transaction while legacy writes
-     * remain frozen (`meta.dropping = 2`).
+     * Phase 4: the atomic cutover transaction, while legacy writes remain
+     * frozen (`meta.dropping = 2`). Its cost does not depend on the data.
      *
      * Checks only:
      *  - `hog_schema_migrations` has no v1 row,
@@ -3791,15 +3960,23 @@ internal object HogliteMigrations {
      *    [verifyFrozenParityPaged] and was not replaced by `dropCatalog`),
      *  - single-row `hog_catalog <-> meta` counter/option parity (`c.dropping = 0`),
      *  - `PRAGMA foreign_keys = 1`,
-     * then records `version = 1` in `hog_schema_migrations` and drops all legacy
-     * tables plus `hog_migration_epoch`.
+     * then records `version = 1`, deletes the `meta` row and renames each legacy
+     * data table to [reclaimName] (schema-only work); [reclaimLegacyTables]
+     * deletes their rows and drops them later.
+     *
+     * [afterApply] is a test hook run after the transaction answered. A
+     * [HoglakeException.BackendUnavailable] from the transaction (a lost
+     * answer is a [HoglakeException.CommitOutcomeUnknown]) or the hook is
+     * resolved by [cutoverOwner]; returns the outcome to report.
      */
     private fun finalizeMigrationToV1(
         client: HogliteClient,
         tenant: String,
+        legacyTables: Set<String>,
         colsByTable: Map<String, Set<String>>,
         lease: ActiveLease,
-    ) {
+        afterApply: (() -> Unit)? = null,
+    ): MigrationOutcome {
         val statements = mutableListOf<HogliteStatement>()
         val guardHandlers = mutableMapOf<Int, () -> RuntimeException>()
 
@@ -3883,23 +4060,77 @@ internal object HogliteMigrations {
             )
         // Delete the single legacy `meta` row while keeping the empty `meta` table in place:
         // legacy createCatalog sees `meta` exists (AlreadyExists), legacy dropCatalog refuses an
-        // empty `meta` table (BackendUnavailable / NAME_GUARD_SQL), and every legacy read/write
-        // refuses immediately (0 rows) before touching any legacy table being reclaimed.
+        // empty `meta` table (BackendUnavailable / NAME_GUARD_SQL), legacy writes fail
+        // NAME_GUARD_SQL, and legacy reads of `meta` find no row. Reads that never touch `meta`
+        // are what the renames below refuse.
         statements +=
             HogliteStatement(
                 "DELETE FROM ${HogliteConvergedSchema.LEGACY_FENCE_TABLE} WHERE id = 1",
                 expectAffected = 1L,
             )
+        // Move every legacy data table out of the names legacy code reads, in the same
+        // transaction: a legacy read that never touches `meta` (any replica version) now fails
+        // to prepare instead of answering from tables reclaimLegacyTables() is emptying batch by
+        // batch. RENAME rewrites the schema only (O(schema), no rows), children's FOREIGN KEY
+        // clauses included.
+        for (table in HogliteConvergedSchema.LEGACY_TABLES_DROP_ORDER) {
+            if (table in legacyTables) {
+                statements += HogliteStatement("ALTER TABLE $table RENAME TO ${reclaimName(table)}")
+            }
+        }
 
         // Intentionally NO DROP TABLE inside cutover: SQLite B-tree page reclamation is O(pages)
         // and runs post-cutover in bounded batches via reclaimLegacyTables().
         try {
             client.tx(tenant, "mig-v1-finalize-${UUID.randomUUID()}", null, statements)
+            afterApply?.invoke()
         } catch (g: HogliteGuardFailure) {
             throw guardHandlers[g.statementIndex]?.invoke()
                 ?: ConcurrentLegacyWriteException("finalization guard ${g.statementIndex} failed: ${g.message}")
+        } catch (e: HoglakeException.BackendUnavailable) {
+            // The answer was lost (CommitOutcomeUnknown is a BackendUnavailable) or the call failed
+            // where it may have applied. The tenant says which: v1 recorded means the cutover
+            // landed, and no finalize but ours can have landed while our epoch still owns the lease.
+            // Not recorded: rethrow; the caller's finally unfreezes under our epoch and the v1
+            // absence, so a finalize still in flight either lands first (and the unfreeze no-ops)
+            // or fails its epoch guard after the release.
+            val resolved = runCatching { cutoverOwner(client, tenant, lease) }.getOrNull() ?: throw e
+            log.warn(e) { "hoglite tenant '$tenant' cutover answer was lost; re-read shows it applied" }
+            return resolved
         }
+        return MigrationOutcome.MIGRATED_FROM_LEGACY
     }
+
+    /**
+     * After a cutover whose answer was lost: null when v1 is not recorded,
+     * [MigrationOutcome.MIGRATED_FROM_LEGACY] when it is and [lease] still owns
+     * the epoch (the cutover was ours), [MigrationOutcome.ALREADY_CURRENT] when
+     * a peer superseded the lease and cut over itself. The attribution is
+     * best-effort: if a peer's reclaim dropped `hog_migration_epoch` before
+     * this read, our own cutover is reported as ALREADY_CURRENT. The tenant's
+     * state is the same either way.
+     */
+    private fun cutoverOwner(
+        client: HogliteClient,
+        tenant: String,
+        lease: ActiveLease,
+    ): MigrationOutcome? {
+        if (inspectState(client, tenant) !is TenantSchemaState.Current) return null
+        val ours =
+            try {
+                client.query(
+                    tenant,
+                    "SELECT COUNT(*) FROM hog_migration_epoch WHERE id = 1 AND epoch = ? AND owner_id = ?",
+                    listOf(lease.epoch, lease.ownerId),
+                ).firstRow()!![0].asLong() == 1L
+            } catch (r: HogliteRejected) {
+                if (isMissingLegacyTableRejection(r)) false else throw r
+            }
+        return if (ours) MigrationOutcome.MIGRATED_FROM_LEGACY else MigrationOutcome.ALREADY_CURRENT
+    }
+
+    /** The name a legacy data table carries from cutover until [reclaimLegacyTables] drops it. */
+    internal fun reclaimName(legacyTable: String): String = "$RECLAIM_PREFIX$legacyTable"
 
     /**
      * Phase 5: post-cutover, resumable reclamation of all 21 legacy data/history
@@ -3909,14 +4140,18 @@ internal object HogliteMigrations {
      * can never touch an unmigrated tenant. Deletes rows in bounded [pageSize]
      * batches before issuing `DROP TABLE IF EXISTS` on each now-empty table so
      * SQLite never walks a large B-tree inside one write deadline. Retains the
-     * 1-row `meta` table (`dropping = 2`) as the permanent legacy-replica fence.
+     * empty `meta` table as the permanent legacy-replica fence.
      */
     internal fun reclaimLegacyTables(
         client: HogliteClient,
         tenant: String,
         pageSize: Int = DEFAULT_PAGE_SIZE,
     ) {
-        val reclaimable = HogliteConvergedSchema.LEGACY_TABLES_DROP_ORDER + "hog_migration_epoch"
+        // Cutover renames the legacy tables (finalizeMigrationToV1); the legacy names are
+        // listed too, so a tenant cut over without the rename is reclaimed the same way.
+        val reclaimable =
+            HogliteConvergedSchema.LEGACY_TABLES_DROP_ORDER.map(::reclaimName) +
+                HogliteConvergedSchema.LEGACY_TABLES_DROP_ORDER + "hog_migration_epoch"
         val placeholders = reclaimable.joinToString(",") { "?" }
         val existing =
             client.query(
@@ -3980,7 +4215,7 @@ internal object HogliteMigrations {
         prefix: String,
         tx: HogliteTx,
         requiredSchemaVersion: Long? = null,
-    ) {
+    ): List<HogliteQueryResult> {
         val guardStmts = mutableListOf<HogliteStatement>()
         val ledgerIdx = guardStmts.size
         guardStmts +=
@@ -4019,10 +4254,11 @@ internal object HogliteMigrations {
         }
         val statements = guardStmts + tx.statements()
         try {
-            client.tx(tenant, "$prefix-${UUID.randomUUID()}", null, statements)
+            val results = client.tx(tenant, "$prefix-${UUID.randomUUID()}", null, statements)
             if (lease != null) {
                 lease.lastRenewedNanos = System.nanoTime()
             }
+            return results.subList(guardStmts.size, results.size)
         } catch (g: HogliteGuardFailure) {
             when (g.statementIndex) {
                 ledgerIdx -> throw AlreadyMigratedByPeerException()

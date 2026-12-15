@@ -25,6 +25,7 @@ import com.posthog.hoglake.service.PatchField
 import com.posthog.hoglake.service.TableCreationDefinition
 import org.assertj.core.api.Assertions.assertThat
 import org.assertj.core.api.Assertions.assertThatThrownBy
+import org.assertj.core.api.Assertions.catchThrowable
 import org.junit.jupiter.api.AfterAll
 import org.junit.jupiter.api.BeforeAll
 import org.junit.jupiter.api.Tag
@@ -123,8 +124,29 @@ class HogliteMigrationsIntegrationTest {
                     mapOf("cid" to cid, "lo" to lower, "hi" to upper),
                 ) { HoglakeException.CommitConflict("stats insert failed") }
             }
-        // Fenced writeBatch returns caller-indexed results (4 statements, not 6).
+        // Fenced writeBatch returns caller-indexed results (4 statements, not the 7 sent).
         assertThat(writeResults).hasSize(4)
+
+        // A scalar guard on a predicate reads it as 1/0, as PostgresMetadataDb does with a boolean.
+        db.writeBatch(catalog, "mdb-bool-guard") {
+            expectOne(
+                "SELECT EXISTS (SELECT 1 FROM hog_catalog WHERE catalog_id = :cid)",
+                mapOf("cid" to cid),
+            ) { HoglakeException.CommitConflict("unexpected") }
+            expectZero(
+                "SELECT EXISTS (SELECT 1 FROM hog_catalog WHERE catalog_id = :cid AND name = 'nope')",
+                mapOf("cid" to cid),
+            ) { HoglakeException.CommitConflict("unexpected") }
+        }
+        assertThatThrownBy {
+            db.writeBatch(catalog, "mdb-bool-guard-fails") {
+                expectOne(
+                    "SELECT EXISTS (SELECT 1 FROM hog_catalog WHERE catalog_id = :cid AND name = 'nope')",
+                    mapOf("cid" to cid),
+                ) { HoglakeException.CommitConflict("false is 0") }
+            }
+        }.isInstanceOf(HoglakeException.CommitConflict::class.java)
+            .hasMessageContaining("false is 0")
 
         val reads =
             db.readBatch(catalog) {
@@ -147,7 +169,7 @@ class HogliteMigrationsIntegrationTest {
         assertThat(reads[2].singleRow().bytesOrNull("lower_bound")).isEqualTo(lower)
         assertThat(reads[2].singleRow().bytesOrNull("upper_bound")).isEqualTo(upper)
 
-        // Caller guard failure maps to the exact registered exception despite the 2 prepended fence guards.
+        // Caller guard failure maps to the exact registered exception despite the 3 prepended guards.
         assertThatThrownBy {
             db.writeBatch(catalog, "mdb-guard-fail") {
                 execute(
@@ -207,7 +229,7 @@ class HogliteMigrationsIntegrationTest {
         assertThat(HogliteMigrations.inspectState(engine.client, tenant))
             .isEqualTo(TenantSchemaState.Legacy)
 
-        val outcome = HogliteMigrations.ensureMigrated(engine.client, tenant, pageSize = 2)
+        val outcome = HogliteMigrations.ensureMigrated(engine.client, tenant, pageSize = 2, reclaimLegacy = true)
         assertThat(outcome).isEqualTo(MigrationOutcome.MIGRATED_FROM_LEGACY)
         assertThat(HogliteMigrations.inspectState(engine.client, tenant))
             .isEqualTo(TenantSchemaState.Current(HogliteMigrations.LATEST_VERSION))
@@ -216,7 +238,8 @@ class HogliteMigrationsIntegrationTest {
             engine.client.query(
                 tenant,
                 "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN (" +
-                    HogliteConvergedSchema.LEGACY_TABLES_DROP_ORDER.joinToString(",") { "'$it'" } + ")",
+                    HogliteConvergedSchema.LEGACY_TABLES_DROP_ORDER.joinToString(",") { "'$it'" } +
+                    ") OR name LIKE '${HogliteMigrations.RECLAIM_PREFIX}%'",
             ).rows.map { it[0].asString() }
         assertThat(remainingLegacy).isEmpty()
         val metaFenceRows =
@@ -973,6 +996,7 @@ class HogliteMigrationsIntegrationTest {
                     pageSize = 1,
                     leaseTtlSeconds = 30L,
                     leaseWaitTimeoutMs = 30_000L,
+                    reclaimLegacy = true,
                     afterVerify = { attempt ->
                         bMaxAttempt = attempt
                         if (attempt == 1) {
@@ -1126,13 +1150,13 @@ class HogliteMigrationsIntegrationTest {
                 },
                 afterVerify = { attempt ->
                     if (attempt == 2) {
-                        // Once frozen (meta.dropping = 2), any older legacy replica attempting to
-                        // mutate files (hydrator or commit) is refused at the database level by
-                        // HogliteCatalogStore.DROP_FENCE_SQL before cutover.
+                        // Once frozen (meta.dropping = 2), any legacy replica attempting to mutate
+                        // files (hydrator or commit) is refused at the database level by
+                        // HogliteCatalogStore.DROP_FENCE_SQL before cutover; this store answers 503.
                         assertThatThrownBy {
                             engine.store.hydratorMaintenance.rehydrateFailed(catalog, null, null)
-                        }.isInstanceOf(HoglakeException.NotFound::class.java)
-                            .hasMessageContaining("being dropped")
+                        }.isInstanceOf(HoglakeException.BackendUnavailable::class.java)
+                            .hasMessageContaining("being migrated")
                         olderHydratorRefused = true
 
                         assertThatThrownBy {
@@ -1159,8 +1183,8 @@ class HogliteMigrationsIntegrationTest {
                                         message = "late commit",
                                     ),
                             )
-                        }.isInstanceOf(HoglakeException.NotFound::class.java)
-                            .hasMessageContaining("being dropped")
+                        }.isInstanceOf(HoglakeException.BackendUnavailable::class.java)
+                            .hasMessageContaining("being migrated")
                         olderCommitRefused = true
                     }
                 },
@@ -1216,16 +1240,11 @@ class HogliteMigrationsIntegrationTest {
     }
 
     @Test
-    fun `crash skipping finally leaves freeze active until recoverExpiredFreeze clears expired lease`() {
-        val catalog = "mig-crash-${UUID.randomUUID().toString().take(8)}"
-        val tenant = HogliteConformanceEngine.TENANTS.tenantFor(catalog)
-        val dataPath = "s3://${HogliteConformanceEngine.DATA_BUCKET}/$catalog"
+    fun `rerun after a crashed migrator lifts its stale freeze before the online copy`() {
+        val (catalog, tenant, _) = seedLegacyWithFiles("mig-crash", files = 12)
 
-        engine.store.createCatalog(catalog, dataPath, "alice", "create")
-        engine.store.createNamespace(catalog, "ns", "alice", "ns")
-
-        // Simulate a hard process crash (SIGKILL / OOM) right after freezing meta.dropping = 2:
-        // DDL + active lease + meta.dropping = 2 are committed, and finally never runs.
+        // A hard crash (SIGKILL / OOM) right after the freeze: DDL, a live lease and
+        // meta.dropping = 2 are committed, and the migrator's finally never runs.
         HogliteMigrations.ensureConvergedDdl(engine.client, tenant)
         engine.client.tx(
             tenant,
@@ -1239,19 +1258,20 @@ class HogliteMigrationsIntegrationTest {
                 HogliteStatement("UPDATE meta SET dropping = 2 WHERE id = 1"),
             ),
         )
-
-        // While the lease is live, legacy writes stay fenced and recovery refuses to interfere.
+        // Frozen: a legacy write is refused, as retryable, not as a drop's 404.
         assertThatThrownBy {
             engine.store.createNamespace(catalog, "ns_blocked", "alice", "blocked")
-        }.isInstanceOf(HoglakeException.NotFound::class.java)
-            .hasMessageContaining("being dropped")
-        assertThat(HogliteMigrations.recoverExpiredFreeze(engine.client, tenant)).isFalse()
-        assertThat(
-            engine.client.query(tenant, "SELECT dropping FROM meta WHERE id = 1").firstRow()!![0].asLong(),
-        ).isEqualTo(2L)
+        }.isInstanceOf(HoglakeException.BackendUnavailable::class.java)
+            .hasMessageContaining("being migrated")
 
-        // Once the crashed replica's lease expires, recoverExpiredFreeze atomically advances
-        // epoch (fencing the dead owner) and restores meta.dropping = 0.
+        // While the dead owner's lease is live, a rerun waits for it and lifts nothing.
+        assertThatThrownBy {
+            HogliteMigrations.migrateLegacyToV1(engine.client, tenant, leaseWaitTimeoutMs = 300)
+        }.isInstanceOf(HoglakeException.BackendUnavailable::class.java)
+        assertThat(dropping(tenant)).isEqualTo(2L)
+
+        // Once the lease expires, the rerun owns it: the freeze is lifted before the bulk copy,
+        // so every attempt-1 file write runs with legacy writers admitted (dropping = 0).
         engine.client.tx(
             tenant,
             "expire-crashed-lease-${UUID.randomUUID()}",
@@ -1262,41 +1282,38 @@ class HogliteMigrationsIntegrationTest {
                 ),
             ),
         )
-        assertThat(HogliteMigrations.recoverExpiredFreeze(engine.client, tenant)).isTrue()
-        val epochRow =
-            engine.client.query(
+        val droppingAtFileWrites = mutableListOf<Long>()
+        var writeDuringCopy: Throwable? = null
+        val outcome =
+            HogliteMigrations.migrateLegacyToV1(
+                engine.client,
                 tenant,
-                "SELECT epoch, owner_id, lease_expires_at FROM hog_migration_epoch WHERE id = 1",
+                pageSize = 3,
+                beforeFileWrite = { attempt ->
+                    if (attempt == 1) droppingAtFileWrites += dropping(tenant)!!
+                },
+                afterCatalogCopy = { attempt ->
+                    if (attempt == 1) {
+                        writeDuringCopy =
+                            runCatching { engine.store.createNamespace(catalog, "ns_during_copy", "bob", "w") }
+                                .exceptionOrNull()
+                    }
+                },
             )
-                .firstRow()!!
-        assertThat(epochRow[0].asLong()).isEqualTo(2L)
-        assertThat(epochRow[1]).isNull()
-        assertThat(epochRow[2]).isNull()
-        assertThat(
-            engine.client.query(tenant, "SELECT dropping FROM meta WHERE id = 1").firstRow()!![0].asLong(),
-        ).isZero()
-
-        // Idempotent: a second call is a no-op and does not advance epoch further.
-        assertThat(HogliteMigrations.recoverExpiredFreeze(engine.client, tenant)).isFalse()
-        assertThat(
-            engine.client.query(tenant, "SELECT epoch FROM hog_migration_epoch WHERE id = 1").firstRow()!![0].asLong(),
-        ).isEqualTo(2L)
-
-        // Legacy writes immediately succeed again, and a later migration completes cleanly.
-        engine.store.createNamespace(catalog, "ns_after_crash", "alice", "resumed")
-        assertThat(HogliteMigrations.ensureMigrated(engine.client, tenant))
-            .isEqualTo(MigrationOutcome.MIGRATED_FROM_LEGACY)
+        assertThat(outcome).isEqualTo(MigrationOutcome.MIGRATED_FROM_LEGACY)
+        assertThat(droppingAtFileWrites).isNotEmpty().containsOnly(0L)
+        assertThat(writeDuringCopy).isNull()
         val db = HogliteMetadataDb(engine.client, HogliteConformanceEngine.TENANTS)
         val namespaces =
             db.query(catalog, "SELECT name FROM hog_namespace WHERE catalog_id = 1 ORDER BY name")
                 .rows.map { it.string("name") }
-        assertThat(namespaces).containsExactly("ns", "ns_after_crash")
+        assertThat(namespaces).containsExactly("ns", "ns_during_copy")
+        assertThat(count(db, catalog, "hog_data_file")).isEqualTo(12L)
 
-        // Real dropCatalog (meta.dropping = 1) must never be cleared by recoverExpiredFreeze.
+        // A real drop's fence (meta.dropping = 1) is never lifted: the rerun refuses as the drop's 404.
         val dropCat = "mig-realdrop-${UUID.randomUUID().toString().take(8)}"
         val dropTenant = HogliteConformanceEngine.TENANTS.tenantFor(dropCat)
-        val dropDataPath = "s3://${HogliteConformanceEngine.DATA_BUCKET}/$dropCat"
-        engine.store.createCatalog(dropCat, dropDataPath, "alice", "create")
+        engine.store.createCatalog(dropCat, "s3://${HogliteConformanceEngine.DATA_BUCKET}/$dropCat", "alice", "c")
         HogliteMigrations.ensureConvergedDdl(engine.client, dropTenant)
         engine.client.tx(
             dropTenant,
@@ -1310,10 +1327,10 @@ class HogliteMigrationsIntegrationTest {
                 HogliteStatement("UPDATE meta SET dropping = 1 WHERE id = 1"),
             ),
         )
-        assertThat(HogliteMigrations.recoverExpiredFreeze(engine.client, dropTenant)).isFalse()
-        assertThat(
-            engine.client.query(dropTenant, "SELECT dropping FROM meta WHERE id = 1").firstRow()!![0].asLong(),
-        ).isEqualTo(1L)
+        assertThatThrownBy { HogliteMigrations.migrateLegacyToV1(engine.client, dropTenant) }
+            .isInstanceOf(HoglakeException.NotFound::class.java)
+            .hasMessageContaining("being dropped")
+        assertThat(dropping(dropTenant)).isEqualTo(1L)
     }
 
     @Test
@@ -1372,22 +1389,36 @@ class HogliteMigrationsIntegrationTest {
         assertThat(outcome).isEqualTo(MigrationOutcome.MIGRATED_FROM_LEGACY)
         assertThat(HogliteMigrations.inspectState(engine.client, tenant))
             .isEqualTo(TenantSchemaState.Current(HogliteMigrations.LATEST_VERSION))
+        // Cutover renamed every legacy data table out of legacy code's reach; none is left under its name.
         val beforeResume =
             engine.client.query(
                 tenant,
-                "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('files', 'hog_migration_epoch')",
+                "SELECT name FROM sqlite_master WHERE type = 'table' " +
+                    "AND name IN ('files', '${HogliteMigrations.reclaimName("files")}', 'hog_migration_epoch')",
             ).rows.map { it[0].asString() }
-        assertThat(beforeResume).containsExactlyInAnyOrder("files", "hog_migration_epoch")
+        assertThat(beforeResume)
+            .containsExactlyInAnyOrder(HogliteMigrations.reclaimName("files"), "hog_migration_epoch")
 
-        // Next ensureMigrated detects v1 and completes post-cutover reclamation in bounded batches.
+        // Reclaim is an explicit step: a plain ensureMigrated on a v1 tenant leaves the renamed
+        // legacy tables in place (a cutover stays undoable until reclaim runs).
         assertThat(HogliteMigrations.ensureMigrated(engine.client, tenant, pageSize = 1))
+            .isEqualTo(MigrationOutcome.ALREADY_CURRENT)
+        assertThat(
+            engine.client.query(
+                tenant,
+                "SELECT COUNT(*) FROM ${HogliteMigrations.reclaimName("files")}",
+            ).firstRow()!![0].asLong(),
+        ).isEqualTo(3L)
+
+        // Asked for, ensureMigrated completes post-cutover reclamation in bounded batches.
+        assertThat(HogliteMigrations.ensureMigrated(engine.client, tenant, pageSize = 1, reclaimLegacy = true))
             .isEqualTo(MigrationOutcome.ALREADY_CURRENT)
         val afterResume =
             engine.client.query(
                 tenant,
-                "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN (" +
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND (name IN (" +
                     (HogliteConvergedSchema.LEGACY_TABLES_DROP_ORDER + "hog_migration_epoch")
-                        .joinToString(",") { "'$it'" } + ")",
+                        .joinToString(",") { "'$it'" } + ") OR name LIKE '${HogliteMigrations.RECLAIM_PREFIX}%')",
             ).rows
         assertThat(afterResume).isEmpty()
         assertThat(
@@ -1396,16 +1427,16 @@ class HogliteMigrationsIntegrationTest {
     }
 
     @Test
-    fun `ambiguous cutover response keeps legacy fence intact and refuses legacy reads writes and drop`() {
+    fun `cutover whose answer is lost resolves by re-reading the tenant and fences legacy callers`() {
         val catalog = "mig-ambig-${UUID.randomUUID().toString().take(8)}"
         val tenant = HogliteConformanceEngine.TENANTS.tenantFor(catalog)
         val dataPath = "s3://${HogliteConformanceEngine.DATA_BUCKET}/$catalog"
 
         engine.store.createCatalog(catalog, dataPath, "alice", "create")
 
-        // Simulate CommitOutcomeUnknown right after finalizeMigrationToV1 actually committed:
-        // finalized stays false, so finally invokes unfreezeAndReleaseLease().
-        assertThatThrownBy {
+        // CommitOutcomeUnknown right after the cutover transaction committed: the migration reads
+        // the tenant, finds v1 recorded under its own epoch, and reports its own cutover.
+        val outcome =
             HogliteMigrations.migrateLegacyToV1(
                 client = engine.client,
                 tenant = tenant,
@@ -1418,10 +1449,11 @@ class HogliteMigrationsIntegrationTest {
                     )
                 },
             )
-        }.isInstanceOf(HoglakeException.CommitOutcomeUnknown::class.java)
+        assertThat(outcome).isEqualTo(MigrationOutcome.MIGRATED_FROM_LEGACY)
 
-        // Cutover stayed durable at v1, meta has 0 rows, and legacy create/write/read/drop are all refused
-        // even before post-cutover reclamation runs (on an empty catalog that would otherwise pass legacy drop checks).
+        // Cutover is durable at v1, meta has 0 rows, and legacy create/write/read/drop are all refused
+        // before post-cutover reclamation runs (on an empty catalog that would otherwise pass the drop's
+        // emptiness checks). Every refusal but the create's is a retryable 503, not a 404.
         assertThat(HogliteMigrations.inspectState(engine.client, tenant))
             .isEqualTo(TenantSchemaState.Current(HogliteMigrations.LATEST_VERSION))
         assertThat(
@@ -1432,30 +1464,65 @@ class HogliteMigrationsIntegrationTest {
         }.isInstanceOf(HoglakeException.AlreadyExists::class.java)
         assertThatThrownBy {
             engine.store.createNamespace(catalog, "ns_late", "alice", "late write")
-        }.isInstanceOf(HoglakeException.NotFound::class.java)
+        }.isInstanceOf(HoglakeException.BackendUnavailable::class.java)
+            .hasMessageContaining("was migrated")
         assertThatThrownBy {
             engine.store.dropCatalog(catalog, "alice", "stale legacy drop")
         }.isInstanceOf(HoglakeException.BackendUnavailable::class.java)
-
-        // Also verify legacy listSnapshots is refused between reclamation batches (after changes is deleted
-        // while snapshots still exists) instead of serving a snapshot page with missing changes.
-        engine.client.tx(
-            tenant,
-            "partial-reclaim-changes-${UUID.randomUUID()}",
-            null,
-            listOf(HogliteStatement("DELETE FROM changes")),
-        )
+            .hasMessageContaining("was migrated")
         assertThatThrownBy {
             engine.store.listSnapshots(catalog, 0L, 10, null)
-        }.isInstanceOf(HoglakeException.NotFound::class.java)
+        }.isInstanceOf(HoglakeException.BackendUnavailable::class.java)
+            .hasMessageContaining("was migrated")
 
         // Converged catalog remains 100% intact and ensureMigrated finishes post-cutover reclamation cleanly.
-        assertThat(HogliteMigrations.ensureMigrated(engine.client, tenant, pageSize = 2))
+        assertThat(HogliteMigrations.ensureMigrated(engine.client, tenant, pageSize = 2, reclaimLegacy = true))
             .isEqualTo(MigrationOutcome.ALREADY_CURRENT)
         val db = HogliteMetadataDb(engine.client, HogliteConformanceEngine.TENANTS)
         val catRow = db.query(catalog, "SELECT name, dropping FROM hog_catalog WHERE catalog_id = 1").singleRow()
         assertThat(catRow.string("name")).isEqualTo(catalog)
         assertThat(catRow.long("dropping")).isZero()
+    }
+
+    @Test
+    fun `cutover whose answer the transport loses is reported as the migration's own`() {
+        val (catalog, tenant, _) = seedLegacyWithFiles("mig-lostack")
+        val outcome =
+            LossyProxy(engine.url(), "mig-v1-finalize-", forward = true).use { proxy ->
+                HogliteClient(standardUrl = proxy.url, sleeper = {}).use { lossy ->
+                    HogliteMigrations.migrateLegacyToV1(lossy, tenant, pageSize = 50, reclaimLegacy = false)
+                }.also { assertThat(proxy.swallowed).isPositive() }
+            }
+        assertThat(outcome).isEqualTo(MigrationOutcome.MIGRATED_FROM_LEGACY)
+        assertThat(HogliteMigrations.inspectState(engine.client, tenant))
+            .isEqualTo(TenantSchemaState.Current(HogliteMigrations.LATEST_VERSION))
+        // The finally's unfreeze did not run on a cut-over tenant: no meta row came back.
+        assertThat(dropping(tenant)).isNull()
+        assertThatThrownBy { engine.store.createNamespace(catalog, "after_cutover", "bob", "write") }
+            .isInstanceOf(HoglakeException.BackendUnavailable::class.java)
+    }
+
+    /**
+     * Pins the "not applied" arm of the unknown-outcome resolution: the cutover never
+     * reaches the engine, the re-read finds no v1, so the migration rethrows its 503
+     * and the epoch-guarded unfreeze in `finally` gives legacy writers the tenant back.
+     */
+    @Test
+    fun `cutover that never reached the engine rethrows 503 and the finally unfreezes legacy writes`() {
+        val (catalog, tenant, _) = seedLegacyWithFiles("mig-noack")
+        val failure =
+            LossyProxy(engine.url(), "mig-v1-finalize-", forward = false).use { proxy ->
+                HogliteClient(standardUrl = proxy.url, sleeper = {}).use { lossy ->
+                    runCatching { HogliteMigrations.migrateLegacyToV1(lossy, tenant, pageSize = 50) }
+                        .exceptionOrNull()
+                }
+            }
+        assertThat(failure).isInstanceOf(HoglakeException.BackendUnavailable::class.java)
+        assertThat(HogliteMigrations.inspectState(engine.client, tenant)).isEqualTo(TenantSchemaState.Legacy)
+        assertThat(dropping(tenant)).isZero()
+        engine.store.createNamespace(catalog, "after_failed_cutover", "bob", "write")
+        assertThat(HogliteMigrations.ensureMigrated(engine.client, tenant))
+            .isEqualTo(MigrationOutcome.MIGRATED_FROM_LEGACY)
     }
 
     @Test
@@ -1720,6 +1787,413 @@ class HogliteMigrationsIntegrationTest {
     }
 
     @Test
+    fun `HogliteMetadataDb refuses a legacy or mid-migration tenant in the same snapshot as its statements`() {
+        val (catalog, tenant, _) = seedLegacyWithFiles("mig-mdb-gate")
+        val mdb = HogliteMetadataDb(engine.client, HogliteConformanceEngine.TENANTS)
+        val read = { mdb.query(catalog, "SELECT COUNT(*) AS n FROM hog_data_file WHERE catalog_id = 1") }
+        val write = {
+            mdb.writeBatch(catalog, "mdb-gate-writer") {
+                execute(
+                    "INSERT INTO hog_namespace(catalog_id, namespace_id, name, dropped, created_at) " +
+                        "VALUES (1, 999, 'v1_writer', 0, '2026-01-01T00:00:00.000Z')",
+                )
+            }
+        }
+        val unfencedWrite = {
+            mdb.writeBatch(catalog, "mdb-gate-unfenced", fenced = false) {
+                execute("UPDATE hog_catalog SET consumer_floor = 0 WHERE catalog_id = 1")
+            }
+        }
+
+        // Legacy: no migration ledger at all.
+        assertThatThrownBy { read() }.isInstanceOf(HoglakeException.BackendUnavailable::class.java)
+        assertThatThrownBy { write() }.isInstanceOf(HoglakeException.BackendUnavailable::class.java)
+
+        // Mid-migration: hog_* exists and hog_catalog names the catalog, but no version is recorded.
+        val midRefusals = mutableListOf<Throwable?>()
+        val outcome =
+            HogliteMigrations.migrateLegacyToV1(
+                engine.client,
+                tenant,
+                pageSize = 50,
+                afterCatalogCopy = { attempt ->
+                    if (attempt == 1) {
+                        midRefusals += runCatching { read() }.exceptionOrNull()
+                        midRefusals += runCatching { write() }.exceptionOrNull()
+                        midRefusals += runCatching { unfencedWrite() }.exceptionOrNull()
+                    }
+                },
+            )
+        assertThat(midRefusals).hasSize(3).allSatisfy {
+            assertThat(it).isInstanceOf(HoglakeException.BackendUnavailable::class.java)
+                .hasMessageContaining("converged tenant schema")
+        }
+        // Nothing the refused write carried landed, so the migration's parity check passed.
+        assertThat(outcome).isEqualTo(MigrationOutcome.MIGRATED_FROM_LEGACY)
+        assertThat(
+            engine.client.query(tenant, "SELECT COUNT(*) FROM hog_namespace WHERE name = 'v1_writer'")
+                .firstRow()!![0].asLong(),
+        ).isZero()
+        assertThat(read().singleRow().long("n")).isEqualTo(2L)
+        write()
+    }
+
+    @Test
+    fun `removal ids issued before the migration are never issued again`() {
+        val (_, tenant, _) = seedLegacyWithFiles("mig-seq", files = 1)
+        val ins =
+            "INSERT INTO removals(path, file_kind, reason, queued_snapshot, queued_at) " +
+                "VALUES (?, 'data', 'snapshot_expiry', 1, '2026-01-01T00:00:00.000Z')"
+        engine.client.tx(
+            tenant,
+            "seed-removals-${UUID.randomUUID()}",
+            null,
+            listOf(
+                HogliteStatement(ins, listOf("s3://x/a")),
+                HogliteStatement(ins, listOf("s3://x/b")),
+                HogliteStatement(ins, listOf("s3://x/c")),
+                // The drained-ledger purge removes the newest row too.
+                HogliteStatement("DELETE FROM removals WHERE path = 's3://x/c'"),
+            ),
+        )
+        val legacySeq =
+            engine.client.query(tenant, "SELECT seq FROM sqlite_sequence WHERE name = 'removals'")
+                .firstRow()!![0].asLong()
+        val maxLegacyId = engine.client.query(tenant, "SELECT MAX(id) FROM removals").firstRow()!![0].asLong()
+        assertThat(legacySeq).isGreaterThan(maxLegacyId)
+
+        // The frozen parity check catches a destination mark behind legacy's: knock it back after
+        // the online copy of attempt 1 and the migration takes a catch-up attempt that restores it.
+        var attempts = 0
+        val outcome =
+            HogliteMigrations.migrateLegacyToV1(
+                engine.client,
+                tenant,
+                pageSize = 50,
+                beforeFinalize = { attempt ->
+                    attempts = attempt
+                    if (attempt == 1) {
+                        engine.client.tx(
+                            tenant,
+                            "lower-seq-${UUID.randomUUID()}",
+                            null,
+                            listOf(
+                                HogliteStatement(
+                                    "UPDATE sqlite_sequence SET seq = ? WHERE name = 'hog_file_removal'",
+                                    listOf(maxLegacyId),
+                                ),
+                            ),
+                        )
+                    }
+                },
+            )
+        assertThat(outcome).isEqualTo(MigrationOutcome.MIGRATED_FROM_LEGACY)
+        assertThat(attempts).isEqualTo(2)
+        val res =
+            engine.client.tx(
+                tenant,
+                "new-removal-${UUID.randomUUID()}",
+                null,
+                listOf(
+                    HogliteStatement(
+                        "INSERT INTO hog_file_removal(catalog_id, path, file_kind, reason, scheduled_at) " +
+                            "VALUES (1, 's3://x/new', 'data', 'snapshot_expiry', '2026-01-02T00:00:00.000Z')",
+                    ),
+                    HogliteStatement("SELECT MAX(removal_id) FROM hog_file_removal"),
+                ),
+            )
+        assertThat(res[1].firstRow()!![0].asLong()).isGreaterThan(legacySeq)
+    }
+
+    @Test
+    fun `every legacy read refuses 503 from cutover through reclaim and never serves partial data`() {
+        val (catalog, tenant, dataPath) = seedLegacyWithFiles("mig-reads", files = 1)
+        val head =
+            engine.client.query(
+                tenant,
+                "SELECT next_snapshot - 1 FROM meta WHERE id = 1",
+            ).firstRow()!![0].asLong()
+        val fileId = engine.client.query(tenant, "SELECT id FROM files").firstRow()!![0].asLong()
+        engine.store.commit(
+            catalog = catalog,
+            request =
+                CommitRequest(
+                    readSnapshot = head,
+                    deletes =
+                        listOf(
+                            TableDeletes(
+                                namespace = "ns",
+                                table = "t",
+                                files =
+                                    listOf(
+                                        DeleteFileRegistration(
+                                            dataFileId = fileId,
+                                            path = "$dataPath/data/ns/t/dv1.puffin",
+                                            deleteCount = 3L,
+                                            fileSizeBytes = 64L,
+                                        ),
+                                    ),
+                            ),
+                        ),
+                    author = "alice",
+                    message = "dv",
+                ),
+        )
+        val ns = engine.store.getNamespace(catalog, "ns", null)
+        val fence = com.posthog.hoglake.store.NamespaceFence(ns.namespaceId, ns.containment)
+        assertThat(engine.store.planScan(catalog, "ns", "t", null, null, null, false).single().deleteFile).isNotNull()
+        engine.store.viewsBackend().create(
+            catalog = catalog,
+            namespace = "ns",
+            name = "v",
+            sql = "SELECT * FROM t",
+            dialect = "trino",
+            author = "alice",
+            message = "view",
+        )
+        val tableUuid = engine.store.getTable(catalog, "ns", "t", null, null, false, null, null).tableUuid
+        engine.store.commitOffset(catalog, "consumer-1", tableUuid, head)
+        val operationId = UUID.randomUUID()
+        engine.store.tableCreationsBackend().prepare(
+            catalog = catalog,
+            operationId = operationId,
+            definition =
+                TableCreationDefinition(
+                    namespace = "ns",
+                    name = "staged",
+                    columns = listOf(ColumnDef("x", ColType.INT)),
+                ),
+        )
+
+        val reads: List<Pair<String, () -> Any?>> =
+            listOf(
+                "getCatalog" to { engine.store.getCatalog(catalog) },
+                "listNamespaces" to { engine.store.listNamespaces(catalog, null, null) },
+                "getNamespace" to { engine.store.getNamespace(catalog, "ns", null) },
+                "listTables" to { engine.store.listTables(catalog, "ns", null, null, null) },
+                "listTables fenced" to { engine.store.listTables(catalog, "ns", null, null, fence) },
+                "getTable" to { engine.store.getTable(catalog, "ns", "t", null, null, true, null, null) },
+                "getTable fenced" to { engine.store.getTable(catalog, "ns", "t", null, null, true, fence, null) },
+                "getTable at snapshot" to { engine.store.getTable(catalog, "ns", "t", head, null, false, null, null) },
+                "listSnapshots" to { engine.store.listSnapshots(catalog, 0L, 10, null) },
+                "planScan" to { engine.store.planScan(catalog, "ns", "t", null, null, null, false) },
+                "listFiles" to {
+                    engine.store.listFiles(catalog, "ns", "t", null, null, null, false, null, 0, emptyMap(), null)
+                },
+                "changes" to { engine.store.changes(catalog, "ns", "t", 0L, null, null) },
+                "listConsumers" to { engine.store.listConsumers(catalog) },
+                "listTablesPage" to { engine.store.listTablesPage(catalog, "ns", null, 10, null) },
+                "listOffsets" to { engine.store.listOffsets(catalog, "consumer-1") },
+                "getOffset" to { engine.store.getOffset(catalog, "consumer-1", tableUuid) },
+                "view get" to { engine.store.viewsBackend().get(catalog, "ns", "v", null, null) },
+                "view listPage" to { engine.store.viewsBackend().listPage(catalog, "ns", null, 10, null, null) },
+                "table creation status" to { engine.store.tableCreationsBackend().status(catalog, operationId) },
+                "partitionStats" to { engine.store.partitionStatsBackend().partitionStats(catalog, "ns", "t", 10) },
+                "listPartitions" to { engine.store.partitionListingBackend().listPartitions(catalog, "ns", "t") },
+            )
+        for ((name, read) in reads) {
+            assertThat(runCatching { read() }.exceptionOrNull()).describedAs("$name before cutover").isNull()
+        }
+
+        fun assertAllRefused(phase: String) {
+            for ((name, read) in reads) {
+                assertThat(runCatching { read() }.exceptionOrNull())
+                    .describedAs("$name $phase")
+                    .isInstanceOf(HoglakeException.BackendUnavailable::class.java)
+                    .hasMessageContaining("was migrated")
+            }
+        }
+
+        HogliteMigrations.migrateLegacyToV1(engine.client, tenant, pageSize = 50, reclaimLegacy = false)
+        assertAllRefused("after cutover")
+
+        // reclaimLegacyTables' first batch empties the delete vectors before the files.
+        engine.client.tx(
+            tenant,
+            "sim-reclaim-${UUID.randomUUID()}",
+            null,
+            listOf(HogliteStatement("DELETE FROM ${HogliteMigrations.reclaimName("dvs")}")),
+        )
+        assertAllRefused("mid reclaim")
+
+        HogliteMigrations.reclaimLegacyTables(engine.client, tenant)
+        assertAllRefused("after reclaim")
+    }
+
+    @Test
+    fun `migration freeze answers legacy writes and drops 503 while namespace-fenced reads keep serving`() {
+        val (catalog, tenant, _) = seedLegacyWithFiles("mig-freeze")
+        val emptyCatalog = "mig-freeze-empty-${UUID.randomUUID().toString().take(8)}"
+        val emptyTenant = HogliteConformanceEngine.TENANTS.tenantFor(emptyCatalog)
+        engine.store.createCatalog(emptyCatalog, "s3://${HogliteConformanceEngine.DATA_BUCKET}/$emptyCatalog", "a", "c")
+        engine.store.viewsBackend().create(
+            catalog = catalog,
+            namespace = "ns",
+            name = "v",
+            sql = "SELECT * FROM t",
+            dialect = "trino",
+            author = "alice",
+            message = "view",
+        )
+        val ns = engine.store.getNamespace(catalog, "ns", null)
+        val fence = com.posthog.hoglake.store.NamespaceFence(ns.namespaceId, ns.containment)
+        val head =
+            engine.client.query(
+                tenant,
+                "SELECT next_snapshot - 1 FROM meta WHERE id = 1",
+            ).firstRow()!![0].asLong()
+
+        // One namespace-fenced read per statement that checks meta.dropping in its snapshot.
+        val fencedReads: List<Pair<String, () -> Any?>> =
+            listOf(
+                "getTable (head)" to { engine.store.getTable(catalog, "ns", "t", null, null, false, fence, null) },
+                "listTablesPage" to { engine.store.listTablesPage(catalog, "ns", null, 10, fence).first.single() },
+                "listTables at snapshot" to { engine.store.listTables(catalog, "ns", head, null, fence).single() },
+                "planScan" to {
+                    engine.store.planScan(catalog, "ns", "t", null, null, null, false, namespaceFence = fence).size
+                },
+                "view get" to { engine.store.viewsBackend().get(catalog, "ns", "v", fence, null) },
+                "view listPage" to {
+                    engine.store.viewsBackend().listPage(catalog, "ns", null, 10, fence, null).views.single()
+                },
+            )
+        var write: Throwable? = null
+        val readFailures = mutableMapOf<String, Throwable?>()
+        HogliteMigrations.migrateLegacyToV1(
+            engine.client,
+            tenant,
+            pageSize = 50,
+            afterVerify = { attempt ->
+                if (attempt == 1) {
+                    write = runCatching { engine.store.createNamespace(catalog, "x", "b", "m") }.exceptionOrNull()
+                    for ((name, read) in fencedReads) readFailures[name] = runCatching { read() }.exceptionOrNull()
+                }
+            },
+        )
+        assertThat(write).isInstanceOf(HoglakeException.BackendUnavailable::class.java)
+            .hasMessageContaining("being migrated")
+        assertThat(readFailures).hasSize(fencedReads.size)
+        assertThat(readFailures.filterValues { it != null }).isEmpty()
+
+        // A drop during the freeze would pass its legacy-only emptiness guards on an empty catalog and
+        // delete the tenant under the migration: refused, the tenant untouched, the migration completes.
+        var drop: Throwable? = null
+        HogliteMigrations.migrateLegacyToV1(
+            engine.client,
+            emptyTenant,
+            pageSize = 50,
+            afterVerify = { attempt ->
+                if (attempt == 1) {
+                    drop = runCatching { engine.store.dropCatalog(emptyCatalog, "alice", "drop") }.exceptionOrNull()
+                    assertThat(dropping(emptyTenant)).isEqualTo(2L)
+                }
+            },
+        ).also { assertThat(it).isEqualTo(MigrationOutcome.MIGRATED_FROM_LEGACY) }
+        assertThat(drop).isInstanceOf(HoglakeException.BackendUnavailable::class.java)
+            .hasMessageContaining("being migrated")
+    }
+
+    @Test
+    fun `columns and staged table creations copy in pages of whole tables and bounded bytes`() {
+        val (catalog, tenant, _) = seedLegacyWithFiles("mig-pages", files = 1)
+        for (i in 2..4) {
+            engine.store.createOrReplaceTable(
+                catalog = catalog,
+                namespace = "ns",
+                name = "t$i",
+                columns = (1..i).map { ColumnDef("c$it", ColType.LONG, nullable = true) },
+                comment = null,
+                author = "alice",
+                message = "create t$i",
+            )
+        }
+        engine.store.altersBackend().alterTable(
+            catalog = catalog,
+            namespace = "ns",
+            table = "t3",
+            ops = listOf(AlterOp.DropColumn("c1")),
+            author = "alice",
+            message = "end a column version",
+        )
+        repeat(3) {
+            engine.store.tableCreationsBackend().prepare(
+                catalog = catalog,
+                operationId = UUID.randomUUID(),
+                definition =
+                    TableCreationDefinition(
+                        namespace = "ns",
+                        name = "staged_$it",
+                        columns = listOf(ColumnDef("x", ColType.INT)),
+                    ),
+            )
+        }
+        val legacyColumns = engine.client.query(tenant, "SELECT COUNT(*) FROM columns").firstRow()!![0].asLong()
+        var attempts = 0
+        val outcome =
+            LossyProxy(
+                engine.url(),
+                "no request matches this",
+                forward = true,
+                lose = false,
+                counting = listOf("INSERT INTO hog_column(", "INSERT INTO hog_table_creation("),
+            ).use { proxy ->
+                HogliteClient(standardUrl = proxy.url, sleeper = {}).use { client ->
+                    HogliteMigrations.migrateLegacyToV1(
+                        client,
+                        tenant,
+                        pageSize = 1,
+                        beforeFinalize = { attempts = it },
+                    )
+                }.also {
+                    // One copy transaction per table (4 tables: t, t2..t4) and per staged
+                    // create (3), on every attempt; unpaged, each is one per attempt.
+                    assertThat(proxy.counted["INSERT INTO hog_column("]!!.get()).isEqualTo(4 * attempts)
+                    assertThat(proxy.counted["INSERT INTO hog_table_creation("]!!.get()).isEqualTo(3 * attempts)
+                }
+            }
+        assertThat(outcome).isEqualTo(MigrationOutcome.MIGRATED_FROM_LEGACY)
+        val db = HogliteMetadataDb(engine.client, HogliteConformanceEngine.TENANTS)
+        assertThat(count(db, catalog, "hog_column")).isEqualTo(legacyColumns)
+        assertThat(
+            db.query(catalog, "SELECT COUNT(*) FROM hog_column WHERE catalog_id = 1 AND end_snapshot IS NOT NULL")
+                .singleRow().long(0),
+        ).isEqualTo(1L)
+        assertThat(count(db, catalog, "hog_table_creation")).isEqualTo(3L)
+    }
+
+    /**
+     * The read resolves `meta` before the cutover, the cutover commits, the body's read
+     * fails to prepare on a renamed table (503), and retainedRead's re-read of `meta`
+     * finds no row: that must stay the migration's 503, not become a 404.
+     */
+    @Test
+    fun `a read that resolved meta before the cutover answers the migration's 503, not a 404`() {
+        val (catalog, tenant, _) = seedLegacyWithFiles("mig-race")
+        var cutover: MigrationOutcome? = null
+        val failure =
+            LossyProxy(
+                engine.url(),
+                "FROM namespaces INDEXED BY namespaces_live",
+                forward = true,
+                lose = false,
+                beforeForward = { cutover = HogliteMigrations.migrateLegacyToV1(engine.client, tenant, pageSize = 50) },
+            ).use { proxy ->
+                HogliteClient(standardUrl = proxy.url, sleeper = {}).use { client ->
+                    val store =
+                        HogliteCatalogStore(
+                            client,
+                            HogliteConformanceEngine.TENANTS,
+                            dataPathTemplate = HogliteConformanceEngine.DATA_PATH_TEMPLATE,
+                        )
+                    catchThrowable { store.listNamespaces(catalog, null, null) }
+                }
+            }
+        assertThat(cutover).isEqualTo(MigrationOutcome.MIGRATED_FROM_LEGACY)
+        assertThat(failure).isInstanceOf(HoglakeException.BackendUnavailable::class.java)
+            .hasMessageContaining("was migrated")
+    }
+
+    @Test
     fun `unsupported future schema version fails closed`() {
         val catalog = "mig-future-${UUID.randomUUID().toString().take(8)}"
         val tenant = HogliteConformanceEngine.TENANTS.tenantFor(catalog)
@@ -1745,6 +2219,124 @@ class HogliteMigrationsIntegrationTest {
         assertThatThrownBy { HogliteMigrations.ensureMigrated(engine.client, tenant) }
             .isInstanceOf(HoglakeException.BackendUnavailable::class.java)
             .hasMessageContaining("99")
+    }
+
+    private fun dropping(tenant: String): Long? =
+        engine.client.query(tenant, "SELECT dropping FROM meta WHERE id = 1").firstRow()?.get(0)?.asLongOrNull()
+
+    /** A legacy catalog with namespace `ns`, table `t` and [files] appended data files. */
+    private fun seedLegacyWithFiles(
+        prefix: String,
+        files: Int = 2,
+    ): Triple<String, String, String> {
+        val catalog = "$prefix-${UUID.randomUUID().toString().take(8)}"
+        val tenant = HogliteConformanceEngine.TENANTS.tenantFor(catalog)
+        val dataPath = "s3://${HogliteConformanceEngine.DATA_BUCKET}/$catalog"
+        engine.store.createCatalog(catalog, dataPath, "alice", "create")
+        engine.store.createNamespace(catalog, "ns", "alice", "ns")
+        engine.store.createOrReplaceTable(
+            catalog = catalog,
+            namespace = "ns",
+            name = "t",
+            columns = listOf(ColumnDef("id", ColType.LONG, nullable = false)),
+            comment = null,
+            author = "alice",
+            message = "create t",
+        )
+        engine.store.commit(
+            catalog = catalog,
+            request =
+                CommitRequest(
+                    appends =
+                        listOf(
+                            TableAppend(
+                                namespace = "ns",
+                                table = "t",
+                                files =
+                                    (1..files).map {
+                                        FileRegistration(
+                                            path = "$dataPath/data/ns/t/f$it.parquet",
+                                            recordCount = 10L,
+                                            fileSizeBytes = 100L,
+                                        )
+                                    },
+                            ),
+                        ),
+                    author = "alice",
+                    message = "append",
+                ),
+        )
+        return Triple(catalog, tenant, dataPath)
+    }
+
+    /**
+     * Forwards every request to hoglited. A request whose body contains [marker]: with
+     * [forward] and [lose], it applies and is answered 500 (a lost answer); without
+     * [forward], it is answered 500 without reaching the engine; with [lose] false, it is
+     * forwarded normally after [beforeForward] runs (once, for the first match). [counted]
+     * counts the requests whose body contains each of its markers.
+     */
+    private class LossyProxy(
+        private val upstream: String,
+        private val marker: String,
+        private val forward: Boolean,
+        private val lose: Boolean = true,
+        private var beforeForward: (() -> Unit)? = null,
+        counting: List<String> = emptyList(),
+    ) : AutoCloseable {
+        private val http = java.net.http.HttpClient.newHttpClient()
+        private val server = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
+        val counted: Map<String, java.util.concurrent.atomic.AtomicInteger> =
+            counting.associateWith { java.util.concurrent.atomic.AtomicInteger() }
+
+        @Volatile
+        var swallowed = 0
+
+        init {
+            server.createContext("/") { ex ->
+                val body = ex.requestBody.readAllBytes()
+                val text = String(body)
+                counted.forEach { (m, n) -> if (text.contains(m)) n.incrementAndGet() }
+                val hit = text.contains(marker)
+                if (hit && !lose) {
+                    beforeForward?.also { beforeForward = null }?.invoke()
+                }
+                val resp =
+                    if (hit && lose && !forward) {
+                        null
+                    } else {
+                        val b =
+                            java.net.http.HttpRequest.newBuilder(java.net.URI.create(upstream + ex.requestURI))
+                                .method(ex.requestMethod, java.net.http.HttpRequest.BodyPublishers.ofByteArray(body))
+                        ex.requestHeaders.forEach { (k, vs) ->
+                            if (k.lowercase() !in setOf("host", "connection", "content-length", "expect", "upgrade")) {
+                                vs.forEach { b.header(k, it) }
+                            }
+                        }
+                        http.send(b.build(), java.net.http.HttpResponse.BodyHandlers.ofByteArray())
+                    }
+                if (hit && lose && (resp == null || resp.statusCode() == 200)) {
+                    swallowed++
+                    val err = """{"error":"injected: answer lost"}""".toByteArray()
+                    ex.sendResponseHeaders(500, err.size.toLong())
+                    ex.responseBody.use { it.write(err) }
+                } else {
+                    resp!!.headers().map().forEach { (k, vs) ->
+                        if (k.lowercase() !in setOf("content-length", "transfer-encoding", "connection", ":status")) {
+                            vs.forEach { ex.responseHeaders.add(k, it) }
+                        }
+                    }
+                    val out = resp.body()
+                    ex.sendResponseHeaders(resp.statusCode(), if (out.isEmpty()) -1 else out.size.toLong())
+                    ex.responseBody.use { it.write(out) }
+                }
+            }
+            server.start()
+        }
+
+        val url: String get() = "http://127.0.0.1:${server.address.port}"
+
+        override fun close() = server.stop(0)
     }
 
     private fun count(

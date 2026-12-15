@@ -85,4 +85,28 @@ class PostgresMetadataDbIntegrationTest {
             ).singleRow().longOrNull(0)
         assertThat(afterRollback).isEqualTo(3600L)
     }
+
+    @Test
+    fun `a scalar guard reads a boolean answer as 1 or 0, as SQLite returns it`() {
+        val cat = catalogs.createCatalog("mdb_pg_bool_guard", "s3://bucket/mdb_pg_bool_guard")
+        db.writeBatch(cat.name, "test-bool-guard") {
+            expectOne(
+                "SELECT EXISTS (SELECT 1 FROM hog_catalog WHERE catalog_id = :cid)",
+                mapOf("cid" to cat.catalogId),
+            ) { HoglakeException.CommitConflict("unexpected") }
+            expectZero(
+                "SELECT EXISTS (SELECT 1 FROM hog_catalog WHERE catalog_id = :cid AND name = 'nope')",
+                mapOf("cid" to cat.catalogId),
+            ) { HoglakeException.CommitConflict("unexpected") }
+        }
+        assertThatThrownBy {
+            db.writeBatch(cat.name, "test-bool-guard-fails") {
+                expectOne(
+                    "SELECT EXISTS (SELECT 1 FROM hog_catalog WHERE catalog_id = :cid AND name = 'nope')",
+                    mapOf("cid" to cat.catalogId),
+                ) { HoglakeException.CommitConflict("false is 0") }
+            }
+        }.isInstanceOf(HoglakeException.CommitConflict::class.java)
+            .hasMessageContaining("false is 0")
+    }
 }

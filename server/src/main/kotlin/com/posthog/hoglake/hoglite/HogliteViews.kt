@@ -440,7 +440,7 @@ internal class HogliteViews(
                                 catalog,
                                 listOf(
                                     HogliteStatement(
-                                        "SELECT COUNT(*) FROM meta WHERE id = 1 AND name = ? AND dropping = 0",
+                                        "SELECT COUNT(*) FROM meta WHERE id = 1 AND name = ? AND dropping IN (0, 2)",
                                         listOf(catalog),
                                     ),
                                     HogliteStatement(
@@ -790,7 +790,7 @@ internal class HogliteViews(
                 "n.contained_field = ? AND n.contained_value = ?"
             }
         val sql =
-            " AND EXISTS (SELECT 1 FROM meta m WHERE m.id = 1 AND m.name = ? AND m.dropping = 0)" +
+            " AND EXISTS (SELECT 1 FROM meta m WHERE m.id = 1 AND m.name = ? AND m.dropping IN (0, 2))" +
                 " AND EXISTS (SELECT 1 FROM namespaces n WHERE n.id = ? AND n.name = ? " +
                 "AND n.dropped_snapshot IS NULL AND $containmentSql)"
         val args =
@@ -908,7 +908,7 @@ internal class HogliteViews(
                 catalog,
                 listOf(
                     HogliteStatement(
-                        "SELECT COUNT(*) FROM meta WHERE id = 1 AND name = ? AND dropping = 0",
+                        "SELECT COUNT(*) FROM meta WHERE id = 1 AND name = ? AND dropping IN (0, 2)",
                         listOf(catalog),
                     ),
                     HogliteStatement(

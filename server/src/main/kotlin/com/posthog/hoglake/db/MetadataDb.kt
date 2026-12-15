@@ -2,6 +2,7 @@ package com.posthog.hoglake.db
 
 import com.posthog.hoglake.hoglite.HogliteClient
 import com.posthog.hoglake.hoglite.HogliteGuardFailure
+import com.posthog.hoglake.hoglite.HogliteMigrations
 import com.posthog.hoglake.hoglite.HogliteQueryResult
 import com.posthog.hoglake.hoglite.HogliteRejected
 import com.posthog.hoglake.hoglite.HogliteStatement
@@ -160,8 +161,14 @@ internal data class PositionalSql(
 
 /**
  * Compiles JDBI-style `:named` parameter SQL into positional `?` placeholders
- * while respecting single-quoted literals, double-quoted identifiers, SQL
- * comments (`--` and `/* */`), and PostgreSQL `::` casts.
+ * while respecting single-quoted literals, double-quoted and backtick-quoted
+ * identifiers, SQL comments (`--` and `/* */`), and PostgreSQL `::` casts.
+ *
+ * Fails with [IllegalArgumentException] on input it does not support rather
+ * than binding something else: a `:name` missing from the parameters, a
+ * parameter the statement never names (JDBI refuses the same on
+ * PostgreSQL), a collection or array value (one `?` binds one value; use
+ * [BigintArrayParam] for an array column), and a bare `?` placeholder.
  */
 internal object NamedSql {
     fun compilePositional(
@@ -170,6 +177,7 @@ internal object NamedSql {
     ): PositionalSql {
         val out = StringBuilder(sql.length)
         val args = mutableListOf<Any?>()
+        val used = HashSet<String>()
         var i = 0
         val n = sql.length
         while (i < n) {
@@ -193,17 +201,17 @@ internal object NamedSql {
                         }
                     }
                 }
-                // Double-quoted identifier (handles escaped "" pairs).
-                c == '"' -> {
+                // Double-quoted or backtick-quoted identifier (handles escaped "" / `` pairs).
+                c == '"' || c == '`' -> {
                     out.append(c)
                     i++
                     while (i < n) {
                         val dc = sql[i]
                         out.append(dc)
                         i++
-                        if (dc == '"') {
-                            if (i < n && sql[i] == '"') {
-                                out.append('"')
+                        if (dc == c) {
+                            if (i < n && sql[i] == c) {
+                                out.append(c)
                                 i++
                             } else {
                                 break
@@ -245,18 +253,39 @@ internal object NamedSql {
                     if (!params.containsKey(name)) {
                         throw IllegalArgumentException("missing SQL parameter ':$name' in statement: $sql")
                     }
+                    val value = params[name]
+                    if (value is Collection<*> || value is Array<*> || isPrimitiveArray(value)) {
+                        throw IllegalArgumentException(
+                            "SQL parameter ':$name' is a collection or array, which binds as one value; " +
+                                "expand it into one parameter per element: $sql",
+                        )
+                    }
+                    used += name
                     out.append('?')
-                    args += unwrapSqliteArg(params[name])
+                    args += unwrapSqliteArg(value)
                     i = j
                 }
+                c == '?' ->
+                    throw IllegalArgumentException("bare '?' placeholder; name every parameter: $sql")
                 else -> {
                     out.append(c)
                     i++
                 }
             }
         }
+        val unused = params.keys - used
+        if (unused.isNotEmpty()) {
+            throw IllegalArgumentException(
+                "SQL parameter(s) ${unused.sorted().joinToString { ":$it" }} not named in statement: $sql",
+            )
+        }
         return PositionalSql(out.toString(), args)
     }
+
+    /** A primitive array other than [ByteArray], which binds as one BLOB. */
+    private fun isPrimitiveArray(value: Any?): Boolean =
+        value is LongArray || value is IntArray || value is ShortArray ||
+            value is DoubleArray || value is FloatArray || value is BooleanArray || value is CharArray
 
     private fun isParamStart(c: Char): Boolean = c == '_' || c in 'a'..'z' || c in 'A'..'Z'
 
@@ -414,10 +443,10 @@ class MetadataTxBuilder {
  * Minimal database seam shared by PostgreSQL and Hoglite (SQLite) on the
  * converged `hog_*` schema.
  *
- * Every query takes an explicit `:catalogId` parameter (the catalog's numeric
- * identity on PostgreSQL, and `1L` inside every single-tenant Hoglite SQLite
- * database), so the same SQL queries and guarded write batches execute on both
- * engines with zero duplicated domain logic.
+ * Shared SQL scopes its rows by `catalog_id`, bound from [resolveCatalogId]
+ * (the catalog's numeric identity on PostgreSQL, `1L` inside every
+ * single-tenant Hoglite SQLite database), so the same SQL queries and guarded
+ * write batches execute on both engines with zero duplicated domain logic.
  */
 interface MetadataDb {
     val dialect: SqlDialect
@@ -441,8 +470,11 @@ interface MetadataDb {
     /**
      * Execute an atomic, guarded batch of writes (and optional readbacks) against [catalog].
      *
-     * [txidPrefix] names the operation for Hoglite transaction idempotency;
-     * [replay] classifies retry safety on ambiguous outcomes (`CommitOutcomeUnknown`).
+     * [txidPrefix] prefixes the Hoglite transaction id (a fresh one per call, so a
+     * lost answer surfaces as `CommitOutcomeUnknown`); [replay] classifies retry
+     * safety on such an ambiguous outcome. [fenced] prepends the catalog name guard
+     * and drop fence on Hoglite (PostgreSQL ignores it); `false` skips only those,
+     * never [HogliteMetadataDb]'s schema gate.
      */
     fun writeBatch(
         catalog: String,
@@ -521,7 +553,14 @@ class PostgresMetadataDb(
                 val res = executeQuery(handle, st.sql, st.params)
                 val expected = st.expectScalarInt
                 if (expected != null) {
-                    val actual = res.firstRow()?.longOrNull(0)
+                    // A PostgreSQL boolean reads as 1/0, the integer SQLite answers for the same
+                    // predicate, so one guard passes or fails alike on both engines.
+                    val actual =
+                        when (val v = res.firstRow()?.get(0)) {
+                            is Boolean -> if (v) 1L else 0L
+                            is Number -> v.toLong()
+                            else -> null
+                        }
                     if (actual != expected) {
                         throw (
                             st.onGuardFailure?.invoke()
@@ -602,9 +641,20 @@ class PostgresMetadataDb(
  * `/query` and `/tx`.
  *
  * Single-tenant catalogs always use `catalog_id = 1L` on the converged `hog_*`
- * schema. Every multi-statement read uses `client.readTx` for snapshot
- * consistency, and every write batch executes in one atomic `/v1/t/{tid}/tx`
- * with declarative `expect_affected` / `expect_scalar_int` guards.
+ * schema. Every read, single or batched, runs as one `client.readTx` snapshot,
+ * and every write batch executes in one atomic `/v1/t/{tid}/tx` with
+ * declarative `expect_affected` / `expect_scalar_int` guards.
+ *
+ * Every read batch and every write batch (fenced or not) opens with the
+ * SCHEMA GATE: `hog_schema_migrations` must stand at
+ * [HogliteMigrations.LATEST_VERSION] in the same snapshot or transaction as
+ * the statements it guards. A legacy tenant (no ledger), one being migrated
+ * (the `hog_*` tables exist and are partly copied, but no version is
+ * recorded) and one at a newer version are refused with
+ * [HoglakeException.BackendUnavailable], before any caller statement's answer
+ * is used or any write applies: a mid-migration read would answer from a
+ * partial copy, and a write would land rows the migration's parity check
+ * then refuses forever.
  */
 class HogliteMetadataDb(
     private val client: HogliteClient,
@@ -633,18 +683,26 @@ class HogliteMetadataDb(
                     val compiled = NamedSql.compilePositional(st.sql, st.params)
                     HogliteStatement(compiled.sql, compiled.args)
                 }
-            val guarded = listOf(HogliteStatement(CATALOG_NAME_GUARD_SQL, listOf(catalog))) + callerStatements
+            val guarded =
+                listOf(
+                    HogliteStatement(SCHEMA_VERSION_SQL),
+                    HogliteStatement(CATALOG_NAME_GUARD_SQL, listOf(catalog)),
+                ) + callerStatements
             val raw =
                 try {
                     client.readTx(tenant, guarded)
                 } catch (r: HogliteRejected) {
                     throw mapRejection(catalog, r)
                 }
-            val matchedCatalog = (raw[0].firstRow()?.get(0) as? Number)?.toLong() == 1L
+            val version = (raw[0].firstRow()?.get(0) as? Number)?.toLong()
+            if (version != HogliteMigrations.LATEST_VERSION) {
+                throw schemaNotCurrent(catalog, version)
+            }
+            val matchedCatalog = (raw[1].firstRow()?.get(0) as? Number)?.toLong() == 1L
             if (!matchedCatalog) {
                 throw HoglakeException.NotFound("catalog '$catalog'")
             }
-            raw.subList(1, raw.size).map { it.toMetadataResult() }
+            raw.subList(READ_GUARD_STATEMENTS, raw.size).map { it.toMetadataResult() }
         }
     }
 
@@ -692,45 +750,68 @@ class HogliteMetadataDb(
                     else -> hogliteTx.add(compiled.sql, *compiled.args.toTypedArray())
                 }
             }
+            val gate = HogliteStatement(SCHEMA_VERSION_SQL, expectScalarInt = HogliteMigrations.LATEST_VERSION)
             val statements =
                 if (fenced) {
                     listOf(
+                        gate,
                         HogliteStatement(CATALOG_NAME_GUARD_SQL, listOf(catalog), expectScalarInt = 1L),
                         HogliteStatement(CATALOG_DROP_FENCE_SQL, emptyList(), expectScalarInt = 1L),
                     ) + hogliteTx.statements()
                 } else {
-                    hogliteTx.statements()
+                    listOf(gate) + hogliteTx.statements()
                 }
+            val prefixed = if (fenced) FENCED_WRITE_GUARD_STATEMENTS else 1
             val txid = "$txidPrefix-${UUID.randomUUID()}"
             val raw =
                 try {
                     client.tx(tenant, txid, null, statements)
                 } catch (g: HogliteGuardFailure) {
-                    if (fenced) {
-                        when (g.statementIndex) {
-                            0 -> throw HoglakeException.NotFound("catalog '$catalog'")
-                            1 -> throw HoglakeException.NotFound("catalog '$catalog' (it is being dropped)")
-                        }
-                        throw hogliteTx.classify(
-                            HogliteGuardFailure(g.statementIndex - FENCE_STATEMENTS, g.message ?: "guard failed"),
-                        )
+                    when {
+                        g.statementIndex == 0 -> throw schemaNotCurrent(catalog, null)
+                        fenced && g.statementIndex == 1 -> throw HoglakeException.NotFound("catalog '$catalog'")
+                        fenced && g.statementIndex == 2 ->
+                            throw HoglakeException.NotFound("catalog '$catalog' (it is being dropped)")
                     }
-                    throw hogliteTx.classify(g)
+                    throw hogliteTx.classify(
+                        HogliteGuardFailure(g.statementIndex - prefixed, g.message ?: "guard failed"),
+                    )
                 } catch (r: HogliteRejected) {
                     throw mapRejection(catalog, r)
                 } catch (u: HoglakeException.CommitOutcomeUnknown) {
                     if (replay == WriteReplay.CONVERGES) throw u
                     throw u.withReplay(replay)
                 }
-            val callerResults = if (fenced) raw.subList(FENCE_STATEMENTS, raw.size) else raw
-            callerResults.map { it.toMetadataResult() }
+            raw.subList(prefixed, raw.size).map { it.toMetadataResult() }
         }
     }
 
     private fun HogliteQueryResult.toMetadataResult(): MetadataResult =
         MetadataResult.fromRaw(cols, rows, affected, dialect)
 
+    /** The schema gate refused: the tenant is not on the converged schema at the supported version. */
+    private fun schemaNotCurrent(
+        catalog: String,
+        version: Long?,
+    ): HoglakeException.BackendUnavailable =
+        HoglakeException.BackendUnavailable(
+            "catalog '$catalog' is not on the converged tenant schema at version " +
+                "${HogliteMigrations.LATEST_VERSION}" + (version?.let { " (it records version $it)" } ?: "") +
+                ": it is legacy, being migrated, or newer than this server",
+        )
+
     private fun mapRejection(
+        catalog: String,
+        r: HogliteRejected,
+    ): RuntimeException =
+        when {
+            // A legacy tenant has no migration ledger: the schema gate's statement fails to prepare.
+            r.status in setOf(400, 409, 422) && r.body.contains("no such table: hog_schema_migrations") ->
+                schemaNotCurrent(catalog, null)
+            else -> mapStatus(catalog, r)
+        }
+
+    private fun mapStatus(
         catalog: String,
         r: HogliteRejected,
     ): RuntimeException =
@@ -755,7 +836,13 @@ class HogliteMetadataDb(
         /** Every single-tenant Hoglite SQLite catalog uses `catalog_id = 1`. */
         const val SINGLE_TENANT_CATALOG_ID: Long = 1L
 
-        private const val FENCE_STATEMENTS: Int = 2
+        /** Schema gate + catalog name guard, prepended to every read batch. */
+        private const val READ_GUARD_STATEMENTS: Int = 2
+
+        /** Schema gate + catalog name guard + drop fence, prepended to every fenced write batch. */
+        private const val FENCED_WRITE_GUARD_STATEMENTS: Int = 3
+        private const val SCHEMA_VERSION_SQL: String =
+            "SELECT COALESCE(MAX(version), 0) FROM hog_schema_migrations"
         private const val CATALOG_NAME_GUARD_SQL: String =
             "SELECT COUNT(*) FROM hog_catalog WHERE catalog_id = 1 AND name = ?"
         private const val CATALOG_DROP_FENCE_SQL: String =

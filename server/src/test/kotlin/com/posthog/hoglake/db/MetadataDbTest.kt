@@ -46,6 +46,77 @@ class MetadataDbTest {
     }
 
     @Test
+    fun `compilePositional leaves a colon inside a backtick-quoted identifier alone`() {
+        val compiled = NamedSql.compilePositional("SELECT `a:b` FROM t WHERE x = :x", mapOf("x" to 1L))
+        assertThat(compiled.sql).isEqualTo("SELECT `a:b` FROM t WHERE x = ?")
+        assertThat(compiled.args).containsExactly(1L)
+    }
+
+    @Test
+    fun `compilePositional refuses a parameter the statement never names`() {
+        assertThatThrownBy {
+            NamedSql.compilePositional("SELECT 1 WHERE a = :a", mapOf("a" to 1L, "typo_b" to 2L))
+        }.isInstanceOf(IllegalArgumentException::class.java)
+            .hasMessageContaining("typo_b")
+    }
+
+    @Test
+    fun `compilePositional refuses a collection or array value`() {
+        assertThatThrownBy {
+            NamedSql.compilePositional("SELECT 1 WHERE id IN (:ids)", mapOf("ids" to listOf(1L, 2L)))
+        }.isInstanceOf(IllegalArgumentException::class.java)
+            .hasMessageContaining(":ids")
+        assertThatThrownBy {
+            NamedSql.compilePositional("SELECT 1 WHERE id IN (:ids)", mapOf("ids" to arrayOf(1L, 2L)))
+        }.isInstanceOf(IllegalArgumentException::class.java)
+        assertThatThrownBy {
+            NamedSql.compilePositional("SELECT 1 WHERE id IN (:ids)", mapOf("ids" to longArrayOf(1L, 2L)))
+        }.isInstanceOf(IllegalArgumentException::class.java)
+    }
+
+    @Test
+    fun `compilePositional refuses a bare positional placeholder outside literals and comments`() {
+        assertThatThrownBy {
+            NamedSql.compilePositional("SELECT 1 WHERE a = ? AND b = :b", mapOf("b" to 1L))
+        }.isInstanceOf(IllegalArgumentException::class.java)
+        val quoted =
+            NamedSql.compilePositional(
+                "SELECT '?', \"q?\", `r?` -- ?\n/* ? */ FROM t WHERE b = :b",
+                mapOf("b" to 1L),
+            )
+        assertThat(quoted.sql).isEqualTo("SELECT '?', \"q?\", `r?` -- ?\n/* ? */ FROM t WHERE b = ?")
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(ints = [400, 409, 422])
+    fun `HogliteMetadataDb refuses a tenant with no migration ledger as a retryable 503`(status: Int) {
+        val server = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/") { ex ->
+            ex.requestBody.readBytes()
+            val bytes = """{"code":"refused","error":"no such table: hog_schema_migrations"}""".toByteArray()
+            ex.sendResponseHeaders(status, bytes.size.toLong())
+            ex.responseBody.use { it.write(bytes) }
+        }
+        server.start()
+        try {
+            com.posthog.hoglake.hoglite.HogliteClient("http://127.0.0.1:${server.address.port}").use { client ->
+                val db = HogliteMetadataDb(client) { "t-legacy" }
+                assertThatThrownBy { db.query("cat", "SELECT 1") }
+                    .isExactlyInstanceOf(HoglakeException.BackendUnavailable::class.java)
+                    .hasMessageContaining("converged tenant schema")
+                // On /tx a 409 is the engine's guard answer, not a refusal: only 400/422 reach mapRejection.
+                if (status != 409) {
+                    assertThatThrownBy { db.writeBatch("cat", "w") { execute("UPDATE hog_catalog SET dropping = 0") } }
+                        .isExactlyInstanceOf(HoglakeException.BackendUnavailable::class.java)
+                        .hasMessageContaining("converged tenant schema")
+                }
+            }
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test
     fun `compilePositional coerces SQLite parameter types cleanly`() {
         val id = UUID.fromString("123e4567-e89b-12d3-a456-426614174000")
         val ts = Instant.parse("2026-12-15T10:20:30.456Z")

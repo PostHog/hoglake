@@ -724,7 +724,8 @@ internal class HogliteAlters(
             // catalog never trip it.
             val pinned =
                 store.queryCatalog(catalog, "SELECT next_file_id, next_snapshot - 1 FROM meta WHERE id = 1")
-                    .firstRow()!!
+                    .firstRow()
+                    ?: throw store.migrationRefusalOr(catalog) { HoglakeException.NotFound("catalog '$catalog'") }
             val nextFile = pinned[0].asLong()
             tx.expectZero(
                 "SELECT COUNT(*) FROM files WHERE table_id = ? AND begin_snapshot > ?",
