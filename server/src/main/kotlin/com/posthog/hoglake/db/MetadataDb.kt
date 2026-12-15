@@ -427,6 +427,17 @@ interface MetadataDb {
     /** Resolve a catalog's numeric id (`hog_catalog.catalog_id` on PG, `1L` on single-tenant SQLite). */
     fun resolveCatalogId(catalog: String): Long
 
+    /**
+     * Run a multi-statement operation under one backend admission scope (for
+     * example, holding one Hoglite request permit across a paged sweep).
+     * Default is a pass-through.
+     */
+    fun <T> inOperation(
+        catalog: String,
+        description: String,
+        block: () -> T,
+    ): T = block()
+
     /** Execute a single read query against [catalog]. */
     fun query(
         catalog: String,
@@ -647,6 +658,12 @@ class HogliteMetadataDb(
     override val dialect: SqlDialect = SqliteSqlDialect
 
     override fun resolveCatalogId(catalog: String): Long = SINGLE_TENANT_CATALOG_ID
+
+    override fun <T> inOperation(
+        catalog: String,
+        description: String,
+        block: () -> T,
+    ): T = client.underRequestPermit("$description on catalog '$catalog'", block)
 
     override fun query(
         catalog: String,

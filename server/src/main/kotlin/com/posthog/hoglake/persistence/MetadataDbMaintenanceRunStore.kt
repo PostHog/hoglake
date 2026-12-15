@@ -38,39 +38,40 @@ class MetadataDbMaintenanceRunStore(
         body: () -> T,
     ): T {
         val startedAt = clock()
-        try {
-            val result = body()
-            record(
-                catalog = catalog,
-                task = task,
-                trigger = trigger,
-                startedAt = startedAt,
-                finishedAt = clock(),
-                status = MaintenanceRunStatus.OK,
-                error = null,
-                result = result,
-            )
-            return result
-        } catch (e: Throwable) {
+        val result =
             try {
-                record(
-                    catalog = catalog,
-                    task = task,
-                    trigger = trigger,
-                    startedAt = startedAt,
-                    finishedAt = clock(),
-                    status = MaintenanceRunStatus.FAILED,
-                    error = MaintenanceRunStore.errorText(e),
-                    result = (e as? PartialResult)?.partial,
-                )
-            } catch (lapsed: HoglakeException.CommitOutcomeUnknown) {
-                if (lapsed.tokenLapsed) {
-                    lapsed.addSuppressed(e)
-                    throw lapsed
+                body()
+            } catch (e: Throwable) {
+                try {
+                    record(
+                        catalog = catalog,
+                        task = task,
+                        trigger = trigger,
+                        startedAt = startedAt,
+                        finishedAt = clock(),
+                        status = MaintenanceRunStatus.FAILED,
+                        error = MaintenanceRunStore.errorText(e),
+                        result = (e as? PartialResult)?.partial,
+                    )
+                } catch (lapsed: HoglakeException.CommitOutcomeUnknown) {
+                    if (lapsed.tokenLapsed) {
+                        lapsed.addSuppressed(e)
+                        throw lapsed
+                    }
                 }
+                throw e
             }
-            throw e
-        }
+        record(
+            catalog = catalog,
+            task = task,
+            trigger = trigger,
+            startedAt = startedAt,
+            finishedAt = clock(),
+            status = MaintenanceRunStatus.OK,
+            error = null,
+            result = result,
+        )
+        return result
     }
 
     /** Insert one ledger row for [catalog] (a dropped catalog silently records nothing). */

@@ -241,34 +241,36 @@ class MetadataDbUploadBackend(
     ): Int =
         UploadProtocol.audited("upload_schedule_expired", catalog) {
             UploadProtocol.validateScheduleLimit(limit)
-            val catalogId = db.resolveCatalogId(catalog)
-            val d = db.dialect
-            val predicate = candidatePredicate(d)
-            val readResults =
-                db.readBatch(catalog) {
-                    query(
-                        "SELECT catalog_id FROM hog_catalog WHERE catalog_id = :catalogId AND name = :catalog",
-                        mapOf("catalogId" to catalogId, "catalog" to catalog),
-                    )
-                    query(
-                        """
-                        SELECT upload_id FROM hog_upload
-                         WHERE catalog_id = :catalogId AND $predicate
-                         ORDER BY last_scheduled_at NULLS FIRST, upload_id
-                         LIMIT :limit
-                        """,
-                        mapOf(
-                            "catalogId" to catalogId,
-                            "retention" to ledgerRetentionSeconds,
-                            "limit" to limit,
-                        ),
-                    )
+            db.inOperation(catalog, "upload schedule expired") {
+                val catalogId = db.resolveCatalogId(catalog)
+                val d = db.dialect
+                val predicate = candidatePredicate(d)
+                val readResults =
+                    db.readBatch(catalog) {
+                        query(
+                            "SELECT catalog_id FROM hog_catalog WHERE catalog_id = :catalogId AND name = :catalog",
+                            mapOf("catalogId" to catalogId, "catalog" to catalog),
+                        )
+                        query(
+                            """
+                            SELECT upload_id FROM hog_upload
+                             WHERE catalog_id = :catalogId AND $predicate
+                             ORDER BY last_scheduled_at NULLS FIRST, upload_id
+                             LIMIT :limit
+                            """,
+                            mapOf(
+                                "catalogId" to catalogId,
+                                "retention" to ledgerRetentionSeconds,
+                                "limit" to limit,
+                            ),
+                        )
+                    }
+                if (readResults[0].firstRow() == null) {
+                    throw HoglakeException.NotFound("catalog '$catalog'")
                 }
-            if (readResults[0].firstRow() == null) {
-                throw HoglakeException.NotFound("catalog '$catalog'")
+                val candidateIds = readResults[1].rows.map { it.uuid("upload_id") }
+                candidateIds.sumOf { id -> fenceAndQueue(catalog, catalogId, id) }
             }
-            val candidateIds = readResults[1].rows.map { it.uuid("upload_id") }
-            candidateIds.sumOf { id -> fenceAndQueue(catalog, catalogId, id) }
         }
 
     private fun fenceAndQueue(

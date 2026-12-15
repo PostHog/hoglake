@@ -534,7 +534,8 @@ class MetadataDbViewBackend(
                     }
                     query(
                         """
-                        SELECT v.view_id, v.view_uuid, v.name, v.dialect,
+                        SELECT v.view_id, v.view_uuid, v.name,
+                               CASE WHEN sized.cum_bytes <= :budget THEN v.dialect ELSE NULL END AS dialect,
                                CASE WHEN sized.cum_bytes <= :budget THEN v.sql ELSE NULL END AS sql,
                                sized.est_bytes, sized.cum_bytes
                           FROM (

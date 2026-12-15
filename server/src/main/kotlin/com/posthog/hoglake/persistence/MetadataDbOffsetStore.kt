@@ -171,23 +171,25 @@ class MetadataDbOffsetStore(
         batchSize: Int = SWEEP_BATCH_SIZE,
     ): Int {
         require(batchSize > 0) { "batchSize must be positive (got $batchSize)" }
-        val catalogId = db.resolveCatalogId(catalog)
-        var total = 0
-        while (true) {
-            var deleteIdx = -1
-            val results =
-                db.writeBatch(catalog, "offset-release-superseded") {
-                    deleteIdx =
-                        query(
-                            RELEASE_SUPERSEDED_BATCH_SQL,
-                            mapOf("catalogId" to catalogId, "batchSize" to batchSize),
-                        )
-                }
-            val deleted = results[deleteIdx].rows.size
-            total += deleted
-            if (deleted < batchSize) break
+        return db.inOperation(catalog, "offset release superseded") {
+            val catalogId = db.resolveCatalogId(catalog)
+            var total = 0
+            while (true) {
+                var deleteIdx = -1
+                val results =
+                    db.writeBatch(catalog, "offset-release-superseded") {
+                        deleteIdx =
+                            query(
+                                RELEASE_SUPERSEDED_BATCH_SQL,
+                                mapOf("catalogId" to catalogId, "batchSize" to batchSize),
+                            )
+                    }
+                val deleted = results[deleteIdx].rows.size
+                total += deleted
+                if (deleted < batchSize) break
+            }
+            total
         }
-        return total
     }
 
     fun find(
