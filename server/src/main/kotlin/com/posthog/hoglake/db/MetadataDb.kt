@@ -472,6 +472,7 @@ interface MetadataDb {
         replay: WriteReplay = WriteReplay.CONVERGES,
         fenced: Boolean = true,
         commitLock: CommitLockPath? = null,
+        commitLockTimeoutMs: Long = 0,
         promoteStatsFence: Boolean = false,
         block: MetadataTxBuilder.() -> Unit,
     ): List<MetadataResult>
@@ -558,6 +559,7 @@ class PostgresMetadataDb(
         replay: WriteReplay,
         fenced: Boolean,
         commitLock: CommitLockPath?,
+        commitLockTimeoutMs: Long,
         promoteStatsFence: Boolean,
         block: MetadataTxBuilder.() -> Unit,
     ): List<MetadataResult> {
@@ -569,7 +571,7 @@ class PostgresMetadataDb(
                 if (commitLock != null || promoteStatsFence) {
                     val cat = CatalogRepo.require(h, catalog)
                     if (commitLock != null) {
-                        acquireCommitLock(h, cat.catalogId, cat.name, commitLock)
+                        acquireCommitLock(h, cat.catalogId, cat.name, commitLock, commitLockTimeoutMs)
                     }
                     if (promoteStatsFence) {
                         Locks.acquirePromoteStatsFence(h, cat.catalogId)
@@ -590,14 +592,15 @@ class PostgresMetadataDb(
         catalogId: Long,
         catalog: String,
         path: CommitLockPath,
+        lockTimeoutMs: Long,
     ) {
         when (path) {
-            CommitLockPath.DDL -> acquireDdlCommitLock(handle, catalogId, catalog)
-            CommitLockPath.DROP -> acquireDropCommitLock(handle, catalogId, catalog)
-            CommitLockPath.COMMIT -> acquireCommitCommitLock(handle, catalogId, catalog)
-            CommitLockPath.COMPACTION -> acquireCompactionCommitLock(handle, catalogId, catalog)
-            CommitLockPath.EXPIRY -> acquireExpiryCommitLock(handle, catalogId, catalog)
-            CommitLockPath.RETIREMENT -> acquireRetirementCommitLock(handle, catalogId, catalog)
+            CommitLockPath.DDL -> acquireDdlCommitLock(handle, catalogId, catalog, lockTimeoutMs)
+            CommitLockPath.DROP -> acquireDropCommitLock(handle, catalogId, catalog, lockTimeoutMs)
+            CommitLockPath.COMMIT -> acquireCommitCommitLock(handle, catalogId, catalog, lockTimeoutMs)
+            CommitLockPath.COMPACTION -> acquireCompactionCommitLock(handle, catalogId, catalog, lockTimeoutMs)
+            CommitLockPath.EXPIRY -> acquireExpiryCommitLock(handle, catalogId, catalog, lockTimeoutMs)
+            CommitLockPath.RETIREMENT -> acquireRetirementCommitLock(handle, catalogId, catalog, lockTimeoutMs)
         }
     }
 
@@ -605,37 +608,43 @@ class PostgresMetadataDb(
         handle: Handle,
         catalogId: Long,
         catalog: String,
-    ) = Locks.acquireCatalogCommitLock(handle, catalogId, catalog, CommitLockPath.DDL)
+        lockTimeoutMs: Long,
+    ) = Locks.acquireCatalogCommitLock(handle, catalogId, catalog, CommitLockPath.DDL, lockTimeoutMs)
 
     private fun acquireDropCommitLock(
         handle: Handle,
         catalogId: Long,
         catalog: String,
-    ) = Locks.acquireCatalogCommitLock(handle, catalogId, catalog, CommitLockPath.DROP)
+        lockTimeoutMs: Long,
+    ) = Locks.acquireCatalogCommitLock(handle, catalogId, catalog, CommitLockPath.DROP, lockTimeoutMs)
 
     private fun acquireCommitCommitLock(
         handle: Handle,
         catalogId: Long,
         catalog: String,
-    ) = Locks.acquireCatalogCommitLock(handle, catalogId, catalog, CommitLockPath.COMMIT)
+        lockTimeoutMs: Long,
+    ) = Locks.acquireCatalogCommitLock(handle, catalogId, catalog, CommitLockPath.COMMIT, lockTimeoutMs)
 
     private fun acquireCompactionCommitLock(
         handle: Handle,
         catalogId: Long,
         catalog: String,
-    ) = Locks.acquireCatalogCommitLock(handle, catalogId, catalog, CommitLockPath.COMPACTION)
+        lockTimeoutMs: Long,
+    ) = Locks.acquireCatalogCommitLock(handle, catalogId, catalog, CommitLockPath.COMPACTION, lockTimeoutMs)
 
     private fun acquireExpiryCommitLock(
         handle: Handle,
         catalogId: Long,
         catalog: String,
-    ) = Locks.acquireCatalogCommitLock(handle, catalogId, catalog, CommitLockPath.EXPIRY)
+        lockTimeoutMs: Long,
+    ) = Locks.acquireCatalogCommitLock(handle, catalogId, catalog, CommitLockPath.EXPIRY, lockTimeoutMs)
 
     private fun acquireRetirementCommitLock(
         handle: Handle,
         catalogId: Long,
         catalog: String,
-    ) = Locks.acquireCatalogCommitLock(handle, catalogId, catalog, CommitLockPath.RETIREMENT)
+        lockTimeoutMs: Long,
+    ) = Locks.acquireCatalogCommitLock(handle, catalogId, catalog, CommitLockPath.RETIREMENT, lockTimeoutMs)
 
     /**
      * Execute a [MetadataTxBuilder] on an already-open JDBI [Handle] (for callers
@@ -813,6 +822,7 @@ class HogliteMetadataDb(
         replay: WriteReplay,
         fenced: Boolean,
         commitLock: CommitLockPath?,
+        commitLockTimeoutMs: Long,
         promoteStatsFence: Boolean,
         block: MetadataTxBuilder.() -> Unit,
     ): List<MetadataResult> {

@@ -5,6 +5,7 @@ import com.posthog.hoglake.db.MetadataDb
 import com.posthog.hoglake.db.TypedNull
 import com.posthog.hoglake.hoglite.HogliteCatalogStore
 import com.posthog.hoglake.hoglite.HogliteHydrator
+import com.posthog.hoglake.model.ColType
 import com.posthog.hoglake.model.Column
 import com.posthog.hoglake.model.ColumnStats
 import com.posthog.hoglake.model.HoglakeException
@@ -17,6 +18,7 @@ import com.posthog.hoglake.model.RehydrateResult
 import com.posthog.hoglake.model.Transform
 import com.posthog.hoglake.model.pathStaysUnder
 import com.posthog.hoglake.observability.Metrics
+import com.posthog.hoglake.persistence.CommitLockPath
 import com.posthog.hoglake.persistence.MetadataDbCatalogReader
 import com.posthog.hoglake.persistence.MetadataDbMaintenanceRunStore
 import com.posthog.hoglake.persistence.PartialResult
@@ -508,7 +510,10 @@ class MetadataDbHydratorBackend(
         val d = db.dialect
         val flipped =
             try {
-                db.writeBatch(catalog, "hydrate") {
+                // Hold the catalog commit lock across both guards and the stats write
+                // so concurrent DDL (type promotions) or expiry cannot commit between
+                // the floor/alter checks and the stats insert on PostgreSQL.
+                db.writeBatch(catalog, "hydrate", commitLock = CommitLockPath.COMMIT) {
                     expectZero(
                         """
                         SELECT COUNT(*) FROM hog_catalog
@@ -607,28 +612,33 @@ class MetadataDbHydratorBackend(
         headSnapshot: Long,
     ): List<Column> {
         val historical = reader.loadColumnsAt(catalog, cid, tableId, beginSnapshot)
-        val liveById = flattenTypes(reader.loadColumnsAt(catalog, cid, tableId, headSnapshot))
+        // Resolve the newest version of every historical field as of headSnapshot,
+        // including fields that were promoted and subsequently dropped, so retained
+        // snapshots between the promotion and drop receive the promoted bound width.
+        val latestTypeById =
+            db.query(
+                catalog,
+                """
+                SELECT field_id, col_type
+                  FROM hog_column
+                 WHERE catalog_id = :cid
+                   AND table_id = :tid
+                   AND begin_snapshot <= :head
+                 ORDER BY field_id ASC, begin_snapshot DESC
+                """,
+                mapOf("cid" to cid, "tid" to tableId, "head" to headSnapshot),
+            ).rows
+                .groupBy { it.long("field_id") }
+                .mapValues { (_, rows) -> ColType.fromWire(rows.first().string("col_type")) }
 
         fun patch(cols: List<Column>): List<Column> =
             cols.map { c ->
-                val liveType = liveById[c.fieldId]
-                val patchedDef = if (liveType != null && liveType != c.def.type) c.def.copy(type = liveType) else c.def
+                val latestType = latestTypeById[c.fieldId]
+                val patchedDef =
+                    if (latestType != null && latestType != c.def.type) c.def.copy(type = latestType) else c.def
                 c.copy(def = patchedDef, children = patch(c.children))
             }
         return patch(historical)
-    }
-
-    private fun flattenTypes(cols: List<Column>): Map<Long, com.posthog.hoglake.model.ColType> {
-        val out = HashMap<Long, com.posthog.hoglake.model.ColType>()
-
-        fun walk(list: List<Column>) {
-            for (c in list) {
-                out[c.fieldId] = c.def.type
-                walk(c.children)
-            }
-        }
-        walk(cols)
-        return out
     }
 
     private fun prefixValue(

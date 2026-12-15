@@ -18,6 +18,7 @@ import com.posthog.hoglake.model.CompactionResult
 import com.posthog.hoglake.model.HoglakeException
 import com.posthog.hoglake.model.MaintenanceTask
 import com.posthog.hoglake.model.MaintenanceTrigger
+import com.posthog.hoglake.model.NamespaceContainment
 import com.posthog.hoglake.model.ObjectPrefix
 import com.posthog.hoglake.model.ObjectPrefixLayout
 import com.posthog.hoglake.model.PartitionFieldDef
@@ -25,11 +26,13 @@ import com.posthog.hoglake.model.Transform
 import com.posthog.hoglake.persistence.CommitLockPath
 import com.posthog.hoglake.persistence.MetadataDbCatalogReader
 import com.posthog.hoglake.persistence.MetadataDbMaintenanceRunStore
+import com.posthog.hoglake.persistence.Pg
 import com.posthog.hoglake.service.CompactionBackend
 import io.github.oshai.kotlinlogging.KotlinLogging
+import org.jdbi.v3.core.statement.UnableToExecuteStatementException
+import java.lang.ref.ReferenceQueue
+import java.lang.ref.WeakReference
 import java.time.Instant
-import java.util.Collections
-import java.util.IdentityHashMap
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
@@ -77,17 +80,83 @@ class MetadataDbCompactionBackend internal constructor(
 
     private class PlanningState(
         val head: Long,
+        val sqlCatalogId: Long,
         val dataPath: String,
     ) {
         var candidates: List<Long> = emptyList()
     }
 
+    private data class WindowCursor(
+        val afterBytes: Long,
+        val afterFileId: Long,
+        val carried: List<Long>,
+    )
+
     private class TableNoLongerLive(tableId: Long) : RuntimeException("table $tableId is no longer live")
 
-    private val states = Collections.synchronizedMap(IdentityHashMap<TableContext, PlanningState>())
+    /**
+     * Identity-keyed weak map for per-[TableContext] planning state so overlapping
+     * sweeps never evict one another and finished sweeps are reclaimed by GC
+     * regardless of mutable fields on [TableContext].
+     */
+    private class WeakIdentityStateMap {
+        private val queue = ReferenceQueue<TableContext>()
+        private val map = ConcurrentHashMap<WeakKey, PlanningState>()
+
+        private class WeakKey(
+            referent: TableContext,
+            queue: ReferenceQueue<TableContext>?,
+        ) : WeakReference<TableContext>(referent, queue) {
+            private val hash = System.identityHashCode(referent)
+
+            override fun hashCode(): Int = hash
+
+            override fun equals(other: Any?): Boolean {
+                if (this === other) return true
+                if (other !is WeakKey) return false
+                val a = get() ?: return false
+                val b = other.get() ?: return false
+                return a === b
+            }
+        }
+
+        private fun expunge() {
+            while (true) {
+                val ref = queue.poll() ?: break
+                map.remove(ref)
+            }
+        }
+
+        operator fun set(
+            ctx: TableContext,
+            state: PlanningState,
+        ) {
+            expunge()
+            map[WeakKey(ctx, queue)] = state
+        }
+
+        fun getValue(ctx: TableContext): PlanningState {
+            expunge()
+            return map[WeakKey(ctx, null)]
+                ?: throw IllegalStateException("missing planning state for compaction table context")
+        }
+    }
+
+    private val states = WeakIdentityStateMap()
     private val catalogNames = ConcurrentHashMap<Long, String>()
+    private val sqlCatalogIds = ConcurrentHashMap<Long, Long>()
     private val tableIds = ConcurrentHashMap<Triple<String, String, String>, Long>()
     private val claims = ConcurrentHashMap<Triple<String, Long, String>, List<Long>>()
+    private val windowCursors = ConcurrentHashMap<Pair<String, Long>, WindowCursor>()
+
+    private fun executorCatalogId(
+        catalog: String,
+        sqlCid: Long,
+    ): Long =
+        cursors.catalogId(catalog).also {
+            catalogNames[it] = catalog
+            sqlCatalogIds[it] = sqlCid
+        }
 
     override fun runOnce(
         catalog: String,
@@ -132,15 +201,17 @@ class MetadataDbCompactionBackend internal constructor(
     ): TableContext {
         val cat = reader.requireCatalog(catalog)
         val cid = cat.catalogId
+        val execCid = executorCatalogId(catalog, cid)
         val head = cat.headSnapshotId
         val validatedDataPath = validatedDataPath(catalog, cat)
-        catalogNames[cid] = catalog
 
         val tableRow =
             db.query(
                 catalog,
                 """
-                SELECT ns.name AS namespace, tv.name AS table_name
+                SELECT ns.name AS namespace,
+                       ns.contained_field, ns.contained_value, ns.contained_org,
+                       tv.name AS table_name
                   FROM hog_table t
                   JOIN hog_table_version tv
                     ON tv.catalog_id = t.catalog_id AND tv.table_id = t.table_id AND tv.end_snapshot IS NULL
@@ -153,7 +224,15 @@ class MetadataDbCompactionBackend internal constructor(
                 mapOf("cid" to cid, "tid" to tableId),
             ).firstRow() ?: throw TableNoLongerLive(tableId)
 
-        val state = PlanningState(head = head, dataPath = validatedDataPath)
+        val containment =
+            tableRow.stringOrNull("contained_field")?.let { field ->
+                NamespaceContainment(
+                    field = field,
+                    value = tableRow.long("contained_value"),
+                    org = tableRow.stringOrNull("contained_org"),
+                )
+            }
+        val state = PlanningState(head = head, sqlCatalogId = cid, dataPath = validatedDataPath)
         val columns = reader.loadColumnsAt(catalog, cid, tableId, head)
         val sort = reader.loadSortSpecAt(catalog, cid, tableId, head)
         val prefixField = reader.loadLayoutAt(catalog, cid, tableId, head)
@@ -162,7 +241,7 @@ class MetadataDbCompactionBackend internal constructor(
             prefixColumn?.takeIf { it.def.type in ObjectPrefix.ALLOWED_TYPES }
                 ?.let { ObjectPrefixLayout(it.fieldId, it.def.name, it.def.type) }
         return TableContext(
-            catalogId = cid,
+            catalogId = execCid,
             catalog = catalog,
             namespace = tableRow.string("namespace"),
             table = tableRow.string("table_name"),
@@ -181,6 +260,7 @@ class MetadataDbCompactionBackend internal constructor(
             commitLockTimeoutMs = cfg.commitLockTimeoutMs,
             maxNodesPerRow = cfg.maxNodesPerRow,
             codec = cfg.codec,
+            containment = containment,
         ).also { states[it] = state }
     }
 
@@ -199,11 +279,10 @@ class MetadataDbCompactionBackend internal constructor(
         val tableId =
             tableIds[Triple(catalog, namespace, table)]
                 ?: throw HoglakeException.NotFound("table $namespace.$table")
-        states.clear()
         val ctx = context(catalog, tableId, cfg)
         if (!executor.canPlan(ctx)) return emptyFetch(ctx, cfg)
         val m = states.getValue(ctx)
-        val cid = ctx.catalogId
+        val cid = m.sqlCatalogId
         val d = db.dialect
         val verifiedOnly =
             if (ctx.objectPrefixFieldId != null) {
@@ -212,10 +291,51 @@ class MetadataDbCompactionBackend internal constructor(
                 ""
             }
         val budget = cfg.candidateBudget
+        val cursorKey = catalog to tableId
+        val start = windowCursors[cursorKey]
         val rawRows = mutableListOf<com.posthog.hoglake.db.MetadataRow>()
-        var afterBytes = -1L
-        var afterFileId = -1L
+        val carriedIds = start?.carried.orEmpty().take(maxOf(0, budget - 1))
+        if (carriedIds.isNotEmpty()) {
+            for (chunk in carriedIds.chunked(MetadataDbCatalogReader.IN_CHUNK_SIZE)) {
+                interrupted()
+                val params =
+                    buildMap<String, Any?>(chunk.size + 4) {
+                        put("cid", cid)
+                        put("tid", tableId)
+                        put("targetBytes", cfg.targetBytes)
+                        put("head", m.head)
+                        chunk.forEachIndexed { i, id -> put("f$i", id) }
+                    }
+                val placeholders = chunk.indices.joinToString(", ") { ":f$it" }
+                rawRows +=
+                    db.query(
+                        catalog,
+                        """
+                        SELECT f.data_file_id, f.path, f.record_count, f.file_size_bytes, f.footer_size,
+                               f.row_id_start, f.explicit_row_ids, f.begin_snapshot, f.spec_id,
+                               dv.delete_file_id AS dv_id, dv.path AS dv_path, dv.delete_count AS dv_count
+                          FROM hog_data_file f
+                          LEFT JOIN hog_delete_file dv
+                            ON dv.catalog_id = f.catalog_id
+                           AND dv.data_file_id = f.data_file_id
+                           AND dv.end_snapshot IS NULL
+                         WHERE f.catalog_id = :cid
+                           AND f.table_id = :tid
+                           AND f.end_snapshot IS NULL
+                           AND f.file_size_bytes < :targetBytes
+                           AND f.begin_snapshot <= :head
+                           $verifiedOnly
+                           AND f.data_file_id IN ($placeholders)
+                         ORDER BY f.file_size_bytes ASC, f.data_file_id ASC
+                        """,
+                        params,
+                    ).rows
+            }
+        }
+        var afterBytes = start?.afterBytes ?: -1L
+        var afterFileId = start?.afterFileId ?: -1L
         var exhausted = false
+        var lastPagedRow: com.posthog.hoglake.db.MetadataRow? = null
         while (rawRows.size < budget) {
             interrupted()
             val limit = minOf(PAGE_SIZE, budget - rawRows.size)
@@ -252,13 +372,15 @@ class MetadataDbCompactionBackend internal constructor(
                     ),
                 ).rows
             rawRows += page
+            if (page.isNotEmpty()) {
+                lastPagedRow = page.last()
+                afterBytes = lastPagedRow.long("file_size_bytes")
+                afterFileId = lastPagedRow.long("data_file_id")
+            }
             if (page.size < limit) {
                 exhausted = true
                 break
             }
-            val last = page.last()
-            afterBytes = last.long("file_size_bytes")
-            afterFileId = last.long("data_file_id")
         }
 
         val partitionedIds =
@@ -325,6 +447,21 @@ class MetadataDbCompactionBackend internal constructor(
             }
         }
         m.candidates = admitted.map { it.first.dataFileId }
+        if (!exhausted && lastPagedRow != null) {
+            val lastBucket = Bucket(candidates.last().second.first, candidates.last().second.second)
+            val tail =
+                byBucket[lastBucket].orEmpty()
+                    .takeLast(maxOf(0, cfg.minInputFiles - 1))
+                    .map { it.dataFileId }
+            windowCursors[cursorKey] =
+                WindowCursor(
+                    afterBytes = lastPagedRow.long("file_size_bytes"),
+                    afterFileId = lastPagedRow.long("data_file_id"),
+                    carried = tail,
+                )
+        } else {
+            windowCursors.remove(cursorKey)
+        }
         return CandidateFetch(
             ctx = ctx,
             budget = cfg.targetBytes,
@@ -332,7 +469,7 @@ class MetadataDbCompactionBackend internal constructor(
             candidatesFetched = rawRows.size.toLong(),
             bucketsConsidered = byBucket.size.toLong(),
             bucketsAvailable = byBucket.size.toLong(),
-            truncated = !exhausted,
+            truncated = !exhausted || start != null,
         )
     }
 
@@ -344,6 +481,7 @@ class MetadataDbCompactionBackend internal constructor(
                 """
                 DELETE FROM hog_compaction_claim
                  WHERE catalog_id = :cid
+                   AND expires_at <= :now
                    AND (table_id, group_key) IN (
                        SELECT table_id, group_key FROM hog_compaction_claim
                         WHERE catalog_id = :cid AND expires_at <= :now
@@ -413,12 +551,14 @@ class MetadataDbCompactionBackend internal constructor(
                     override fun liveClaimedFileIds(ctx: TableContext): Set<Long> {
                         val result = hashSetOf<Long>()
                         val now = Instant.now()
-                        val candidates = states.getValue(ctx).candidates
+                        val st = states.getValue(ctx)
+                        val candidates = st.candidates
+                        val sqlCid = st.sqlCatalogId
                         for (chunk in candidates.chunked(MetadataDbCatalogReader.IN_CHUNK_SIZE)) {
                             interrupted()
                             val params =
                                 buildMap<String, Any?>(chunk.size + 3) {
-                                    put("cid", ctx.catalogId)
+                                    put("cid", sqlCid)
                                     put("tid", ctx.tableId)
                                     put("now", now)
                                     chunk.forEachIndexed { i, id -> put("k$i", claimKey(id)) }
@@ -459,7 +599,7 @@ class MetadataDbCompactionBackend internal constructor(
                                     !cfg.claimsEnabled ||
                                         claimGroup(
                                             ctx.catalog,
-                                            ctx.catalogId,
+                                            states.getValue(ctx).sqlCatalogId,
                                             ctx.tableId,
                                             group,
                                             claimant,
@@ -493,7 +633,7 @@ class MetadataDbCompactionBackend internal constructor(
             val cat = reader.requireCatalog(catalog)
             validatedDataPath(catalog, cat)
             val cid = cat.catalogId
-            catalogNames[cid] = catalog
+            executorCatalogId(catalog, cid)
             val result = mutableListOf<Pair<String, String>>()
             var afterTableId = -1L
             while (true) {
@@ -556,7 +696,7 @@ class MetadataDbCompactionBackend internal constructor(
                                AND expires_at > :now
                             """,
                             mapOf(
-                                "cid" to ctx.catalogId,
+                                "cid" to sqlCatalogIds.getValue(ctx.catalogId),
                                 "tid" to ctx.tableId,
                                 "gkey" to claimKey(id),
                                 "claimant" to d.bindUuid(claimant),
@@ -591,7 +731,7 @@ class MetadataDbCompactionBackend internal constructor(
                            AND claimant = :claimant
                         """,
                         mapOf(
-                            "cid" to ctx.catalogId,
+                            "cid" to sqlCatalogIds.getValue(ctx.catalogId),
                             "tid" to ctx.tableId,
                             "gkey" to claimKey(id),
                             "claimant" to d.bindUuid(claimant),
@@ -617,7 +757,7 @@ class MetadataDbCompactionBackend internal constructor(
         ): Long =
             this@MetadataDbCompactionBackend.stageOutputPath(
                 catalogNames.getValue(catalogId),
-                catalogId,
+                sqlCatalogIds.getValue(catalogId),
                 outputPath,
             )
 
@@ -657,7 +797,8 @@ class MetadataDbCompactionBackend internal constructor(
             body: () -> CompactionResult,
         ): CompactionResult = runs.recorded(catalog, MaintenanceTask.COMPACTION, trigger, body = body)
 
-        override fun isStatementLockTimeout(error: Throwable): Boolean = false
+        override fun isStatementLockTimeout(error: Throwable): Boolean =
+            error is UnableToExecuteStatementException && Pg.isLockTimeout(error)
 
         override val carriesRequestAdmission: Boolean get() = db.dialect.engine == DbEngine.SQLITE
 
@@ -702,14 +843,16 @@ class MetadataDbCompactionBackend internal constructor(
         stagingId: Long,
         prefixValue: String?,
     ): GroupOutcome {
-        val cid = ctx.catalogId
+        val st = states.getValue(ctx)
+        val cid = st.sqlCatalogId
         val tid = ctx.tableId
         val ids = group.files.map { it.dataFileId }
         val idList = ids.joinToString(",")
-        val planHead = states.getValue(ctx).head
+        val planHead = st.head
         val d = db.dialect
         val clockSql = d.clockNowSql()
         var guardOutcome: GroupOutcome? = null
+        var needsReStage = false
 
         fun guard(o: GroupOutcome): HoglakeException {
             guardOutcome = o
@@ -725,6 +868,7 @@ class MetadataDbCompactionBackend internal constructor(
                     catalog = catalog,
                     txidPrefix = if (retired) "compact-retire" else "compact-commit",
                     commitLock = CommitLockPath.COMPACTION,
+                    commitLockTimeoutMs = ctx.commitLockTimeoutMs,
                 ) {
                     // 1. Staging ticket still untouched.
                     expectOne(
@@ -738,7 +882,7 @@ class MetadataDbCompactionBackend internal constructor(
                         """,
                         mapOf("cid" to cid, "stagingId" to stagingId),
                     ) {
-                        reStage(catalog, cid, outputPath)
+                        needsReStage = true
                         guard(GroupOutcome.SkippedConflict)
                     }
 
@@ -1083,6 +1227,9 @@ class MetadataDbCompactionBackend internal constructor(
                     }
                 }
             } catch (e: HoglakeException.CommitConflict) {
+                if (needsReStage) {
+                    reStage(catalog, cid, outputPath)
+                }
                 val o = guardOutcome
                 if (o != null) return o
                 throw e
