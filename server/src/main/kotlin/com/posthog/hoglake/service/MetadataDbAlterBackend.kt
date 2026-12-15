@@ -2,6 +2,7 @@ package com.posthog.hoglake.service
 
 import com.fasterxml.jackson.databind.ObjectMapper
 import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
+import com.posthog.hoglake.db.DbEngine
 import com.posthog.hoglake.db.MetadataDb
 import com.posthog.hoglake.db.MetadataTxBuilder
 import com.posthog.hoglake.db.TypedNull
@@ -25,7 +26,6 @@ import com.posthog.hoglake.persistence.CommitLockPath
 import com.posthog.hoglake.persistence.MetadataDbCatalogReader
 import com.posthog.hoglake.stats.IcebergSingleValue
 import com.posthog.hoglake.store.NamespaceFence
-import java.time.Instant
 import java.util.UUID
 
 /**
@@ -36,10 +36,16 @@ import java.util.UUID
  * navigation, and audit framing with [AlterService] via [AlterProtocol],
  * [ColumnTrees], [ObjectPrefix], [TableMetadata], and [TableResponseBudget].
  */
-class MetadataDbAlterBackend(
+class MetadataDbAlterBackend internal constructor(
     private val db: MetadataDb,
     internal val collidingNames: CollidingNames = CollidingNames(),
+    private val noopTotalsProvider: ((catalog: String, catalogId: Long, tableId: Long) -> SampledTotals?)? = null,
 ) : AlterBackend {
+    constructor(
+        db: MetadataDb,
+        collidingNames: CollidingNames = CollidingNames(),
+    ) : this(db, collidingNames, null)
+
     private val reader = MetadataDbCatalogReader(db)
 
     override fun alterTable(
@@ -129,8 +135,18 @@ class MetadataDbAlterBackend(
                                 readSnapshotId = plan.cat.headSnapshotId,
                             )
                         }
-                        val agg =
-                            readExactTotals(catalog, plan.cat.catalogId, plan.table.tableId, plan.cat.headSnapshotId)
+                        val sampled = noopTotalsProvider?.invoke(catalog, plan.cat.catalogId, plan.table.tableId)
+                        val exact =
+                            if (sampled == null && noopTotalsProvider == null && db.dialect.engine == DbEngine.SQLITE) {
+                                readExactTotals(
+                                    catalog,
+                                    plan.cat.catalogId,
+                                    plan.table.tableId,
+                                    plan.cat.headSnapshotId,
+                                )
+                            } else {
+                                null
+                            }
                         return@inOperation TableInfo(
                             tableId = plan.table.tableId,
                             tableUuid = plan.table.tableUuid,
@@ -140,9 +156,11 @@ class MetadataDbAlterBackend(
                             properties = state.properties,
                             columns = sortedCols,
                             readSnapshotId = plan.cat.headSnapshotId,
-                            recordCount = agg.recordCount,
-                            fileCount = agg.fileCount,
-                            fileSizeBytes = agg.fileSizeBytes,
+                            recordCount = exact?.recordCount ?: sampled?.recordCount,
+                            fileCount = exact?.fileCount ?: sampled?.fileCount,
+                            fileSizeBytes = exact?.fileSizeBytes ?: sampled?.fileSizeBytes,
+                            totalsSnapshotId = sampled?.snapshotId,
+                            totalsAsOf = sampled?.asOf,
                             partitionSpec = state.spec,
                             sortSpec = state.sortSpec,
                             objectPrefixField =
@@ -195,7 +213,6 @@ class MetadataDbAlterBackend(
                             }
                         }
 
-                    val now = Instant.now()
                     val cid = plan.cat.catalogId
                     val tid = plan.table.tableId
                     val d = db.dialect
@@ -233,8 +250,17 @@ class MetadataDbAlterBackend(
                                     )
                                 }
 
-                                // 3. Optional caller read_snapshot DDL fence.
+                                // 3. Optional caller read_snapshot expiry-floor + DDL fence.
                                 if (readSnapshot != null) {
+                                    expectZero(
+                                        """
+                                        SELECT COUNT(*) FROM hog_catalog
+                                         WHERE catalog_id = :cid AND earliest_snapshot_id > :readSnap
+                                        """,
+                                        mapOf("cid" to cid, "readSnap" to readSnapshot),
+                                    ) {
+                                        HoglakeException.Expired("read_snapshot is below the expiry floor")
+                                    }
                                     expectZero(
                                         """
                                         SELECT COUNT(*) FROM hog_snapshot_change
@@ -256,8 +282,16 @@ class MetadataDbAlterBackend(
                                     }
                                 }
 
-                                // 4. Per-table schema fence since planHead (prevents stale DDL overwrite without
-                                // blocking on unrelated appends to other tables).
+                                // 4. Per-table schema & expiry-floor fence since planHead (prevents stale DDL
+                                // overwrite without blocking on unrelated appends to other tables).
+                                expectZero(
+                                    """
+                                    SELECT COUNT(*) FROM hog_catalog
+                                     WHERE catalog_id = :cid AND earliest_snapshot_id > :planHead
+                                    """,
+                                    mapOf("cid" to cid, "planHead" to plan.cat.headSnapshotId),
+                                ) { ALTER_SCHEMA_CHANGED }
+
                                 expectZero(
                                     """
                                     SELECT COUNT(*) FROM hog_snapshot_change
@@ -344,7 +378,7 @@ class MetadataDbAlterBackend(
                                         )
                                     }
                                 }
-                                if (state.name != plan.table.name) {
+                                if (state.renamed) {
                                     addRenameUniquenessGuards(
                                         tx = this,
                                         cid = cid,
@@ -354,7 +388,8 @@ class MetadataDbAlterBackend(
                                     )
                                 }
 
-                                // 6. Allocate DDL snapshot + record snapshot & change rows.
+                                // 6. Allocate DDL snapshot + record snapshot & change rows using the DB clock
+                                // clamped monotonically against the predecessor snapshot's timestamp.
                                 affectOne(
                                     """
                                     UPDATE hog_catalog
@@ -365,6 +400,7 @@ class MetadataDbAlterBackend(
                                     mapOf("cid" to cid),
                                 ) { HoglakeException.NotFound("catalog '$catalog'") }
 
+                                val clockSql = d.clockNowSql()
                                 execute(
                                     """
                                     INSERT INTO hog_snapshot
@@ -372,7 +408,21 @@ class MetadataDbAlterBackend(
                                     VALUES (
                                         :cid,
                                         (SELECT last_snapshot_id FROM hog_catalog WHERE catalog_id = :cid),
-                                        :now,
+                                        CASE
+                                            WHEN (SELECT snapshot_time FROM hog_snapshot
+                                                   WHERE catalog_id = :cid
+                                                     AND snapshot_id = (
+                                                         SELECT last_snapshot_id - 1 FROM hog_catalog
+                                                          WHERE catalog_id = :cid
+                                                     )) > $clockSql
+                                            THEN (SELECT snapshot_time FROM hog_snapshot
+                                                   WHERE catalog_id = :cid
+                                                     AND snapshot_id = (
+                                                         SELECT last_snapshot_id - 1 FROM hog_catalog
+                                                          WHERE catalog_id = :cid
+                                                     ))
+                                            ELSE $clockSql
+                                        END,
                                         (SELECT schema_version FROM hog_catalog WHERE catalog_id = :cid),
                                         :author,
                                         :message
@@ -380,7 +430,6 @@ class MetadataDbAlterBackend(
                                     """,
                                     mapOf(
                                         "cid" to cid,
-                                        "now" to now,
                                         "author" to (author ?: TypedNull.VARCHAR),
                                         "message" to (message ?: TypedNull.VARCHAR),
                                     ),
@@ -555,8 +604,8 @@ class MetadataDbAlterBackend(
                                     )
                                 }
 
-                                // 13. Width-changing promote bound widening + post-update fence so no
-                                // concurrently committed or hydrated 4-byte bound can slip through.
+                                // 13. Width-changing promote bound widening with old-value CAS + post-update
+                                // fence so no concurrently committed or hydrated 4-byte bound can slip through.
                                 for (wp in widenPlans) {
                                     for (row in wp.staleRows) {
                                         val widenedLower =
@@ -567,22 +616,38 @@ class MetadataDbAlterBackend(
                                             row.upper?.let {
                                                 if (it.size == 4) IcebergSingleValue.widen(wp.reencode, it) else it
                                             }
-                                        execute(
+                                        val loMatch =
+                                            if (row.lower == null) {
+                                                "lower_bound IS NULL"
+                                            } else {
+                                                "lower_bound = :oldLo"
+                                            }
+                                        val hiMatch =
+                                            if (row.upper == null) {
+                                                "upper_bound IS NULL"
+                                            } else {
+                                                "upper_bound = :oldHi"
+                                            }
+                                        affectOne(
                                             """
                                             UPDATE hog_file_column_stats
                                                SET lower_bound = :lo, upper_bound = :hi
                                              WHERE catalog_id = :cid
                                                AND data_file_id = :fid
                                                AND field_id = :fieldId
+                                               AND $loMatch
+                                               AND $hiMatch
                                             """,
-                                            mapOf(
-                                                "cid" to cid,
-                                                "fid" to row.dataFileId,
-                                                "fieldId" to wp.fieldId,
-                                                "lo" to (widenedLower?.let(d::bindBytes) ?: TypedNull.BINARY),
-                                                "hi" to (widenedUpper?.let(d::bindBytes) ?: TypedNull.BINARY),
-                                            ),
-                                        )
+                                            buildMap<String, Any?> {
+                                                put("cid", cid)
+                                                put("fid", row.dataFileId)
+                                                put("fieldId", wp.fieldId)
+                                                put("lo", widenedLower?.let(d::bindBytes) ?: TypedNull.BINARY)
+                                                put("hi", widenedUpper?.let(d::bindBytes) ?: TypedNull.BINARY)
+                                                if (row.lower != null) put("oldLo", d.bindBytes(row.lower))
+                                                if (row.upper != null) put("oldHi", d.bindBytes(row.upper))
+                                            },
+                                        ) { ALTER_FILE_SET_CHANGED }
                                     }
                                     expectZero(
                                         """
@@ -727,6 +792,7 @@ class MetadataDbAlterBackend(
     ) {
         val where: String get() = NameResolution.inTable(ns.name, name)
         var versionChanged: Boolean = false
+        var renamed: Boolean = false
         var specChanged: Boolean = false
         var sortSpecChanged: Boolean = false
         var layoutAdded: Boolean = false
@@ -865,29 +931,56 @@ class MetadataDbAlterBackend(
         fieldId: Long,
     ): List<StaleBound> {
         val d = db.dialect
-        return db.query(
-            catalog,
-            """
-            SELECT s.data_file_id, s.lower_bound, s.upper_bound
-              FROM hog_file_column_stats s
-              JOIN hog_data_file f
-                ON f.catalog_id = s.catalog_id AND f.data_file_id = s.data_file_id
-             WHERE s.catalog_id = :cid
-               AND f.table_id = :tid
-               AND s.field_id = :fieldId
-               AND (
-                   ${d.binaryByteLengthEquals("s.lower_bound", 4)}
-                   OR ${d.binaryByteLengthEquals("s.upper_bound", 4)}
-               )
-            """,
-            mapOf("cid" to catalogId, "tid" to tableId, "fieldId" to fieldId),
-        ).rows.map { r ->
-            StaleBound(
-                dataFileId = r.long("data_file_id"),
-                lower = r.bytesOrNull("lower_bound"),
-                upper = r.bytesOrNull("upper_bound"),
-            )
+        val out = mutableListOf<StaleBound>()
+        var afterFileId = -1L
+        while (true) {
+            val rows =
+                db.query(
+                    catalog,
+                    """
+                    SELECT s.data_file_id, s.lower_bound, s.upper_bound
+                      FROM hog_file_column_stats s
+                      JOIN hog_data_file f
+                        ON f.catalog_id = s.catalog_id AND f.data_file_id = s.data_file_id
+                     WHERE s.catalog_id = :cid
+                       AND f.table_id = :tid
+                       AND s.field_id = :fieldId
+                       AND s.data_file_id > :afterFileId
+                       AND (
+                           ${d.binaryByteLengthEquals("s.lower_bound", 4)}
+                           OR ${d.binaryByteLengthEquals("s.upper_bound", 4)}
+                       )
+                     ORDER BY s.data_file_id ASC
+                     LIMIT :pageSize
+                    """,
+                    mapOf(
+                        "cid" to catalogId,
+                        "tid" to tableId,
+                        "fieldId" to fieldId,
+                        "afterFileId" to afterFileId,
+                        "pageSize" to STALE_BOUND_PAGE_SIZE,
+                    ),
+                ).rows
+            if (rows.isEmpty()) break
+            for (r in rows) {
+                val fid = r.long("data_file_id")
+                afterFileId = fid
+                out +=
+                    StaleBound(
+                        dataFileId = fid,
+                        lower = r.bytesOrNull("lower_bound"),
+                        upper = r.bytesOrNull("upper_bound"),
+                    )
+                if (out.size > MAX_WIDEN_ROWS) {
+                    throw HoglakeException.Validation(
+                        "cannot promote field_id $fieldId in one alter: more than $MAX_WIDEN_ROWS files " +
+                            "have 4-byte column statistics bounds requiring re-encoding",
+                    )
+                }
+            }
+            if (rows.size < STALE_BOUND_PAGE_SIZE) break
         }
+        return out
     }
 
     // ---- in-memory op application ---------------------------------------
@@ -957,7 +1050,13 @@ class MetadataDbAlterBackend(
             colliding = colliding,
         )
         siblings.firstOrNull { Identifiers.foldEquals(it.def.name, op.def.name) }?.let { other ->
-            colliding.found(CollidingNames.Kind.COLUMN) { CollidingNames.columnExists(other.def.name, where) }
+            if (collidingNames.refuse) {
+                colliding.found(CollidingNames.Kind.COLUMN) { CollidingNames.columnExists(other.def.name, where) }
+            } else {
+                state.postCommitWarnings += {
+                    colliding.found(CollidingNames.Kind.COLUMN) { CollidingNames.columnExists(other.def.name, where) }
+                }
+            }
         }
         requireAddedSubtreeNullable(op)
         val action = "cannot add column '${op.def.name}'"
@@ -1075,7 +1174,13 @@ class MetadataDbAlterBackend(
             throw HoglakeException.Validation("column '${op.to}'$where already exists")
         }
         siblings.firstOrNull { it.fieldId != col.fieldId && Identifiers.foldEquals(it.def.name, op.to) }?.let { other ->
-            colliding.found(CollidingNames.Kind.COLUMN) { CollidingNames.columnExists(other.def.name, where) }
+            if (collidingNames.refuse) {
+                colliding.found(CollidingNames.Kind.COLUMN) { CollidingNames.columnExists(other.def.name, where) }
+            } else {
+                state.postCommitWarnings += {
+                    colliding.found(CollidingNames.Kind.COLUMN) { CollidingNames.columnExists(other.def.name, where) }
+                }
+            }
         }
         val action = "cannot rename column '${op.from}' to '${op.to}'"
         checkFieldIdsPreFlight(catalog, catalogId, tableId, action)
@@ -1125,6 +1230,7 @@ class MetadataDbAlterBackend(
         checkRenameTargetFree(catalog, catalogId, state.ns, tableId, op.newName, state)
         state.name = op.newName
         state.versionChanged = true
+        state.renamed = true
     }
 
     private fun checkRenameTargetFree(
@@ -1140,13 +1246,17 @@ class MetadataDbAlterBackend(
             db.readBatch(catalog) {
                 query(
                     """
-                    SELECT table_id, name
-                      FROM hog_table_version
-                     WHERE catalog_id = :cid
-                       AND namespace_id = :nsId
-                       AND end_snapshot IS NULL
-                       AND ${d.foldedEquals("name", "name")}
-                     ${d.exactFirstOrderBy("name", "name", 2)}
+                    SELECT tv.table_id, tv.name
+                      FROM hog_table_version tv
+                      JOIN hog_table t
+                        ON t.catalog_id = tv.catalog_id
+                       AND t.table_id = tv.table_id
+                       AND t.dropped_snapshot IS NULL
+                     WHERE tv.catalog_id = :cid
+                       AND tv.namespace_id = :nsId
+                       AND tv.end_snapshot IS NULL
+                       AND ${d.foldedEquals("tv.name", "name")}
+                     ${d.exactFirstOrderBy("tv.name", "name", 2)}
                     """,
                     mapOf("cid" to catalogId, "nsId" to ns.namespaceId, "name" to newName),
                 )
@@ -1201,24 +1311,32 @@ class MetadataDbAlterBackend(
         val d = db.dialect
         tx.expectZero(
             """
-            SELECT COUNT(*) FROM hog_table_version
-             WHERE catalog_id = :cid
-               AND namespace_id = :nsId
-               AND table_id != :tid
-               AND end_snapshot IS NULL
-               AND name = :name
+            SELECT COUNT(*) FROM hog_table_version tv
+              JOIN hog_table t
+                ON t.catalog_id = tv.catalog_id
+               AND t.table_id = tv.table_id
+               AND t.dropped_snapshot IS NULL
+             WHERE tv.catalog_id = :cid
+               AND tv.namespace_id = :nsId
+               AND tv.table_id != :tid
+               AND tv.end_snapshot IS NULL
+               AND tv.name = :name
             """,
             mapOf("cid" to cid, "nsId" to ns.namespaceId, "tid" to tableId, "name" to newName),
         ) { CollidingNames.tableExists(newName, ns.name) }
         if (collidingNames.refuse) {
             tx.expectZero(
                 """
-                SELECT COUNT(*) FROM hog_table_version
-                 WHERE catalog_id = :cid
-                   AND namespace_id = :nsId
-                   AND table_id != :tid
-                   AND end_snapshot IS NULL
-                   AND ${d.foldedEquals("name", "name")}
+                SELECT COUNT(*) FROM hog_table_version tv
+                  JOIN hog_table t
+                    ON t.catalog_id = tv.catalog_id
+                   AND t.table_id = tv.table_id
+                   AND t.dropped_snapshot IS NULL
+                 WHERE tv.catalog_id = :cid
+                   AND tv.namespace_id = :nsId
+                   AND tv.table_id != :tid
+                   AND tv.end_snapshot IS NULL
+                   AND ${d.foldedEquals("tv.name", "name")}
                 """,
                 mapOf("cid" to cid, "nsId" to ns.namespaceId, "tid" to tableId, "name" to newName),
             ) { CollidingNames.tableExists(newName, ns.name) }
@@ -1467,6 +1585,8 @@ class MetadataDbAlterBackend(
     private companion object {
         private val JSON: ObjectMapper = jacksonObjectMapper()
         private const val MAX_FILE_SET_REPLANS: Int = 3
+        private const val STALE_BOUND_PAGE_SIZE: Int = 500
+        private const val MAX_WIDEN_ROWS: Int = 10_000
         private val ALTER_SCHEMA_CHANGED = HoglakeException.CommitConflict("table schema changed while planning alter")
         private val ALTER_FILE_SET_CHANGED = HoglakeException.CommitConflict("file set changed while planning alter")
     }
