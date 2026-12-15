@@ -247,9 +247,13 @@ abstract class MetadataDbMaintenanceContractIntegrationTest {
                 """
                 INSERT INTO hog_commit_receipt
                     (catalog_id, idempotency_key, snapshot_id, schema_version, created_at)
-                VALUES (:cid, 'old-key', 1, 1, :ts)
+                VALUES (:cid, :oldKey, 1, 1, :ts)
                 """,
-                mapOf("cid" to cid, "ts" to now.minusSeconds(10L * 24 * 60 * 60)),
+                mapOf(
+                    "cid" to cid,
+                    "oldKey" to d.bindUuid(UUID.randomUUID()),
+                    "ts" to now.minusSeconds(10L * 24 * 60 * 60),
+                ),
             )
         }
 
