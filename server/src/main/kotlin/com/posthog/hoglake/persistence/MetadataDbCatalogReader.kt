@@ -7,6 +7,7 @@ import com.posthog.hoglake.db.MetadataDb
 import com.posthog.hoglake.db.MetadataRow
 import com.posthog.hoglake.db.SqlDialect
 import com.posthog.hoglake.model.CatalogInfo
+import com.posthog.hoglake.model.ChangeKind
 import com.posthog.hoglake.model.ColType
 import com.posthog.hoglake.model.Column
 import com.posthog.hoglake.model.ColumnDef
@@ -16,6 +17,7 @@ import com.posthog.hoglake.model.NamespaceInfo
 import com.posthog.hoglake.model.PartitionFieldDef
 import com.posthog.hoglake.model.PartitionSpec
 import com.posthog.hoglake.model.Snapshot
+import com.posthog.hoglake.model.SnapshotChange
 import com.posthog.hoglake.model.SortDirection
 import com.posthog.hoglake.model.SortFieldDef
 import com.posthog.hoglake.model.SortSpec
@@ -127,50 +129,59 @@ class MetadataDbCatalogReader(
         if (snapshot != null && snapshot < 0) {
             throw HoglakeException.Validation("snapshot must be non-negative (got $snapshot)")
         }
+        if (atTimestamp != null) {
+            // Read catalog metadata and resolve timestamp in ONE consistent snapshot
+            // so a concurrent commit cannot land between catalog head and timestamp lookup.
+            val batch =
+                db.readBatch(catalog) {
+                    query(
+                        "$CATALOG_SELECT WHERE name = :catalog",
+                        mapOf("catalog" to catalog),
+                    )
+                    query(
+                        """
+                        SELECT s.snapshot_id, s.snapshot_time
+                          FROM hog_snapshot s
+                          JOIN hog_catalog c ON c.catalog_id = s.catalog_id
+                         WHERE c.name = :catalog
+                           AND s.snapshot_id >= c.earliest_snapshot_id
+                           AND s.snapshot_id <= c.last_snapshot_id
+                           AND s.snapshot_time <= :ts
+                         ORDER BY s.snapshot_id DESC
+                         LIMIT 1
+                        """,
+                        mapOf("catalog" to catalog, "ts" to atTimestamp),
+                    )
+                }
+            val cat =
+                batch[0].firstRow()?.let(::mapCatalog)
+                    ?: throw HoglakeException.NotFound("catalog '$catalog'")
+            val snapRow =
+                batch[1].firstRow()
+                    ?: throw HoglakeException.Expired(
+                        "no retained snapshot at or before $atTimestamp " +
+                            "(earliest retained snapshot is ${cat.earliestSnapshotId}" +
+                            "${cat.reachedAtSuffix()}) for catalog '${cat.name}'",
+                    )
+            return cat to snapRow.long("snapshot_id")
+        }
         val cat = requireCatalog(catalog)
         val at =
-            when {
-                snapshot != null -> {
-                    if (snapshot < cat.earliestSnapshotId) {
-                        throw HoglakeException.Expired(
-                            "snapshot $snapshot has expired (earliest retained snapshot is " +
-                                "${cat.earliestSnapshotId}${cat.reachedAtSuffix()}) for catalog '${cat.name}'",
-                        )
-                    }
-                    if (snapshot > cat.headSnapshotId) {
-                        throw HoglakeException.Validation(
-                            "snapshot $snapshot out of range [0, ${cat.headSnapshotId}] for catalog '${cat.name}'",
-                        )
-                    }
-                    snapshot
+            if (snapshot != null) {
+                if (snapshot < cat.earliestSnapshotId) {
+                    throw HoglakeException.Expired(
+                        "snapshot $snapshot has expired (earliest retained snapshot is " +
+                            "${cat.earliestSnapshotId}${cat.reachedAtSuffix()}) for catalog '${cat.name}'",
+                    )
                 }
-                atTimestamp != null -> {
-                    val row =
-                        db.query(
-                            catalog,
-                            """
-                            SELECT snapshot_id, snapshot_time
-                              FROM hog_snapshot
-                             WHERE catalog_id = :catalogId
-                               AND snapshot_id >= :earliest
-                               AND snapshot_time <= :ts
-                             ORDER BY snapshot_id DESC
-                             LIMIT 1
-                            """,
-                            mapOf(
-                                "catalogId" to cat.catalogId,
-                                "earliest" to cat.earliestSnapshotId,
-                                "ts" to atTimestamp,
-                            ),
-                        ).firstRow()
-                            ?: throw HoglakeException.Expired(
-                                "no retained snapshot at or before $atTimestamp " +
-                                    "(earliest retained snapshot is ${cat.earliestSnapshotId}" +
-                                    "${cat.reachedAtSuffix()}) for catalog '${cat.name}'",
-                            )
-                    row.long("snapshot_id")
+                if (snapshot > cat.headSnapshotId) {
+                    throw HoglakeException.Validation(
+                        "snapshot $snapshot out of range [0, ${cat.headSnapshotId}] for catalog '${cat.name}'",
+                    )
                 }
-                else -> cat.headSnapshotId
+                snapshot
+            } else {
+                cat.headSnapshotId
             }
         return cat to at
     }
@@ -587,6 +598,44 @@ class MetadataDbCatalogReader(
         return cache
     }
 
+    /**
+     * Load normalized partition value tuples for [fileIds] from
+     * `hog_file_partition_value` in `key_index` order. Shared by scan and
+     * partition backends.
+     */
+    internal fun loadPartitionValues(
+        catalog: String,
+        catalogId: Long,
+        fileIds: List<Long>,
+    ): Map<Long, List<String?>> {
+        if (fileIds.isEmpty()) return emptyMap()
+        val byFile = mutableMapOf<Long, MutableList<Pair<Int, String?>>>()
+        for (chunk in fileIds.distinct().chunked(IN_CHUNK_SIZE)) {
+            val params =
+                buildMap<String, Any?>(chunk.size + 1) {
+                    put("catalogId", catalogId)
+                    chunk.forEachIndexed { i, id -> put("f$i", id) }
+                }
+            val placeholders = chunk.indices.joinToString(", ") { ":f$it" }
+            val rows =
+                db.query(
+                    catalog,
+                    """
+                    SELECT data_file_id, key_index, value
+                      FROM hog_file_partition_value
+                     WHERE catalog_id = :catalogId AND data_file_id IN ($placeholders)
+                     ORDER BY data_file_id ASC, key_index ASC
+                    """,
+                    params,
+                ).rows
+            for (r in rows) {
+                byFile.getOrPut(r.long("data_file_id")) { mutableListOf() } +=
+                    r.int("key_index") to r.stringOrNull("value")
+            }
+        }
+        return byFile.mapValues { (_, pairs) -> pairs.sortedBy { it.first }.map { it.second } }
+    }
+
     fun listSnapshots(
         catalog: String,
         after: Long = 0,
@@ -594,13 +643,20 @@ class MetadataDbCatalogReader(
         before: Long? = null,
     ): Pair<List<Snapshot>, Boolean> {
         if (limit <= 0) throw HoglakeException.Validation("limit must be positive (got $limit)")
+        if (before != null && after != 0L) {
+            throw HoglakeException.Validation("cannot specify both 'after' and 'before'")
+        }
+        if (after < 0) throw HoglakeException.Validation("after must be non-negative (got $after)")
+        if (before != null && before < 0) {
+            throw HoglakeException.Validation("before must be non-negative (got $before)")
+        }
         val cat = requireCatalog(catalog)
         val predicates = mutableListOf("catalog_id = :catalogId", "snapshot_id >= :earliest")
         val params =
             mutableMapOf<String, Any?>(
                 "catalogId" to cat.catalogId,
                 "earliest" to cat.earliestSnapshotId,
-                "limit" to limit + 1,
+                "limit" to limit.toLong() + 1L,
             )
         val order =
             if (before != null) {
@@ -612,7 +668,7 @@ class MetadataDbCatalogReader(
                 params["after"] = after
                 "ASC"
             }
-        val rows =
+        val rawRows =
             db.query(
                 catalog,
                 """
@@ -623,17 +679,59 @@ class MetadataDbCatalogReader(
                  LIMIT :limit
                 """,
                 params,
-            ).rows.map { r ->
+            ).rows
+        val hasMore = rawRows.size > limit
+        val pageRows = rawRows.take(limit)
+        val snapIds = pageRows.map { it.long("snapshot_id") }
+        val changesBySnap = loadSnapshotChanges(catalog, cat.catalogId, snapIds)
+        val snapshots =
+            pageRows.map { r ->
+                val sid = r.long("snapshot_id")
                 Snapshot(
-                    snapshotId = r.long("snapshot_id"),
+                    snapshotId = sid,
                     snapshotTime = r.instant("snapshot_time"),
                     schemaVersion = r.long("schema_version"),
                     author = r.stringOrNull("author"),
                     message = r.stringOrNull("commit_message"),
+                    changes = changesBySnap[sid].orEmpty(),
                 )
             }
-        val hasMore = rows.size > limit
-        return rows.take(limit) to hasMore
+        return snapshots to hasMore
+    }
+
+    private fun loadSnapshotChanges(
+        catalog: String,
+        catalogId: Long,
+        snapshotIds: List<Long>,
+    ): Map<Long, List<SnapshotChange>> {
+        if (snapshotIds.isEmpty()) return emptyMap()
+        val out = mutableMapOf<Long, MutableList<SnapshotChange>>()
+        for (chunk in snapshotIds.chunked(IN_CHUNK_SIZE)) {
+            val params =
+                buildMap<String, Any?>(chunk.size + 1) {
+                    put("catalogId", catalogId)
+                    chunk.forEachIndexed { i, id -> put("s$i", id) }
+                }
+            val placeholders = chunk.indices.joinToString(", ") { ":s$it" }
+            val rows =
+                db.query(
+                    catalog,
+                    """
+                    SELECT snapshot_id, kind, object_id
+                      FROM hog_snapshot_change
+                     WHERE catalog_id = :catalogId AND snapshot_id IN ($placeholders)
+                    """,
+                    params,
+                ).rows
+            for (r in rows) {
+                out.getOrPut(r.long("snapshot_id")) { mutableListOf() } +=
+                    SnapshotChange(
+                        kind = ChangeKind.fromWire(r.string("kind")),
+                        objectId = r.long("object_id"),
+                    )
+            }
+        }
+        return out
     }
 
     internal companion object {

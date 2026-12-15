@@ -28,6 +28,7 @@ class MetadataDbScanService(
     private val pageLimits: ScanPageLimits = ScanPageLimits.DEFAULT,
     private val unpagedMaxFiles: Long = 0,
     private val scopeKey: (catalog: String, catalogId: Long) -> Long = { _, id -> id },
+    private val filterTrustedPair: (catalog: String, dataPath: String, file: ScanFile) -> Boolean = { _, _, _ -> true },
 ) {
     private val reader = MetadataDbCatalogReader(db)
 
@@ -67,6 +68,7 @@ class MetadataDbScanService(
                     listOfNotNull(unpagedMaxFiles.takeIf { it > 0 }, maxFiles?.toLong()).minOrNull() ?: 0L
 
                 val files = mutableListOf<ScanFile>()
+                var estimatedBytes = 0L
                 var afterRow = -1L
                 var afterId = -1L
                 while (true) {
@@ -89,7 +91,17 @@ class MetadataDbScanService(
                             splitOffsets = splitOffsets,
                         )
                     if (page.isEmpty()) break
-                    files += page
+                    for (sf in page) {
+                        if (!filterTrustedPair(catalog, cat.dataPath, sf)) continue
+                        if (maxBytes != null) {
+                            estimatedBytes += sf.dataFile.path.length.toLong() +
+                                (sf.deleteFile?.path?.length?.toLong() ?: 0L) + 256L
+                            if (estimatedBytes > maxBytes) {
+                                throw HoglakeException.Validation("scan plan exceeds maximum $maxBytes bytes")
+                            }
+                        }
+                        files += sf
+                    }
                     val last = page.last().dataFile
                     afterRow = last.rowIdStart
                     afterId = last.dataFileId
@@ -103,16 +115,6 @@ class MetadataDbScanService(
                             "(HOGLAKE_SCAN_UNPAGED_MAX_FILES); plan it page by page with GET .../scan/pages, " +
                             "or, for a caller that cannot page (a read session), raise the cap",
                     )
-                }
-                if (maxBytes != null) {
-                    var estimated = 0L
-                    for (sf in files) {
-                        estimated += sf.dataFile.path.length.toLong() +
-                            (sf.deleteFile?.path?.length?.toLong() ?: 0L) + 256L
-                        if (estimated > maxBytes) {
-                            throw HoglakeException.Validation("scan plan exceeds maximum $maxBytes bytes")
-                        }
-                    }
                 }
                 if (columnStats == null) {
                     files
@@ -207,6 +209,15 @@ class MetadataDbScanService(
                             examine = examine,
                         )
                     val visibleIds = keyRows.filter { it.visible }.take(chunkLimit).map { it.dataFileId }
+                    val inlineSplitCap =
+                        if (splitOffsets && visibleIds.isNotEmpty()) {
+                            minOf(
+                                pageLimits.inlineSplitOffsets.toLong(),
+                                maxOf(1L, pageLimits.pageTargetBytes / 20L / visibleIds.size.toLong()),
+                            ).toInt()
+                        } else {
+                            0
+                        }
                     val hydratedById =
                         if (visibleIds.isEmpty()) {
                             emptyMap()
@@ -218,27 +229,48 @@ class MetadataDbScanService(
                                     snapshot = at,
                                     fileIds = visibleIds,
                                     splitOffsets = splitOffsets,
+                                    inlineSplitCap = inlineSplitCap,
                                 )
                             val withStats =
                                 if (byFieldId != null && wanted != null) {
-                                    attachResolvedStats(catalog, cat.catalogId, base, wanted, byFieldId)
+                                    val statsAttached =
+                                        attachResolvedStats(
+                                            catalog,
+                                            cat.catalogId,
+                                            base.map { it.file },
+                                            wanted,
+                                            byFieldId,
+                                        )
+                                    base.zip(statsAttached) { entry, sf -> entry.copy(file = sf) }
                                 } else {
                                     base
                                 }
-                            withStats.associateBy { it.dataFile.dataFileId }
+                            withStats.associateBy { it.file.dataFile.dataFileId }
                         }
 
                     var readOn = false
                     for (kr in keyRows) {
                         if (kr.visible) {
                             if (accepted.size == limit) break@walk
-                            val sf = hydratedById[kr.dataFileId]
-                            if (sf == null) {
+                            val entry = hydratedById[kr.dataFileId]
+                            if (entry == null) {
                                 readOn = true
                                 break
                             }
-                            if (!budget.tryAdd(ScanPageBudget.estimate(sf))) break@walk
-                            accepted += sf
+                            if (filterTrustedPair(catalog, cat.dataPath, entry.file)) {
+                                val deferredSplitBytes =
+                                    if (entry.deferredSplitCount > 0) 20L * entry.deferredSplitCount else 0L
+                                val estimated = ScanPageBudget.estimate(entry.file) + deferredSplitBytes
+                                if (!budget.tryAdd(estimated)) break@walk
+                                val finalized =
+                                    if (entry.deferredSplitCount > 0) {
+                                        val offsets = loadSplitOffsets(catalog, cat.catalogId, kr.dataFileId)
+                                        entry.file.copy(dataFile = entry.file.dataFile.copy(splitOffsets = offsets))
+                                    } else {
+                                        entry.file
+                                    }
+                                accepted += finalized
+                            }
                         } else {
                             skipLeft--
                         }
@@ -296,41 +328,51 @@ class MetadataDbScanService(
         db.inOperation(catalog, "file column stats") {
             val (cat, at) = reader.resolveAt(catalog, snapshot, atTimestamp)
             val pinned = snapshot != null || atTimestamp != null
-            val (_, resolved) =
-                reader.resolveTableAt(
-                    catalog = catalog,
-                    catalogId = cat.catalogId,
-                    namespace = namespace,
-                    table = table,
-                    snapshot = at,
-                    headRead = !pinned,
-                    namespaceFence = namespaceFence,
-                )
-            val fileRow =
-                db.query(
-                    catalog,
-                    """
-                    SELECT stats_state
-                      FROM hog_data_file
-                     WHERE catalog_id = :catalogId
-                       AND table_id = :tableId
-                       AND data_file_id = :fileId
-                       AND begin_snapshot <= :at
-                       AND (end_snapshot IS NULL OR :at < end_snapshot)
-                    """,
-                    mapOf(
-                        "catalogId" to cat.catalogId,
-                        "tableId" to resolved.tableId,
-                        "fileId" to dataFileId,
-                        "at" to at,
-                    ),
-                ).firstRow() ?: throw HoglakeException.NotFound("data file $dataFileId in '$namespace.$table'")
-            if (StatsState.fromWire(fileRow.string("stats_state")) != StatsState.PROVIDED) {
-                return@inOperation emptyList()
+            try {
+                val (_, resolved) =
+                    reader.resolveTableAt(
+                        catalog = catalog,
+                        catalogId = cat.catalogId,
+                        namespace = namespace,
+                        table = table,
+                        snapshot = at,
+                        headRead = !pinned,
+                        namespaceFence = namespaceFence,
+                    )
+                val fileRow =
+                    db.query(
+                        catalog,
+                        """
+                        SELECT stats_state
+                          FROM hog_data_file
+                         WHERE catalog_id = :catalogId
+                           AND table_id = :tableId
+                           AND data_file_id = :fileId
+                           AND begin_snapshot <= :at
+                           AND (end_snapshot IS NULL OR :at < end_snapshot)
+                        """,
+                        mapOf(
+                            "catalogId" to cat.catalogId,
+                            "tableId" to resolved.tableId,
+                            "fileId" to dataFileId,
+                            "at" to at,
+                        ),
+                    ).firstRow() ?: throw HoglakeException.NotFound("data file $dataFileId in '$namespace.$table'")
+                if (StatsState.fromWire(fileRow.string("stats_state")) != StatsState.PROVIDED) {
+                    return@inOperation emptyList()
+                }
+                val byFieldId = columnsByFieldId(reader.loadColumnsAt(catalog, cat.catalogId, resolved.tableId, at))
+                val stats = loadStatsForFiles(catalog, cat.catalogId, listOf(dataFileId), fieldIds = null)
+                resolveColumnStats(stats[dataFileId].orEmpty(), byFieldId)
+            } finally {
+                val floor = reader.expiryFloor(catalog, cat.catalogId)
+                if (at < floor.earliestSnapshotId) {
+                    throw HoglakeException.Expired(
+                        "snapshot $at expired while reading file column stats (earliest retained snapshot is " +
+                            "${floor.earliestSnapshotId}${floor.reachedAtSuffix()}) for catalog '${cat.name}'",
+                    )
+                }
             }
-            val byFieldId = columnsByFieldId(reader.loadColumnsAt(catalog, cat.catalogId, resolved.tableId, at))
-            val stats = loadStatsForFiles(catalog, cat.catalogId, listOf(dataFileId), fieldIds = null)
-            resolveColumnStats(stats[dataFileId].orEmpty(), byFieldId)
         }
 
     private data class KeyRow(
@@ -359,7 +401,7 @@ class MetadataDbScanService(
               FROM hog_data_file
              WHERE catalog_id = :catalogId
                AND table_id = :tableId
-               AND (row_id_start > :afterRow OR (row_id_start = :afterRow AND data_file_id > :afterId))
+               AND (row_id_start, data_file_id) > (:afterRow, :afterId)
              ORDER BY row_id_start ASC, data_file_id ASC
              LIMIT :examine
             """,
@@ -413,7 +455,7 @@ class MetadataDbScanService(
                    AND df.table_id = :tableId
                    AND df.begin_snapshot <= :snapshot
                    AND (df.end_snapshot IS NULL OR :snapshot < df.end_snapshot)
-                   AND (df.row_id_start > :afterRow OR (df.row_id_start = :afterRow AND df.data_file_id > :afterId))
+                   AND (df.row_id_start, df.data_file_id) > (:afterRow, :afterId)
                  ORDER BY df.row_id_start ASC, df.data_file_id ASC
                  LIMIT :limit
                 """,
@@ -429,20 +471,35 @@ class MetadataDbScanService(
         return hydrateScanFiles(catalog, catalogId, rows, splitOffsets)
     }
 
+    private data class HydratedPageFile(
+        val file: ScanFile,
+        val deferredSplitCount: Int,
+    )
+
     private fun loadFilesByIds(
         catalog: String,
         catalogId: Long,
         snapshot: Long,
         fileIds: List<Long>,
         splitOffsets: Boolean,
-    ): List<ScanFile> {
-        val splitCol = if (splitOffsets) "df.split_offsets" else "NULL AS split_offsets"
+        inlineSplitCap: Int,
+    ): List<HydratedPageFile> {
+        val d = db.dialect
+        val splitSelect =
+            if (splitOffsets) {
+                val lenExpr = d.longListLength("df.split_offsets")
+                "CASE WHEN $lenExpr <= :inlineSplitCap THEN df.split_offsets ELSE NULL END AS split_offsets, " +
+                    "$lenExpr AS split_offsets_count"
+            } else {
+                "NULL AS split_offsets, 0 AS split_offsets_count"
+            }
         val rawRows = mutableListOf<com.posthog.hoglake.db.MetadataRow>()
         for (chunk in fileIds.chunked(MetadataDbCatalogReader.IN_CHUNK_SIZE)) {
             val params =
-                buildMap<String, Any?>(chunk.size + 2) {
+                buildMap<String, Any?>(chunk.size + 3) {
                     put("catalogId", catalogId)
                     put("snapshot", snapshot)
+                    if (splitOffsets) put("inlineSplitCap", inlineSplitCap)
                     chunk.forEachIndexed { i, id -> put("id$i", id) }
                 }
             val placeholders = chunk.indices.joinToString(", ") { ":id$it" }
@@ -453,7 +510,7 @@ class MetadataDbScanService(
                     SELECT df.data_file_id, df.table_id, df.path, df.file_format,
                            df.record_count, df.file_size_bytes, df.footer_size,
                            df.row_id_start, df.stats_state, df.begin_snapshot, df.spec_id,
-                           df.explicit_row_ids, $splitCol,
+                           df.explicit_row_ids, $splitSelect,
                            dv.delete_file_id AS dv_id, dv.path AS dv_path,
                            dv.file_format AS dv_format, dv.delete_count AS dv_delete_count,
                            dv.file_size_bytes AS dv_file_size_bytes,
@@ -471,8 +528,28 @@ class MetadataDbScanService(
                     params,
                 ).rows
         }
-        return hydrateScanFiles(catalog, catalogId, rawRows, splitOffsets)
+        val files = hydrateScanFiles(catalog, catalogId, rawRows, splitOffsets)
+        return rawRows.zip(files) { row, sf ->
+            val count = row.int("split_offsets_count")
+            val deferred = if (splitOffsets && count > inlineSplitCap) count else 0
+            HydratedPageFile(file = sf, deferredSplitCount = deferred)
+        }
     }
+
+    private fun loadSplitOffsets(
+        catalog: String,
+        catalogId: Long,
+        dataFileId: Long,
+    ): List<Long>? =
+        db.query(
+            catalog,
+            """
+            SELECT split_offsets
+              FROM hog_data_file
+             WHERE catalog_id = :catalogId AND data_file_id = :fileId
+            """,
+            mapOf("catalogId" to catalogId, "fileId" to dataFileId),
+        ).firstRow()?.longListOrNull("split_offsets")
 
     private fun hydrateScanFiles(
         catalog: String,
@@ -485,7 +562,7 @@ class MetadataDbScanService(
             rows.mapNotNull { r ->
                 if (r.longOrNull("spec_id") != null) r.long("data_file_id") else null
             }
-        val partValues = loadPartitionValues(catalog, catalogId, partitionedIds)
+        val partValues = reader.loadPartitionValues(catalog, catalogId, partitionedIds)
         return rows.map { r ->
             val fileId = r.long("data_file_id")
             val specId = r.longOrNull("spec_id")
@@ -620,39 +697,6 @@ class MetadataDbScanService(
             }
         }
         return out
-    }
-
-    private fun loadPartitionValues(
-        catalog: String,
-        catalogId: Long,
-        fileIds: List<Long>,
-    ): Map<Long, List<String?>> {
-        if (fileIds.isEmpty()) return emptyMap()
-        val byFile = mutableMapOf<Long, MutableList<Pair<Int, String?>>>()
-        for (chunk in fileIds.chunked(MetadataDbCatalogReader.IN_CHUNK_SIZE)) {
-            val params =
-                buildMap<String, Any?>(chunk.size + 1) {
-                    put("catalogId", catalogId)
-                    chunk.forEachIndexed { i, id -> put("f$i", id) }
-                }
-            val placeholders = chunk.indices.joinToString(", ") { ":f$it" }
-            val rows =
-                db.query(
-                    catalog,
-                    """
-                    SELECT data_file_id, key_index, value
-                      FROM hog_file_partition_value
-                     WHERE catalog_id = :catalogId AND data_file_id IN ($placeholders)
-                     ORDER BY data_file_id ASC, key_index ASC
-                    """,
-                    params,
-                ).rows
-            for (r in rows) {
-                byFile.getOrPut(r.long("data_file_id")) { mutableListOf() } +=
-                    r.int("key_index") to r.stringOrNull("value")
-            }
-        }
-        return byFile.mapValues { (_, pairs) -> pairs.sortedBy { it.first }.map { it.second } }
     }
 
     private companion object {

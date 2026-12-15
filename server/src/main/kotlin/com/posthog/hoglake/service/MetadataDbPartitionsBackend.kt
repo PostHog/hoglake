@@ -110,87 +110,80 @@ class MetadataDbPartitionsBackend(
     ): PartitionStatsReport {
         val cappedLimit = PartitionListingCodec.validateStatsParams(namespace, table, limit)
         return db.inOperation(catalog, "partition stats") {
-            val cat = reader.requireCatalog(catalog)
-            val at = cat.headSnapshotId
-            val ns =
-                namespace?.let {
-                    val found =
-                        reader.findLiveNamespace(catalog, cat.catalogId, it)
-                            ?: throw HoglakeException.NotFound("namespace '$namespace' in catalog '$catalog'")
-                    namespaceFence?.checkRead(found) {
-                        HoglakeException.NotFound("namespace '$namespace' in catalog '$catalog'")
+            withHeadRetry(catalog) { cat, at ->
+                val ns =
+                    namespace?.let {
+                        val found =
+                            reader.findLiveNamespace(catalog, cat.catalogId, it)
+                                ?: throw HoglakeException.NotFound("namespace '$namespace' in catalog '$catalog'")
+                        namespaceFence?.checkRead(found) {
+                            HoglakeException.NotFound("namespace '$namespace' in catalog '$catalog'")
+                        }
+                        found
                     }
-                    found
-                }
-            val resolvedTable =
-                if (ns != null && table != null) {
-                    reader.findTableAt(catalog, cat.catalogId, ns.namespaceId, ns.name, table, at)
-                        ?: throw HoglakeException.NotFound("table '$namespace.$table' in catalog '$catalog'")
-                } else {
-                    null
-                }
+                val resolvedTable =
+                    if (ns != null && table != null) {
+                        reader.findTableAt(catalog, cat.catalogId, ns.namespaceId, ns.name, table, at)
+                            ?: throw HoglakeException.NotFound("table '$namespace.$table' in catalog '$catalog'")
+                    } else {
+                        null
+                    }
 
-            val scope =
-                when {
-                    resolvedTable != null -> "table '${ns!!.name}.${resolvedTable.name}'"
-                    ns != null -> "namespace '${ns.name}'"
-                    else -> "catalog '$catalog'"
-                }
-            val groups =
-                collectGroups(
-                    catalog = catalog,
-                    catalogId = cat.catalogId,
-                    namespaceId = ns?.namespaceId,
-                    tableId = resolvedTable?.tableId,
-                    at = at,
-                    scope = scope,
-                    maxGroups = null,
-                )
-
-            val staleSpecGroups = groups.count { it.specId != it.headSpecId }.toLong()
-            val scored =
-                groups
-                    .map { g -> g to g.debt(smallFileThresholdBytes, minInputFiles, maxInputFiles) }
-                    .sortedWith(
-                        compareByDescending<Pair<Group, Long>> { it.second }
-                            .thenByDescending { it.first.smallFileBytes }
-                            .thenBy { it.first.namespace }
-                            .thenBy { it.first.table }
-                            .thenBy { it.first.specId ?: Long.MIN_VALUE }
-                            .thenBy { it.first.values.joinToString("\u0000") { v -> v ?: "\u0001" } },
+                val scope =
+                    when {
+                        resolvedTable != null -> "table '${ns!!.name}.${resolvedTable.name}'"
+                        ns != null -> "namespace '${ns.name}'"
+                        else -> "catalog '$catalog'"
+                    }
+                val groups =
+                    collectGroups(
+                        catalog = catalog,
+                        catalogId = cat.catalogId,
+                        namespaceId = ns?.namespaceId,
+                        tableId = resolvedTable?.tableId,
+                        at = at,
+                        scope = scope,
+                        maxGroups = null,
                     )
-            val top = scored.take(cappedLimit)
-            val labels =
-                reader.partitionFieldLabels(
-                    catalog = catalog,
-                    catalogId = cat.catalogId,
-                    tableIds = top.map { it.first.tableId }.distinct(),
-                ).mapValues { (_, fields) -> fields.map { it.name } }
 
-            PartitionStatsReport(
-                partitions =
-                    top.map { (g, debt) ->
-                        val fieldNames = g.specId?.let { labels[g.tableId to it] }.orEmpty()
-                        PartitionListingCodec.buildDebt(
-                            namespace = g.namespace,
-                            table = g.table,
-                            tableUuid = g.tableUuid,
-                            specId = g.specId,
-                            values = g.values,
-                            fieldNames = fieldNames,
-                            fileCount = g.fileCount,
-                            smallFileCount = g.smallFileCount.toLong(),
-                            totalBytes = g.totalBytes,
-                            smallFileBytes = g.smallFileBytes,
-                            dvCount = g.dvCount,
-                            debtScore = debt,
-                        )
-                    },
-                truncated = scored.size > cappedLimit,
-                staleSpecGroups = staleSpecGroups,
-                smallFileThresholdBytes = smallFileThresholdBytes,
-                sampledAt = null,
-            )
+                val staleSpecGroups = groups.count { it.specId != it.headSpecId }.toLong()
+                val scored =
+                    groups
+                        .map { g -> g to g.debt(smallFileThresholdBytes, minInputFiles, maxInputFiles) }
+                        .sortedWith(STATS_ORDER)
+                val top = scored.take(cappedLimit)
+                val labels =
+                    reader.partitionFieldLabels(
+                        catalog = catalog,
+                        catalogId = cat.catalogId,
+                        tableIds = top.map { it.first.tableId }.distinct(),
+                    ).mapValues { (_, fields) -> fields.map { it.name } }
+
+                PartitionStatsReport(
+                    partitions =
+                        top.map { (g, debt) ->
+                            val fieldNames = g.specId?.let { labels[g.tableId to it] }.orEmpty()
+                            PartitionListingCodec.buildDebt(
+                                namespace = g.namespace,
+                                table = g.table,
+                                tableUuid = g.tableUuid,
+                                specId = g.specId,
+                                values = g.values,
+                                fieldNames = fieldNames,
+                                fileCount = g.fileCount,
+                                smallFileCount = g.smallFileCount.toLong(),
+                                totalBytes = g.totalBytes,
+                                smallFileBytes = g.smallFileBytes,
+                                dvCount = g.dvCount,
+                                debtScore = debt,
+                            )
+                        },
+                    truncated = scored.size > cappedLimit,
+                    staleSpecGroups = staleSpecGroups,
+                    smallFileThresholdBytes = smallFileThresholdBytes,
+                    sampledAt = null,
+                )
+            }
         }
     }
 
@@ -209,78 +202,104 @@ class MetadataDbPartitionsBackend(
         val cappedLimit = PartitionListingCodec.validateListingParams(limit, offset)
         val descending = desc ?: sort.descendingByDefault
         return db.inOperation(catalog, "partition listing") {
-            val cat = reader.requireCatalog(catalog)
-            val at = cat.headSnapshotId
-            val (ns, resolved) =
-                reader.resolveTableAt(
-                    catalog = catalog,
-                    catalogId = cat.catalogId,
-                    namespace = namespace,
-                    table = table,
-                    snapshot = at,
-                    headRead = true,
-                    namespaceFence = namespaceFence,
-                )
-            if (allowedTableUuids != null && resolved.tableUuid.toString() !in allowedTableUuids) {
-                throw HoglakeException.NotFound("table '$namespace.$table' in catalog '$catalog'")
-            }
-            val liveSpec = reader.loadPartitionSpecAt(catalog, cat.catalogId, resolved.tableId, at)
-            if (filters.isNotEmpty()) {
-                PartitionListingCodec.validateFilterKeys(
-                    filters = filters,
-                    arity = liveSpec?.fields?.size ?: 0,
-                    tableLabel = "${ns.name}.${resolved.name}",
-                )
-            }
-            val groups =
-                collectGroups(
-                    catalog = catalog,
-                    catalogId = cat.catalogId,
-                    namespaceId = ns.namespaceId,
-                    tableId = resolved.tableId,
-                    at = at,
-                    scope = "table '${ns.name}.${resolved.name}'",
-                    maxGroups = PartitionListingService.MAX_GROUPS.toInt(),
-                )
-            val labels = reader.partitionFieldLabels(catalog, cat.catalogId, listOf(resolved.tableId))
-            val fieldsBySpec =
-                labels.entries
-                    .filter { (key, _) -> key.first == resolved.tableId }
-                    .associate { (key, value) -> key.second to value }
-            val specSummary =
-                liveSpec?.let { spec ->
-                    PartitionListingCodec.summarizeSpec(spec, fieldsBySpec[spec.specId].orEmpty())
+            withHeadRetry(catalog) { cat, at ->
+                val (ns, resolved) =
+                    reader.resolveTableAt(
+                        catalog = catalog,
+                        catalogId = cat.catalogId,
+                        namespace = namespace,
+                        table = table,
+                        snapshot = at,
+                        headRead = true,
+                        namespaceFence = namespaceFence,
+                    )
+                if (allowedTableUuids != null && resolved.tableUuid.toString() !in allowedTableUuids) {
+                    throw HoglakeException.NotFound("table '$namespace.$table' in catalog '$catalog'")
                 }
-            val rawRows =
-                groups.map { g ->
-                    PartitionListingCodec.RawGroup(
-                        specId = g.specId,
-                        values = g.values,
-                        fileCount = g.fileCount,
-                        smallFileCount = g.smallFileCount.toLong(),
-                        totalBytes = g.totalBytes,
-                        smallFileBytes = g.smallFileBytes,
-                        dvCount = g.dvCount,
-                        debtScore = g.debt(smallFileThresholdBytes, minInputFiles, maxInputFiles),
-                        recordCount = g.recordCount,
-                        newestBeginSnapshot = g.newestBeginSnapshot,
+                val liveSpec = reader.loadPartitionSpecAt(catalog, cat.catalogId, resolved.tableId, at)
+                if (filters.isNotEmpty()) {
+                    PartitionListingCodec.validateFilterKeys(
+                        filters = filters,
+                        arity = liveSpec?.fields?.size ?: 0,
+                        tableLabel = "${ns.name}.${resolved.name}",
                     )
                 }
-            PartitionListingCodec.assembleListing(
-                rows = rawRows,
-                fieldsBySpec = fieldsBySpec,
-                measured = true,
-                spec = specSummary,
-                sampledAt = null,
-                sampleStarted = null,
-                sampledSnapshotId = null,
-                tableUuid = resolved.tableUuid,
-                filters = filters,
-                sort = sort,
-                descending = descending,
-                offset = offset,
-                cappedLimit = cappedLimit,
-            )
+                val groups =
+                    collectGroups(
+                        catalog = catalog,
+                        catalogId = cat.catalogId,
+                        namespaceId = ns.namespaceId,
+                        tableId = resolved.tableId,
+                        at = at,
+                        scope = "table '${ns.name}.${resolved.name}'",
+                        maxGroups = PartitionListingService.MAX_GROUPS.toInt(),
+                    )
+                val labels = reader.partitionFieldLabels(catalog, cat.catalogId, listOf(resolved.tableId))
+                val fieldsBySpec =
+                    labels.entries
+                        .filter { (key, _) -> key.first == resolved.tableId }
+                        .associate { (key, value) -> key.second to value }
+                val specSummary =
+                    liveSpec?.let { spec ->
+                        PartitionListingCodec.summarizeSpec(spec, fieldsBySpec[spec.specId].orEmpty())
+                    }
+                val rawRows =
+                    groups.map { g ->
+                        PartitionListingCodec.RawGroup(
+                            specId = g.specId,
+                            values = g.values,
+                            fileCount = g.fileCount,
+                            smallFileCount = g.smallFileCount.toLong(),
+                            totalBytes = g.totalBytes,
+                            smallFileBytes = g.smallFileBytes,
+                            dvCount = g.dvCount,
+                            debtScore = g.debt(smallFileThresholdBytes, minInputFiles, maxInputFiles),
+                            recordCount = g.recordCount,
+                            newestBeginSnapshot = g.newestBeginSnapshot,
+                        )
+                    }
+                PartitionListingCodec.assembleListing(
+                    rows = rawRows,
+                    fieldsBySpec = fieldsBySpec,
+                    measured = true,
+                    spec = specSummary,
+                    sampledAt = null,
+                    sampleStarted = null,
+                    sampledSnapshotId = null,
+                    tableUuid = resolved.tableUuid,
+                    filters = filters,
+                    sort = sort,
+                    descending = descending,
+                    offset = offset,
+                    cappedLimit = cappedLimit,
+                )
+            }
+        }
+    }
+
+    /**
+     * Execute a multi-statement head read and verify the chosen head snapshot did
+     * not expire during the walk. If expiry overtook `at`, retry from a fresh head
+     * up to [HEAD_RETRY_ATTEMPTS] times before surfacing [HoglakeException.Expired].
+     */
+    private fun <T> withHeadRetry(
+        catalog: String,
+        block: (cat: MetadataDbCatalogReader.CatalogRow, at: Long) -> T,
+    ): T {
+        var attempt = 0
+        while (true) {
+            attempt++
+            val cat = reader.requireCatalog(catalog)
+            val at = cat.headSnapshotId
+            val result = block(cat, at)
+            val floor = reader.expiryFloor(catalog, cat.catalogId)
+            if (at >= floor.earliestSnapshotId) return result
+            if (attempt >= HEAD_RETRY_ATTEMPTS) {
+                throw HoglakeException.Expired(
+                    "snapshot $at expired while computing partition report (earliest retained snapshot is " +
+                        "${floor.earliestSnapshotId}${floor.reachedAtSuffix()}) for catalog '${cat.name}'",
+                )
+            }
         }
     }
 
@@ -300,13 +319,14 @@ class MetadataDbPartitionsBackend(
         var heldBytes = 0L
 
         for (t in tables) {
+            var afterRow = -1L
             var afterFileId = -1L
             while (true) {
                 val fileRows =
                     db.query(
                         catalog,
                         """
-                        SELECT f.data_file_id, f.spec_id, f.record_count, f.file_size_bytes,
+                        SELECT f.row_id_start, f.data_file_id, f.spec_id, f.record_count, f.file_size_bytes,
                                f.begin_snapshot,
                                CASE WHEN EXISTS (
                                    SELECT 1 FROM hog_delete_file dv
@@ -320,14 +340,15 @@ class MetadataDbPartitionsBackend(
                            AND f.table_id = :tableId
                            AND f.begin_snapshot <= :at
                            AND (f.end_snapshot IS NULL OR :at < f.end_snapshot)
-                           AND f.data_file_id > :afterFileId
-                         ORDER BY f.data_file_id ASC
+                           AND (f.row_id_start, f.data_file_id) > (:afterRow, :afterFileId)
+                         ORDER BY f.row_id_start ASC, f.data_file_id ASC
                          LIMIT :pageSize
                         """,
                         mapOf(
                             "catalogId" to catalogId,
                             "tableId" to t.tableId,
                             "at" to at,
+                            "afterRow" to afterRow,
                             "afterFileId" to afterFileId,
                             "pageSize" to FILE_PAGE_SIZE,
                         ),
@@ -338,10 +359,11 @@ class MetadataDbPartitionsBackend(
                     fileRows.mapNotNull { r ->
                         if (r.longOrNull("spec_id") != null) r.long("data_file_id") else null
                     }
-                val partValuesByFile = loadPartitionValues(catalog, catalogId, partitionedIds)
+                val partValuesByFile = reader.loadPartitionValues(catalog, catalogId, partitionedIds)
 
                 for (r in fileRows) {
                     val fileId = r.long("data_file_id")
+                    afterRow = r.long("row_id_start")
                     afterFileId = fileId
                     val specId = r.longOrNull("spec_id")
                     val values = if (specId == null) emptyList() else partValuesByFile[fileId].orEmpty()
@@ -470,45 +492,37 @@ class MetadataDbPartitionsBackend(
         return out
     }
 
-    private fun loadPartitionValues(
-        catalog: String,
-        catalogId: Long,
-        fileIds: List<Long>,
-    ): Map<Long, List<String?>> {
-        if (fileIds.isEmpty()) return emptyMap()
-        val byFile = mutableMapOf<Long, MutableList<Pair<Int, String?>>>()
-        for (chunk in fileIds.chunked(MetadataDbCatalogReader.IN_CHUNK_SIZE)) {
-            val params =
-                buildMap<String, Any?>(chunk.size + 1) {
-                    put("catalogId", catalogId)
-                    chunk.forEachIndexed { i, id -> put("f$i", id) }
-                }
-            val placeholders = chunk.indices.joinToString(", ") { ":f$it" }
-            val rows =
-                db.query(
-                    catalog,
-                    """
-                    SELECT data_file_id, key_index, value
-                      FROM hog_file_partition_value
-                     WHERE catalog_id = :catalogId AND data_file_id IN ($placeholders)
-                     ORDER BY data_file_id ASC, key_index ASC
-                    """,
-                    params,
-                ).rows
-            for (r in rows) {
-                byFile.getOrPut(r.long("data_file_id")) { mutableListOf() } +=
-                    r.int("key_index") to r.stringOrNull("value")
-            }
-        }
-        return byFile.mapValues { (_, pairs) ->
-            pairs.sortedBy { it.first }.map { it.second }
-        }
-    }
-
     private companion object {
         private const val TABLE_PAGE_SIZE: Int = 200
         private const val FILE_PAGE_SIZE: Int = 500
         private const val GROUP_BASE_BYTES: Long = 160L
         private const val DEFAULT_MAX_HELD_BYTES: Long = 32L * 1024L * 1024L
+        private const val HEAD_RETRY_ATTEMPTS: Int = 3
+
+        private val VALUE_TUPLE_ORDER: Comparator<List<String?>> =
+            Comparator { a, b ->
+                val minLen = minOf(a.size, b.size)
+                for (i in 0 until minLen) {
+                    val va = a[i]
+                    val vb = b[i]
+                    val cmp =
+                        when {
+                            va == null && vb == null -> 0
+                            va == null -> 1 // nullsLast
+                            vb == null -> -1
+                            else -> va.compareTo(vb)
+                        }
+                    if (cmp != 0) return@Comparator cmp
+                }
+                a.size.compareTo(b.size)
+            }
+
+        private val STATS_ORDER: Comparator<Pair<Group, Long>> =
+            compareByDescending<Pair<Group, Long>> { it.second }
+                .thenByDescending { it.first.smallFileBytes }
+                .thenBy { it.first.namespace }
+                .thenBy { it.first.table }
+                .thenBy(nullsLast()) { it.first.specId }
+                .thenBy(VALUE_TUPLE_ORDER) { it.first.values }
     }
 }

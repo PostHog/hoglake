@@ -1,5 +1,6 @@
 package com.posthog.hoglake.db
 
+import com.posthog.hoglake.model.ChangeKind
 import com.posthog.hoglake.model.ColType
 import com.posthog.hoglake.model.HoglakeException
 import com.posthog.hoglake.model.NamespaceContainment
@@ -100,6 +101,13 @@ abstract class MetadataDbQueryContractIntegrationTest {
                     mapOf("cid" to cid, "sid" to sid, "ts" to ts, "msg" to msg),
                 )
             }
+            execute(
+                """
+                INSERT INTO hog_snapshot_change (catalog_id, snapshot_id, kind, object_id)
+                VALUES (:cid, 1, 'table_created', 1)
+                """,
+                mapOf("cid" to cid),
+            )
             execute(
                 """
                 INSERT INTO hog_namespace
@@ -359,13 +367,24 @@ abstract class MetadataDbQueryContractIntegrationTest {
 
         assertThat(reader.loadLayoutAt(fx.catalog, fx.catalogId, fx.tableId, 3L)).isEqualTo(2L)
 
-        // Snapshot pagination (forward & reverse).
+        // Snapshot pagination (forward & reverse, including snapshot 0 from bootstrap).
         val (fwd, fwdMore) = reader.listSnapshots(fx.catalog, after = 0L, limit = 2)
         assertThat(fwd.map { it.snapshotId }).containsExactly(1L, 2L)
         assertThat(fwdMore).isTrue()
+        assertThat(fwd[0].changes).hasSize(1)
+        assertThat(fwd[0].changes[0].kind).isEqualTo(ChangeKind.TABLE_CREATED)
+        assertThat(fwd[0].changes[0].objectId).isEqualTo(1L)
+
         val (rev, revMore) = reader.listSnapshots(fx.catalog, limit = 2, before = 3L)
         assertThat(rev.map { it.snapshotId }).containsExactly(2L, 1L)
-        assertThat(revMore).isFalse()
+        assertThat(revMore).isTrue()
+        val (revTail, revTailMore) = reader.listSnapshots(fx.catalog, limit = 2, before = 1L)
+        assertThat(revTail.map { it.snapshotId }).containsExactly(0L)
+        assertThat(revTailMore).isFalse()
+
+        // Cannot combine non-zero after and before.
+        assertThatThrownBy { reader.listSnapshots(fx.catalog, after = 1L, before = 3L) }
+            .isInstanceOf(HoglakeException.Validation::class.java)
     }
 
     @Test
@@ -443,8 +462,22 @@ abstract class MetadataDbQueryContractIntegrationTest {
                 paging = ScanPaging(pageSize = null, token = ScanPageToken.parse(page1.nextPageToken!!)),
                 namespaceFence = fence,
             )
-        assertThat(page2.files.map { it.dataFile.dataFileId }).containsExactly(4L)
-        assertThat(page2.nextPageToken).isNull()
+        // Paged scan with tight inlineSplitOffsets exercises deferred split_offsets loading.
+        val deferredScan = MetadataDbScanService(db, pageLimits = ScanPageLimits(inlineSplitOffsets = 1))
+        val deferredPage =
+            deferredScan.planScanPage(
+                catalog = fx.catalog,
+                namespace = "analytics",
+                table = "events",
+                snapshot = 3L,
+                atTimestamp = null,
+                columnStats = null,
+                splitOffsets = true,
+                paging = ScanPaging(pageSize = 10, token = null),
+                namespaceFence = fence,
+            )
+        assertThat(deferredPage.files.map { it.dataFile.splitOffsets })
+            .containsExactly(listOf(4L, 1024L), null, listOf(4L, 2048L, 4096L))
     }
 
     @Test

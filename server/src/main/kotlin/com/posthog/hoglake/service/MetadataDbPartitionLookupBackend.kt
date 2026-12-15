@@ -59,19 +59,21 @@ class MetadataDbPartitionLookupBackend(
                 release = { admission.release(key) },
                 deadline = deadline,
             ) {
-                executeLookup(
-                    catalog = catalog,
-                    namespace = namespace,
-                    table = table,
-                    specId = specId,
-                    values = values,
-                    snapshot = snapshot,
-                    continuation = continuation,
-                    effectiveLimit = effectiveLimit,
-                    deadline = deadline,
-                    allowedTableUuids = allowedTableUuids,
-                    namespaceFence = namespaceFence,
-                )
+                db.withDeadline(deadline) {
+                    executeLookup(
+                        catalog = catalog,
+                        namespace = namespace,
+                        table = table,
+                        specId = specId,
+                        values = values,
+                        snapshot = snapshot,
+                        continuation = continuation,
+                        effectiveLimit = effectiveLimit,
+                        deadline = deadline,
+                        allowedTableUuids = allowedTableUuids,
+                        namespaceFence = namespaceFence,
+                    )
+                }
             }
         }
     }

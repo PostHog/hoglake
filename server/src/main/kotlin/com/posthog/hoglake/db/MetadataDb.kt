@@ -438,6 +438,15 @@ interface MetadataDb {
         block: () -> T,
     ): T = block()
 
+    /**
+     * Bound database calls executed inside [block] by the monotonic deadline
+     * [deadlineNanos] (`System.nanoTime()` units).
+     */
+    fun <T> withDeadline(
+        deadlineNanos: Long,
+        block: () -> T,
+    ): T = block()
+
     /** Execute a single read query against [catalog]. */
     fun query(
         catalog: String,
@@ -478,8 +487,39 @@ class PostgresMetadataDb(
 ) : MetadataDb {
     override val dialect: SqlDialect = PostgresSqlDialect
 
+    private val queryDeadlineNanos = ThreadLocal<Long?>()
+
     override fun resolveCatalogId(catalog: String): Long =
         jdbi.withHandleUnchecked { h -> CatalogRepo.require(h, catalog).catalogId }
+
+    override fun <T> withDeadline(
+        deadlineNanos: Long,
+        block: () -> T,
+    ): T {
+        val outer = queryDeadlineNanos.get()
+        val effective = if (outer != null && outer - deadlineNanos < 0) outer else deadlineNanos
+        queryDeadlineNanos.set(effective)
+        return try {
+            block()
+        } finally {
+            if (outer == null) queryDeadlineNanos.remove() else queryDeadlineNanos.set(outer)
+        }
+    }
+
+    private fun applyPgDeadline(handle: Handle) {
+        val deadline = queryDeadlineNanos.get() ?: return
+        val remainingMs = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime())
+        if (remainingMs <= 0L) {
+            throw HoglakeException.PartitionLookupUnavailable(
+                "timeout",
+                "operation exceeded its time budget",
+            )
+        }
+        handle.createQuery("SELECT set_config('statement_timeout', :ms, true)")
+            .bind("ms", "${remainingMs}ms")
+            .mapTo(String::class.java)
+            .one()
+    }
 
     override fun query(
         catalog: String,
@@ -487,7 +527,14 @@ class PostgresMetadataDb(
         params: Map<String, Any?>,
     ): MetadataResult {
         val normalized = normalizePlainSelect(sql)
-        return jdbi.withHandleUnchecked { h -> executeQuery(h, normalized, params) }
+        return if (queryDeadlineNanos.get() != null) {
+            jdbi.inTransactionUnchecked { h ->
+                applyPgDeadline(h)
+                executeQuery(h, normalized, params)
+            }
+        } else {
+            jdbi.withHandleUnchecked { h -> executeQuery(h, normalized, params) }
+        }
     }
 
     override fun readBatch(
@@ -497,7 +544,10 @@ class PostgresMetadataDb(
         val batch = MetadataReadBatch().apply(block)
         require(batch.size > 0) { "readBatch requires at least one statement" }
         return jdbi.inTransactionUnchecked(TransactionIsolationLevel.REPEATABLE_READ) { h ->
-            batch.statements.map { st -> executeQuery(h, st.sql, st.params) }
+            batch.statements.map { st ->
+                applyPgDeadline(h)
+                executeQuery(h, st.sql, st.params)
+            }
         }
     }
 
@@ -664,6 +714,11 @@ class HogliteMetadataDb(
         description: String,
         block: () -> T,
     ): T = client.underRequestPermit("$description on catalog '$catalog'", block)
+
+    override fun <T> withDeadline(
+        deadlineNanos: Long,
+        block: () -> T,
+    ): T = HogliteClient.withDeadline(deadlineNanos, block)
 
     override fun query(
         catalog: String,
