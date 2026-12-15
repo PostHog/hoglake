@@ -109,10 +109,17 @@ sealed interface SqlDialect {
     /** Non-blocking row claim clause (` FOR UPDATE SKIP LOCKED` on PG, empty on serial SQLite). */
     fun forUpdateSkipLocked(): String
 
-    /** Prefix for an idempotent insert (`INSERT INTO` on PG, `INSERT OR IGNORE INTO` on SQLite). */
+    /**
+     * Prefix for an idempotent insert (`INSERT INTO` on both PG and SQLite).
+     * Always pair with [insertIgnoreSuffix] so only the named conflict target is ignored
+     * (never `INSERT OR IGNORE`, which would also swallow FK/CHECK/NOT NULL errors on SQLite).
+     */
     fun insertIgnorePrefix(): String
 
-    /** Suffix for an idempotent insert (`ON CONFLICT (...) DO NOTHING` on PG, empty on SQLite). */
+    /**
+     * Suffix for an idempotent insert (`ON CONFLICT (<conflictTarget>) DO NOTHING` on both PG and SQLite).
+     * Always pair with [insertIgnorePrefix].
+     */
     fun insertIgnoreSuffix(conflictTarget: String): String
 
     /** Parameter expression for a JSON column (`CAST(:<param> AS jsonb)` on PG, `:<param>` on SQLite). */

@@ -1,5 +1,6 @@
 package com.posthog.hoglake.hoglite
 
+import com.posthog.hoglake.persistence.HogSchemaColumns
 import org.assertj.core.api.Assertions.assertThat
 import org.junit.jupiter.api.Test
 
@@ -49,6 +50,38 @@ class HogliteConvergedSchemaTest {
         assertThat(created).containsExactlyInAnyOrderElementsOf(EXPECTED_CONVERGED_TABLES)
         for (name in created - "hog_schema_migrations") {
             assertThat(table(name)).describedAs(name).contains("catalog_id INTEGER")
+        }
+    }
+
+    @Test
+    fun `shared converged tables match HogSchemaColumns column sets verbatim`() {
+        val pgOnlyTables =
+            setOf(
+                "hog_maintenance_summary",
+                "hog_maintenance_summary_tier",
+                "hog_mount_switch",
+                "hog_mount",
+            )
+        val sqliteOnlyExtraColumns =
+            mapOf(
+                // SQLite drop-catalog fence column checked by HogliteMetadataDb write batches.
+                "hog_catalog" to setOf("dropping"),
+            )
+        val expectedSharedTables = HogSchemaColumns.TABLES.keys - pgOnlyTables
+        val createdSharedTables =
+            HogliteConvergedSchema.DDL
+                .map(::normalized)
+                .mapNotNull { Regex("""CREATE TABLE IF NOT EXISTS (\w+)\(""").find(it)?.groupValues?.get(1) }
+                .toSet() - "hog_schema_migrations"
+
+        assertThat(createdSharedTables).containsExactlyInAnyOrderElementsOf(expectedSharedTables)
+        for (name in expectedSharedTables) {
+            val sqliteColumns =
+                columnDefinitions(createTable(name)).map { it.substringBefore(" ") }.toSet()
+            val expectedColumns = HogSchemaColumns.TABLES.getValue(name) + (sqliteOnlyExtraColumns[name].orEmpty())
+            assertThat(sqliteColumns)
+                .describedAs("column parity for $name against HogSchemaColumns")
+                .containsExactlyInAnyOrderElementsOf(expectedColumns)
         }
     }
 

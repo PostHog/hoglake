@@ -1190,6 +1190,103 @@ class HogliteMigrationsIntegrationTest {
     }
 
     @Test
+    fun `peer arriving during long verification waits while lease is renewed`() {
+        val catalog = "mig-vrenew-${UUID.randomUUID().toString().take(8)}"
+        val tenant = HogliteConformanceEngine.TENANTS.tenantFor(catalog)
+        val dataPath = "s3://${HogliteConformanceEngine.DATA_BUCKET}/$catalog"
+
+        engine.store.createCatalog(catalog, dataPath, "alice", "create")
+        engine.store.createNamespace(catalog, "ns", "alice", "ns")
+        engine.store.createOrReplaceTable(
+            catalog = catalog,
+            namespace = "ns",
+            name = "t",
+            columns = listOf(ColumnDef("id", ColType.LONG, nullable = false)),
+            comment = null,
+            author = "alice",
+            message = "create t",
+        )
+        engine.store.commit(
+            catalog = catalog,
+            request =
+                CommitRequest(
+                    appends =
+                        listOf(
+                            TableAppend(
+                                namespace = "ns",
+                                table = "t",
+                                files =
+                                    (1..3).map { idx ->
+                                        FileRegistration(
+                                            path = "$dataPath/data/ns/t/f$idx.parquet",
+                                            recordCount = 5L,
+                                            fileSizeBytes = 500L,
+                                        )
+                                    },
+                            ),
+                        ),
+                    author = "alice",
+                    message = "append 3 files",
+                ),
+        )
+
+        val ownerEnteredVerify = CountDownLatch(1)
+        val peerOutcome = AtomicReference<MigrationOutcome?>()
+        val peerError = AtomicReference<Throwable?>()
+        var ownerAttempts = 0
+        var verifyPages = 0
+
+        val peerThread =
+            Thread {
+                try {
+                    assertThat(ownerEnteredVerify.await(30, TimeUnit.SECONDS)).isTrue()
+                    peerOutcome.set(
+                        HogliteMigrations.migrateLegacyToV1(
+                            client = engine.client,
+                            tenant = tenant,
+                            pageSize = 1,
+                            leaseTtlSeconds = 1L,
+                            leaseWaitTimeoutMs = 30_000L,
+                        ),
+                    )
+                } catch (t: Throwable) {
+                    peerError.set(t)
+                }
+            }
+        peerThread.start()
+
+        val ownerOutcome =
+            try {
+                HogliteMigrations.migrateLegacyToV1(
+                    client = engine.client,
+                    tenant = tenant,
+                    pageSize = 1,
+                    leaseTtlSeconds = 1L,
+                    leaseWaitTimeoutMs = 30_000L,
+                    onVerifyPage = { attempt ->
+                        ownerAttempts = attempt
+                        verifyPages++
+                        if (verifyPages == 1) {
+                            ownerEnteredVerify.countDown()
+                        }
+                        // Spread verification past the 1s lease TTL (6 verify pages * 300ms = ~1.8s)
+                        // so maybeRenewLease must keep extending the lease while the peer waits.
+                        Thread.sleep(300)
+                    },
+                )
+            } finally {
+                ownerEnteredVerify.countDown()
+                peerThread.join(30_000)
+            }
+
+        assertThat(peerError.get()).isNull()
+        assertThat(verifyPages).isGreaterThanOrEqualTo(6)
+        assertThat(ownerAttempts).isEqualTo(1)
+        assertThat(ownerOutcome).isEqualTo(MigrationOutcome.MIGRATED_FROM_LEGACY)
+        assertThat(peerOutcome.get()).isEqualTo(MigrationOutcome.ALREADY_CURRENT)
+    }
+
+    @Test
     fun `unsupported future schema version fails closed`() {
         val catalog = "mig-future-${UUID.randomUUID().toString().take(8)}"
         val tenant = HogliteConformanceEngine.TENANTS.tenantFor(catalog)
