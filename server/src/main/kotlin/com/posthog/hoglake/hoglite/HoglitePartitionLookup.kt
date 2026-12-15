@@ -137,7 +137,9 @@ internal class HoglitePartitionLookup(
         PartitionLookupExecutor.checkAllowedTable(allowedTableUuids, resolved.tableUuid, catalog, namespace, table)
         val upper =
             continuation?.upper
-                ?: store.queryCatalog(catalog, "SELECT next_file_id FROM meta WHERE id = 1").firstRow()!![0].asLong()
+                ?: store.queryCatalog(catalog, "SELECT next_file_id FROM meta WHERE id = 1")
+                    .firstRow()?.get(0)?.asLong()
+                ?: throw store.migrationRefusalOr(catalog) { HoglakeException.NotFound("catalog '$catalog'") }
         val scope =
             PartitionLookupExecutor.computeAndVerifyScope(
                 incarnationId(store.boundTenant(catalog)),

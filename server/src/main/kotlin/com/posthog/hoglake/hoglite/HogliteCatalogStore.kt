@@ -489,7 +489,7 @@ internal class HogliteCatalogStore(
             } catch (r: HogliteRejected) {
                 if (tenantAbsent(r)) return TenantProbe.Absent
                 if (r.status == 401 || r.status == 403) throw mapRejected(catalog, r)
-                if (mapRejected(catalog, r) is HoglakeException.Validation) {
+                if (mapRejected(catalog, r, probeMigration = false) is HoglakeException.Validation) {
                     throw HoglakeException.BackendUnavailable(
                         "hoglite refused to read tenant '$tenant' before the create (${r.status}: ${r.body}); " +
                             "the create cannot tell whether it already holds a catalog",
@@ -959,7 +959,16 @@ internal class HogliteCatalogStore(
 
         val fenceNow = HogliteSchema.now()
         val fence = HogliteTx()
-        fence.expectOne(NAME_GUARD_SQL, catalog) { missingCatalog(catalog) }
+        fence.expectOne(NAME_GUARD_SQL, catalog) { migrationRefusal(catalog, tenantId) ?: missingCatalog(catalog) }
+        // A converged-schema migration's write freeze (2): without this guard a drop during the
+        // freeze overwrites 2 with 1 and the migration then fails its cutover as "being dropped";
+        // with it the drop waits, refused as a retryable 503. Only 2 is refused: a half-way
+        // drop's 1 must still pass so a retry resumes it (#683).
+        fence.expectZero("SELECT COUNT(*) FROM meta WHERE id = 1 AND dropping = $MIGRATING_DROP_FENCE") {
+            migrationRefusalOr(catalog, tenantId) {
+                HoglakeException.BackendUnavailable("catalog '$catalog' is being migrated; retry the drop")
+            }
+        }
 
         fun emptyGuard(
             sql: String,
@@ -2625,7 +2634,8 @@ internal class HogliteCatalogStore(
         val nsResult = results[1]
         val tableResult = results[2]
         val m = metaRow(catalog, metaResult)
-        if (namespaceFence != null && (results[3].firstRow()?.get(0)?.asLong() ?: 1L) != 0L) {
+        // A drop (1) hides the table; a migration's write freeze (2) does not (it serves reads).
+        if (namespaceFence != null && (results[3].firstRow()?.get(0)?.asLong() ?: 1L) !in READABLE_DROPPING) {
             throw HoglakeException.NotFound("table")
         }
         val at = resolveRead(catalog, m, null, null)
@@ -3279,7 +3289,7 @@ internal class HogliteCatalogStore(
                     val stmts =
                         listOf(
                             HogliteStatement(
-                                "SELECT COUNT(*) FROM meta WHERE id = 1 AND name = ? AND dropping = 0",
+                                "SELECT COUNT(*) FROM meta WHERE id = 1 AND name = ? AND dropping IN (0, 2)",
                                 listOf(catalog),
                             ),
                             HogliteStatement(
@@ -4294,7 +4304,7 @@ internal class HogliteCatalogStore(
                                 catalog,
                                 listOf(
                                     HogliteStatement(
-                                        "SELECT COUNT(*) FROM meta WHERE id = 1 AND name = ? AND dropping = 0",
+                                        "SELECT COUNT(*) FROM meta WHERE id = 1 AND name = ? AND dropping IN (0, 2)",
                                         listOf(catalog),
                                     ),
                                     HogliteStatement(
@@ -4782,9 +4792,12 @@ internal class HogliteCatalogStore(
         try {
             body()
         } finally {
+            // A cutover between the body's reads and this one leaves no row: the migration's 503,
+            // which the body's own failure (a renamed table) already raised, not a 404.
             val now =
                 queryCatalog(catalog, "SELECT earliest_snapshot_id FROM meta WHERE id = 1").firstRow()
-                    ?.get(0)?.asLong() ?: throw HoglakeException.NotFound("catalog '$catalog' not found")
+                    ?.get(0)?.asLong()
+                    ?: throw migrationRefusalOr(catalog) { HoglakeException.NotFound("catalog '$catalog' not found") }
             if (at < now) {
                 throw HoglakeException.Expired("snapshot $at expired while reading metadata")
             }
@@ -4899,24 +4912,88 @@ internal class HogliteCatalogStore(
         val result = read(metaSql) ?: return DropMetadata.Absent
         val row =
             result.firstRow()
-                ?: throw HoglakeException.BackendUnavailable(
-                    "catalog '$catalog' has no metadata row: its tenant holds hoglake's schema but `meta` is " +
-                        "empty, which only raw SQL can do (the bootstrap writes both at once); refusing to drop a " +
-                        "damaged tenant as an empty one — repair the row or remove the tenant by hand",
-                )
+                ?: throw migrationRefusalOr(catalog, tenant) {
+                    HoglakeException.BackendUnavailable(
+                        "catalog '$catalog' has no metadata row: its tenant holds hoglake's schema but `meta` is " +
+                            "empty, which only raw SQL can do (the bootstrap writes both at once); refusing to drop " +
+                            "a damaged tenant as an empty one — repair the row or remove the tenant by hand",
+                    )
+                }
         return DropMetadata.Present(metaRow(catalog, row, result.dataPath))
     }
 
-    /** [metaRow] of a [metaSql] answer; a missing row is the missing catalog. */
+    /**
+     * [metaRow] of a [metaSql] answer; a missing row is the missing catalog,
+     * unless the tenant was migrated to the converged schema ([migrationRefusal]).
+     */
     internal fun metaRow(
         catalog: String,
         result: HogliteQueryResult,
     ): MetaRow =
         metaRow(
             catalog,
-            result.firstRow() ?: throw HoglakeException.NotFound("catalog '$catalog'"),
+            result.firstRow()
+                ?: throw migrationRefusalOr(catalog) { HoglakeException.NotFound("catalog '$catalog'") },
             result.dataPath,
         )
+
+    /**
+     * The refusal for a tenant that a converged-schema migration
+     * ([HogliteMigrations]) holds, or null for any other tenant. Read only
+     * after a fence guard or a meta read has already refused, so a healthy
+     * request never pays for it, and every other refusal keeps its answer.
+     *
+     * Two states, both a retryable 503 (nothing about the request is wrong,
+     * and no data is served from them), and both only for a tenant whose
+     * catalog is [catalog] (a tenant holding another catalog keeps its 404):
+     *  - frozen: `meta.dropping = 2` while the migration verifies and cuts
+     *    over, `meta.name` = [catalog]. A real drop sets `1` and keeps its
+     *    404 "being dropped".
+     *  - cut over: the `meta` row is gone and `hog_catalog` names [catalog].
+     *    The cutover deletes the row and renames every legacy data table in
+     *    one transaction, so this code reads nothing from the tenant any more.
+     * A legacy tenant has no `hog_catalog`, so the engine refuses the probe;
+     * that, and any probe that cannot answer (the tenant gone), is null: the
+     * caller's own answer stands.
+     */
+    internal fun migrationRefusal(
+        catalog: String,
+        tenant: String? = operationBindings.get()?.get(catalog)?.tenant,
+    ): HoglakeException.BackendUnavailable? {
+        if (tenant == null) return null
+        val row =
+            try {
+                client.query(tenant, MIGRATION_PROBE_SQL, emptyList()).firstRow() ?: return null
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return null
+            } catch (_: Exception) {
+                return null
+            }
+        val dropping = row.getOrNull(0)?.asLongOrNull()
+        val metaName = row.getOrNull(1) as? String
+        val convergedName = row.getOrNull(2) as? String
+        return when {
+            dropping == MIGRATING_DROP_FENCE && metaName == catalog ->
+                HoglakeException.BackendUnavailable(
+                    "catalog '$catalog' is being migrated to the converged tenant schema and refuses writes " +
+                        "until the migration finishes or is abandoned; retry",
+                )
+            metaName == null && convergedName == catalog ->
+                HoglakeException.BackendUnavailable(
+                    "catalog '$catalog' was migrated to the converged tenant schema, which this server version " +
+                        "does not read; retry against an upgraded server",
+                )
+            else -> null
+        }
+    }
+
+    /** [migrationRefusal], else [fallback]'s refusal. */
+    internal fun migrationRefusalOr(
+        catalog: String,
+        tenant: String? = operationBindings.get()?.get(catalog)?.tenant,
+        fallback: () -> HoglakeException,
+    ): HoglakeException = migrationRefusal(catalog, tenant) ?: fallback()
 
     /**
      * A [metaSql] row as the meta row of [catalog], and THE ONE PLACE the
@@ -5286,7 +5363,7 @@ internal class HogliteCatalogStore(
                 catalog,
                 listOf(
                     HogliteStatement(
-                        "SELECT COUNT(*) FROM meta WHERE id = 1 AND name = ? AND dropping = 0",
+                        "SELECT COUNT(*) FROM meta WHERE id = 1 AND name = ? AND dropping IN (0, 2)",
                         listOf(catalog),
                     ),
                     readFencedNamespaceStmt(namespaceFence),
@@ -5985,10 +6062,12 @@ internal class HogliteCatalogStore(
             if (fenced) {
                 when (g.statementIndex) {
                     0 -> {
+                        migrationRefusal(catalog)?.let { throw it }
                         log.warn { "catalog '$catalog' resolved to a tenant holding another catalog; refused" }
                         throw missingCatalog(catalog)
                     }
-                    1 -> throw missingCatalog(catalog, "catalog '$catalog' (it is being dropped)")
+                    1 -> throw migrationRefusal(catalog)
+                        ?: missingCatalog(catalog, "catalog '$catalog' (it is being dropped)")
                 }
                 throw tx.classify(HogliteGuardFailure(g.statementIndex - FENCE_STATEMENTS, g.message ?: "guard failed"))
             }
@@ -6076,7 +6155,8 @@ internal class HogliteCatalogStore(
             try {
                 client.query(tenantId, FOREIGN_KEYS_PROBE_SQL).firstRow()
             } catch (r: HogliteRejected) {
-                when (val mapped = mapRejected(catalog, r)) {
+                // Before the bootstrap: no migration can hold this tenant, so no probe for one.
+                when (val mapped = mapRejected(catalog, r, probeMigration = false)) {
                     is HoglakeException.Validation ->
                         throw HoglakeException.BackendUnavailable(
                             "hoglite refused to report PRAGMA foreign_keys for tenant '$tenantId' " +
@@ -6109,11 +6189,15 @@ internal class HogliteCatalogStore(
      * (500, logged with its stack) for a FOREIGN KEY refusal, which the
      * schema's constraints turn from silent corruption into a refused
      * transaction and which only a store bug can produce — every statement
-     * the store sends resolves its parents under guards first.
+     * the store sends resolves its parents under guards first. A "no such
+     * table" refusal is first checked against a migration's cutover
+     * ([migrationRefusal]) unless [probeMigration] is false (before a
+     * bootstrap, where no migration can hold the tenant).
      */
     internal fun mapRejected(
         catalog: String,
         r: HogliteRejected,
+        probeMigration: Boolean = true,
     ): RuntimeException {
         val body = runCatching { json.readTree(r.body) }.getOrNull()
         val code = body?.get("code")?.asText()
@@ -6146,6 +6230,9 @@ internal class HogliteCatalogStore(
                 )
             FOREIGN_KEY_REFUSAL in detail && (code == "refused" || r.status in setOf(409, 422)) ->
                 HogliteIntegrityViolation(catalog, detail)
+            // A cut-over tenant's legacy tables are renamed away: the statement fails to prepare.
+            probeMigration && "no such table" in detail && (code == "refused" || r.status in setOf(400, 409, 422)) ->
+                migrationRefusalOr(catalog) { HoglakeException.Validation("hoglite refused the statement: $detail") }
             // /query's bare 409 is SQL refusal; readTx also normalizes refused 422 to 409.
             code in setOf("refused", "out_of_memory") || r.status in setOf(400, 409, 422) ->
                 HoglakeException.Validation("hoglite refused the statement: $detail")
@@ -6411,6 +6498,23 @@ internal class HogliteCatalogStore(
 
         /** The statements [runTx] prepends to a fenced transaction; its results are stripped from the answer. */
         internal const val FENCE_STATEMENTS = 2
+
+        /**
+         * `meta.dropping` while a converged-schema migration ([HogliteMigrations]) verifies and cuts
+         * over: [DROP_FENCE_SQL] refuses writes as for a drop, [migrationRefusal] answers them 503.
+         */
+        internal const val MIGRATING_DROP_FENCE = 2L
+
+        /** `meta.dropping` values under which a namespace-fenced read serves: none, or a migration's freeze. */
+        internal val READABLE_DROPPING = setOf(0L, MIGRATING_DROP_FENCE)
+
+        /**
+         * [migrationRefusal]'s probe: `meta.dropping` and `meta.name` (NULL: no row), then
+         * `hog_catalog.name`. A tenant no migration touched has no `hog_catalog`: refused.
+         */
+        internal const val MIGRATION_PROBE_SQL =
+            "SELECT (SELECT dropping FROM meta WHERE id = 1), (SELECT name FROM meta WHERE id = 1), " +
+                "(SELECT name FROM hog_catalog WHERE catalog_id = 1)"
 
         internal fun freshTxid(prefix: String): String = "$prefix:${UUID.randomUUID()}"
 
