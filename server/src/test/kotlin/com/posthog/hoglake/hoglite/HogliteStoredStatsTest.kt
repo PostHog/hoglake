@@ -44,6 +44,16 @@ class HogliteStoredStatsTest {
     }
 
     @Test
+    fun `rows stored out of order resolve in field id order, as PostgreSQL reads them`() {
+        val shuffled =
+            jacksonObjectMapper().writeValueAsString(
+                listOf(99L, 3L, 4L, 1L, 2L).map { ColumnStats(it, 5, 0, null, null, null, null) },
+            )
+
+        assertThat(store.resolveStoredStats(shuffled, byId, null).map { it.fieldId }).containsExactly(1L, 3L)
+    }
+
+    @Test
     fun `a wanted set narrows the result, and absent stats resolve to nothing`() {
         assertThat(store.resolveStoredStats(statsJson, byId, setOf(3L)).map { it.path }).containsExactly("s.x")
         assertThat(store.resolveStoredStats(null, byId, null)).isEmpty()

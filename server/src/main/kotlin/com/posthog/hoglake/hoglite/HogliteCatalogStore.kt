@@ -5663,6 +5663,10 @@ internal class HogliteCatalogStore(
      * whose field id is a visible LEAF (and in [wanted], when given); a row
      * whose field id is not visible (a dropped column) is omitted.
      *
+     * In field-id order, as PostgreSQL reads them (`ORDER BY field_id` in
+     * FileRepo). `stats_json` keeps the order the commit sent, so the rows
+     * are sorted here, for fileStats and the scan's `column_stats` alike.
+     *
      * [byId] is [columnsByFieldId] of those columns. The caller builds it
      * ONCE per read, as ScanService does, not once per file.
      */
@@ -5672,7 +5676,7 @@ internal class HogliteCatalogStore(
         wanted: Set<Long>?,
     ): List<FileColumnStats> {
         val stored = statsJson?.let { json.readValue<List<ColumnStats>>(it) } ?: return emptyList()
-        return stored.mapNotNull { stat ->
+        return stored.sortedBy { it.fieldId }.mapNotNull { stat ->
             if (wanted != null && stat.fieldId !in wanted) return@mapNotNull null
             val (path, col) = byId[stat.fieldId] ?: return@mapNotNull null
             if (col.def.type == ColType.VARIANT || col.def.type.isNested) return@mapNotNull null
