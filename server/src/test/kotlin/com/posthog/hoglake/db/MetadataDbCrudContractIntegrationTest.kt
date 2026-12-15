@@ -206,7 +206,7 @@ abstract class MetadataDbCrudContractIntegrationTest {
                 INSERT INTO hog_data_file
                     (catalog_id, data_file_id, table_id, path, file_format,
                      record_count, file_size_bytes, row_id_start, begin_snapshot, stats_state)
-                VALUES (:cid, 3, 1, :p3, 'parquet', 5, 500, 30, 1, 'hydrated')
+                VALUES (:cid, 3, 1, :p3, 'parquet', 5, 500, 30, 1, 'provided')
                 """,
                 mapOf("cid" to cid, "p3" to "$dataPath/f3.parquet"),
             )
