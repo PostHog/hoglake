@@ -1,5 +1,6 @@
 package com.posthog.hoglake.db
 
+import com.posthog.hoglake.hoglite.HogliteMigrations
 import org.assertj.core.api.Assertions.assertThat
 import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.junit.jupiter.api.Test
@@ -93,8 +94,9 @@ class MetadataDbTest {
         assertThat(PostgresSqlDialect.insertIgnorePrefix()).isEqualTo("INSERT INTO")
         assertThat(PostgresSqlDialect.insertIgnoreSuffix("catalog_id, upload_id"))
             .isEqualTo("ON CONFLICT (catalog_id, upload_id) DO NOTHING")
-        assertThat(SqliteSqlDialect.insertIgnorePrefix()).isEqualTo("INSERT OR IGNORE INTO")
-        assertThat(SqliteSqlDialect.insertIgnoreSuffix("catalog_id, upload_id")).isEmpty()
+        assertThat(SqliteSqlDialect.insertIgnorePrefix()).isEqualTo("INSERT INTO")
+        assertThat(SqliteSqlDialect.insertIgnoreSuffix("catalog_id, upload_id"))
+            .isEqualTo("ON CONFLICT (catalog_id, upload_id) DO NOTHING")
     }
 
     @Test
@@ -118,5 +120,14 @@ class MetadataDbTest {
         assertThat(row.instant("updated_at")).isEqualTo(ts)
         assertThat(row.longOrNull("opt")).isNull()
         assertThat(row.stringOrNull("opt")).isNull()
+    }
+
+    @Test
+    fun `hexFingerprintToBase64 converts legacy hex SHA-256 digests cleanly`() {
+        val raw = byteArrayOf(0x00, 0x0f, 0x7f, 0x80.toByte(), 0xff.toByte(), 0xab.toByte())
+        val hex = "000f7f80ffab"
+        val converted = HogliteMigrations.hexFingerprintToBase64(hex)
+        assertThat(SqliteSqlDialect.readBytes(converted)).isEqualTo(raw)
+        assertThat(HogliteMigrations.hexFingerprintToBase64(null)).isNull()
     }
 }

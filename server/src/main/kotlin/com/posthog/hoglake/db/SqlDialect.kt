@@ -299,9 +299,9 @@ object SqliteSqlDialect : SqlDialect {
 
     override fun forUpdateSkipLocked(): String = ""
 
-    override fun insertIgnorePrefix(): String = "INSERT OR IGNORE INTO"
+    override fun insertIgnorePrefix(): String = "INSERT INTO"
 
-    override fun insertIgnoreSuffix(conflictTarget: String): String = ""
+    override fun insertIgnoreSuffix(conflictTarget: String): String = "ON CONFLICT ($conflictTarget) DO NOTHING"
 
     override fun jsonParam(param: String): String = ":$param"
 

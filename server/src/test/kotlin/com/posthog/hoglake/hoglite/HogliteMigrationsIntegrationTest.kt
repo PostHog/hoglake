@@ -1,5 +1,7 @@
 package com.posthog.hoglake.hoglite
 
+import com.posthog.hoglake.commit.commitFingerprint
+import com.posthog.hoglake.commit.commitFingerprintDigest
 import com.posthog.hoglake.db.BigintArrayParam
 import com.posthog.hoglake.db.HogliteMetadataDb
 import com.posthog.hoglake.model.AlterOp
@@ -18,11 +20,13 @@ import com.posthog.hoglake.model.SortFieldDef
 import com.posthog.hoglake.model.TableAppend
 import com.posthog.hoglake.model.TableDeletes
 import com.posthog.hoglake.model.Transform
+import com.posthog.hoglake.service.PatchField
 import com.posthog.hoglake.service.TableCreationDefinition
 import org.assertj.core.api.Assertions.assertThat
 import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.junit.jupiter.api.AfterAll
 import org.junit.jupiter.api.BeforeAll
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.TestInstance
 import java.time.Instant
@@ -31,13 +35,18 @@ import java.util.UUID
 /**
  * Live hoglited rehearsal for [HogliteMigrations] and [HogliteMetadataDb]:
  *  1. Fresh tenant bootstrap directly onto the converged `hog_*` v1 schema +
- *     `HogliteMetadataDb` query / readBatch / guarded writeBatch / binary & array round-trip.
+ *     `HogliteMetadataDb` query / readBatch / fenced writeBatch / dropping fence /
+ *     binary & array round-trip.
  *  2. Full populated legacy 22-table tenant migration to converged `hog_*` v1
- *     with small page size, verifying lossless parity across all tables and
- *     complete drop of legacy tables.
+ *     with small page size, verifying lossless parity across all tables,
+ *     normalized receipt fingerprint bytes, and complete drop of legacy tables.
  *  3. Interrupted-migration retry (partial copy -> crash -> resume -> clean v1).
- *  4. Fail-closed refusal on a future schema version.
+ *  4. In-place legacy write (offset advance + option patch) between copy and finalization.
+ *  5. Legacy expiry deleting ended version rows & dropped views between copy and finalization.
+ *  6. Concurrent peer finalizing mid-copy returns [MigrationOutcome.ALREADY_CURRENT].
+ *  7. Fail-closed refusal on a future schema version.
  */
+@Tag("integration")
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 class HogliteMigrationsIntegrationTest {
     private lateinit var engine: HogliteConformanceEngine
@@ -53,7 +62,7 @@ class HogliteMigrationsIntegrationTest {
     }
 
     @Test
-    fun `fresh tenant bootstraps directly to converged v1 and round-trips through HogliteMetadataDb`() {
+    fun `fresh tenant bootstraps directly to converged v1 and enforces write fences in HogliteMetadataDb`() {
         val catalog = "mig-fresh-${UUID.randomUUID().toString().take(8)}"
         val tenant = HogliteConformanceEngine.TENANTS.tenantFor(catalog)
         val dataPath = "s3://${HogliteConformanceEngine.DATA_BUCKET}/$catalog"
@@ -79,34 +88,37 @@ class HogliteMigrationsIntegrationTest {
         val splitOffsets = listOf(4L, 1024L, 8192L)
         val tableUuid = UUID.randomUUID()
 
-        db.writeBatch(catalog, "mdb-write") {
-            affectOne(
-                "INSERT INTO hog_namespace(catalog_id, namespace_id, name, dropped, created_at) " +
-                    "VALUES (:cid, 1, :name, 0, ${db.dialect.nowSql()})",
-                mapOf("cid" to cid, "name" to "analytics"),
-            ) { HoglakeException.CommitConflict("ns insert failed") }
-            affectOne(
-                "INSERT INTO hog_table(catalog_id, table_id, table_uuid, created_snapshot) " +
-                    "VALUES (:cid, 1, :uuid, 1)",
-                mapOf("cid" to cid, "uuid" to tableUuid),
-            ) { HoglakeException.CommitConflict("table insert failed") }
-            affectOne(
-                "INSERT INTO hog_data_file(catalog_id, data_file_id, table_id, begin_snapshot, " +
-                    "record_count, file_size_bytes, row_id_start, stats_state, path, split_offsets) " +
-                    "VALUES (:cid, 10, 1, 1, 100, 4096, 0, 'provided', :path, :splits)",
-                mapOf(
-                    "cid" to cid,
-                    "path" to "$dataPath/data/analytics/t/f1.parquet",
-                    "splits" to BigintArrayParam(splitOffsets),
-                ),
-            ) { HoglakeException.CommitConflict("file insert failed") }
-            affectOne(
-                "INSERT INTO hog_file_column_stats(catalog_id, data_file_id, field_id, " +
-                    "value_count, null_count, lower_bound, upper_bound) " +
-                    "VALUES (:cid, 10, 1, 100, 2, :lo, :hi)",
-                mapOf("cid" to cid, "lo" to lower, "hi" to upper),
-            ) { HoglakeException.CommitConflict("stats insert failed") }
-        }
+        val writeResults =
+            db.writeBatch(catalog, "mdb-write") {
+                affectOne(
+                    "INSERT INTO hog_namespace(catalog_id, namespace_id, name, dropped, created_at) " +
+                        "VALUES (:cid, 1, :name, 0, ${db.dialect.nowSql()})",
+                    mapOf("cid" to cid, "name" to "analytics"),
+                ) { HoglakeException.CommitConflict("ns insert failed") }
+                affectOne(
+                    "INSERT INTO hog_table(catalog_id, table_id, table_uuid, created_snapshot) " +
+                        "VALUES (:cid, 1, :uuid, 1)",
+                    mapOf("cid" to cid, "uuid" to tableUuid),
+                ) { HoglakeException.CommitConflict("table insert failed") }
+                affectOne(
+                    "INSERT INTO hog_data_file(catalog_id, data_file_id, table_id, begin_snapshot, " +
+                        "record_count, file_size_bytes, row_id_start, stats_state, path, split_offsets) " +
+                        "VALUES (:cid, 10, 1, 1, 100, 4096, 0, 'provided', :path, :splits)",
+                    mapOf(
+                        "cid" to cid,
+                        "path" to "$dataPath/data/analytics/t/f1.parquet",
+                        "splits" to BigintArrayParam(splitOffsets),
+                    ),
+                ) { HoglakeException.CommitConflict("file insert failed") }
+                affectOne(
+                    "INSERT INTO hog_file_column_stats(catalog_id, data_file_id, field_id, " +
+                        "value_count, null_count, lower_bound, upper_bound) " +
+                        "VALUES (:cid, 10, 1, 100, 2, :lo, :hi)",
+                    mapOf("cid" to cid, "lo" to lower, "hi" to upper),
+                ) { HoglakeException.CommitConflict("stats insert failed") }
+            }
+        // Fenced writeBatch returns caller-indexed results (4 statements, not 6).
+        assertThat(writeResults).hasSize(4)
 
         val reads =
             db.readBatch(catalog) {
@@ -129,6 +141,7 @@ class HogliteMigrationsIntegrationTest {
         assertThat(reads[2].singleRow().bytesOrNull("lower_bound")).isEqualTo(lower)
         assertThat(reads[2].singleRow().bytesOrNull("upper_bound")).isEqualTo(upper)
 
+        // Caller guard failure maps to the exact registered exception despite the 2 prepended fence guards.
         assertThatThrownBy {
             db.writeBatch(catalog, "mdb-guard-fail") {
                 execute(
@@ -141,6 +154,7 @@ class HogliteMigrationsIntegrationTest {
                 ) { HoglakeException.CommitConflict("namespace already exists") }
             }
         }.isInstanceOf(HoglakeException.CommitConflict::class.java)
+            .hasMessageContaining("namespace already exists")
 
         val stillTrue =
             db.query(
@@ -149,6 +163,20 @@ class HogliteMigrationsIntegrationTest {
                 mapOf("cid" to cid),
             ).singleRow().bool("consumer_floor")
         assertThat(stillTrue).isTrue()
+
+        // Catalog drop fence: setting dropping = 1 refuses ordinary writes cleanly without applying them.
+        db.writeBatch(catalog, "mdb-set-drop", fenced = false) {
+            execute("UPDATE hog_catalog SET dropping = 1 WHERE catalog_id = :cid", mapOf("cid" to cid))
+        }
+        assertThatThrownBy {
+            db.writeBatch(catalog, "mdb-blocked-by-drop") {
+                execute(
+                    "UPDATE hog_catalog SET consumer_floor = :floor WHERE catalog_id = :cid",
+                    mapOf("floor" to false, "cid" to cid),
+                )
+            }
+        }.isInstanceOf(HoglakeException.NotFound::class.java)
+            .hasMessageContaining("being dropped")
     }
 
     @Test
@@ -157,7 +185,7 @@ class HogliteMigrationsIntegrationTest {
         val tenant = HogliteConformanceEngine.TENANTS.tenantFor(catalog)
         val dataPath = "s3://${HogliteConformanceEngine.DATA_BUCKET}/$catalog"
 
-        populateRichLegacyTenant(catalog, tenant, dataPath)
+        val seeded = populateRichLegacyTenant(catalog, tenant, dataPath)
         assertThat(HogliteMigrations.inspectState(engine.client, tenant))
             .isEqualTo(TenantSchemaState.Legacy)
 
@@ -214,11 +242,21 @@ class HogliteMigrationsIntegrationTest {
             .isEqualTo(byteArrayOf(0x00, 0x01, 0x80.toByte(), 0xFF.toByte()))
         assertThat(statsRow.bytesOrNull("upper_bound")).isEqualTo(byteArrayOf(0x7F, 0x00, 0xAA.toByte()))
 
+        // Migrated receipt fingerprint decodes via bytesOrNull to the exact original SHA-256 digest.
+        val receiptRow =
+            db.query(
+                catalog,
+                "SELECT fingerprint, snapshot_id FROM hog_commit_receipt " +
+                    "WHERE catalog_id = 1 AND idempotency_key = :key",
+                mapOf("key" to seeded.idempotencyKey.toString()),
+            ).singleRow()
+        assertThat(receiptRow.bytesOrNull("fingerprint")).isEqualTo(seeded.expectedFingerprintDigest)
+        assertThat(receiptRow.long("snapshot_id")).isEqualTo(seeded.commitSnapshotId)
+
         assertThat(count(db, catalog, "hog_view")).isEqualTo(1L)
         assertThat(count(db, catalog, "hog_consumer_offset")).isEqualTo(1L)
         assertThat(count(db, catalog, "hog_upload")).isEqualTo(1L)
         assertThat(count(db, catalog, "hog_table_creation")).isEqualTo(1L)
-        assertThat(count(db, catalog, "hog_commit_receipt")).isGreaterThanOrEqualTo(1L)
         assertThat(count(db, catalog, "hog_file_removal")).isEqualTo(1L)
         assertThat(count(db, catalog, "hog_maintenance_run")).isEqualTo(1L)
         assertThat(count(db, catalog, "hog_compaction_claim")).isEqualTo(1L)
@@ -289,6 +327,145 @@ class HogliteMigrationsIntegrationTest {
     }
 
     @Test
+    fun `in-place legacy offset advance and option patch between copy and finalization are detected and preserved`() {
+        val catalog = "mig-inplace-${UUID.randomUUID().toString().take(8)}"
+        val tenant = HogliteConformanceEngine.TENANTS.tenantFor(catalog)
+        val dataPath = "s3://${HogliteConformanceEngine.DATA_BUCKET}/$catalog"
+
+        val seeded = populateRichLegacyTenant(catalog, tenant, dataPath)
+        val headSnap =
+            engine.client.query(tenant, "SELECT next_snapshot - 1 FROM meta WHERE id = 1").firstRow()!![0].asLong()
+        var attempts = 0
+
+        val outcome =
+            HogliteMigrations.migrateLegacyToV1(
+                client = engine.client,
+                tenant = tenant,
+                pageSize = 2,
+                beforeFinalize = { attempt ->
+                    attempts = attempt
+                    if (attempt == 1) {
+                        // In-place writes that change neither row counts nor catalog snapshot counters.
+                        engine.store.commitOffset(catalog, "consumer-1", seeded.tableUuid, headSnap)
+                        engine.store.optionsBackend().patch(
+                            catalog = catalog,
+                            snapshotRetentionSeconds = PatchField.Set(7200L),
+                            consumerFloor = false,
+                            author = "alice",
+                            message = "narrow retention",
+                        )
+                    }
+                },
+            )
+
+        assertThat(outcome).isEqualTo(MigrationOutcome.MIGRATED_FROM_LEGACY)
+        assertThat(attempts).isEqualTo(2)
+
+        val db = HogliteMetadataDb(engine.client, HogliteConformanceEngine.TENANTS)
+        val offsetSnap =
+            db.query(
+                catalog,
+                "SELECT committed_snapshot FROM hog_consumer_offset " +
+                    "WHERE catalog_id = 1 AND consumer_id = 'consumer-1'",
+            ).singleRow().long(0)
+        assertThat(offsetSnap).isEqualTo(headSnap)
+
+        val opts =
+            db.query(
+                catalog,
+                "SELECT snapshot_retention_seconds, consumer_floor FROM hog_catalog WHERE catalog_id = 1",
+            ).singleRow()
+        assertThat(opts.longOrNull("snapshot_retention_seconds")).isEqualTo(7200L)
+        assertThat(opts.bool("consumer_floor")).isFalse()
+    }
+
+    @Test
+    fun `legacy expiry deleting ended version rows and dropped views between copy and finalization prunes cleanly`() {
+        val catalog = "mig-expiry-${UUID.randomUUID().toString().take(8)}"
+        val tenant = HogliteConformanceEngine.TENANTS.tenantFor(catalog)
+        val dataPath = "s3://${HogliteConformanceEngine.DATA_BUCKET}/$catalog"
+
+        populateRichLegacyTenant(catalog, tenant, dataPath)
+        // Drop the view and alter table properties/columns/sort order so ended rows exist in legacy tables.
+        engine.store.viewsBackend().drop(catalog, "team_42", "events_v", "alice", "drop view")
+        engine.store.altersBackend().alterTable(
+            catalog = catalog,
+            namespace = "team_42",
+            table = "events",
+            ops =
+                listOf(
+                    AlterOp.SetProperties(mapOf("k" to "v2")),
+                    AlterOp.SetColumnComment("id", "primary id"),
+                    AlterOp.SetSortOrder(listOf(SortFieldDef(1L, SortDirection.DESC, NullOrder.NULLS_FIRST))),
+                ),
+            author = "alice",
+            message = "evolve version rows",
+        )
+
+        var attempts = 0
+        val outcome =
+            HogliteMigrations.migrateLegacyToV1(
+                client = engine.client,
+                tenant = tenant,
+                pageSize = 2,
+                beforeFinalize = { attempt ->
+                    attempts = attempt
+                    if (attempt == 1) {
+                        // Simulate legacy expiry deleting ended version rows and dropped views after copy.
+                        engine.client.tx(
+                            tenant,
+                            "sim-expiry-${UUID.randomUUID()}",
+                            null,
+                            listOf(
+                                HogliteStatement("DELETE FROM table_versions WHERE end_snapshot IS NOT NULL"),
+                                HogliteStatement("DELETE FROM columns WHERE end_snapshot IS NOT NULL"),
+                                HogliteStatement("DELETE FROM sort_specs WHERE end_snapshot IS NOT NULL"),
+                                HogliteStatement("DELETE FROM views WHERE dropped_snapshot IS NOT NULL"),
+                            ),
+                        )
+                    }
+                },
+            )
+
+        assertThat(outcome).isEqualTo(MigrationOutcome.MIGRATED_FROM_LEGACY)
+        assertThat(attempts).isEqualTo(2)
+        val db = HogliteMetadataDb(engine.client, HogliteConformanceEngine.TENANTS)
+        assertThat(count(db, catalog, "hog_view")).isEqualTo(0L)
+        assertThat(
+            db.query(
+                catalog,
+                "SELECT COUNT(*) FROM hog_table_version WHERE catalog_id = 1 AND end_snapshot IS NOT NULL",
+            ).singleRow().long(0),
+        ).isEqualTo(0L)
+    }
+
+    @Test
+    fun `peer finalizing mid-copy causes second migrator to return ALREADY_CURRENT cleanly`() {
+        val catalog = "mig-peer-${UUID.randomUUID().toString().take(8)}"
+        val tenant = HogliteConformanceEngine.TENANTS.tenantFor(catalog)
+        val dataPath = "s3://${HogliteConformanceEngine.DATA_BUCKET}/$catalog"
+
+        populateRichLegacyTenant(catalog, tenant, dataPath)
+        val outcome =
+            HogliteMigrations.migrateLegacyToV1(
+                client = engine.client,
+                tenant = tenant,
+                pageSize = 2,
+                afterCatalogCopy = { attempt ->
+                    if (attempt == 1) {
+                        // A peer replica completes migration and drops legacy tables while we are mid-copy.
+                        val peerOutcome = HogliteMigrations.ensureMigrated(engine.client, tenant, pageSize = 2)
+                        assertThat(peerOutcome).isEqualTo(MigrationOutcome.MIGRATED_FROM_LEGACY)
+                    }
+                },
+            )
+
+        assertThat(outcome).isEqualTo(MigrationOutcome.ALREADY_CURRENT)
+        assertThat(HogliteMigrations.inspectState(engine.client, tenant))
+            .isEqualTo(TenantSchemaState.Current(HogliteMigrations.LATEST_VERSION))
+    }
+
+    @Test
     fun `unsupported future schema version fails closed`() {
         val catalog = "mig-future-${UUID.randomUUID().toString().take(8)}"
         val tenant = HogliteConformanceEngine.TENANTS.tenantFor(catalog)
@@ -322,11 +499,18 @@ class HogliteMigrationsIntegrationTest {
         table: String,
     ): Long = db.query(catalog, "SELECT COUNT(*) FROM $table WHERE catalog_id = 1").singleRow().long(0)
 
+    private data class SeededLegacy(
+        val tableUuid: UUID,
+        val commitSnapshotId: Long,
+        val idempotencyKey: UUID,
+        val expectedFingerprintDigest: ByteArray,
+    )
+
     private fun populateRichLegacyTenant(
         catalog: String,
         tenant: String,
         dataPath: String,
-    ) {
+    ): SeededLegacy {
         val store = engine.store
         store.createCatalog(catalog, dataPath, "alice", "create")
         store.createNamespace(catalog, "team_42", "alice", "ns")
@@ -392,17 +576,16 @@ class HogliteMigrationsIntegrationTest {
                     splitOffsets = listOf(4L, 512L),
                 )
             }
-        val commitRes =
-            store.commit(
-                catalog = catalog,
-                request =
-                    CommitRequest(
-                        appends = listOf(TableAppend("team_42", "events", files)),
-                        author = "alice",
-                        message = "append 3",
-                        idempotencyKey = UUID.randomUUID(),
-                    ),
+        val idempotencyKey = UUID.randomUUID()
+        val commitRequest =
+            CommitRequest(
+                appends = listOf(TableAppend("team_42", "events", files)),
+                author = "alice",
+                message = "append 3",
+                idempotencyKey = idempotencyKey,
             )
+        val commitRes = store.commit(catalog = catalog, request = commitRequest)
+        val expectedDigest = commitFingerprintDigest(commitFingerprint(commitRequest))
 
         val firstFileId =
             engine.client.query(tenant, "SELECT MIN(id) FROM files").firstRow()!![0].asLong()
@@ -483,6 +666,12 @@ class HogliteMigrationsIntegrationTest {
                     listOf(table.tableId, UUID.randomUUID().toString(), now, later),
                 ),
             ),
+        )
+        return SeededLegacy(
+            tableUuid = table.tableUuid,
+            commitSnapshotId = commitRes.snapshotId,
+            idempotencyKey = idempotencyKey,
+            expectedFingerprintDigest = expectedDigest,
         )
     }
 }

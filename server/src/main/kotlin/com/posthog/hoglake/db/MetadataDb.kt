@@ -430,6 +430,7 @@ interface MetadataDb {
         catalog: String,
         txidPrefix: String,
         replay: WriteReplay = WriteReplay.CONVERGES,
+        fenced: Boolean = true,
         block: MetadataTxBuilder.() -> Unit,
     ): List<MetadataResult>
 }
@@ -469,6 +470,7 @@ class PostgresMetadataDb(
         catalog: String,
         txidPrefix: String,
         replay: WriteReplay,
+        fenced: Boolean,
         block: MetadataTxBuilder.() -> Unit,
     ): List<MetadataResult> {
         val tx = MetadataTxBuilder().apply(block)
@@ -639,6 +641,7 @@ class HogliteMetadataDb(
         catalog: String,
         txidPrefix: String,
         replay: WriteReplay,
+        fenced: Boolean,
         block: MetadataTxBuilder.() -> Unit,
     ): List<MetadataResult> {
         val tx = MetadataTxBuilder().apply(block)
@@ -678,11 +681,29 @@ class HogliteMetadataDb(
                     else -> hogliteTx.add(compiled.sql, *compiled.args.toTypedArray())
                 }
             }
+            val statements =
+                if (fenced) {
+                    listOf(
+                        HogliteStatement(CATALOG_NAME_GUARD_SQL, listOf(catalog), expectScalarInt = 1L),
+                        HogliteStatement(CATALOG_DROP_FENCE_SQL, emptyList(), expectScalarInt = 1L),
+                    ) + hogliteTx.statements()
+                } else {
+                    hogliteTx.statements()
+                }
             val txid = "$txidPrefix-${UUID.randomUUID()}"
             val raw =
                 try {
-                    client.tx(tenant, txid, null, hogliteTx.statements())
+                    client.tx(tenant, txid, null, statements)
                 } catch (g: HogliteGuardFailure) {
+                    if (fenced) {
+                        when (g.statementIndex) {
+                            0 -> throw HoglakeException.NotFound("catalog '$catalog'")
+                            1 -> throw HoglakeException.NotFound("catalog '$catalog' (it is being dropped)")
+                        }
+                        throw hogliteTx.classify(
+                            HogliteGuardFailure(g.statementIndex - FENCE_STATEMENTS, g.message ?: "guard failed"),
+                        )
+                    }
                     throw hogliteTx.classify(g)
                 } catch (r: HogliteRejected) {
                     throw mapRejection(catalog, r)
@@ -690,7 +711,8 @@ class HogliteMetadataDb(
                     if (replay == WriteReplay.CONVERGES) throw u
                     throw u.withReplay(replay)
                 }
-            raw.map { it.toMetadataResult() }
+            val callerResults = if (fenced) raw.subList(FENCE_STATEMENTS, raw.size) else raw
+            callerResults.map { it.toMetadataResult() }
         }
     }
 
@@ -721,5 +743,11 @@ class HogliteMetadataDb(
     companion object {
         /** Every single-tenant Hoglite SQLite catalog uses `catalog_id = 1`. */
         const val SINGLE_TENANT_CATALOG_ID: Long = 1L
+
+        private const val FENCE_STATEMENTS: Int = 2
+        private const val CATALOG_NAME_GUARD_SQL: String =
+            "SELECT COUNT(*) FROM hog_catalog WHERE catalog_id = 1 AND name = ?"
+        private const val CATALOG_DROP_FENCE_SQL: String =
+            "SELECT COUNT(*) FROM hog_catalog WHERE catalog_id = 1 AND dropping = 0"
     }
 }

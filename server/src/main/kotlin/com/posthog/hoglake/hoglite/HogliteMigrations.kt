@@ -9,6 +9,7 @@ import com.posthog.hoglake.model.PartitionFieldDef
 import com.posthog.hoglake.model.SortFieldDef
 import io.github.oshai.kotlinlogging.KotlinLogging
 import java.util.Base64
+import java.util.HexFormat
 import java.util.UUID
 
 /** Current schema state of a Hoglite tenant inspected via `sqlite_master` and `hog_schema_migrations`. */
@@ -39,7 +40,7 @@ internal enum class MigrationOutcome {
  * Versioned, idempotent, resumable SQLite tenant schema migration engine for
  * Hoglite catalogs.
  *
- * - Fresh tenants bootstrap directly to [LATEST_VERSION] via [bootstrapStatements]
+ * - Fresh tenants bootstrap directly to [LATEST_VERSION] via [bootstrapTx]
  *   in a single atomic `/tx`.
  * - Legacy 22-table tenants (`HogliteSchema.DDL`) migrate in-place into the
  *   converged `hog_*` schema (`HogliteConvergedSchema.DDL`) via [ensureMigrated]:
@@ -48,22 +49,30 @@ internal enum class MigrationOutcome {
  *      in-place `ON CONFLICT DO UPDATE` upserts (never `INSERT OR REPLACE` on
  *      FK parents, which would cascade deletes under `PRAGMA foreign_keys = ON`),
  *      paging large tables (`files`, `dvs`, `removals`, `maintenance_runs`,
- *      `snapshots`, `changes`) so wide/large tenants never exceed `/tx` time
+ *      `snapshots`, `changes`, `partition_specs`, `sort_specs`, `receipts`) and
+ *      bounding child-row batches so wide/large tenants never exceed `/tx` time
  *      or body-size limits.
- *   3. De-normalizes JSON columns (`files.stats_json` -> `hog_file_column_stats`,
+ *   3. Normalizes JSON columns (`files.stats_json` -> `hog_file_column_stats`,
  *      `files.partition_values_json` -> `hog_file_partition_value`,
  *      `partition_specs.fields_json` -> `hog_partition_field`,
- *      `sort_specs.fields_json` -> `hog_sort_field`) and joins `table_totals` +
- *      `tables.next_row_id` -> `hog_table_stats` and `receipts` + `receipt_ended`
- *      -> `hog_commit_receipt`.
- *   4. Verifies exact counter and row-count parity inside one atomic finalization
- *      `/tx` that records `version = 1` in `hog_schema_migrations` and drops all
- *      legacy tables in child-before-parent order. If a concurrent legacy write
- *      landed during the copy, retries with delta sync and orphan pruning.
+ *      `sort_specs.fields_json` -> `hog_sort_field`), converts legacy hex
+ *      `receipts.fingerprint` digests to base64 to match `SqliteSqlDialect`, and
+ *      joins `table_totals` + `tables.next_row_id` -> `hog_table_stats` and
+ *      `receipts` + `receipt_ended` -> `hog_commit_receipt`.
+ *   4. Verifies exact counter, row-count, AND in-place mutable-field parity
+ *      (options, offsets, uploads, table creations, removals, compaction claims,
+ *      namespaces, tables, files, DVs, views, maintenance runs) inside one
+ *      atomic finalization `/tx` that records `version = 1` in
+ *      `hog_schema_migrations` and drops all legacy tables in child-before-parent
+ *      order. If a concurrent legacy write or expiry landed during the copy,
+ *      retries with orphan pruning across all tables and delta sync. If a peer
+ *      replica finalized mid-copy, detects the completed migration and returns
+ *      [MigrationOutcome.ALREADY_CURRENT].
  */
 internal object HogliteMigrations {
     private val log = KotlinLogging.logger {}
     private val json: ObjectMapper = jacksonObjectMapper()
+    private val hexFormat: HexFormat = HexFormat.of()
 
     private val columnStatsListType = object : TypeReference<List<ColumnStats>>() {}
     private val nullableStringListType = object : TypeReference<List<String?>>() {}
@@ -72,7 +81,8 @@ internal object HogliteMigrations {
 
     const val LATEST_VERSION: Long = 1L
     const val DEFAULT_PAGE_SIZE: Int = 200
-    private const val MAX_STAT_ROWS_PER_TX: Int = 400
+    private const val MAX_CHILD_ROWS_PER_TX: Int = 400
+    private const val MAX_BATCH_EST_BYTES: Int = 4 shl 20 // 4 MiB soft cap, well under hoglited's 64 MiB limit
     private const val MAX_CONCURRENT_SYNC_ATTEMPTS: Int = 5
     private const val CID: Long = HogliteConvergedSchema.CATALOG_ID
 
@@ -183,70 +193,85 @@ internal object HogliteMigrations {
                     "tenant '$tenant' has schema version ${state.version}, " +
                         "newer than supported version $LATEST_VERSION",
                 )
-            is TenantSchemaState.Legacy -> {
-                migrateLegacyToV1(client, tenant, pageSize)
-                MigrationOutcome.MIGRATED_FROM_LEGACY
-            }
+            is TenantSchemaState.Legacy -> migrateLegacyToV1(client, tenant, pageSize)
         }
     }
 
     /**
      * Execute the legacy-to-V1 migration for [tenant].
      *
-     * Exposed `internal` so tests can simulate interrupted runs (calling
-     * [ensureConvergedDdl] + partial copies before calling [ensureMigrated]).
+     * Exposed `internal` with optional [beforeFinalize] and [afterCopyStep]
+     * test hooks so integration tests can deterministically rehearse in-place
+     * writes, legacy expiry deletes, and peer completion races mid-migration.
      */
     internal fun migrateLegacyToV1(
         client: HogliteClient,
         tenant: String,
         pageSize: Int = DEFAULT_PAGE_SIZE,
-    ) {
+        beforeFinalize: ((attempt: Int) -> Unit)? = null,
+        afterCatalogCopy: ((attempt: Int) -> Unit)? = null,
+    ): MigrationOutcome {
         ensureConvergedDdl(client, tenant)
 
         val legacyTables = existingLegacyTables(client, tenant)
         if ("meta" !in legacyTables) {
-            // A concurrent replica already finished and dropped the legacy tables.
-            val after = inspectState(client, tenant)
-            if (after is TenantSchemaState.Current) return
+            if (inspectState(client, tenant) is TenantSchemaState.Current) {
+                return MigrationOutcome.ALREADY_CURRENT
+            }
             throw HoglakeException.BackendUnavailable("tenant '$tenant' lost legacy meta table during migration")
         }
 
         val colsByTable = legacyTables.associateWith { tableColumns(client, tenant, it) }
 
         for (attempt in 1..MAX_CONCURRENT_SYNC_ATTEMPTS) {
-            if (attempt > 1) {
-                if (inspectState(client, tenant) is TenantSchemaState.Current) return
-                pruneOrphanedConvergedRows(client, tenant, legacyTables)
-            }
-
-            copyCatalog(client, tenant, colsByTable)
-            copySnapshots(client, tenant, legacyTables, pageSize)
-            copyChanges(client, tenant, legacyTables, pageSize)
-            copyNamespaces(client, tenant, legacyTables, colsByTable)
-            copyTablesAndStats(client, tenant, legacyTables, colsByTable)
-            copyTableVersions(client, tenant, legacyTables)
-            copyColumns(client, tenant, legacyTables)
-            copyPartitionSpecs(client, tenant, legacyTables)
-            copySortSpecs(client, tenant, legacyTables)
-            copyTableLayouts(client, tenant, legacyTables)
-            copyFilesAndNormalizedChildren(client, tenant, legacyTables, colsByTable, pageSize)
-            copyDeleteFiles(client, tenant, legacyTables, pageSize)
-            copyViews(client, tenant, legacyTables)
-            copyOffsets(client, tenant, legacyTables)
-            copyRemovals(client, tenant, legacyTables, colsByTable, pageSize)
-            copyMaintenanceRuns(client, tenant, legacyTables, pageSize)
-            copyTableCreations(client, tenant, legacyTables)
-            copyCommitReceipts(client, tenant, legacyTables)
-            copyUploads(client, tenant, legacyTables)
-            copyCompactionClaims(client, tenant, legacyTables)
-
             try {
+                if (attempt > 1) {
+                    if (inspectState(client, tenant) is TenantSchemaState.Current) {
+                        return MigrationOutcome.ALREADY_CURRENT
+                    }
+                    pruneOrphanedConvergedRows(client, tenant, legacyTables)
+                }
+
+                copyCatalog(client, tenant, colsByTable)
+                afterCatalogCopy?.invoke(attempt)
+                copySnapshots(client, tenant, legacyTables, pageSize)
+                copyChanges(client, tenant, legacyTables, pageSize)
+                copyNamespaces(client, tenant, legacyTables, colsByTable)
+                copyTablesAndStats(client, tenant, legacyTables, colsByTable)
+                copyTableVersions(client, tenant, legacyTables)
+                copyColumns(client, tenant, legacyTables)
+                copyPartitionSpecs(client, tenant, legacyTables, pageSize)
+                copySortSpecs(client, tenant, legacyTables, pageSize)
+                copyTableLayouts(client, tenant, legacyTables)
+                copyFilesAndNormalizedChildren(client, tenant, legacyTables, colsByTable, pageSize)
+                copyDeleteFiles(client, tenant, legacyTables, pageSize)
+                copyViews(client, tenant, legacyTables)
+                copyOffsets(client, tenant, legacyTables)
+                copyRemovals(client, tenant, legacyTables, colsByTable, pageSize)
+                copyMaintenanceRuns(client, tenant, legacyTables, pageSize)
+                copyTableCreations(client, tenant, legacyTables)
+                copyCommitReceipts(client, tenant, legacyTables, pageSize)
+                copyUploads(client, tenant, legacyTables)
+                copyCompactionClaims(client, tenant, legacyTables)
+
+                beforeFinalize?.invoke(attempt)
+
                 finalizeMigrationToV1(client, tenant, legacyTables, colsByTable)
-                log.info { "migrated hoglite tenant '$tenant' to converged schema v$LATEST_VERSION (attempt $attempt)" }
-                return
+                log.info {
+                    "migrated hoglite tenant '$tenant' to converged schema v$LATEST_VERSION (attempt $attempt)"
+                }
+                return MigrationOutcome.MIGRATED_FROM_LEGACY
             } catch (_: AlreadyMigratedByPeerException) {
                 log.info { "hoglite tenant '$tenant' was already migrated to v$LATEST_VERSION by another replica" }
-                return
+                return MigrationOutcome.ALREADY_CURRENT
+            } catch (r: HogliteRejected) {
+                if (isMissingLegacyTableRejection(r) && inspectState(client, tenant) is TenantSchemaState.Current) {
+                    log.info {
+                        "hoglite tenant '$tenant' was finalized by a peer replica during copy attempt $attempt"
+                    }
+                    return MigrationOutcome.ALREADY_CURRENT
+                }
+                throw r
             } catch (e: ConcurrentLegacyWriteException) {
                 log.warn {
                     "hoglite tenant '$tenant' changed during migration attempt " +
@@ -260,6 +285,7 @@ internal object HogliteMigrations {
                 }
             }
         }
+        error("unreachable")
     }
 
     /** Phase A: create all `hog_*` tables and indexes idempotently in one `/tx`. */
@@ -278,6 +304,25 @@ internal object HogliteMigrations {
         }
         runMigrationTx(client, tenant, "mig-v1-ddl", tx)
     }
+
+    private fun isMissingLegacyTableRejection(r: HogliteRejected): Boolean =
+        r.status in setOf(409, 422) && r.body.contains("no such table", ignoreCase = true)
+
+    /**
+     * Legacy `receipts.fingerprint` stores lowercase hex of the 32-byte SHA-256
+     * digest, while the converged schema uses base64 to match
+     * [com.posthog.hoglake.db.SqliteSqlDialect.bindBytes] / `readBytes`.
+     */
+    internal fun hexFingerprintToBase64(raw: String?): String? {
+        if (raw == null) return null
+        val trimmed = raw.trim()
+        if (trimmed.isNotEmpty() && trimmed.length % 2 == 0 && trimmed.all { it.isHexChar() }) {
+            return Base64.getEncoder().encodeToString(hexFormat.parseHex(trimmed))
+        }
+        return raw
+    }
+
+    private fun Char.isHexChar(): Boolean = this in '0'..'9' || this in 'a'..'f' || this in 'A'..'F'
 
     private fun existingLegacyTables(
         client: HogliteClient,
@@ -535,6 +580,20 @@ internal object HogliteMigrations {
         if ("table_versions" !in legacyTables) return
         val tx = HogliteTx()
         tx.add(
+            """UPDATE hog_table_version SET end_snapshot = (
+                   SELECT tv.end_snapshot FROM table_versions tv
+                    WHERE tv.table_id = hog_table_version.table_id
+                      AND tv.begin_snapshot = hog_table_version.begin_snapshot
+               )
+               WHERE catalog_id = 1 AND end_snapshot IS NULL
+                 AND EXISTS (
+                     SELECT 1 FROM table_versions tv
+                      WHERE tv.table_id = hog_table_version.table_id
+                        AND tv.begin_snapshot = hog_table_version.begin_snapshot
+                        AND tv.end_snapshot IS NOT NULL
+                 )""",
+        )
+        tx.add(
             """INSERT INTO hog_table_version(
                    catalog_id, table_id, begin_snapshot, end_snapshot,
                    namespace_id, name, comment, properties
@@ -559,8 +618,6 @@ internal object HogliteMigrations {
     ) {
         if ("columns" !in legacyTables) return
         val tx = HogliteTx()
-        // End-snapshot already-copied rows that were ended in legacy before inserting new live rows
-        // so hog_column_live_ordinal cannot collide mid-retry.
         tx.add(
             """UPDATE hog_column SET end_snapshot = (
                    SELECT c.end_snapshot FROM columns c
@@ -598,103 +655,165 @@ internal object HogliteMigrations {
         runMigrationTx(client, tenant, "mig-v1-columns", tx)
     }
 
+    /**
+     * Paged copy of `partition_specs` -> `hog_partition_spec` + `hog_partition_field`,
+     * bounded by `(table_id, spec_id)` cursor, [pageSize], and per-tx row/byte caps.
+     */
     private fun copyPartitionSpecs(
         client: HogliteClient,
         tenant: String,
         legacyTables: Set<String>,
+        pageSize: Int,
     ) {
         if ("partition_specs" !in legacyTables) return
-        val rows =
-            client.query(
-                tenant,
-                "SELECT table_id, spec_id, fields_json, begin_snapshot, end_snapshot " +
-                    "FROM partition_specs ORDER BY table_id, spec_id",
-            ).rows
-        if (rows.isEmpty()) return
-        val tx = HogliteTx()
-        for (r in rows) {
-            val tableId = r[0].asLong()
-            val specId = r[1].asLong()
-            val fields = json.readValue(r[2].asString(), partitionFieldListType)
-            val beginSnap = r[3].asLong()
-            val endSnap = r[4].asLongOrNull()
-            tx.add(
-                "INSERT INTO hog_partition_spec(catalog_id, table_id, spec_id, begin_snapshot, end_snapshot) " +
-                    "VALUES (?, ?, ?, ?, ?) " +
-                    "ON CONFLICT(catalog_id, table_id, spec_id) DO UPDATE SET end_snapshot = excluded.end_snapshot",
-                CID,
-                tableId,
-                specId,
-                beginSnap,
-                endSnap,
-            )
-            fields.forEachIndexed { idx, f ->
-                tx.add(
-                    "INSERT INTO hog_partition_field(" +
-                        "catalog_id, table_id, spec_id, key_index, source_field_id, transform, transform_param" +
-                        ") VALUES (?, ?, ?, ?, ?, ?, ?) " +
-                        "ON CONFLICT(catalog_id, table_id, spec_id, key_index) DO NOTHING",
+        var lastTableId = Long.MIN_VALUE
+        var lastSpecId = Long.MIN_VALUE
+        while (true) {
+            val rows =
+                client.query(
+                    tenant,
+                    "SELECT table_id, spec_id, fields_json, begin_snapshot, end_snapshot " +
+                        "FROM partition_specs " +
+                        "WHERE (table_id > ? OR (table_id = ? AND spec_id > ?)) " +
+                        "ORDER BY table_id, spec_id LIMIT ?",
+                    listOf(lastTableId, lastTableId, lastSpecId, pageSize.toLong()),
+                ).rows
+            if (rows.isEmpty()) break
+
+            val specTx = HogliteTx()
+            val pendingFields = mutableListOf<Triple<Long, Long, List<PartitionFieldDef>>>()
+            for (r in rows) {
+                val tableId = r[0].asLong()
+                val specId = r[1].asLong()
+                val fields = json.readValue(r[2].asString(), partitionFieldListType)
+                val beginSnap = r[3].asLong()
+                val endSnap = r[4].asLongOrNull()
+                specTx.add(
+                    "INSERT INTO hog_partition_spec(catalog_id, table_id, spec_id, begin_snapshot, end_snapshot) " +
+                        "VALUES (?, ?, ?, ?, ?) " +
+                        "ON CONFLICT(catalog_id, table_id, spec_id) DO UPDATE SET end_snapshot = excluded.end_snapshot",
                     CID,
                     tableId,
                     specId,
-                    idx.toLong(),
-                    f.sourceFieldId,
-                    f.transform.wire,
-                    f.transformParam?.toLong(),
+                    beginSnap,
+                    endSnap,
                 )
+                if (fields.isNotEmpty()) {
+                    pendingFields += Triple(tableId, specId, fields)
+                }
             }
+            runMigrationTx(client, tenant, "mig-v1-part-specs", specTx)
+
+            val flatFields =
+                pendingFields.flatMap { (tableId, specId, fields) ->
+                    fields.mapIndexed { idx, f -> Quad(tableId, specId, idx.toLong(), f) }
+                }
+            for (chunk in flatFields.chunked(MAX_CHILD_ROWS_PER_TX)) {
+                val fieldTx = HogliteTx()
+                for ((tableId, specId, idx, f) in chunk) {
+                    fieldTx.add(
+                        "INSERT INTO hog_partition_field(" +
+                            "catalog_id, table_id, spec_id, key_index, source_field_id, transform, transform_param" +
+                            ") VALUES (?, ?, ?, ?, ?, ?, ?) " +
+                            "ON CONFLICT(catalog_id, table_id, spec_id, key_index) DO NOTHING",
+                        CID,
+                        tableId,
+                        specId,
+                        idx,
+                        f.sourceFieldId,
+                        f.transform.wire,
+                        f.transformParam?.toLong(),
+                    )
+                }
+                runMigrationTx(client, tenant, "mig-v1-part-fields", fieldTx)
+            }
+
+            lastTableId = rows.last()[0].asLong()
+            lastSpecId = rows.last()[1].asLong()
+            if (rows.size < pageSize) break
         }
-        runMigrationTx(client, tenant, "mig-v1-partition-specs", tx)
     }
 
+    /**
+     * Paged copy of `sort_specs` -> `hog_sort_spec` + `hog_sort_field`,
+     * bounded by `(table_id, spec_id)` cursor, [pageSize], and per-tx row caps.
+     */
     private fun copySortSpecs(
         client: HogliteClient,
         tenant: String,
         legacyTables: Set<String>,
+        pageSize: Int,
     ) {
         if ("sort_specs" !in legacyTables) return
-        val rows =
-            client.query(
-                tenant,
-                "SELECT table_id, spec_id, fields_json, begin_snapshot, end_snapshot " +
-                    "FROM sort_specs ORDER BY table_id, spec_id",
-            ).rows
-        if (rows.isEmpty()) return
-        val tx = HogliteTx()
-        for (r in rows) {
-            val tableId = r[0].asLong()
-            val sortId = r[1].asLong()
-            val fields = json.readValue(r[2].asString(), sortFieldListType)
-            val beginSnap = r[3].asLong()
-            val endSnap = r[4].asLongOrNull()
-            tx.add(
-                "INSERT INTO hog_sort_spec(catalog_id, table_id, sort_id, begin_snapshot, end_snapshot) " +
-                    "VALUES (?, ?, ?, ?, ?) " +
-                    "ON CONFLICT(catalog_id, table_id, sort_id) DO UPDATE SET end_snapshot = excluded.end_snapshot",
-                CID,
-                tableId,
-                sortId,
-                beginSnap,
-                endSnap,
-            )
-            fields.forEachIndexed { idx, f ->
-                tx.add(
-                    "INSERT INTO hog_sort_field(" +
-                        "catalog_id, table_id, sort_id, key_index, source_field_id, direction, null_order" +
-                        ") VALUES (?, ?, ?, ?, ?, ?, ?) " +
-                        "ON CONFLICT(catalog_id, table_id, sort_id, key_index) DO NOTHING",
+        var lastTableId = Long.MIN_VALUE
+        var lastSpecId = Long.MIN_VALUE
+        while (true) {
+            val rows =
+                client.query(
+                    tenant,
+                    "SELECT table_id, spec_id, fields_json, begin_snapshot, end_snapshot " +
+                        "FROM sort_specs " +
+                        "WHERE (table_id > ? OR (table_id = ? AND spec_id > ?)) " +
+                        "ORDER BY table_id, spec_id LIMIT ?",
+                    listOf(lastTableId, lastTableId, lastSpecId, pageSize.toLong()),
+                ).rows
+            if (rows.isEmpty()) break
+
+            val specTx = HogliteTx()
+            val pendingFields = mutableListOf<Triple<Long, Long, List<SortFieldDef>>>()
+            for (r in rows) {
+                val tableId = r[0].asLong()
+                val sortId = r[1].asLong()
+                val fields = json.readValue(r[2].asString(), sortFieldListType)
+                val beginSnap = r[3].asLong()
+                val endSnap = r[4].asLongOrNull()
+                specTx.add(
+                    "INSERT INTO hog_sort_spec(catalog_id, table_id, sort_id, begin_snapshot, end_snapshot) " +
+                        "VALUES (?, ?, ?, ?, ?) " +
+                        "ON CONFLICT(catalog_id, table_id, sort_id) DO UPDATE SET end_snapshot = excluded.end_snapshot",
                     CID,
                     tableId,
                     sortId,
-                    idx.toLong(),
-                    f.sourceFieldId,
-                    f.direction.wire,
-                    f.nullOrder.wire,
+                    beginSnap,
+                    endSnap,
                 )
+                if (fields.isNotEmpty()) {
+                    pendingFields += Triple(tableId, sortId, fields)
+                }
             }
+            runMigrationTx(client, tenant, "mig-v1-sort-specs", specTx)
+
+            val flatFields =
+                pendingFields.flatMap { (tableId, sortId, fields) ->
+                    fields.mapIndexed { idx, f -> Quad(tableId, sortId, idx.toLong(), f) }
+                }
+            for (chunk in flatFields.chunked(MAX_CHILD_ROWS_PER_TX)) {
+                val fieldTx = HogliteTx()
+                for ((tableId, sortId, idx, f) in chunk) {
+                    fieldTx.add(
+                        "INSERT INTO hog_sort_field(" +
+                            "catalog_id, table_id, sort_id, key_index, source_field_id, direction, null_order" +
+                            ") VALUES (?, ?, ?, ?, ?, ?, ?) " +
+                            "ON CONFLICT(catalog_id, table_id, sort_id, key_index) DO NOTHING",
+                        CID,
+                        tableId,
+                        sortId,
+                        idx,
+                        f.sourceFieldId,
+                        f.direction.wire,
+                        f.nullOrder.wire,
+                    )
+                }
+                runMigrationTx(client, tenant, "mig-v1-sort-fields", fieldTx)
+            }
+
+            lastTableId = rows.last()[0].asLong()
+            lastSpecId = rows.last()[1].asLong()
+            if (rows.size < pageSize) break
         }
-        runMigrationTx(client, tenant, "mig-v1-sort-specs", tx)
     }
+
+    private data class Quad<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
 
     private fun copyTableLayouts(
         client: HogliteClient,
@@ -703,6 +822,20 @@ internal object HogliteMigrations {
     ) {
         if ("table_layouts" !in legacyTables) return
         val tx = HogliteTx()
+        tx.add(
+            """UPDATE hog_table_layout SET end_snapshot = (
+                   SELECT tl.end_snapshot FROM table_layouts tl
+                    WHERE tl.table_id = hog_table_layout.table_id
+                      AND tl.begin_snapshot = hog_table_layout.begin_snapshot
+               )
+               WHERE catalog_id = 1 AND end_snapshot IS NULL
+                 AND EXISTS (
+                     SELECT 1 FROM table_layouts tl
+                      WHERE tl.table_id = hog_table_layout.table_id
+                        AND tl.begin_snapshot = hog_table_layout.begin_snapshot
+                        AND tl.end_snapshot IS NOT NULL
+                 )""",
+        )
         tx.add(
             """INSERT INTO hog_table_layout(
                    catalog_id, table_id, begin_snapshot, end_snapshot, object_prefix_field_id
@@ -718,7 +851,8 @@ internal object HogliteMigrations {
 
     /**
      * Paged copy of `files` -> `hog_data_file` plus normalized
-     * `hog_file_column_stats` and `hog_file_partition_value` child tables.
+     * `hog_file_column_stats` and `hog_file_partition_value` child tables,
+     * bounding write transactions by both row count and estimated encoded bytes.
      */
     internal fun copyFilesAndNormalizedChildren(
         client: HogliteClient,
@@ -748,12 +882,21 @@ internal object HogliteMigrations {
                 ).rows
             if (rows.isEmpty()) break
 
-            val fileTx = HogliteTx()
+            var fileTx = HogliteTx()
+            var fileTxEstBytes = 0
             val pendingStatRows = mutableListOf<Pair<Long, ColumnStats>>()
             val pendingPartRows = mutableListOf<Triple<Long, Long, String?>>()
 
             for (r in rows) {
                 val fileId = r[0].asLong()
+                val path = r[14].asString()
+                val splits = r[15] as? String
+                val rowEstBytes = 512 + path.length + (splits?.length ?: 0)
+                if (fileTx.size > 0 && fileTxEstBytes + rowEstBytes > MAX_BATCH_EST_BYTES) {
+                    runMigrationTx(client, tenant, "mig-v1-files", fileTx)
+                    fileTx = HogliteTx()
+                    fileTxEstBytes = 0
+                }
                 fileTx.add(
                     """INSERT INTO hog_data_file(
                            catalog_id, data_file_id, table_id, begin_snapshot, end_snapshot,
@@ -783,9 +926,10 @@ internal object HogliteMigrations {
                     r[11].asLong(),
                     r[12].asString(),
                     r[13].asString(),
-                    r[14].asString(),
-                    r[15] as? String,
+                    path,
+                    splits,
                 )
+                fileTxEstBytes += rowEstBytes
 
                 val partJson = r[16] as? String
                 if (!partJson.isNullOrBlank()) {
@@ -804,9 +948,11 @@ internal object HogliteMigrations {
                 }
             }
 
-            runMigrationTx(client, tenant, "mig-v1-files", fileTx)
+            if (fileTx.size > 0) {
+                runMigrationTx(client, tenant, "mig-v1-files", fileTx)
+            }
 
-            for (chunk in pendingPartRows.chunked(MAX_STAT_ROWS_PER_TX)) {
+            for (chunk in pendingPartRows.chunked(MAX_CHILD_ROWS_PER_TX)) {
                 val partTx = HogliteTx()
                 for ((fileId, keyIndex, value) in chunk) {
                     partTx.add(
@@ -822,32 +968,44 @@ internal object HogliteMigrations {
                 runMigrationTx(client, tenant, "mig-v1-file-parts", partTx)
             }
 
-            for (chunk in pendingStatRows.chunked(MAX_STAT_ROWS_PER_TX)) {
-                val statsTx = HogliteTx()
-                for ((fileId, cs) in chunk) {
-                    statsTx.add(
-                        """INSERT INTO hog_file_column_stats(
-                               catalog_id, data_file_id, field_id, value_count, null_count,
-                               nan_count, size_bytes, lower_bound, upper_bound
-                           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                           ON CONFLICT(catalog_id, data_file_id, field_id) DO UPDATE SET
-                               value_count = excluded.value_count,
-                               null_count = excluded.null_count,
-                               nan_count = excluded.nan_count,
-                               size_bytes = excluded.size_bytes,
-                               lower_bound = excluded.lower_bound,
-                               upper_bound = excluded.upper_bound""",
-                        CID,
-                        fileId,
-                        cs.fieldId,
-                        cs.valueCount,
-                        cs.nullCount,
-                        cs.nanCount,
-                        cs.sizeBytes,
-                        cs.lowerBound?.let { Base64.getEncoder().encodeToString(it) },
-                        cs.upperBound?.let { Base64.getEncoder().encodeToString(it) },
-                    )
+            var statsTx = HogliteTx()
+            var statsTxBytes = 0
+            for ((fileId, cs) in pendingStatRows) {
+                val lo = cs.lowerBound?.let { Base64.getEncoder().encodeToString(it) }
+                val hi = cs.upperBound?.let { Base64.getEncoder().encodeToString(it) }
+                val est = 320 + (lo?.length ?: 0) + (hi?.length ?: 0)
+                if (statsTx.size >= MAX_CHILD_ROWS_PER_TX ||
+                    (statsTx.size > 0 && statsTxBytes + est > MAX_BATCH_EST_BYTES)
+                ) {
+                    runMigrationTx(client, tenant, "mig-v1-file-stats", statsTx)
+                    statsTx = HogliteTx()
+                    statsTxBytes = 0
                 }
+                statsTx.add(
+                    """INSERT INTO hog_file_column_stats(
+                           catalog_id, data_file_id, field_id, value_count, null_count,
+                           nan_count, size_bytes, lower_bound, upper_bound
+                       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                       ON CONFLICT(catalog_id, data_file_id, field_id) DO UPDATE SET
+                           value_count = excluded.value_count,
+                           null_count = excluded.null_count,
+                           nan_count = excluded.nan_count,
+                           size_bytes = excluded.size_bytes,
+                           lower_bound = excluded.lower_bound,
+                           upper_bound = excluded.upper_bound""",
+                    CID,
+                    fileId,
+                    cs.fieldId,
+                    cs.valueCount,
+                    cs.nullCount,
+                    cs.nanCount,
+                    cs.sizeBytes,
+                    lo,
+                    hi,
+                )
+                statsTxBytes += est
+            }
+            if (statsTx.size > 0) {
                 runMigrationTx(client, tenant, "mig-v1-file-stats", statsTx)
             }
 
@@ -864,8 +1022,6 @@ internal object HogliteMigrations {
         pageSize: Int,
     ) {
         if ("dvs" !in legacyTables) return
-        // End-snapshot any already-migrated DV rows that became ended in legacy before inserting new live rows
-        // so hog_delete_file_one_live_per_data_file cannot collide mid-retry.
         val endTx = HogliteTx()
         endTx.add(
             """UPDATE hog_delete_file SET end_snapshot = (
@@ -943,6 +1099,9 @@ internal object HogliteMigrations {
                       dialect, sql_text, created_snapshot, dropped_snapshot
                  FROM views WHERE 1 = 1
                ON CONFLICT(catalog_id, view_id) DO UPDATE SET
+                   name = excluded.name,
+                   dialect = excluded.dialect,
+                   sql = excluded.sql,
                    end_snapshot = excluded.end_snapshot""",
         )
         runMigrationTx(client, tenant, "mig-v1-views", tx)
@@ -1046,12 +1205,21 @@ internal object HogliteMigrations {
             if (rows.isEmpty()) break
             val tx = HogliteTx()
             for (r in rows) {
+                // Legacy maintenance_runs.id is plain INTEGER PRIMARY KEY (not AUTOINCREMENT),
+                // so a cleanup purge + new run can reuse an ID; refresh all fields on conflict.
                 tx.add(
                     """INSERT INTO hog_maintenance_run(
                            run_id, catalog_id, task, run_trigger, started_at, finished_at,
                            status, error, result
                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                       ON CONFLICT(run_id) DO NOTHING""",
+                       ON CONFLICT(run_id) DO UPDATE SET
+                           task = excluded.task,
+                           run_trigger = excluded.run_trigger,
+                           started_at = excluded.started_at,
+                           finished_at = excluded.finished_at,
+                           status = excluded.status,
+                           error = excluded.error,
+                           result = excluded.result""",
                     r[0].asLong(),
                     CID,
                     r[1].asString(),
@@ -1095,10 +1263,16 @@ internal object HogliteMigrations {
         runMigrationTx(client, tenant, "mig-v1-table-creations", tx)
     }
 
+    /**
+     * Paged copy of `receipts` (+ optional `receipt_ended`) -> `hog_commit_receipt`,
+     * converting legacy hex SHA-256 fingerprints into base64 so shared
+     * `MetadataRow.bytesOrNull("fingerprint")` returns the exact original digest.
+     */
     private fun copyCommitReceipts(
         client: HogliteClient,
         tenant: String,
         legacyTables: Set<String>,
+        pageSize: Int,
     ) {
         if ("receipts" !in legacyTables) return
         val joinEnded =
@@ -1108,19 +1282,53 @@ internal object HogliteMigrations {
                 ""
             }
         val endedExpr = if ("receipt_ended" in legacyTables) "re.ended_files" else "NULL"
-        val tx = HogliteTx()
-        tx.add(
-            """INSERT INTO hog_commit_receipt(
-                   catalog_id, idempotency_key, request, fingerprint,
-                   snapshot_id, schema_version, created_at, ended_files
-               )
-               SELECT 1, r.idempotency_key, NULL, r.fingerprint,
-                      r.snapshot_id, r.schema_version, r.created_at, $endedExpr
-                 FROM receipts r $joinEnded WHERE 1 = 1
-               ON CONFLICT(catalog_id, idempotency_key) DO UPDATE SET
-                   ended_files = excluded.ended_files""",
-        )
-        runMigrationTx(client, tenant, "mig-v1-receipts", tx)
+
+        var cursor: String? = null
+        while (true) {
+            val rows =
+                if (cursor == null) {
+                    client.query(
+                        tenant,
+                        "SELECT r.idempotency_key, r.fingerprint, r.snapshot_id, r.schema_version, " +
+                            "r.created_at, $endedExpr FROM receipts r $joinEnded " +
+                            "ORDER BY r.idempotency_key LIMIT ?",
+                        listOf(pageSize.toLong()),
+                    ).rows
+                } else {
+                    client.query(
+                        tenant,
+                        "SELECT r.idempotency_key, r.fingerprint, r.snapshot_id, r.schema_version, " +
+                            "r.created_at, $endedExpr FROM receipts r $joinEnded " +
+                            "WHERE r.idempotency_key > ? ORDER BY r.idempotency_key LIMIT ?",
+                        listOf(cursor, pageSize.toLong()),
+                    ).rows
+                }
+            if (rows.isEmpty()) break
+            val tx = HogliteTx()
+            for (r in rows) {
+                tx.add(
+                    """INSERT INTO hog_commit_receipt(
+                           catalog_id, idempotency_key, request, fingerprint,
+                           snapshot_id, schema_version, created_at, ended_files
+                       ) VALUES (?, ?, NULL, ?, ?, ?, ?, ?)
+                       ON CONFLICT(catalog_id, idempotency_key) DO UPDATE SET
+                           fingerprint = excluded.fingerprint,
+                           snapshot_id = excluded.snapshot_id,
+                           schema_version = excluded.schema_version,
+                           ended_files = excluded.ended_files""",
+                    CID,
+                    r[0].asString(),
+                    hexFingerprintToBase64(r[1] as? String),
+                    r[2].asLong(),
+                    r[3].asLong(),
+                    r[4].asString(),
+                    r[5].asLongOrNull(),
+                )
+            }
+            runMigrationTx(client, tenant, "mig-v1-receipts", tx)
+            cursor = rows.last()[0].asString()
+            if (rows.size < pageSize) break
+        }
     }
 
     private fun copyUploads(
@@ -1171,9 +1379,10 @@ internal object HogliteMigrations {
     }
 
     /**
-     * When retrying after a concurrent legacy delete (e.g. expiry or cleanup
-     * purge ran on an older pod mid-migration), prune rows from `hog_*` that no
-     * longer exist in the corresponding legacy table before re-copying.
+     * When retrying after a concurrent legacy delete (expiry purging ended
+     * version rows, files, DVs, snapshots, views, or cleanup purging ledger
+     * rows), prune rows from every converged table that no longer exist in the
+     * corresponding legacy table before re-copying.
      */
     private fun pruneOrphanedConvergedRows(
         client: HogliteClient,
@@ -1192,6 +1401,53 @@ internal object HogliteMigrations {
                 "DELETE FROM hog_data_file WHERE catalog_id = 1 " +
                     "AND data_file_id NOT IN (SELECT id FROM files)",
             )
+        }
+        if ("table_versions" in legacyTables) {
+            tx.add(
+                "DELETE FROM hog_table_version WHERE catalog_id = 1 " +
+                    "AND NOT EXISTS (SELECT 1 FROM table_versions tv " +
+                    "WHERE tv.table_id = hog_table_version.table_id " +
+                    "AND tv.begin_snapshot = hog_table_version.begin_snapshot)",
+            )
+        }
+        if ("columns" in legacyTables) {
+            tx.add(
+                "DELETE FROM hog_column WHERE catalog_id = 1 " +
+                    "AND NOT EXISTS (SELECT 1 FROM columns c " +
+                    "WHERE c.table_id = hog_column.table_id " +
+                    "AND c.field_id = hog_column.field_id " +
+                    "AND c.begin_snapshot = hog_column.begin_snapshot)",
+            )
+        }
+        if ("partition_specs" in legacyTables) {
+            tx.add(
+                "DELETE FROM hog_partition_spec WHERE catalog_id = 1 " +
+                    "AND NOT EXISTS (SELECT 1 FROM partition_specs ps " +
+                    "WHERE ps.table_id = hog_partition_spec.table_id " +
+                    "AND ps.spec_id = hog_partition_spec.spec_id)",
+            )
+        }
+        if ("sort_specs" in legacyTables) {
+            tx.add(
+                "DELETE FROM hog_sort_spec WHERE catalog_id = 1 " +
+                    "AND NOT EXISTS (SELECT 1 FROM sort_specs ss " +
+                    "WHERE ss.table_id = hog_sort_spec.table_id " +
+                    "AND ss.spec_id = hog_sort_spec.sort_id)",
+            )
+        }
+        if ("table_layouts" in legacyTables) {
+            tx.add(
+                "DELETE FROM hog_table_layout WHERE catalog_id = 1 " +
+                    "AND NOT EXISTS (SELECT 1 FROM table_layouts tl " +
+                    "WHERE tl.table_id = hog_table_layout.table_id " +
+                    "AND tl.begin_snapshot = hog_table_layout.begin_snapshot)",
+            )
+        }
+        if ("views" in legacyTables) {
+            tx.add("DELETE FROM hog_view WHERE catalog_id = 1 AND view_id NOT IN (SELECT id FROM views)")
+        }
+        if ("tables" in legacyTables) {
+            tx.add("DELETE FROM hog_table WHERE catalog_id = 1 AND table_id NOT IN (SELECT id FROM tables)")
         }
         if ("snapshots" in legacyTables) {
             tx.add(
@@ -1216,6 +1472,15 @@ internal object HogliteMigrations {
                     "AND run_id NOT IN (SELECT id FROM maintenance_runs)",
             )
         }
+        if ("table_creations" in legacyTables) {
+            tx.add(
+                "DELETE FROM hog_table_creation WHERE catalog_id = 1 " +
+                    "AND operation_id NOT IN (SELECT operation FROM table_creations)",
+            )
+        }
+        if ("uploads" in legacyTables) {
+            tx.add("DELETE FROM hog_upload WHERE catalog_id = 1 AND upload_id NOT IN (SELECT upload_id FROM uploads)")
+        }
         if ("receipts" in legacyTables) {
             tx.add(
                 "DELETE FROM hog_commit_receipt WHERE catalog_id = 1 " +
@@ -1237,8 +1502,10 @@ internal object HogliteMigrations {
 
     /**
      * Phase D: in ONE atomic transaction, verify that no legacy table changed
-     * since the copy, record `version = 1` in `hog_schema_migrations`, and drop
-     * all legacy tables in strict child-before-parent order.
+     * (including in-place updates to options, offsets, uploads, removals,
+     * creations, claims, hydrator states, or drops), record `version = 1` in
+     * `hog_schema_migrations`, and drop all legacy tables in strict
+     * child-before-parent order.
      */
     private fun finalizeMigrationToV1(
         client: HogliteClient,
@@ -1265,12 +1532,21 @@ internal object HogliteMigrations {
             args = listOf(LATEST_VERSION),
         ) { AlreadyMigratedByPeerException() }
 
-        // Verify catalog counters match meta verbatim.
+        // 1. Verify catalog counters AND mutable options/fences match meta verbatim.
         val metaCols = colsByTable["meta"] ?: emptySet()
-        val nextViewCheck =
-            if ("next_view_id" in metaCols) "AND c.next_view_id = m.next_view_id " else ""
-        val earliestCheck =
-            if ("earliest_snapshot_id" in metaCols) "AND c.earliest_snapshot_id = m.earliest_snapshot_id " else ""
+        val metaChecks =
+            buildString {
+                if ("next_view_id" in metaCols) append(" AND c.next_view_id = m.next_view_id")
+                if ("earliest_snapshot_id" in metaCols) append(" AND c.earliest_snapshot_id = m.earliest_snapshot_id")
+                if ("earliest_snapshot_time" in metaCols) {
+                    append(" AND c.earliest_snapshot_time IS m.earliest_snapshot_time")
+                }
+                if ("snapshot_retention_seconds" in metaCols) {
+                    append(" AND c.snapshot_retention_seconds IS m.snapshot_retention_seconds")
+                }
+                if ("consumer_floor" in metaCols) append(" AND c.consumer_floor = m.consumer_floor")
+                if ("dropping" in metaCols) append(" AND c.dropping = m.dropping")
+            }
         addGuard(
             """SELECT COUNT(*) FROM hog_catalog c JOIN meta m ON m.id = 1
                 WHERE c.catalog_id = 1
@@ -1279,11 +1555,11 @@ internal object HogliteMigrations {
                   AND c.next_table_id = m.next_table_id
                   AND c.next_namespace_id = m.next_namespace_id
                   AND c.next_file_id = m.next_file_id
-                  $nextViewCheck$earliestCheck""",
+                  $metaChecks""",
             expected = 1L,
-        ) { ConcurrentLegacyWriteException("meta counters advanced during migration") }
+        ) { ConcurrentLegacyWriteException("meta counters or options changed during migration") }
 
-        // Verify exact row-count parity for every legacy table present.
+        // 2. Verify exact row-count parity for every legacy table present.
         val parityPairs =
             listOf(
                 "snapshots" to "hog_snapshot",
@@ -1316,7 +1592,107 @@ internal object HogliteMigrations {
             }
         }
 
-        // Verify foreign-key enforcement is active on this connection before dropping legacy tables.
+        // 3. Verify in-place mutable values on legacy tables did not drift after copy.
+        if ("offsets" in legacyTables) {
+            addGuard(
+                """SELECT COUNT(*) FROM offsets o
+                   LEFT JOIN hog_consumer_offset h
+                     ON h.catalog_id = 1 AND h.consumer_id = o.consumer_id AND h.table_uuid = o.table_uuid
+                   WHERE h.committed_snapshot IS NOT o.committed_snapshot
+                      OR h.updated_at IS NOT o.updated_at""",
+                expected = 0L,
+            ) { ConcurrentLegacyWriteException("consumer offsets changed during migration") }
+        }
+        if ("uploads" in legacyTables) {
+            addGuard(
+                """SELECT COUNT(*) FROM uploads u
+                   LEFT JOIN hog_upload h ON h.catalog_id = 1 AND h.upload_id = u.upload_id
+                   WHERE h.state IS NOT u.state
+                      OR h.expires_at IS NOT u.expires_at
+                      OR h.last_scheduled_at IS NOT u.scheduled_at""",
+                expected = 0L,
+            ) { ConcurrentLegacyWriteException("uploads changed during migration") }
+        }
+        if ("table_creations" in legacyTables) {
+            addGuard(
+                """SELECT COUNT(*) FROM table_creations tc
+                   LEFT JOIN hog_table_creation h ON h.catalog_id = 1 AND h.operation_id = tc.operation
+                   WHERE h.state IS NOT tc.state
+                      OR h.snapshot_id IS NOT tc.snapshot_id
+                      OR h.reason IS NOT tc.reason
+                      OR h.files IS NOT tc.files_json""",
+                expected = 0L,
+            ) { ConcurrentLegacyWriteException("table_creations changed during migration") }
+        }
+        if ("removals" in legacyTables) {
+            val rCols = colsByTable["removals"] ?: emptySet()
+            val claimDiff =
+                if ("claimed_at" in rCols && "claimed_by" in rCols) {
+                    " OR h.claimed_at IS NOT r.claimed_at OR h.claimed_by IS NOT r.claimed_by"
+                } else {
+                    ""
+                }
+            addGuard(
+                """SELECT COUNT(*) FROM removals r
+                   LEFT JOIN hog_file_removal h ON h.removal_id = r.id
+                   WHERE h.attempts IS NOT r.attempts
+                      OR h.drained_at IS NOT r.drained_at
+                      OR h.drained_outcome IS NOT r.drained_outcome$claimDiff""",
+                expected = 0L,
+            ) { ConcurrentLegacyWriteException("removals changed during migration") }
+        }
+        if ("compaction_claims" in legacyTables) {
+            addGuard(
+                """SELECT COUNT(*) FROM compaction_claims cc
+                   LEFT JOIN hog_compaction_claim h
+                     ON h.catalog_id = 1 AND h.table_id = cc.table_id AND h.group_key = cc.group_key
+                   WHERE h.claimant IS NOT cc.claimant OR h.expires_at IS NOT cc.expires_at""",
+                expected = 0L,
+            ) { ConcurrentLegacyWriteException("compaction_claims changed during migration") }
+        }
+        if ("namespaces" in legacyTables) {
+            val nsCols = colsByTable["namespaces"] ?: emptySet()
+            val containDiff =
+                if ("contained_field" in nsCols && "contained_value" in nsCols) {
+                    " OR h.contained_field IS NOT n.contained_field OR h.contained_value IS NOT n.contained_value"
+                } else {
+                    ""
+                }
+            addGuard(
+                """SELECT COUNT(*) FROM namespaces n
+                   LEFT JOIN hog_namespace h ON h.catalog_id = 1 AND h.namespace_id = n.id
+                   WHERE h.dropped IS NOT (CASE WHEN n.dropped_snapshot IS NOT NULL THEN 1 ELSE 0 END)$containDiff""",
+                expected = 0L,
+            ) { ConcurrentLegacyWriteException("namespaces changed during migration") }
+        }
+        if ("files" in legacyTables) {
+            addGuard(
+                """SELECT COUNT(*) FROM files f
+                   LEFT JOIN hog_data_file h ON h.catalog_id = 1 AND h.data_file_id = f.id
+                   WHERE h.end_snapshot IS NOT f.end_snapshot OR h.stats_state IS NOT f.stats_state""",
+                expected = 0L,
+            ) { ConcurrentLegacyWriteException("files changed during migration") }
+        }
+        if ("dvs" in legacyTables) {
+            addGuard(
+                """SELECT COUNT(*) FROM dvs d
+                   LEFT JOIN hog_delete_file h ON h.catalog_id = 1 AND h.delete_file_id = d.delete_file_id
+                   WHERE h.end_snapshot IS NOT d.end_snapshot""",
+                expected = 0L,
+            ) { ConcurrentLegacyWriteException("dvs changed during migration") }
+        }
+        if ("maintenance_runs" in legacyTables) {
+            addGuard(
+                """SELECT COUNT(*) FROM maintenance_runs mr
+                   LEFT JOIN hog_maintenance_run h ON h.run_id = mr.id
+                   WHERE h.task IS NOT mr.task
+                      OR h.started_at IS NOT mr.started_at
+                      OR h.status IS NOT mr.status""",
+                expected = 0L,
+            ) { ConcurrentLegacyWriteException("maintenance_runs changed during migration") }
+        }
+
+        // 4. Verify foreign-key enforcement is active on this connection before dropping legacy tables.
         addGuard(HogliteCatalogStore.FOREIGN_KEYS_PROBE_SQL, expected = 1L) {
             HoglakeException.BackendUnavailable(
                 "hoglite tenant '$tenant' does not enforce PRAGMA foreign_keys; refusing to finalize migration",
