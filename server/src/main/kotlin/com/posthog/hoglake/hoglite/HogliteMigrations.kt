@@ -67,15 +67,21 @@ internal enum class MigrationOutcome {
  *      older replicas predating this migration) before verifying parity across
  *      all tables in bounded pages (renewing the lease periodically during
  *      read-only passes). If a concurrent legacy write landed during the online
- *      bulk copy before the freeze, catches up while frozen and re-verifies.
- *   6. Finalizes in one O(1) atomic `/tx` checking only the lease epoch,
+ *      bulk copy before the freeze, catches up ONLY the changed/missing delta
+ *      rows while frozen and re-verifies.
+ *   6. Finalizes in one strictly O(1) atomic `/tx` checking only the lease epoch,
  *      `meta.dropping = 2`, single-row `hog_catalog <-> meta` parity, and
- *      `PRAGMA foreign_keys = 1`, recording `version = 1` in
- *      `hog_schema_migrations`, and dropping all legacy tables plus
- *      `hog_migration_epoch`. On non-finalizing exit, atomically unfreezes
- *      `meta.dropping = 0` and releases the lease; if a migrator crashes hard
- *      skipping `finally`, [recoverExpiredFreeze] atomically advances the epoch
- *      and clears the stale freeze once the lease expires.
+ *      `PRAGMA foreign_keys = 1`, and recording `version = 1` in
+ *      `hog_schema_migrations` — keeping the 1-row `meta` table (`dropping = 2`)
+ *      as a permanent legacy-replica fence (preventing legacy `createCatalog`
+ *      re-bootstrap and legacy writes). On non-finalizing exit, atomically
+ *      unfreezes `meta.dropping = 0` and releases the lease; if a migrator
+ *      crashes hard skipping `finally`, [recoverExpiredFreeze] atomically
+ *      advances the epoch and clears the stale freeze once the lease expires.
+ *   7. Reclaims all 21 legacy data/history tables plus `hog_migration_epoch`
+ *      after cutover via [reclaimLegacyTables] in bounded resumable row-delete
+ *      batches followed by empty-table `DROP TABLE IF EXISTS`, so SQLite B-tree
+ *      page freeing never runs inside the cutover transaction.
  */
 internal object HogliteMigrations {
     private val log = KotlinLogging.logger {}
@@ -170,6 +176,22 @@ internal object HogliteMigrations {
                 "VALUES (?, 'converged_hog_schema', ${HogliteSchema.NOW_SQL})",
             LATEST_VERSION,
         )
+        // Seed the 1-row legacy `meta` fence (dropping = 2) so an older legacy replica
+        // retrying createCatalog or a legacy write against a fresh v1 tenant is refused.
+        tx.add(
+            "CREATE TABLE IF NOT EXISTS ${HogliteConvergedSchema.LEGACY_FENCE_TABLE}(" +
+                "id INTEGER PRIMARY KEY CHECK (id = 1), " +
+                "name TEXT NOT NULL, " +
+                "data_path TEXT NOT NULL, " +
+                "dropping INTEGER NOT NULL DEFAULT $MIGRATING_DROP_FENCE)",
+        )
+        tx.add(
+            "INSERT INTO ${HogliteConvergedSchema.LEGACY_FENCE_TABLE}(id, name, data_path, dropping) " +
+                "VALUES (1, ?, ?, ?)",
+            catalogName,
+            dataPath,
+            MIGRATING_DROP_FENCE,
+        )
         val readback =
             tx.add(
                 "SELECT catalog_id, name, data_path, last_snapshot_id, schema_version, " +
@@ -220,7 +242,11 @@ internal object HogliteMigrations {
     ): MigrationOutcome {
         require(pageSize > 0) { "pageSize must be positive" }
         return when (val state = inspectState(client, tenant)) {
-            is TenantSchemaState.Current -> MigrationOutcome.ALREADY_CURRENT
+            is TenantSchemaState.Current -> {
+                // Resume any interrupted post-cutover legacy table reclamation (O(1) no-op when clean).
+                reclaimLegacyTables(client, tenant, pageSize)
+                MigrationOutcome.ALREADY_CURRENT
+            }
             is TenantSchemaState.Unbootstrapped ->
                 throw HoglakeException.NotFound("tenant '$tenant' is not bootstrapped")
             is TenantSchemaState.UnsupportedFutureVersion ->
@@ -251,8 +277,10 @@ internal object HogliteMigrations {
         afterDvPage: ((attempt: Int, page: Int) -> Unit)? = null,
         beforeFileWrite: ((attempt: Int) -> Unit)? = null,
         beforeFileStatsWrite: ((attempt: Int) -> Unit)? = null,
+        onFileUpserted: ((attempt: Int, fileId: Long) -> Unit)? = null,
         onVerifyPage: ((attempt: Int) -> Unit)? = null,
         afterVerify: ((attempt: Int) -> Unit)? = null,
+        reclaimLegacy: Boolean = true,
     ): MigrationOutcome {
         try {
             ensureConvergedDdl(client, tenant)
@@ -275,6 +303,7 @@ internal object HogliteMigrations {
         val prevLease = activeLease.get()
         var currentLease: ActiveLease? = null
         var finalized = false
+        var frozen = false
 
         try {
             for (attempt in 1..MAX_CONCURRENT_SYNC_ATTEMPTS) {
@@ -295,6 +324,24 @@ internal object HogliteMigrations {
                     currentLease = lease
                     activeLease.set(lease)
 
+                    // On frozen catch-up attempts (attempt > 1 while meta.dropping = 2), copy ONLY
+                    // rows missing or modified since Phase 1 so we never replay the entire bulk
+                    // copy under the write freeze. If schema_version changed (column promotion
+                    // widened bounds inside stats_json), refresh file stats fully.
+                    val deltaOnly = frozen
+                    val schemaChanged =
+                        if (deltaOnly) {
+                            val destVer =
+                                client.query(tenant, "SELECT schema_version FROM hog_catalog WHERE catalog_id = 1")
+                                    .firstRow()?.get(0)?.asLongOrNull()
+                            val srcVer =
+                                client.query(tenant, "SELECT schema_version FROM meta WHERE id = 1")
+                                    .firstRow()?.get(0)?.asLongOrNull()
+                            destVer == null || srcVer == null || destVer != srcVer
+                        } else {
+                            false
+                        }
+
                     // Always prune stale destination rows before copying (including attempt 1 on a resumed
                     // migration) so rows expired in legacy (e.g. a dropped & expired view whose name was
                     // reused) cannot collide on unique live-name indexes before finalization.
@@ -302,9 +349,9 @@ internal object HogliteMigrations {
 
                     copyCatalog(client, tenant, colsByTable)
                     afterCatalogCopy?.invoke(attempt)
-                    copySnapshots(client, tenant, legacyTables, pageSize)
+                    copySnapshots(client, tenant, legacyTables, pageSize, deltaOnly = deltaOnly)
                     afterSnapshotsCopy?.invoke(attempt)
-                    copyChanges(client, tenant, legacyTables, pageSize)
+                    copyChanges(client, tenant, legacyTables, pageSize, deltaOnly = deltaOnly)
                     copyNamespaces(client, tenant, legacyTables, colsByTable)
                     copyTablesAndStats(client, tenant, legacyTables, colsByTable)
                     copyTableVersions(client, tenant, legacyTables)
@@ -318,28 +365,31 @@ internal object HogliteMigrations {
                         legacyTables,
                         colsByTable,
                         pageSize,
+                        deltaOnly = deltaOnly && !schemaChanged,
                         beforeFileWrite = beforeFileWrite?.let { hook -> { hook(attempt) } },
                         beforeStatsWrite = beforeFileStatsWrite?.let { hook -> { hook(attempt) } },
+                        onFileUpserted = onFileUpserted?.let { hook -> { fileId -> hook(attempt, fileId) } },
                     )
-                    copyDeleteFiles(client, tenant, legacyTables, pageSize) { page ->
+                    copyDeleteFiles(client, tenant, legacyTables, pageSize, deltaOnly = deltaOnly) { page ->
                         afterDvPage?.invoke(attempt, page)
                     }
                     copyViews(client, tenant, legacyTables)
                     copyOffsets(client, tenant, legacyTables)
-                    copyRemovals(client, tenant, legacyTables, colsByTable, pageSize)
-                    copyMaintenanceRuns(client, tenant, legacyTables, pageSize)
+                    copyRemovals(client, tenant, legacyTables, colsByTable, pageSize, deltaOnly = deltaOnly)
+                    copyMaintenanceRuns(client, tenant, legacyTables, pageSize, deltaOnly = deltaOnly)
                     copyTableCreations(client, tenant, legacyTables)
-                    copyCommitReceipts(client, tenant, legacyTables, pageSize)
-                    copyUploads(client, tenant, legacyTables)
+                    copyCommitReceipts(client, tenant, legacyTables, pageSize, deltaOnly = deltaOnly)
+                    copyUploads(client, tenant, legacyTables, pageSize, deltaOnly = deltaOnly)
                     copyCompactionClaims(client, tenant, legacyTables)
 
                     beforeFinalize?.invoke(attempt)
 
                     // Phase 2: freeze legacy writers (including older replicas predating this
                     // code) at the database level via meta.dropping = 2 before paged verification
-                    // and cutover. Remains frozen across any catch-up attempt so convergence is
-                    // guaranteed; released atomically in finally on non-finalizing exit.
+                    // and cutover. Remains frozen across any delta catch-up attempt so convergence
+                    // is guaranteed; released atomically in finally on non-finalizing exit.
                     freezeLegacyWrites(client, tenant, colsByTable, lease)
+                    frozen = true
 
                     verifyFrozenParityPaged(
                         client = client,
@@ -353,6 +403,18 @@ internal object HogliteMigrations {
 
                     finalizeMigrationToV1(client, tenant, colsByTable, lease)
                     finalized = true
+                    if (reclaimLegacy) {
+                        try {
+                            reclaimLegacyTables(client, tenant, pageSize)
+                        } catch (e: Exception) {
+                            // Cutover to v1 is already durable; a subsequent ensureMigrated call
+                            // will resume reclaiming any remaining legacy tables cleanly.
+                            log.warn(e) {
+                                "post-cutover legacy reclamation interrupted for tenant '$tenant'; " +
+                                    "will resume on next ensureMigrated"
+                            }
+                        }
+                    }
                     log.info {
                         "migrated hoglite tenant '$tenant' to converged schema v$LATEST_VERSION (attempt $attempt)"
                     }
@@ -428,8 +490,16 @@ internal object HogliteMigrations {
         tenant: String,
     ) {
         val statements = mutableListOf<HogliteStatement>()
-        // Guard on legacy `meta` still existing so a lagging migrator cannot recreate
-        // `hog_migration_epoch` on a tenant another replica has already finalized to v1.
+        // Create the migration ledger first and guard version = 1 not applied so a lagging
+        // migrator cannot recreate hog_migration_epoch on a tenant already at v1 (where the
+        // 1-row `meta` table is retained as the legacy-replica fence).
+        statements += HogliteStatement(HogliteConvergedSchema.DDL.first())
+        statements +=
+            HogliteStatement(
+                "SELECT COUNT(*) FROM hog_schema_migrations WHERE version = ?",
+                listOf(LATEST_VERSION),
+                expectScalarInt = 0L,
+            )
         statements +=
             HogliteStatement(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'meta'",
@@ -440,7 +510,7 @@ internal object HogliteMigrations {
                 HogliteCatalogStore.FOREIGN_KEYS_PROBE_SQL,
                 expectScalarInt = 1L,
             )
-        for (ddl in HogliteConvergedSchema.DDL) {
+        for (ddl in HogliteConvergedSchema.DDL.drop(1)) {
             statements += HogliteStatement(ddl)
         }
         statements += HogliteStatement(EPOCH_TABLE_DDL)
@@ -452,7 +522,8 @@ internal object HogliteMigrations {
             client.tx(tenant, "mig-v1-ddl-${UUID.randomUUID()}", null, statements)
         } catch (g: HogliteGuardFailure) {
             when (g.statementIndex) {
-                0 -> {
+                1 -> throw AlreadyMigratedByPeerException()
+                2 -> {
                     if (inspectState(client, tenant) is TenantSchemaState.Current) {
                         throw AlreadyMigratedByPeerException()
                     }
@@ -460,7 +531,7 @@ internal object HogliteMigrations {
                         "tenant '$tenant' lost legacy meta table before migration DDL",
                     )
                 }
-                1 ->
+                3 ->
                     throw HoglakeException.BackendUnavailable(
                         "hoglite tenant '$tenant' does not enforce PRAGMA foreign_keys; refusing to migrate",
                     )
@@ -789,11 +860,12 @@ internal object HogliteMigrations {
         client: HogliteClient,
         tenant: String,
     ): Set<String> {
-        val placeholders = HogliteConvergedSchema.LEGACY_TABLES_DROP_ORDER.joinToString(",") { "?" }
+        val allLegacy = HogliteConvergedSchema.LEGACY_TABLES_DROP_ORDER + HogliteConvergedSchema.LEGACY_FENCE_TABLE
+        val placeholders = allLegacy.joinToString(",") { "?" }
         return client.query(
             tenant,
             "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ($placeholders)",
-            HogliteConvergedSchema.LEGACY_TABLES_DROP_ORDER,
+            allLegacy,
         ).rows.map { it[0].asString() }.toSet()
     }
 
@@ -868,17 +940,28 @@ internal object HogliteMigrations {
         tenant: String,
         legacyTables: Set<String>,
         pageSize: Int,
+        deltaOnly: Boolean = false,
     ) {
         if ("snapshots" !in legacyTables) return
         var cursor = Long.MIN_VALUE
         var currentLimit = pageSize.coerceAtLeast(1)
+        val deltaClause =
+            if (deltaOnly) {
+                "AND NOT EXISTS (SELECT 1 FROM hog_snapshot hs " +
+                    "WHERE hs.catalog_id = 1 AND hs.snapshot_id = s.id " +
+                    "AND hs.snapshot_time IS s.ts AND hs.schema_version IS s.schema_version " +
+                    "AND hs.author IS s.author AND hs.commit_message IS s.message) "
+            } else {
+                ""
+            }
         while (true) {
+            maybeRenewLease(client, tenant)
             val (res, usedLimit) =
                 readWithShrinkingPage(currentLimit) { lim ->
                     client.query(
                         tenant,
-                        "SELECT id, ts, schema_version, author, message FROM snapshots " +
-                            "WHERE id > ? ORDER BY id LIMIT ?",
+                        "SELECT s.id, s.ts, s.schema_version, s.author, s.message FROM snapshots s " +
+                            "WHERE s.id > ? ${deltaClause}ORDER BY s.id LIMIT ?",
                         listOf(cursor, lim.toLong()),
                     )
                 }
@@ -932,10 +1015,12 @@ internal object HogliteMigrations {
         tenant: String,
         legacyTables: Set<String>,
         pageSize: Int,
+        deltaOnly: Boolean = false,
     ) {
         if ("changes" !in legacyTables) return
         var snapCursor = Long.MIN_VALUE
         while (true) {
+            maybeRenewLease(client, tenant)
             val snapIds =
                 client.query(
                     tenant,
@@ -945,6 +1030,32 @@ internal object HogliteMigrations {
             if (snapIds.isEmpty()) break
             val minSnap = snapIds.first()
             val maxSnap = snapIds.last()
+            if (deltaOnly) {
+                val diff =
+                    client.query(
+                        tenant,
+                        """SELECT
+                               (SELECT COUNT(*) FROM changes WHERE snapshot_id BETWEEN ? AND ?) -
+                               (SELECT COUNT(*) FROM hog_snapshot_change
+                                 WHERE catalog_id = 1 AND snapshot_id BETWEEN ? AND ?),
+                               (SELECT COUNT(*) FROM (
+                                   SELECT snapshot_id, kind, object_id, COUNT(*) AS n
+                                     FROM changes WHERE snapshot_id BETWEEN ? AND ?
+                                    GROUP BY snapshot_id, kind, object_id
+                                   EXCEPT
+                                   SELECT snapshot_id, kind, object_id, COUNT(*) AS n
+                                     FROM hog_snapshot_change
+                                    WHERE catalog_id = 1 AND snapshot_id BETWEEN ? AND ?
+                                    GROUP BY snapshot_id, kind, object_id
+                               ))""",
+                        listOf(minSnap, maxSnap, minSnap, maxSnap, minSnap, maxSnap, minSnap, maxSnap),
+                    ).firstRow()!!
+                if (diff[0].asLong() == 0L && diff[1].asLong() == 0L) {
+                    snapCursor = maxSnap
+                    if (snapIds.size < pageSize) break
+                    continue
+                }
+            }
             val tx = HogliteTx()
             tx.add(
                 "DELETE FROM hog_snapshot_change WHERE catalog_id = ? AND snapshot_id BETWEEN ? AND ?",
@@ -1389,44 +1500,34 @@ internal object HogliteMigrations {
         colsByTable: Map<String, Set<String>>,
         pageSize: Int,
         maxPages: Int = Int.MAX_VALUE,
+        deltaOnly: Boolean = false,
         beforeFileWrite: (() -> Unit)? = null,
         beforeStatsWrite: (() -> Unit)? = null,
+        onFileUpserted: ((fileId: Long) -> Unit)? = null,
     ) {
         if ("files" !in legacyTables) return
         val fCols = colsByTable["files"] ?: emptySet()
         val missingExpr = if ("missing_field_ids" in fCols) "f.missing_field_ids" else "0"
         val quarantinedExpr = if ("prefix_quarantined" in fCols) "f.prefix_quarantined" else "0"
         val splitOffsetsExpr = if ("split_offsets_json" in fCols) "f.split_offsets_json" else "NULL"
+        val missingDiff =
+            if ("missing_field_ids" in fCols) " OR h.missing_field_ids IS NOT f.missing_field_ids" else ""
+        val quarDiff =
+            if ("prefix_quarantined" in fCols) " OR h.prefix_quarantined IS NOT f.prefix_quarantined" else ""
+        val splitDiff =
+            if ("split_offsets_json" in fCols) " OR h.split_offsets IS NOT f.split_offsets_json" else ""
 
-        val pageSql =
+        val selectCols =
             "SELECT f.id, f.table_id, f.begin_snapshot, f.end_snapshot, f.record_count, f.file_size_bytes, " +
                 "f.footer_size, f.row_id_start, f.spec_id, f.explicit_row_ids, " +
                 "$missingExpr, $quarantinedExpr, f.file_format, f.stats_state, f.path, " +
                 "$splitOffsetsExpr, f.partition_values_json, f.stats_json " +
-                "FROM files f WHERE f.id > ? " +
-                "AND EXISTS (SELECT 1 FROM hog_table ht " +
-                "WHERE ht.catalog_id = 1 AND ht.table_id = f.table_id) " +
-                "ORDER BY f.id LIMIT ?"
+                "FROM files f "
 
-        var cursor = Long.MIN_VALUE
-        var currentLimit = pageSize.coerceAtLeast(1)
-        var pagesCopied = 0
-        while (pagesCopied < maxPages) {
-            val (readResults, usedLimit) =
-                readWithShrinkingPage(currentLimit) { lim ->
-                    client.readTx(
-                        tenant,
-                        listOf(
-                            HogliteStatement("SELECT schema_version FROM meta WHERE id = 1"),
-                            HogliteStatement(pageSql, listOf(cursor, lim.toLong())),
-                        ),
-                    )
-                }
-            currentLimit = usedLimit
-            val pageSchemaVersion = readResults[0].firstRow()!![0].asLong()
-            val rows = readResults[1].rows
-            if (rows.isEmpty()) break
-
+        fun writeFileRows(
+            rows: List<List<Any?>>,
+            pageSchemaVersion: Long,
+        ) {
             var fileTx = HogliteTx()
             var fileTxEstBytes = 0
             val pendingStatRows = mutableListOf<Pair<Long, ColumnStats>>()
@@ -1443,6 +1544,7 @@ internal object HogliteMigrations {
                     fileTx = HogliteTx()
                     fileTxEstBytes = 0
                 }
+                onFileUpserted?.invoke(fileId)
                 fileTx.add(
                     """INSERT INTO hog_data_file(
                            catalog_id, data_file_id, table_id, begin_snapshot, end_snapshot,
@@ -1573,6 +1675,90 @@ internal object HogliteMigrations {
                     requiredSchemaVersion = pageSchemaVersion,
                 )
             }
+        }
+
+        var cursor = Long.MIN_VALUE
+        var currentLimit = pageSize.coerceAtLeast(1)
+        var pagesCopied = 0
+        if (deltaOnly) {
+            // Frozen delta catch-up: probe bounded ID pages without reading stats_json/path
+            // and fetch/upsert ONLY files that are missing or modified since Phase 1.
+            val probeLimit = pageSize.coerceAtLeast(1).toLong()
+            while (pagesCopied < maxPages) {
+                maybeRenewLease(client, tenant)
+                val probeRows =
+                    client.query(
+                        tenant,
+                        "SELECT f.id, " +
+                            "(h.data_file_id IS NULL " +
+                            "OR h.end_snapshot IS NOT f.end_snapshot " +
+                            "OR h.stats_state IS NOT f.stats_state " +
+                            "OR h.footer_size IS NOT f.footer_size$missingDiff$quarDiff$splitDiff) AS changed " +
+                            "FROM files f " +
+                            "LEFT JOIN hog_data_file h ON h.catalog_id = 1 AND h.data_file_id = f.id " +
+                            "WHERE f.id > ? " +
+                            "AND EXISTS (SELECT 1 FROM hog_table ht " +
+                            "WHERE ht.catalog_id = 1 AND ht.table_id = f.table_id) " +
+                            "ORDER BY f.id LIMIT ?",
+                        listOf(cursor, probeLimit),
+                    ).rows
+                if (probeRows.isEmpty()) break
+                val changedIds = probeRows.filter { it[1].asLong() != 0L }.map { it[0].asLong() }
+                if (changedIds.isNotEmpty()) {
+                    var offset = 0
+                    while (offset < changedIds.size) {
+                        val remaining = changedIds.size - offset
+                        val (readResults, usedChunk) =
+                            readWithShrinkingPage(currentLimit.coerceAtMost(remaining)) { lim ->
+                                val slice = changedIds.subList(offset, (offset + lim).coerceAtMost(changedIds.size))
+                                val idList = slice.joinToString(",")
+                                client.readTx(
+                                    tenant,
+                                    listOf(
+                                        HogliteStatement("SELECT schema_version FROM meta WHERE id = 1"),
+                                        HogliteStatement("${selectCols}WHERE f.id IN ($idList) ORDER BY f.id"),
+                                    ),
+                                )
+                            }
+                        currentLimit = usedChunk.coerceAtLeast(1)
+                        val pageSchemaVersion = readResults[0].firstRow()!![0].asLong()
+                        val rows = readResults[1].rows
+                        if (rows.isNotEmpty()) {
+                            writeFileRows(rows, pageSchemaVersion)
+                        }
+                        offset += usedChunk
+                    }
+                }
+                cursor = probeRows.last()[0].asLong()
+                pagesCopied++
+                if (probeRows.size < probeLimit) break
+            }
+            return
+        }
+
+        val pageSql =
+            "${selectCols}WHERE f.id > ? " +
+                "AND EXISTS (SELECT 1 FROM hog_table ht " +
+                "WHERE ht.catalog_id = 1 AND ht.table_id = f.table_id) " +
+                "ORDER BY f.id LIMIT ?"
+
+        while (pagesCopied < maxPages) {
+            val (readResults, usedLimit) =
+                readWithShrinkingPage(currentLimit) { lim ->
+                    client.readTx(
+                        tenant,
+                        listOf(
+                            HogliteStatement("SELECT schema_version FROM meta WHERE id = 1"),
+                            HogliteStatement(pageSql, listOf(cursor, lim.toLong())),
+                        ),
+                    )
+                }
+            currentLimit = usedLimit
+            val pageSchemaVersion = readResults[0].firstRow()!![0].asLong()
+            val rows = readResults[1].rows
+            if (rows.isEmpty()) break
+
+            writeFileRows(rows, pageSchemaVersion)
 
             cursor = rows.last()[0].asLong()
             pagesCopied++
@@ -1585,6 +1771,7 @@ internal object HogliteMigrations {
         tenant: String,
         legacyTables: Set<String>,
         pageSize: Int,
+        deltaOnly: Boolean = false,
         afterPage: ((page: Int) -> Unit)? = null,
     ) {
         if ("dvs" !in legacyTables) return
@@ -1629,7 +1816,16 @@ internal object HogliteMigrations {
         var cursor = Long.MIN_VALUE
         var page = 0
         var currentLimit = pageSize.coerceAtLeast(1)
+        val deltaClause =
+            if (deltaOnly) {
+                "AND NOT EXISTS (SELECT 1 FROM hog_delete_file hdf " +
+                    "WHERE hdf.catalog_id = 1 AND hdf.delete_file_id = d.delete_file_id " +
+                    "AND hdf.end_snapshot IS d.end_snapshot) "
+            } else {
+                ""
+            }
         while (true) {
+            maybeRenewLease(client, tenant)
             val (res, usedLimit) =
                 readWithShrinkingPage(currentLimit) { lim ->
                     client.query(
@@ -1641,7 +1837,7 @@ internal object HogliteMigrations {
                             "WHERE ht.catalog_id = 1 AND ht.table_id = d.table_id) " +
                             "AND EXISTS (SELECT 1 FROM hog_data_file df " +
                             "WHERE df.catalog_id = 1 AND df.data_file_id = d.data_file_id) " +
-                            "ORDER BY d.delete_file_id LIMIT ?",
+                            "${deltaClause}ORDER BY d.delete_file_id LIMIT ?",
                         listOf(cursor, lim.toLong()),
                     )
                 }
@@ -1786,6 +1982,7 @@ internal object HogliteMigrations {
         legacyTables: Set<String>,
         colsByTable: Map<String, Set<String>>,
         pageSize: Int,
+        deltaOnly: Boolean = false,
     ) {
         if ("removals" !in legacyTables) return
         val rCols = colsByTable["removals"] ?: emptySet()
@@ -1793,17 +1990,33 @@ internal object HogliteMigrations {
             if ("scheduled_at" in rCols) "COALESCE(scheduled_at, queued_at)" else "queued_at"
         val claimedAtExpr = if ("claimed_at" in rCols) "claimed_at" else "NULL"
         val claimedByExpr = if ("claimed_by" in rCols) "claimed_by" else "NULL"
+        val claimMatch =
+            if ("claimed_at" in rCols && "claimed_by" in rCols) {
+                " AND hfr.claimed_at IS r.claimed_at AND hfr.claimed_by IS r.claimed_by"
+            } else {
+                ""
+            }
+        val deltaClause =
+            if (deltaOnly) {
+                "AND NOT EXISTS (SELECT 1 FROM hog_file_removal hfr " +
+                    "WHERE hfr.catalog_id = 1 AND hfr.removal_id = r.id " +
+                    "AND hfr.attempts IS r.attempts AND hfr.drained_at IS r.drained_at " +
+                    "AND hfr.drained_outcome IS r.drained_outcome$claimMatch) "
+            } else {
+                ""
+            }
 
         var cursor = Long.MIN_VALUE
         var currentLimit = pageSize.coerceAtLeast(1)
         while (true) {
+            maybeRenewLease(client, tenant)
             val (res, usedLimit) =
                 readWithShrinkingPage(currentLimit) { lim ->
                     client.query(
                         tenant,
-                        "SELECT id, path, file_kind, reason, $schedExpr, attempts, last_attempt_at, " +
-                            "drained_at, drained_outcome, $claimedAtExpr, $claimedByExpr " +
-                            "FROM removals WHERE id > ? ORDER BY id LIMIT ?",
+                        "SELECT r.id, r.path, r.file_kind, r.reason, $schedExpr, r.attempts, r.last_attempt_at, " +
+                            "r.drained_at, r.drained_outcome, $claimedAtExpr, $claimedByExpr " +
+                            "FROM removals r WHERE r.id > ? ${deltaClause}ORDER BY r.id LIMIT ?",
                         listOf(cursor, lim.toLong()),
                     )
                 }
@@ -1861,17 +2074,29 @@ internal object HogliteMigrations {
         tenant: String,
         legacyTables: Set<String>,
         pageSize: Int,
+        deltaOnly: Boolean = false,
     ) {
         if ("maintenance_runs" !in legacyTables) return
+        val deltaClause =
+            if (deltaOnly) {
+                "AND NOT EXISTS (SELECT 1 FROM hog_maintenance_run hmr " +
+                    "WHERE hmr.catalog_id = 1 AND hmr.run_id = mr.id " +
+                    "AND hmr.task IS mr.task AND hmr.started_at IS mr.started_at " +
+                    "AND hmr.status IS mr.status) "
+            } else {
+                ""
+            }
         var cursor = Long.MIN_VALUE
         var currentLimit = pageSize.coerceAtLeast(1)
         while (true) {
+            maybeRenewLease(client, tenant)
             val (res, usedLimit) =
                 readWithShrinkingPage(currentLimit) { lim ->
                     client.query(
                         tenant,
-                        "SELECT id, task, run_trigger, started_at, finished_at, status, error, result_json " +
-                            "FROM maintenance_runs WHERE id > ? ORDER BY id LIMIT ?",
+                        "SELECT mr.id, mr.task, mr.run_trigger, mr.started_at, mr.finished_at, " +
+                            "mr.status, mr.error, mr.result_json " +
+                            "FROM maintenance_runs mr WHERE mr.id > ? ${deltaClause}ORDER BY mr.id LIMIT ?",
                         listOf(cursor, lim.toLong()),
                     )
                 }
@@ -1960,6 +2185,7 @@ internal object HogliteMigrations {
         tenant: String,
         legacyTables: Set<String>,
         pageSize: Int,
+        deltaOnly: Boolean = false,
     ) {
         if ("receipts" !in legacyTables) return
         val joinEnded =
@@ -1969,10 +2195,20 @@ internal object HogliteMigrations {
                 ""
             }
         val endedExpr = if ("receipt_ended" in legacyTables) "re.ended_files" else "NULL"
+        val deltaPred =
+            if (deltaOnly) {
+                "NOT EXISTS (SELECT 1 FROM hog_commit_receipt hcr " +
+                    "WHERE hcr.catalog_id = 1 AND hcr.idempotency_key = r.idempotency_key " +
+                    "AND hcr.snapshot_id IS r.snapshot_id AND hcr.schema_version IS r.schema_version " +
+                    "AND hcr.created_at IS r.created_at)"
+            } else {
+                "1 = 1"
+            }
 
         var cursor: String? = null
         var currentLimit = pageSize.coerceAtLeast(1)
         while (true) {
+            maybeRenewLease(client, tenant)
             val (res, usedLimit) =
                 readWithShrinkingPage(currentLimit) { lim ->
                     if (cursor == null) {
@@ -1980,7 +2216,7 @@ internal object HogliteMigrations {
                             tenant,
                             "SELECT r.idempotency_key, r.fingerprint, r.snapshot_id, r.schema_version, " +
                                 "r.created_at, $endedExpr FROM receipts r $joinEnded " +
-                                "ORDER BY r.idempotency_key LIMIT ?",
+                                "WHERE $deltaPred ORDER BY r.idempotency_key LIMIT ?",
                             listOf(lim.toLong()),
                         )
                     } else {
@@ -1988,7 +2224,7 @@ internal object HogliteMigrations {
                             tenant,
                             "SELECT r.idempotency_key, r.fingerprint, r.snapshot_id, r.schema_version, " +
                                 "r.created_at, $endedExpr FROM receipts r $joinEnded " +
-                                "WHERE r.idempotency_key > ? ORDER BY r.idempotency_key LIMIT ?",
+                                "WHERE r.idempotency_key > ? AND $deltaPred ORDER BY r.idempotency_key LIMIT ?",
                             listOf(cursor, lim.toLong()),
                         )
                     }
@@ -2040,23 +2276,86 @@ internal object HogliteMigrations {
         client: HogliteClient,
         tenant: String,
         legacyTables: Set<String>,
+        pageSize: Int,
+        deltaOnly: Boolean = false,
     ) {
         if ("uploads" !in legacyTables) return
-        val tx = HogliteTx()
-        tx.add(
-            """INSERT INTO hog_upload(
-                   catalog_id, upload_id, owner, prefix, path,
-                   file_kind, state, expires_at, last_scheduled_at
-               )
-               SELECT 1, upload_id, owner, prefix, path,
-                      file_kind, state, expires_at, scheduled_at
-                 FROM uploads WHERE 1 = 1
-               ON CONFLICT(catalog_id, upload_id) DO UPDATE SET
-                   state = excluded.state,
-                   expires_at = excluded.expires_at,
-                   last_scheduled_at = excluded.last_scheduled_at""",
-        )
-        runMigrationTx(client, tenant, "mig-v1-uploads", tx)
+        val deltaPred =
+            if (deltaOnly) {
+                "NOT EXISTS (SELECT 1 FROM hog_upload hu " +
+                    "WHERE hu.catalog_id = 1 AND hu.upload_id = u.upload_id " +
+                    "AND hu.state IS u.state AND hu.expires_at IS u.expires_at " +
+                    "AND hu.last_scheduled_at IS u.scheduled_at)"
+            } else {
+                "1 = 1"
+            }
+        var cursor: String? = null
+        var currentLimit = pageSize.coerceAtLeast(1)
+        while (true) {
+            maybeRenewLease(client, tenant)
+            val (res, usedLimit) =
+                readWithShrinkingPage(currentLimit) { lim ->
+                    if (cursor == null) {
+                        client.query(
+                            tenant,
+                            "SELECT u.upload_id, u.owner, u.prefix, u.path, u.file_kind, " +
+                                "u.state, u.expires_at, u.scheduled_at " +
+                                "FROM uploads u WHERE $deltaPred ORDER BY u.upload_id LIMIT ?",
+                            listOf(lim.toLong()),
+                        )
+                    } else {
+                        client.query(
+                            tenant,
+                            "SELECT u.upload_id, u.owner, u.prefix, u.path, u.file_kind, " +
+                                "u.state, u.expires_at, u.scheduled_at " +
+                                "FROM uploads u WHERE u.upload_id > ? AND $deltaPred " +
+                                "ORDER BY u.upload_id LIMIT ?",
+                            listOf(cursor, lim.toLong()),
+                        )
+                    }
+                }
+            currentLimit = usedLimit
+            val rows = res.rows
+            if (rows.isEmpty()) break
+            var tx = HogliteTx()
+            var txBytes = 0
+            for (r in rows) {
+                val uploadId = r[0].asString()
+                val prefix = r[2].asString()
+                val path = r[3].asString()
+                val rowEstBytes = 384 + uploadId.length + prefix.length + path.length
+                if (tx.size > 0 && txBytes + rowEstBytes > MAX_BATCH_EST_BYTES) {
+                    runMigrationTx(client, tenant, "mig-v1-uploads", tx)
+                    tx = HogliteTx()
+                    txBytes = 0
+                }
+                tx.add(
+                    """INSERT INTO hog_upload(
+                           catalog_id, upload_id, owner, prefix, path,
+                           file_kind, state, expires_at, last_scheduled_at
+                       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                       ON CONFLICT(catalog_id, upload_id) DO UPDATE SET
+                           state = excluded.state,
+                           expires_at = excluded.expires_at,
+                           last_scheduled_at = excluded.last_scheduled_at""",
+                    CID,
+                    uploadId,
+                    r[1].asString(),
+                    prefix,
+                    path,
+                    r[4].asString(),
+                    r[5].asString(),
+                    r[6].asString(),
+                    r[7] as? String,
+                )
+                txBytes += rowEstBytes
+            }
+            if (tx.size > 0) {
+                runMigrationTx(client, tenant, "mig-v1-uploads", tx)
+            }
+            cursor = rows.last()[0].asString()
+            if (rows.size < usedLimit) break
+        }
     }
 
     private fun copyCompactionClaims(
@@ -2293,6 +2592,49 @@ internal object HogliteMigrations {
                 if (rows.size < pruneLimit) break
             }
         }
+        if ("uploads" in legacyTables) {
+            var cursor: String? = null
+            while (true) {
+                val rows =
+                    if (cursor == null) {
+                        client.query(
+                            tenant,
+                            "SELECT hu.upload_id, " +
+                                "EXISTS (SELECT 1 FROM uploads u WHERE u.upload_id = hu.upload_id) " +
+                                "FROM hog_upload hu " +
+                                "WHERE hu.catalog_id = 1 ORDER BY hu.upload_id LIMIT ?",
+                            listOf(pruneLimit),
+                        ).rows
+                    } else {
+                        client.query(
+                            tenant,
+                            "SELECT hu.upload_id, " +
+                                "EXISTS (SELECT 1 FROM uploads u WHERE u.upload_id = hu.upload_id) " +
+                                "FROM hog_upload hu " +
+                                "WHERE hu.catalog_id = 1 AND hu.upload_id > ? " +
+                                "ORDER BY hu.upload_id LIMIT ?",
+                            listOf(cursor, pruneLimit),
+                        ).rows
+                    }
+                if (rows.isEmpty()) break
+                maybeRenewLease(client, tenant)
+                val orphanIds = rows.filter { it[1].asLong() == 0L }.map { it[0].asString() }
+                if (orphanIds.isNotEmpty()) {
+                    val upTx = HogliteTx()
+                    upTx.add(
+                        "DELETE FROM hog_upload WHERE catalog_id = 1 " +
+                            "AND upload_id BETWEEN ? AND ? " +
+                            "AND NOT EXISTS (SELECT 1 FROM uploads u " +
+                            "WHERE u.upload_id = hog_upload.upload_id)",
+                        orphanIds.first(),
+                        orphanIds.last(),
+                    )
+                    runMigrationTx(client, tenant, "mig-v1-prune-uploads", upTx)
+                }
+                cursor = rows.last()[0].asString()
+                if (rows.size < pruneLimit) break
+            }
+        }
 
         val tx = HogliteTx()
         if ("table_versions" in legacyTables) {
@@ -2355,9 +2697,6 @@ internal object HogliteMigrations {
                 "DELETE FROM hog_table_creation WHERE catalog_id = 1 " +
                     "AND operation_id NOT IN (SELECT operation FROM table_creations)",
             )
-        }
-        if ("uploads" in legacyTables) {
-            tx.add("DELETE FROM hog_upload WHERE catalog_id = 1 AND upload_id NOT IN (SELECT upload_id FROM uploads)")
         }
         if ("compaction_claims" in legacyTables) {
             tx.add(
@@ -2908,6 +3247,109 @@ internal object HogliteMigrations {
             }
         }
 
+        if ("uploads" in legacyTables) {
+            var cursor: String? = null
+            while (true) {
+                maybeRenewLease(client, tenant)
+                val res =
+                    if (cursor == null) {
+                        client.query(
+                            tenant,
+                            """SELECT COUNT(*), MAX(upload_id),
+                                      SUM(CASE WHEN mismatch THEN 1 ELSE 0 END)
+                                 FROM (
+                                     SELECT u.upload_id,
+                                            (h.upload_id IS NULL
+                                             OR h.state IS NOT u.state
+                                             OR h.expires_at IS NOT u.expires_at
+                                             OR h.last_scheduled_at IS NOT u.scheduled_at) AS mismatch
+                                       FROM uploads u
+                                       LEFT JOIN hog_upload h
+                                         ON h.catalog_id = 1 AND h.upload_id = u.upload_id
+                                      ORDER BY u.upload_id LIMIT ?
+                                 )""",
+                            listOf(verifyPageSize),
+                        ).firstRow()!!
+                    } else {
+                        client.query(
+                            tenant,
+                            """SELECT COUNT(*), MAX(upload_id),
+                                      SUM(CASE WHEN mismatch THEN 1 ELSE 0 END)
+                                 FROM (
+                                     SELECT u.upload_id,
+                                            (h.upload_id IS NULL
+                                             OR h.state IS NOT u.state
+                                             OR h.expires_at IS NOT u.expires_at
+                                             OR h.last_scheduled_at IS NOT u.scheduled_at) AS mismatch
+                                       FROM uploads u
+                                       LEFT JOIN hog_upload h
+                                         ON h.catalog_id = 1 AND h.upload_id = u.upload_id
+                                      WHERE u.upload_id > ?
+                                      ORDER BY u.upload_id LIMIT ?
+                                 )""",
+                            listOf(cursor, verifyPageSize),
+                        ).firstRow()!!
+                    }
+                val count = res[0].asLong()
+                if (count == 0L) break
+                val mismatches = res[2].asLongOrNull() ?: 0L
+                if (mismatches > 0L) {
+                    throw ConcurrentLegacyWriteException("uploads drift detected during paged verification")
+                }
+                onVerifyPage?.invoke()
+                cursor = res[1].asString()
+                if (count < verifyPageSize) break
+            }
+
+            var destCursor: String? = null
+            while (true) {
+                maybeRenewLease(client, tenant)
+                val res =
+                    if (destCursor == null) {
+                        client.query(
+                            tenant,
+                            """SELECT COUNT(*), MAX(upload_id),
+                                      SUM(CASE WHEN missing THEN 1 ELSE 0 END)
+                                 FROM (
+                                     SELECT h.upload_id,
+                                            (u.upload_id IS NULL) AS missing
+                                       FROM hog_upload h
+                                       LEFT JOIN uploads u ON u.upload_id = h.upload_id
+                                      WHERE h.catalog_id = 1
+                                      ORDER BY h.upload_id LIMIT ?
+                                 )""",
+                            listOf(verifyPageSize),
+                        ).firstRow()!!
+                    } else {
+                        client.query(
+                            tenant,
+                            """SELECT COUNT(*), MAX(upload_id),
+                                      SUM(CASE WHEN missing THEN 1 ELSE 0 END)
+                                 FROM (
+                                     SELECT h.upload_id,
+                                            (u.upload_id IS NULL) AS missing
+                                       FROM hog_upload h
+                                       LEFT JOIN uploads u ON u.upload_id = h.upload_id
+                                      WHERE h.catalog_id = 1 AND h.upload_id > ?
+                                      ORDER BY h.upload_id LIMIT ?
+                                 )""",
+                            listOf(destCursor, verifyPageSize),
+                        ).firstRow()!!
+                    }
+                val count = res[0].asLong()
+                if (count == 0L) break
+                val extras = res[2].asLongOrNull() ?: 0L
+                if (extras > 0L) {
+                    throw ConcurrentLegacyWriteException(
+                        "extra hog_upload rows detected during paged verification",
+                    )
+                }
+                onVerifyPage?.invoke()
+                destCursor = res[1].asString()
+                if (count < verifyPageSize) break
+            }
+        }
+
         // Verify bounded metadata tables in read-only queries under the active write freeze.
         verifyBoundedMetadataTables(client, tenant, legacyTables, colsByTable)
     }
@@ -2939,7 +3381,6 @@ internal object HogliteMigrations {
                 "views" to "hog_view",
                 "offsets" to "hog_consumer_offset",
                 "table_creations" to "hog_table_creation",
-                "uploads" to "hog_upload",
                 "compaction_claims" to "hog_compaction_claim",
             )
         for ((legacy, converged) in boundedPairs) {
@@ -2959,16 +3400,6 @@ internal object HogliteMigrations {
                    WHERE h.committed_snapshot IS NOT o.committed_snapshot
                       OR h.updated_at IS NOT o.updated_at""",
                 "consumer offsets changed during migration",
-            )
-        }
-        if ("uploads" in legacyTables) {
-            checkZero(
-                """SELECT COUNT(*) FROM uploads u
-                   LEFT JOIN hog_upload h ON h.catalog_id = 1 AND h.upload_id = u.upload_id
-                   WHERE h.state IS NOT u.state
-                      OR h.expires_at IS NOT u.expires_at
-                      OR h.last_scheduled_at IS NOT u.scheduled_at""",
-                "uploads changed during migration",
             )
         }
         if ("table_creations" in legacyTables) {
@@ -3176,17 +3607,87 @@ internal object HogliteMigrations {
                 listOf(LATEST_VERSION),
             )
 
-        // Drop all legacy tables in strict child-before-parent order plus temporary migration table.
-        for (legacy in HogliteConvergedSchema.LEGACY_TABLES_DROP_ORDER) {
-            statements += HogliteStatement("DROP TABLE IF EXISTS $legacy")
-        }
-        statements += HogliteStatement("DROP TABLE IF EXISTS hog_migration_epoch")
-
+        // Intentionally NO DROP TABLE inside cutover: SQLite B-tree page reclamation is O(pages)
+        // and runs post-cutover in bounded batches via reclaimLegacyTables(), while the 1-row
+        // `meta` table (dropping = 2) is retained as a durable legacy-replica fence.
         try {
             client.tx(tenant, "mig-v1-finalize-${UUID.randomUUID()}", null, statements)
         } catch (g: HogliteGuardFailure) {
             throw guardHandlers[g.statementIndex]?.invoke()
                 ?: ConcurrentLegacyWriteException("finalization guard ${g.statementIndex} failed: ${g.message}")
+        }
+    }
+
+    /**
+     * Phase 5: post-cutover, resumable reclamation of all 21 legacy data/history
+     * tables plus `hog_migration_epoch`.
+     *
+     * Guarded on `hog_schema_migrations.version = 1` in every transaction so it
+     * can never touch an unmigrated tenant. Deletes rows in bounded [pageSize]
+     * batches before issuing `DROP TABLE IF EXISTS` on each now-empty table so
+     * SQLite never walks a large B-tree inside one write deadline. Retains the
+     * 1-row `meta` table (`dropping = 2`) as the permanent legacy-replica fence.
+     */
+    internal fun reclaimLegacyTables(
+        client: HogliteClient,
+        tenant: String,
+        pageSize: Int = DEFAULT_PAGE_SIZE,
+    ) {
+        val reclaimable = HogliteConvergedSchema.LEGACY_TABLES_DROP_ORDER + "hog_migration_epoch"
+        val placeholders = reclaimable.joinToString(",") { "?" }
+        val existing =
+            client.query(
+                tenant,
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ($placeholders)",
+                reclaimable,
+            ).rows.map { it[0].asString() }.toSet()
+        if (existing.isEmpty()) return
+
+        val batchLimit = pageSize.coerceAtLeast(1).toLong()
+        for (table in reclaimable) {
+            if (table !in existing) continue
+            while (true) {
+                val res =
+                    try {
+                        client.tx(
+                            tenant,
+                            "mig-v1-reclaim-rows-${UUID.randomUUID()}",
+                            null,
+                            listOf(
+                                HogliteStatement(
+                                    "SELECT COUNT(*) FROM hog_schema_migrations WHERE version = ?",
+                                    listOf(LATEST_VERSION),
+                                    expectScalarInt = 1L,
+                                ),
+                                HogliteStatement(
+                                    "DELETE FROM $table WHERE rowid IN (SELECT rowid FROM $table LIMIT ?)",
+                                    listOf(batchLimit),
+                                ),
+                            ),
+                        )
+                    } catch (r: HogliteRejected) {
+                        if (isMissingLegacyTableRejection(r)) break
+                        throw r
+                    }
+                if (res[1].affected < batchLimit) break
+            }
+            try {
+                client.tx(
+                    tenant,
+                    "mig-v1-reclaim-drop-${UUID.randomUUID()}",
+                    null,
+                    listOf(
+                        HogliteStatement(
+                            "SELECT COUNT(*) FROM hog_schema_migrations WHERE version = ?",
+                            listOf(LATEST_VERSION),
+                            expectScalarInt = 1L,
+                        ),
+                        HogliteStatement("DROP TABLE IF EXISTS $table"),
+                    ),
+                )
+            } catch (r: HogliteRejected) {
+                if (!isMissingLegacyTableRejection(r)) throw r
+            }
         }
     }
 

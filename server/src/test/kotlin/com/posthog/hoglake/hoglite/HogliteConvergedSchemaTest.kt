@@ -182,7 +182,7 @@ class HogliteConvergedSchemaTest {
     }
 
     @Test
-    fun `legacy drop order covers every table in HogliteSchema`() {
+    fun `legacy drop order plus retained meta fence covers every table in HogliteSchema`() {
         val legacyTables =
             (HogliteSchema.DDL + HogliteSchema.RECEIPT_ENDED_DDL)
                 .map(::normalized)
@@ -190,8 +190,9 @@ class HogliteConvergedSchemaTest {
                 .toSet()
 
         assertThat(HogliteConvergedSchema.LEGACY_TABLES_DROP_ORDER)
+            .doesNotContain(HogliteConvergedSchema.LEGACY_FENCE_TABLE)
+        assertThat(HogliteConvergedSchema.LEGACY_TABLES_DROP_ORDER + HogliteConvergedSchema.LEGACY_FENCE_TABLE)
             .containsExactlyInAnyOrderElementsOf(legacyTables)
-        assertThat(HogliteConvergedSchema.LEGACY_TABLES_DROP_ORDER.last()).isEqualTo("meta")
     }
 
     private companion object {

@@ -543,8 +543,17 @@ internal object HogliteConvergedSchema {
         )
 
     /**
-     * All legacy 22-table names in strict child-before-parent drop order so
-     * `DROP TABLE IF EXISTS` succeeds under `PRAGMA foreign_keys = ON`.
+     * One-row legacy fence table retained with `dropping = 2` on both migrated
+     * and freshly bootstrapped v1 tenants so older legacy replicas refuse both
+     * `createCatalog` retries (`META_TABLE_EXISTS_SQL`) and legacy writes
+     * (`DROP_FENCE_SQL`).
+     */
+    const val LEGACY_FENCE_TABLE: String = "meta"
+
+    /**
+     * All 21 legacy data/history tables in strict child-before-parent drop order
+     * so post-cutover reclamation succeeds under `PRAGMA foreign_keys = ON`.
+     * [LEGACY_FENCE_TABLE] (`meta`) is intentionally retained as a 1-row legacy fence.
      */
     val LEGACY_TABLES_DROP_ORDER: List<String> =
         listOf(
@@ -569,6 +578,5 @@ internal object HogliteConvergedSchema {
             "maintenance_runs",
             "compaction_claims",
             "receipts",
-            "meta",
         )
 }

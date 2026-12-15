@@ -219,6 +219,9 @@ class HogliteMigrationsIntegrationTest {
                     HogliteConvergedSchema.LEGACY_TABLES_DROP_ORDER.joinToString(",") { "'$it'" } + ")",
             ).rows.map { it[0].asString() }
         assertThat(remainingLegacy).isEmpty()
+        val metaFenceDropping =
+            engine.client.query(tenant, "SELECT dropping FROM meta WHERE id = 1").firstRow()!![0].asLong()
+        assertThat(metaFenceDropping).isEqualTo(2L)
 
         val db = HogliteMetadataDb(engine.client, HogliteConformanceEngine.TENANTS)
         val catRow =
@@ -1296,6 +1299,180 @@ class HogliteMigrationsIntegrationTest {
         assertThat(
             engine.client.query(dropTenant, "SELECT dropping FROM meta WHERE id = 1").firstRow()!![0].asLong(),
         ).isEqualTo(1L)
+    }
+
+    @Test
+    fun `legacy createCatalog replay after cutover or fresh bootstrap is refused by meta fence`() {
+        // Case 1: legacy tenant migrated to v1.
+        val migCat = "mig-create-replay-${UUID.randomUUID().toString().take(8)}"
+        val migTenant = HogliteConformanceEngine.TENANTS.tenantFor(migCat)
+        val migDataPath = "s3://${HogliteConformanceEngine.DATA_BUCKET}/$migCat"
+        populateRichLegacyTenant(migCat, migTenant, migDataPath)
+        assertThat(HogliteMigrations.ensureMigrated(engine.client, migTenant, pageSize = 2))
+            .isEqualTo(MigrationOutcome.MIGRATED_FROM_LEGACY)
+
+        assertThatThrownBy {
+            engine.store.createCatalog(migCat, migDataPath, "alice", "legacy replay")
+        }.isInstanceOf(HoglakeException.AlreadyExists::class.java)
+        // Confirm no legacy data tables were recreated and converged history is untouched.
+        val recreatedTables =
+            engine.client.query(
+                migTenant,
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('files', 'snapshots')",
+            ).rows
+        assertThat(recreatedTables).isEmpty()
+        val db = HogliteMetadataDb(engine.client, HogliteConformanceEngine.TENANTS)
+        assertThat(count(db, migCat, "hog_data_file")).isEqualTo(3L)
+
+        // Case 2: freshly bootstrapped v1 tenant.
+        val freshCat = "mig-fresh-replay-${UUID.randomUUID().toString().take(8)}"
+        val freshTenant = HogliteConformanceEngine.TENANTS.tenantFor(freshCat)
+        val freshDataPath = "s3://${HogliteConformanceEngine.DATA_BUCKET}/$freshCat"
+        engine.client.createTenant(freshTenant, freshDataPath)
+        val (bootTx, _) = HogliteMigrations.bootstrapTx(freshCat, freshDataPath, "alice", "bootstrap")
+        engine.client.tx(freshTenant, "boot-${UUID.randomUUID()}", null, bootTx.statements())
+
+        assertThatThrownBy {
+            engine.store.createCatalog(freshCat, freshDataPath, "alice", "legacy replay on fresh")
+        }.isInstanceOf(HoglakeException.AlreadyExists::class.java)
+        assertThat(HogliteMigrations.inspectState(engine.client, freshTenant))
+            .isEqualTo(TenantSchemaState.Current(HogliteMigrations.LATEST_VERSION))
+    }
+
+    @Test
+    fun `post-cutover legacy reclamation resumes cleanly after interruption`() {
+        val catalog = "mig-reclaim-${UUID.randomUUID().toString().take(8)}"
+        val tenant = HogliteConformanceEngine.TENANTS.tenantFor(catalog)
+        val dataPath = "s3://${HogliteConformanceEngine.DATA_BUCKET}/$catalog"
+        populateRichLegacyTenant(catalog, tenant, dataPath)
+
+        // Simulate crash right after atomic v1 cutover before post-cutover reclamation runs.
+        val outcome =
+            HogliteMigrations.migrateLegacyToV1(
+                client = engine.client,
+                tenant = tenant,
+                pageSize = 2,
+                reclaimLegacy = false,
+            )
+        assertThat(outcome).isEqualTo(MigrationOutcome.MIGRATED_FROM_LEGACY)
+        assertThat(HogliteMigrations.inspectState(engine.client, tenant))
+            .isEqualTo(TenantSchemaState.Current(HogliteMigrations.LATEST_VERSION))
+        val beforeResume =
+            engine.client.query(
+                tenant,
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('files', 'hog_migration_epoch')",
+            ).rows.map { it[0].asString() }
+        assertThat(beforeResume).containsExactlyInAnyOrder("files", "hog_migration_epoch")
+
+        // Next ensureMigrated detects v1 and completes post-cutover reclamation in bounded batches.
+        assertThat(HogliteMigrations.ensureMigrated(engine.client, tenant, pageSize = 1))
+            .isEqualTo(MigrationOutcome.ALREADY_CURRENT)
+        val afterResume =
+            engine.client.query(
+                tenant,
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN (" +
+                    (HogliteConvergedSchema.LEGACY_TABLES_DROP_ORDER + "hog_migration_epoch")
+                        .joinToString(",") { "'$it'" } + ")",
+            ).rows
+        assertThat(afterResume).isEmpty()
+        assertThat(
+            engine.client.query(tenant, "SELECT dropping FROM meta WHERE id = 1").firstRow()!![0].asLong(),
+        ).isEqualTo(2L)
+    }
+
+    @Test
+    fun `frozen catch-up copies only delta files added during Phase 1 without rewriting unchanged files`() {
+        val catalog = "mig-delta-${UUID.randomUUID().toString().take(8)}"
+        val tenant = HogliteConformanceEngine.TENANTS.tenantFor(catalog)
+        val dataPath = "s3://${HogliteConformanceEngine.DATA_BUCKET}/$catalog"
+
+        engine.store.createCatalog(catalog, dataPath, "alice", "create")
+        engine.store.createNamespace(catalog, "ns", "alice", "ns")
+        engine.store.createOrReplaceTable(
+            catalog = catalog,
+            namespace = "ns",
+            name = "t",
+            columns = listOf(ColumnDef("id", ColType.LONG, nullable = false)),
+            comment = null,
+            author = "alice",
+            message = "create t",
+        )
+        engine.store.commit(
+            catalog = catalog,
+            request =
+                CommitRequest(
+                    appends =
+                        listOf(
+                            TableAppend(
+                                namespace = "ns",
+                                table = "t",
+                                files =
+                                    (1..5).map { idx ->
+                                        FileRegistration(
+                                            path = "$dataPath/data/ns/t/f$idx.parquet",
+                                            recordCount = 5L,
+                                            fileSizeBytes = 500L,
+                                        )
+                                    },
+                            ),
+                        ),
+                    author = "alice",
+                    message = "append f1..f5",
+                ),
+        )
+        val initialFileIds =
+            engine.client.query(tenant, "SELECT id FROM files ORDER BY id").rows.map { it[0].asLong() }
+        assertThat(initialFileIds).hasSize(5)
+
+        val upsertsByAttempt = mutableMapOf<Int, MutableList<Long>>()
+        var newFileId = -1L
+        val outcome =
+            HogliteMigrations.migrateLegacyToV1(
+                client = engine.client,
+                tenant = tenant,
+                pageSize = 2,
+                beforeFinalize = { attempt ->
+                    if (attempt == 1) {
+                        // A regular commit lands during Phase 1 online copy adding f6.
+                        engine.store.commit(
+                            catalog = catalog,
+                            request =
+                                CommitRequest(
+                                    appends =
+                                        listOf(
+                                            TableAppend(
+                                                namespace = "ns",
+                                                table = "t",
+                                                files =
+                                                    listOf(
+                                                        FileRegistration(
+                                                            path = "$dataPath/data/ns/t/f6.parquet",
+                                                            recordCount = 5L,
+                                                            fileSizeBytes = 500L,
+                                                        ),
+                                                    ),
+                                            ),
+                                        ),
+                                    author = "alice",
+                                    message = "append f6 during Phase 1",
+                                ),
+                        )
+                        newFileId =
+                            engine.client.query(tenant, "SELECT id FROM files WHERE path LIKE '%f6.parquet'")
+                                .firstRow()!![0].asLong()
+                    }
+                },
+                onFileUpserted = { attempt, fileId ->
+                    upsertsByAttempt.getOrPut(attempt) { mutableListOf() } += fileId
+                },
+            )
+
+        assertThat(outcome).isEqualTo(MigrationOutcome.MIGRATED_FROM_LEGACY)
+        assertThat(upsertsByAttempt[1]).containsExactlyElementsOf(initialFileIds)
+        // Frozen catch-up (attempt 2) must upsert ONLY the newly added file f6, never rewriting f1..f5.
+        assertThat(upsertsByAttempt[2]).containsExactly(newFileId)
+        val db = HogliteMetadataDb(engine.client, HogliteConformanceEngine.TENANTS)
+        assertThat(count(db, catalog, "hog_data_file")).isEqualTo(6L)
     }
 
     @Test
