@@ -168,6 +168,10 @@ class CommitLockCallSitesTest {
                 "ViewService.rename" to "DDL",
                 "MetadataDb.acquireDdlCommitLock" to "DDL",
                 "MetadataDb.acquireDropCommitLock" to "DROP",
+                "MetadataDb.acquireCommitCommitLock" to "COMMIT",
+                "MetadataDb.acquireCompactionCommitLock" to "COMPACTION",
+                "MetadataDb.acquireExpiryCommitLock" to "EXPIRY",
+                "MetadataDb.acquireRetirementCommitLock" to "RETIREMENT",
             )
     }
 }
