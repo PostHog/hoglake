@@ -25,6 +25,9 @@ enum class DbEngine {
  */
 internal data class BigintArrayParam(val values: List<Long>?)
 
+/** Sentinel wrapper for a PostgreSQL `text[]` array parameter (for `= ANY(:param)`). */
+internal data class StringArrayParam(val values: List<String>)
+
 /**
  * Minimal SQL dialect encapsulating genuine syntax and type-representation
  * differences between PostgreSQL and SQLite on the converged `hog_*` schema.
