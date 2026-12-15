@@ -166,6 +166,8 @@ class CommitLockCallSitesTest {
                 "ViewService.create" to "DDL",
                 "ViewService.drop" to "DROP",
                 "ViewService.rename" to "DDL",
+                "MetadataDb.acquireDdlCommitLock" to "DDL",
+                "MetadataDb.acquireDropCommitLock" to "DROP",
             )
     }
 }

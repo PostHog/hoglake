@@ -66,16 +66,15 @@ internal class MetadataDbOptionsStorage(
     private val db: MetadataDb,
 ) : OptionsStorage {
     override fun get(catalog: String): CatalogOptions {
-        val catalogId = db.resolveCatalogId(catalog)
         val row =
             db.query(
                 catalog,
                 """
                 SELECT snapshot_retention_seconds, consumer_floor, earliest_snapshot_id
                   FROM hog_catalog
-                 WHERE catalog_id = :catalogId AND name = :catalog
+                 WHERE name = :catalog
                 """,
-                mapOf("catalogId" to catalogId, "catalog" to catalog),
+                mapOf("catalog" to catalog),
             ).firstRow() ?: throw HoglakeException.NotFound("catalog '$catalog'")
         return CatalogOptions(
             snapshotRetentionSeconds = row.longOrNull("snapshot_retention_seconds"),

@@ -5,6 +5,7 @@ import com.posthog.hoglake.model.MaintenanceRunStatus
 import com.posthog.hoglake.model.MaintenanceTask
 import com.posthog.hoglake.model.MaintenanceTrigger
 import com.posthog.hoglake.model.WriteReplay
+import com.posthog.hoglake.persistence.CommitLockPath
 import com.posthog.hoglake.persistence.MetadataDbMaintenanceRunStore
 import com.posthog.hoglake.persistence.MetadataDbOffsetStore
 import com.posthog.hoglake.service.MetadataDbMaintenanceStatusStorage
@@ -63,6 +64,7 @@ class MetadataDbCrudServicesTest {
             txidPrefix: String,
             replay: WriteReplay,
             fenced: Boolean,
+            commitLock: CommitLockPath?,
             block: MetadataTxBuilder.() -> Unit,
         ): List<MetadataResult> {
             val tx = MetadataTxBuilder().apply(block)

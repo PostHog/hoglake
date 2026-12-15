@@ -378,9 +378,10 @@ abstract class MetadataDbCrudContractIntegrationTest {
         assertThat(store.find(catalog, "c2", uuidA)).isNotNull()
         assertThat(store.find(catalog, "c2", uuidB)).isNotNull()
 
-        // Now c2 directly upserts C at snapshot 4 without commit-path release -> forward sweep releases c2's A & B!
+        // Now c2 directly upserts C at snapshot 4 without commit-path release -> forward sweep
+        // (with batchSize = 1 to prove multi-batch pagination!) releases c2's A & B!
         store.upsert(catalog, "c2", uuidC, 4L)
-        val released = store.releaseSupersededOffsets(catalog)
+        val released = store.releaseSupersededOffsets(catalog, batchSize = 1)
         assertThat(released).isEqualTo(2)
         assertThat(store.list(catalog, "c2").map { it.tableUuid }).containsExactly(uuidC)
 
@@ -589,6 +590,20 @@ abstract class MetadataDbCrudContractIntegrationTest {
         val p2 = views.listPage(catalog, "ns1", after = p1.nextAfter, limit = 2, namespaceFence = fence)
         assertThat(p2.views.map { it.name }).containsExactly("GammaView")
         assertThat(p2.hasMore).isFalse()
+
+        // Budgeted listPage fits leading views in one snapshot and stops before oversized GammaView.
+        val partialBudgeted =
+            views.listPage(
+                catalog = catalog,
+                namespace = "ns1",
+                after = null,
+                limit = 10,
+                namespaceFence = fence,
+                maxResponseBytes = 350,
+            )
+        assertThat(partialBudgeted.views.map { it.name }).containsExactly("ActiveUsers", "BetaView")
+        assertThat(partialBudgeted.hasMore).isTrue()
+        assertThat(partialBudgeted.nextAfter).isEqualTo("BetaView")
 
         // Oversized entry budget check on listPage skips the oversized entry cleanly when reached.
         val budgeted =

@@ -9,6 +9,7 @@ import com.posthog.hoglake.model.HoglakeException
 import com.posthog.hoglake.model.NamespaceInfo
 import com.posthog.hoglake.model.ViewInfo
 import com.posthog.hoglake.model.WriteReplay
+import com.posthog.hoglake.persistence.CommitLockPath
 import com.posthog.hoglake.store.NamespaceFence
 import java.util.UUID
 
@@ -77,7 +78,12 @@ class MetadataDbViewBackend(
             val selfViewId = existing?.viewId ?: -1L
             var allocIdx = -1
             val results =
-                db.writeBatch(catalog, "view-create", replay = WriteReplay.UNCONDITIONAL) {
+                db.writeBatch(
+                    catalog,
+                    "view-create",
+                    replay = WriteReplay.UNCONDITIONAL,
+                    commitLock = CommitLockPath.DDL,
+                ) {
                     if (d.forUpdate().isNotEmpty()) {
                         query(
                             """
@@ -493,18 +499,26 @@ class MetadataDbViewBackend(
         namespaceFence?.checkRead(ns) {
             HoglakeException.NotFound("namespace '$namespace' in catalog '$catalog'")
         }
-        var bounded = limit.coerceIn(1, 1000)
-        var extraAfterBudget = false
+        val bounded = limit.coerceIn(1, 1000)
         val afterClause = if (after != null) "AND name > :after" else ""
         if (maxResponseBytes != null) {
-            val sizeParams =
+            val budget = maxResponseBytes.toLong()
+            val nameBytes = d.byteLength("name")
+            val dialectBytes = d.byteLength("dialect")
+            val sqlBytes = d.byteLength("sql")
+            val params =
                 buildMap<String, Any?> {
                     put("catalogId", catalogId)
                     put("nsId", ns.namespaceId)
                     if (after != null) put("after", after)
                     put("limit", bounded + 1)
+                    put("overhead", ViewResponseBudget.MIN_VIEW_JSON_OVERHEAD)
+                    put("budget", budget)
                 }
-            val sizeResults =
+            // Size and load SQL in ONE consistent read snapshot so a concurrent
+            // replacement or drop cannot slip between sizing and fetch, while
+            // still nulling out SQL for rows past the budget.
+            val batchResults =
                 db.readBatch(catalog) {
                     if (namespaceFence != null) {
                         query(
@@ -520,50 +534,57 @@ class MetadataDbViewBackend(
                     }
                     query(
                         """
-                        SELECT name,
-                               ${d.byteLength(
-                            "name",
-                        )} + ${d.byteLength("dialect")} + ${d.byteLength("sql")} AS est_bytes
-                          FROM hog_view
-                         WHERE catalog_id = :catalogId
-                           AND namespace_id = :nsId
-                           AND end_snapshot IS NULL
-                           $afterClause
+                        SELECT view_id, view_uuid, name, dialect,
+                               CASE WHEN cum_bytes <= :budget THEN sql ELSE NULL END AS sql,
+                               est_bytes, cum_bytes
+                          FROM (
+                              SELECT view_id, view_uuid, name, dialect, sql, est_bytes,
+                                     SUM(est_bytes + :overhead) OVER (
+                                         ORDER BY name ASC
+                                         ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+                                     ) AS cum_bytes
+                                FROM (
+                                    SELECT view_id, view_uuid, name, dialect, sql,
+                                           $nameBytes + $dialectBytes + $sqlBytes AS est_bytes
+                                      FROM hog_view
+                                     WHERE catalog_id = :catalogId
+                                       AND namespace_id = :nsId
+                                       AND end_snapshot IS NULL
+                                       $afterClause
+                                     ORDER BY name ASC
+                                     LIMIT :limit
+                                ) page_rows
+                          ) sized
                          ORDER BY name ASC
-                         LIMIT :limit
                         """,
-                        sizeParams,
+                        params,
                     )
                 }
-            val sizeRows =
+            val rows =
                 if (namespaceFence != null) {
                     val rechecked =
-                        sizeResults[0].firstRow()?.let(MetadataDbFences::mapNamespace)
+                        batchResults[0].firstRow()?.let(MetadataDbFences::mapNamespace)
                             ?: throw HoglakeException.NotFound("namespace '$namespace' in catalog '$catalog'")
                     namespaceFence.checkRead(rechecked) {
                         HoglakeException.NotFound("namespace '$namespace' in catalog '$catalog'")
                     }
-                    sizeResults[1].rows
+                    batchResults[1].rows
                 } else {
-                    sizeResults[0].rows
+                    batchResults[0].rows
                 }
-            if (sizeRows.isEmpty()) return ViewPage(emptyList(), false, null)
-            val budget = maxResponseBytes.toLong()
-            var used = 0L
-            var fit = 0
-            for (row in sizeRows.take(bounded)) {
-                val viewName = row.string("name")
-                val est = row.long("est_bytes") + ViewResponseBudget.MIN_VIEW_JSON_OVERHEAD
-                if (fit > 0 && used + est > budget) break
-                if (est > budget) {
-                    val hasMore = sizeRows.size > 1
-                    return ViewPage(emptyList(), hasMore, if (hasMore) viewName else null)
+            if (rows.isEmpty()) return ViewPage(emptyList(), false, null)
+            val chosen = mutableListOf<ViewInfo>()
+            for (row in rows.take(bounded)) {
+                val cum = row.long("cum_bytes")
+                if (chosen.isNotEmpty() && cum > budget) break
+                if (cum > budget) {
+                    val hasMore = rows.size > 1
+                    return ViewPage(emptyList(), hasMore, if (hasMore) row.string("name") else null)
                 }
-                used += est
-                fit++
+                chosen += mapView(ns.name, row)
             }
-            extraAfterBudget = sizeRows.size > fit
-            bounded = fit
+            val hasMore = rows.size > chosen.size
+            return ViewPage(chosen, hasMore, if (hasMore) chosen.lastOrNull()?.name else null)
         }
 
         val pageParams =
@@ -571,7 +592,7 @@ class MetadataDbViewBackend(
                 put("catalogId", catalogId)
                 put("nsId", ns.namespaceId)
                 if (after != null) put("after", after)
-                put("limit", if (maxResponseBytes != null) bounded else bounded + 1)
+                put("limit", bounded + 1)
             }
         val pageResults =
             db.readBatch(catalog) {
@@ -615,7 +636,7 @@ class MetadataDbViewBackend(
             }
         val views = viewRows.map { mapView(ns.name, it) }
         val page = views.take(bounded)
-        val hasMore = if (maxResponseBytes != null) extraAfterBudget else views.size > bounded
+        val hasMore = views.size > bounded
         return ViewPage(page, hasMore, if (hasMore) page.lastOrNull()?.name else null)
     }
 
@@ -655,7 +676,12 @@ class MetadataDbViewBackend(
 
             var allocIdx = -1
             val results =
-                db.writeBatch(catalog, "view-drop", replay = WriteReplay.UNCONDITIONAL) {
+                db.writeBatch(
+                    catalog,
+                    "view-drop",
+                    replay = WriteReplay.UNCONDITIONAL,
+                    commitLock = CommitLockPath.DROP,
+                ) {
                     if (d.forUpdate().isNotEmpty()) {
                         query(
                             """
@@ -844,7 +870,12 @@ class MetadataDbViewBackend(
             val newUuid = UUID.randomUUID()
             var allocIdx = -1
             val results =
-                db.writeBatch(catalog, "view-rename", replay = WriteReplay.UNCONDITIONAL) {
+                db.writeBatch(
+                    catalog,
+                    "view-rename",
+                    replay = WriteReplay.UNCONDITIONAL,
+                    commitLock = CommitLockPath.DDL,
+                ) {
                     if (d.forUpdate().isNotEmpty()) {
                         query(
                             """

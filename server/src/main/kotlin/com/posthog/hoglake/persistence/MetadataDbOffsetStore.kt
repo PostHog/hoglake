@@ -5,6 +5,7 @@ import com.posthog.hoglake.db.MetadataRow
 import com.posthog.hoglake.model.ConsumerOffset
 import com.posthog.hoglake.model.ConsumerTableOffset
 import com.posthog.hoglake.model.HoglakeException
+import com.posthog.hoglake.model.WriteReplay
 import java.util.UUID
 
 /**
@@ -33,7 +34,7 @@ class MetadataDbOffsetStore(
         val d = db.dialect
         var upsertIdx = -1
         val results =
-            db.writeBatch(catalog, "offset-upsert") {
+            db.writeBatch(catalog, "offset-upsert", replay = WriteReplay.UNCONDITIONAL) {
                 upsertIdx =
                     query(
                         """
@@ -79,23 +80,7 @@ class MetadataDbOffsetStore(
         val boundUuid = d.bindUuid(tableUuid)
         var upsertIdx = -1
         val results =
-            db.writeBatch(catalog, "offset-commit") {
-                expectZero(
-                    """
-                    SELECT COUNT(*) FROM hog_consumer_offset
-                     WHERE catalog_id = :catalogId
-                       AND consumer_id = :consumerId
-                       AND table_uuid = :tableUuid
-                       AND committed_snapshot > :snapshotId
-                    """,
-                    mapOf(
-                        "catalogId" to catalogId,
-                        "consumerId" to consumerId,
-                        "tableUuid" to boundUuid,
-                        "snapshotId" to snapshotId,
-                    ),
-                    onFailure = onRegression,
-                )
+            db.writeBatch(catalog, "offset-commit", replay = WriteReplay.UNCONDITIONAL) {
                 upsertIdx =
                     query(
                         """
@@ -115,6 +100,25 @@ class MetadataDbOffsetStore(
                             "snapshotId" to snapshotId,
                         ),
                     )
+                // Guard AFTER the upsert so if a concurrent PostgreSQL writer won the
+                // race and inserted a higher offset, this batch aborts and rolls back
+                // BEFORE deleting any ancestor offsets.
+                expectOne(
+                    """
+                    SELECT COUNT(*) FROM hog_consumer_offset
+                     WHERE catalog_id = :catalogId
+                       AND consumer_id = :consumerId
+                       AND table_uuid = :tableUuid
+                       AND committed_snapshot = :snapshotId
+                    """,
+                    mapOf(
+                        "catalogId" to catalogId,
+                        "consumerId" to consumerId,
+                        "tableUuid" to boundUuid,
+                        "snapshotId" to snapshotId,
+                    ),
+                    onFailure = onRegression,
+                )
                 query(
                     RELEASE_ANCESTORS_SQL,
                     mapOf(
@@ -159,19 +163,31 @@ class MetadataDbOffsetStore(
 
     /**
      * Forward all-consumer release-on-reconcile sweep (used by snapshot expiry).
+     * Runs in bounded batches so result rows stay small under Hoglite's
+     * transaction result-size cap regardless of backlog depth.
      */
-    fun releaseSupersededOffsets(catalog: String): Int {
+    fun releaseSupersededOffsets(
+        catalog: String,
+        batchSize: Int = SWEEP_BATCH_SIZE,
+    ): Int {
+        require(batchSize > 0) { "batchSize must be positive (got $batchSize)" }
         val catalogId = db.resolveCatalogId(catalog)
-        var deleteIdx = -1
-        val results =
-            db.writeBatch(catalog, "offset-release-superseded") {
-                deleteIdx =
-                    query(
-                        RELEASE_SUPERSEDED_SQL,
-                        mapOf("catalogId" to catalogId),
-                    )
-            }
-        return results[deleteIdx].rows.size
+        var total = 0
+        while (true) {
+            var deleteIdx = -1
+            val results =
+                db.writeBatch(catalog, "offset-release-superseded") {
+                    deleteIdx =
+                        query(
+                            RELEASE_SUPERSEDED_BATCH_SQL,
+                            mapOf("catalogId" to catalogId, "batchSize" to batchSize),
+                        )
+                }
+            val deleted = results[deleteIdx].rows.size
+            total += deleted
+            if (deleted < batchSize) break
+        }
+        return total
     }
 
     fun find(
@@ -275,6 +291,8 @@ class MetadataDbOffsetStore(
         )
 
     private companion object {
+        private const val SWEEP_BATCH_SIZE: Int = 500
+
         private const val RELEASE_ANCESTORS_SQL: String =
             """
             WITH RECURSIVE ancestors AS (
@@ -299,7 +317,7 @@ class MetadataDbOffsetStore(
              RETURNING 1
             """
 
-        private const val RELEASE_SUPERSEDED_SQL: String =
+        private const val RELEASE_SUPERSEDED_BATCH_SQL: String =
             """
             WITH RECURSIVE lineage AS (
                 SELECT o.consumer_id,
@@ -320,20 +338,25 @@ class MetadataDbOffsetStore(
                     ON n.catalog_id = :catalogId
                    AND n.replaced_table_id = l.table_id
                    AND n.created_snapshot > l.created_snapshot
+            ),
+            victims AS (
+                SELECT DISTINCT l.consumer_id, l.origin_uuid
+                  FROM lineage l
+                  JOIN hog_consumer_offset reconciled
+                    ON reconciled.catalog_id = :catalogId
+                   AND reconciled.consumer_id = l.consumer_id
+                   AND reconciled.table_uuid = l.table_uuid
+                 WHERE l.table_uuid <> l.origin_uuid
+                   AND reconciled.committed_snapshot >= l.created_snapshot
+                 LIMIT :batchSize
             )
             DELETE FROM hog_consumer_offset
              WHERE catalog_id = :catalogId
                AND EXISTS (
                    SELECT 1
-                     FROM lineage l
-                     JOIN hog_consumer_offset reconciled
-                       ON reconciled.catalog_id = :catalogId
-                      AND reconciled.consumer_id = l.consumer_id
-                      AND reconciled.table_uuid = l.table_uuid
-                    WHERE l.consumer_id = hog_consumer_offset.consumer_id
-                      AND l.origin_uuid = hog_consumer_offset.table_uuid
-                      AND l.table_uuid <> hog_consumer_offset.table_uuid
-                      AND reconciled.committed_snapshot >= l.created_snapshot
+                     FROM victims v
+                    WHERE v.consumer_id = hog_consumer_offset.consumer_id
+                      AND v.origin_uuid = hog_consumer_offset.table_uuid
                )
              RETURNING 1
             """

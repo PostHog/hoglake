@@ -9,12 +9,13 @@ import com.posthog.hoglake.persistence.MetadataDbMaintenanceRunStore
 
 /**
  * Shared [MaintenanceStatusStorage] backed by [MetadataDb] on the converged
- * `hog_*` schema.
+ * `hog_*` schema for single-tenant backends (such as converged Hoglite).
  *
  * Reads catalog options/head, indexed live maintenance backlogs (`hog_data_file`
  * and `hog_file_removal`), latest runs per task, and recent loop timestamps in
- * one consistent [MetadataDb.readBatch] snapshot. Works identically on
- * PostgreSQL and converged SQLite.
+ * one consistent [MetadataDb.readBatch] snapshot. Multi-tenant PostgreSQL
+ * deployments keep [PostgresMaintenanceStatusStorage] (backed by
+ * [MaintenanceSummarySampler]) so dashboard reads never scan large manifests.
  */
 internal class MetadataDbMaintenanceStatusStorage(
     private val db: MetadataDb,

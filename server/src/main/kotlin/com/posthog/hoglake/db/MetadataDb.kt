@@ -10,6 +10,8 @@ import com.posthog.hoglake.hoglite.HogliteTx
 import com.posthog.hoglake.model.HoglakeException
 import com.posthog.hoglake.model.WriteReplay
 import com.posthog.hoglake.persistence.CatalogRepo
+import com.posthog.hoglake.persistence.CommitLockPath
+import com.posthog.hoglake.persistence.Locks
 import com.posthog.hoglake.persistence.Pg
 import com.posthog.hoglake.persistence.bindBigintArrayOrNull
 import org.jdbi.v3.core.Handle
@@ -449,6 +451,7 @@ interface MetadataDb {
         txidPrefix: String,
         replay: WriteReplay = WriteReplay.CONVERGES,
         fenced: Boolean = true,
+        commitLock: CommitLockPath? = null,
         block: MetadataTxBuilder.() -> Unit,
     ): List<MetadataResult>
 }
@@ -492,12 +495,17 @@ class PostgresMetadataDb(
         txidPrefix: String,
         replay: WriteReplay,
         fenced: Boolean,
+        commitLock: CommitLockPath?,
         block: MetadataTxBuilder.() -> Unit,
     ): List<MetadataResult> {
         val tx = MetadataTxBuilder().apply(block)
         require(tx.size > 0) { "writeBatch requires at least one statement" }
         return try {
             jdbi.inTransactionUnchecked { h ->
+                if (commitLock != null) {
+                    val cat = CatalogRepo.require(h, catalog)
+                    acquireCommitLock(h, cat.catalogId, cat.name, commitLock)
+                }
                 executeTxOnHandle(h, tx)
             }
         } catch (e: UnableToExecuteStatementException) {
@@ -507,6 +515,31 @@ class PostgresMetadataDb(
             throw e
         }
     }
+
+    private fun acquireCommitLock(
+        handle: Handle,
+        catalogId: Long,
+        catalog: String,
+        path: CommitLockPath,
+    ) {
+        when (path) {
+            CommitLockPath.DDL -> acquireDdlCommitLock(handle, catalogId, catalog)
+            CommitLockPath.DROP -> acquireDropCommitLock(handle, catalogId, catalog)
+            else -> throw UnsupportedOperationException("MetadataDb commit lock path not yet wired: $path")
+        }
+    }
+
+    private fun acquireDdlCommitLock(
+        handle: Handle,
+        catalogId: Long,
+        catalog: String,
+    ) = Locks.acquireCatalogCommitLock(handle, catalogId, catalog, CommitLockPath.DDL)
+
+    private fun acquireDropCommitLock(
+        handle: Handle,
+        catalogId: Long,
+        catalog: String,
+    ) = Locks.acquireCatalogCommitLock(handle, catalogId, catalog, CommitLockPath.DROP)
 
     /**
      * Execute a [MetadataTxBuilder] on an already-open JDBI [Handle] (for callers
@@ -575,6 +608,7 @@ class PostgresMetadataDb(
                 null -> statement.bindNull(name, Types.OTHER)
                 is TypedNull -> statement.bindNull(name, value.sqlType)
                 is BigintArrayParam -> statement.bindBigintArrayOrNull(name, value.values)
+                is StringArrayParam -> statement.bindArray(name, String::class.java, value.values)
                 is Instant -> statement.bind(name, PostgresSqlDialect.bindInstant(value))
                 else -> statement.bind(name, value)
             }
@@ -653,6 +687,7 @@ class HogliteMetadataDb(
         txidPrefix: String,
         replay: WriteReplay,
         fenced: Boolean,
+        commitLock: CommitLockPath?,
         block: MetadataTxBuilder.() -> Unit,
     ): List<MetadataResult> {
         val tx = MetadataTxBuilder().apply(block)

@@ -1,8 +1,10 @@
 package com.posthog.hoglake.service
 
+import com.posthog.hoglake.db.DbEngine
 import com.posthog.hoglake.db.MetadataDb
 import com.posthog.hoglake.db.MetadataRow
 import com.posthog.hoglake.db.SqlDialect
+import com.posthog.hoglake.db.StringArrayParam
 import com.posthog.hoglake.model.HoglakeException
 import com.posthog.hoglake.model.pathStaysUnder
 import com.posthog.hoglake.store.NamespaceFence
@@ -158,7 +160,7 @@ class MetadataDbUploadBackend(
             }
             val d = db.dialect
             val boundOwner = d.bindUuid(owner)
-            val chunks = paths.distinct().chunked(PATH_IN_CHUNK_SIZE)
+            val distinctPaths = paths.distinct()
             val updateIndices = mutableListOf<Int>()
             val results =
                 db.writeBatch(catalog, "upload-abandon") {
@@ -166,27 +168,26 @@ class MetadataDbUploadBackend(
                         "SELECT COUNT(*) FROM hog_catalog WHERE catalog_id = :catalogId AND name = :catalog",
                         mapOf("catalogId" to catalogId, "catalog" to catalog),
                     ) { HoglakeException.NotFound("catalog '$catalog'") }
-                    for (chunk in chunks) {
-                        val params =
-                            buildMap<String, Any?>(chunk.size + 2) {
-                                put("catalogId", catalogId)
-                                put("owner", boundOwner)
-                                chunk.forEachIndexed { i, p -> put("p$i", p) }
-                            }
-                        val placeholders = chunk.indices.joinToString(", ") { ":p$it" }
-                        if (d.forUpdate().isNotEmpty()) {
-                            query(
-                                """
-                                SELECT upload_id FROM hog_upload
-                                 WHERE catalog_id = :catalogId
-                                   AND owner = :owner
-                                   AND state = 'active'
-                                   AND path IN ($placeholders)
-                                 ORDER BY upload_id${d.forUpdate()}
-                                """,
-                                params,
-                            )
-                        }
+                    if (d.engine == DbEngine.POSTGRES) {
+                        // Lock all matching rows for the entire request in catalog-wide
+                        // upload_id order in one pass so multi-chunk requests cannot
+                        // deadlock with concurrent renew/register transactions.
+                        query(
+                            """
+                            SELECT upload_id FROM hog_upload
+                             WHERE catalog_id = :catalogId
+                               AND owner = :owner
+                               AND state = 'active'
+                               AND path = ANY(:paths)
+                             ORDER BY upload_id
+                             FOR NO KEY UPDATE
+                            """,
+                            mapOf(
+                                "catalogId" to catalogId,
+                                "owner" to boundOwner,
+                                "paths" to StringArrayParam(distinctPaths),
+                            ),
+                        )
                         updateIndices +=
                             execute(
                                 """
@@ -195,10 +196,36 @@ class MetadataDbUploadBackend(
                                  WHERE catalog_id = :catalogId
                                    AND owner = :owner
                                    AND state = 'active'
-                                   AND path IN ($placeholders)
+                                   AND path = ANY(:paths)
                                 """,
-                                params,
+                                mapOf(
+                                    "catalogId" to catalogId,
+                                    "owner" to boundOwner,
+                                    "paths" to StringArrayParam(distinctPaths),
+                                ),
                             )
+                    } else {
+                        for (chunk in distinctPaths.chunked(PATH_IN_CHUNK_SIZE)) {
+                            val params =
+                                buildMap<String, Any?>(chunk.size + 2) {
+                                    put("catalogId", catalogId)
+                                    put("owner", boundOwner)
+                                    chunk.forEachIndexed { i, p -> put("p$i", p) }
+                                }
+                            val placeholders = chunk.indices.joinToString(", ") { ":p$it" }
+                            updateIndices +=
+                                execute(
+                                    """
+                                    UPDATE hog_upload
+                                       SET state = 'abandoned'
+                                     WHERE catalog_id = :catalogId
+                                       AND owner = :owner
+                                       AND state = 'active'
+                                       AND path IN ($placeholders)
+                                    """,
+                                    params,
+                                )
+                        }
                     }
                 }
             updateIndices.sumOf { results[it].affected.toInt() }
