@@ -1,6 +1,7 @@
 package com.posthog.hoglake.service
 
 import com.posthog.hoglake.Config
+import com.posthog.hoglake.db.DbEngine
 import com.posthog.hoglake.db.MetadataDb
 import com.posthog.hoglake.model.CleanupResult
 import com.posthog.hoglake.model.HoglakeException
@@ -80,7 +81,16 @@ class MetadataDbCleanupBackend(
         }
         val cat = reader.requireCatalog(catalog)
         val cid = cat.catalogId
-        val expectedDataPath = resolveExpectedDataPath?.invoke(catalog, cat) ?: cat.dataPath
+        val expectedDataPath =
+            if (resolveExpectedDataPath != null) {
+                resolveExpectedDataPath.invoke(catalog, cat)
+            } else if (db.dialect.engine == DbEngine.SQLITE) {
+                throw HoglakeException.DataPathUnverified(
+                    "cleanup requires a verified trusted data_path resolver on single-tenant SQLite",
+                )
+            } else {
+                cat.dataPath
+            }
         val dataPathPrefix = expectedDataPath.trimEnd('/') + "/"
         val worker = "$workerIdPrefix:${UUID.randomUUID()}"
         val objects = removalStore.forCatalog(catalog, expectedDataPath)
@@ -288,77 +298,85 @@ class MetadataDbCleanupBackend(
         staging: Boolean,
         afterId: Long,
     ): List<CleanupEntry> {
-        val now = Instant.now()
-        val leaseCutoff = now.minusSeconds(claimLeaseSeconds)
         val reasonClause =
             if (staging) {
                 "reason = 'compaction_staging' AND scheduled_at < :stagingCutoff"
             } else {
                 "reason <> 'compaction_staging'"
             }
-        val candParams =
-            buildMap<String, Any?> {
-                put("cid", cid)
-                put("leaseCutoff", leaseCutoff)
-                put("afterId", afterId)
-                put("want", want)
-                if (staging) put("stagingCutoff", now.minusSeconds(stagingGraceSeconds))
-            }
-        val candidates =
-            db.query(
-                catalog,
-                """
-                SELECT removal_id
-                  FROM hog_file_removal
-                 WHERE catalog_id = :cid
-                   AND drained_at IS NULL
-                   AND $reasonClause
-                   AND (claimed_at IS NULL OR claimed_at < :leaseCutoff)
-                   AND removal_id > :afterId
-                 ORDER BY removal_id ASC
-                 LIMIT :want
-                """,
-                candParams,
-            ).rows
-        if (candidates.isEmpty()) return emptyList()
-        val ids = candidates.map { it.long("removal_id") }
-        val idList = ids.joinToString(",")
-        var acquiredIdx = -1
-        val results =
-            db.writeBatch(catalog, "cleanup-claim") {
-                execute(
+        var cursorAfter = afterId
+        for (attempt in 0 until MAX_CONTESTED_CLAIM_RETRIES) {
+            val now = Instant.now()
+            val leaseCutoff = now.minusSeconds(claimLeaseSeconds)
+            val candParams =
+                buildMap<String, Any?> {
+                    put("cid", cid)
+                    put("leaseCutoff", leaseCutoff)
+                    put("afterId", cursorAfter)
+                    put("want", want)
+                    if (staging) put("stagingCutoff", now.minusSeconds(stagingGraceSeconds))
+                }
+            val candidates =
+                db.query(
+                    catalog,
                     """
-                    UPDATE hog_file_removal
-                       SET claimed_at = :now, claimed_by = :worker
+                    SELECT removal_id
+                      FROM hog_file_removal
                      WHERE catalog_id = :cid
-                       AND removal_id IN ($idList)
                        AND drained_at IS NULL
+                       AND $reasonClause
                        AND (claimed_at IS NULL OR claimed_at < :leaseCutoff)
+                       AND removal_id > :afterId
+                     ORDER BY removal_id ASC
+                     LIMIT :want
                     """,
-                    mapOf("cid" to cid, "now" to now, "worker" to worker, "leaseCutoff" to leaseCutoff),
-                )
-                acquiredIdx =
-                    query(
+                    candParams,
+                ).rows
+            if (candidates.isEmpty()) return emptyList()
+            val ids = candidates.map { it.long("removal_id") }
+            val idList = ids.joinToString(",")
+            var acquiredIdx = -1
+            val results =
+                db.writeBatch(catalog, "cleanup-claim") {
+                    execute(
                         """
-                        SELECT removal_id, path, reason
-                          FROM hog_file_removal
+                        UPDATE hog_file_removal
+                           SET claimed_at = :now, claimed_by = :worker
                          WHERE catalog_id = :cid
-                           AND claimed_by = :worker
-                           AND claimed_at = :now
-                           AND drained_at IS NULL
                            AND removal_id IN ($idList)
-                         ORDER BY removal_id ASC
+                           AND drained_at IS NULL
+                           AND (claimed_at IS NULL OR claimed_at < :leaseCutoff)
                         """,
-                        mapOf("cid" to cid, "worker" to worker, "now" to now),
+                        mapOf("cid" to cid, "now" to now, "worker" to worker, "leaseCutoff" to leaseCutoff),
                     )
-            }
-        return results[acquiredIdx].rows.map { r ->
-            CleanupEntry(
-                removalId = r.long("removal_id"),
-                path = r.string("path"),
-                reason = r.stringOrNull("reason"),
-            )
+                    acquiredIdx =
+                        query(
+                            """
+                            SELECT removal_id, path, reason
+                              FROM hog_file_removal
+                             WHERE catalog_id = :cid
+                               AND claimed_by = :worker
+                               AND claimed_at = :now
+                               AND drained_at IS NULL
+                               AND removal_id IN ($idList)
+                             ORDER BY removal_id ASC
+                            """,
+                            mapOf("cid" to cid, "worker" to worker, "now" to now),
+                        )
+                }
+            val acquired =
+                results[acquiredIdx].rows.map { r ->
+                    CleanupEntry(
+                        removalId = r.long("removal_id"),
+                        path = r.string("path"),
+                        reason = r.stringOrNull("reason"),
+                    )
+                }
+            if (acquired.isNotEmpty() || candidates.size < want) return acquired
+            // Contested batch taken by a sibling worker; advance cursor past those IDs and retry.
+            cursorAfter = ids.max()
         }
+        return emptyList()
     }
 
     private fun releaseClaims(
@@ -562,6 +580,12 @@ class MetadataDbCleanupBackend(
         try {
             val cutoff = Instant.now().minusSeconds(removalLedgerRetentionSeconds)
             val deadline = System.nanoTime() + LEDGER_PURGE_BUDGET_MS * 1_000_000
+            val orderClause =
+                if (db.dialect.engine == DbEngine.POSTGRES) {
+                    "ORDER BY removal_id ASC"
+                } else {
+                    "ORDER BY drained_at ASC, removal_id ASC"
+                }
             while (System.nanoTime() < deadline) {
                 val gone =
                     db.writeBatch(catalog, "cleanup-drained") {
@@ -574,7 +598,7 @@ class MetadataDbCleanupBackend(
                                     WHERE catalog_id = :cid
                                       AND drained_at IS NOT NULL
                                       AND drained_at < :cutoff
-                                    ORDER BY drained_at ASC, removal_id ASC
+                                    $orderClause
                                     LIMIT :page
                                )
                             """,
@@ -600,6 +624,7 @@ class MetadataDbCleanupBackend(
         private const val DEFAULT_CLAIM_LEASE_SECONDS: Long = 900L
         private const val DEFAULT_STAGING_GRACE_SECONDS: Long = 3_600L
         private const val DEFAULT_SUB_BATCH_SIZE: Int = 1_000
+        private const val MAX_CONTESTED_CLAIM_RETRIES: Int = 3
         private const val LEDGER_PURGE_PAGE: Int = CleanupService.LEDGER_PURGE_PAGE
         private const val LEDGER_PURGE_BUDGET_MS: Long = CleanupService.LEDGER_PURGE_BUDGET_MS
         private const val RECEIPT_FLOOR_CEILING_SECONDS: Long = CleanupService.RECEIPT_FLOOR_CEILING_SECONDS

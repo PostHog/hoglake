@@ -1,5 +1,6 @@
 package com.posthog.hoglake.service
 
+import com.posthog.hoglake.db.DbEngine
 import com.posthog.hoglake.db.MetadataDb
 import com.posthog.hoglake.hoglite.HogliteCatalogStore
 import com.posthog.hoglake.model.ExpiryResult
@@ -10,6 +11,7 @@ import com.posthog.hoglake.observability.Audit
 import com.posthog.hoglake.persistence.CommitLockPath
 import com.posthog.hoglake.persistence.MetadataDbCatalogReader
 import com.posthog.hoglake.persistence.MetadataDbMaintenanceRunStore
+import com.posthog.hoglake.persistence.MetadataDbOffsetStore
 import io.github.oshai.kotlinlogging.KotlinLogging
 import java.time.DateTimeException
 
@@ -33,6 +35,7 @@ class MetadataDbExpiryBackend(
 ) : ExpiryBackend {
     private val reader = MetadataDbCatalogReader(db)
     private val runs = MetadataDbMaintenanceRunStore(db)
+    private val offsets = MetadataDbOffsetStore(db)
     private val log = KotlinLogging.logger {}
 
     init {
@@ -134,50 +137,8 @@ class MetadataDbExpiryBackend(
         val cid = pre.catalogId
         val d = db.dialect
 
-        // Release consumer offsets superseded by a replacement table lineage.
-        // Uses ` RETURNING 1` (with leading & trailing spaces) so both PG and Hoglite return row counts.
-        val released =
-            db.writeBatch(catalog, "expiry-release") {
-                query(
-                    """
-                    WITH RECURSIVE lineage AS (
-                        SELECT o.consumer_id,
-                               o.table_uuid AS origin_uuid,
-                               t.table_id,
-                               t.table_uuid,
-                               t.created_snapshot
-                          FROM hog_consumer_offset o
-                          JOIN hog_table t
-                            ON t.catalog_id = o.catalog_id AND t.table_uuid = o.table_uuid
-                         WHERE o.catalog_id = :cid
-                           AND t.dropped_snapshot IS NOT NULL
-                        UNION ALL
-                        SELECT l.consumer_id, l.origin_uuid,
-                               n.table_id, n.table_uuid, n.created_snapshot
-                          FROM lineage l
-                          JOIN hog_table n
-                            ON n.catalog_id = :cid
-                           AND n.replaced_table_id = l.table_id
-                           AND n.created_snapshot > l.created_snapshot
-                    )
-                    DELETE FROM hog_consumer_offset
-                     WHERE catalog_id = :cid
-                       AND EXISTS (
-                           SELECT 1
-                             FROM lineage l
-                             JOIN hog_consumer_offset reconciled
-                               ON reconciled.catalog_id = :cid
-                              AND reconciled.consumer_id = l.consumer_id
-                              AND reconciled.table_uuid = l.table_uuid
-                            WHERE l.consumer_id = hog_consumer_offset.consumer_id
-                              AND l.origin_uuid = hog_consumer_offset.table_uuid
-                              AND l.table_uuid <> hog_consumer_offset.table_uuid
-                              AND reconciled.committed_snapshot >= l.created_snapshot
-                       ) RETURNING 1
-                    """,
-                    mapOf("cid" to cid),
-                )
-            }[0].rows.size.toLong()
+        // Release consumer offsets superseded by a replacement table lineage in bounded pages.
+        val released = offsets.releaseSupersededOffsets(catalog).toLong()
 
         val retention =
             pre.snapshotRetentionSeconds
@@ -241,6 +202,13 @@ class MetadataDbExpiryBackend(
         var snapshotsIdx = -1
         val results =
             db.writeBatch(catalog, "expiry-advance", commitLock = CommitLockPath.EXPIRY) {
+                // Serialize with options PATCH / policy writers locking hog_catalog on PostgreSQL.
+                if (d.forUpdate().isNotEmpty()) {
+                    query(
+                        "SELECT catalog_id FROM hog_catalog WHERE catalog_id = :cid${d.forUpdate()}",
+                        mapOf("cid" to cid),
+                    )
+                }
                 expectScalarInt(
                     pre.earliestSnapshotId,
                     "SELECT earliest_snapshot_id FROM hog_catalog WHERE catalog_id = :cid",
@@ -366,7 +334,14 @@ class MetadataDbExpiryBackend(
 
         fun overBudget() = (System.nanoTime() - started) / 1_000_000 >= purgeWindowMs
 
+        // On serial SQLite, deduplicate against remaining references atomically inside /tx.
+        // On concurrent PostgreSQL, queue removed paths unconditionally so concurrent expiry
+        // and retirement sweeps removing distinct references can never both skip queueing;
+        // CleanupDrainExecutor rechecks live/historical references before any object delete.
+        val dedupOnSqlite = d.engine == DbEngine.SQLITE
+
         // Arm 1: superseded DVs whose own end_snapshot <= floor.
+        var arm1Failed = false
         while (true) {
             if (overBudget()) {
                 truncated = true
@@ -389,6 +364,7 @@ class MetadataDbExpiryBackend(
                     ).rows
                 }.getOrElse {
                     failures++
+                    arm1Failed = true
                     truncated = true
                     break
                 }
@@ -397,6 +373,30 @@ class MetadataDbExpiryBackend(
             val victimIds = ids.joinToString(",")
             recovering {
                 var deletedIdx = -1
+                val dvDedupClause =
+                    if (dedupOnSqlite) {
+                        """
+                         WHERE NOT EXISTS (
+                             SELECT 1 FROM hog_data_file o WHERE o.catalog_id = :cid AND o.path = r.path
+                         )
+                           AND NOT EXISTS (
+                               SELECT 1 FROM hog_delete_file o
+                                WHERE o.catalog_id = :cid
+                                  AND o.path = r.path
+                                  AND NOT (
+                                      o.delete_file_id IN ($victimIds)
+                                      AND o.end_snapshot IS NOT NULL
+                                      AND o.end_snapshot <= :floor
+                                  )
+                           )
+                           AND NOT EXISTS (
+                               SELECT 1 FROM hog_upload u
+                                WHERE u.catalog_id = :cid AND u.path = r.path AND u.state = 'active'
+                           )
+                        """
+                    } else {
+                        ""
+                    }
                 val res =
                     db.writeBatch(catalog, "expiry-purge-dv") {
                         execute(
@@ -410,23 +410,7 @@ class MetadataDbExpiryBackend(
                                      AND end_snapshot IS NOT NULL
                                      AND end_snapshot <= :floor
                               ) r
-                             WHERE NOT EXISTS (
-                                 SELECT 1 FROM hog_data_file o WHERE o.catalog_id = :cid AND o.path = r.path
-                             )
-                               AND NOT EXISTS (
-                                   SELECT 1 FROM hog_delete_file o
-                                    WHERE o.catalog_id = :cid
-                                      AND o.path = r.path
-                                      AND NOT (
-                                          o.delete_file_id IN ($victimIds)
-                                          AND o.end_snapshot IS NOT NULL
-                                          AND o.end_snapshot <= :floor
-                                      )
-                               )
-                               AND NOT EXISTS (
-                                   SELECT 1 FROM hog_upload u
-                                    WHERE u.catalog_id = :cid AND u.path = r.path AND u.state = 'active'
-                               )
+                            $dvDedupClause
                             """,
                             mapOf("cid" to cid, "floor" to floor),
                         )
@@ -445,15 +429,18 @@ class MetadataDbExpiryBackend(
                 deleteRows += res[deletedIdx].affected
             }.onFailure {
                 failures++
+                arm1Failed = true
                 truncated = true
             }
-            if (failures > 0) break
+            if (arm1Failed) break
             pages++
             if (ids.size < purgePage) break
         }
 
         // Arm 2: ended data files (and any riding DVs) whose end_snapshot <= floor.
-        while (!truncated) {
+        // Runs independently of an Arm 1 failure as long as purge budget remains.
+        var arm2Failed = false
+        while (true) {
             if (overBudget()) {
                 truncated = true
                 break
@@ -475,6 +462,7 @@ class MetadataDbExpiryBackend(
                     ).rows
                 }.getOrElse {
                     failures++
+                    arm2Failed = true
                     truncated = true
                     break
                 }
@@ -488,6 +476,52 @@ class MetadataDbExpiryBackend(
                     db.writeBatch(catalog, "expiry-purge-data") {
                         val victimsPredicate =
                             "o.data_file_id IN ($victimIds) AND o.end_snapshot IS NOT NULL AND o.end_snapshot <= :floor"
+                        val ridingDvDedupClause =
+                            if (dedupOnSqlite) {
+                                """
+                                 WHERE NOT EXISTS (
+                                     SELECT 1 FROM hog_data_file o
+                                      WHERE o.catalog_id = :cid AND o.path = r.path AND NOT ($victimsPredicate)
+                                 )
+                                   AND NOT EXISTS (
+                                       SELECT 1 FROM hog_delete_file o
+                                        WHERE o.catalog_id = :cid
+                                          AND o.path = r.path
+                                          AND o.data_file_id NOT IN (
+                                              SELECT data_file_id FROM hog_data_file
+                                               WHERE catalog_id = :cid
+                                                 AND data_file_id IN ($victimIds)
+                                                 AND end_snapshot IS NOT NULL
+                                                 AND end_snapshot <= :floor
+                                          )
+                                   )
+                                   AND NOT EXISTS (
+                                       SELECT 1 FROM hog_upload u
+                                        WHERE u.catalog_id = :cid AND u.path = r.path AND u.state = 'active'
+                                   )
+                                """
+                            } else {
+                                ""
+                            }
+                        val dataDedupClause =
+                            if (dedupOnSqlite) {
+                                """
+                                 WHERE NOT EXISTS (
+                                     SELECT 1 FROM hog_data_file o
+                                      WHERE o.catalog_id = :cid AND o.path = r.path AND NOT ($victimsPredicate)
+                                 )
+                                   AND NOT EXISTS (
+                                       SELECT 1 FROM hog_delete_file o
+                                        WHERE o.catalog_id = :cid AND o.path = r.path
+                                   )
+                                   AND NOT EXISTS (
+                                       SELECT 1 FROM hog_upload u
+                                        WHERE u.catalog_id = :cid AND u.path = r.path AND u.state = 'active'
+                                   )
+                                """
+                            } else {
+                                ""
+                            }
                         execute(
                             """
                             INSERT INTO hog_file_removal (catalog_id, path, file_kind, reason, scheduled_at)
@@ -502,26 +536,7 @@ class MetadataDbExpiryBackend(
                                      AND df.end_snapshot IS NOT NULL
                                      AND df.end_snapshot <= :floor
                               ) r
-                             WHERE NOT EXISTS (
-                                 SELECT 1 FROM hog_data_file o
-                                  WHERE o.catalog_id = :cid AND o.path = r.path AND NOT ($victimsPredicate)
-                             )
-                               AND NOT EXISTS (
-                                   SELECT 1 FROM hog_delete_file o
-                                    WHERE o.catalog_id = :cid
-                                      AND o.path = r.path
-                                      AND o.data_file_id NOT IN (
-                                          SELECT data_file_id FROM hog_data_file
-                                           WHERE catalog_id = :cid
-                                             AND data_file_id IN ($victimIds)
-                                             AND end_snapshot IS NOT NULL
-                                             AND end_snapshot <= :floor
-                                      )
-                               )
-                               AND NOT EXISTS (
-                                   SELECT 1 FROM hog_upload u
-                                    WHERE u.catalog_id = :cid AND u.path = r.path AND u.state = 'active'
-                               )
+                            $ridingDvDedupClause
                             """,
                             mapOf("cid" to cid, "floor" to floor),
                         )
@@ -551,18 +566,7 @@ class MetadataDbExpiryBackend(
                                      AND end_snapshot IS NOT NULL
                                      AND end_snapshot <= :floor
                               ) r
-                             WHERE NOT EXISTS (
-                                 SELECT 1 FROM hog_data_file o
-                                  WHERE o.catalog_id = :cid AND o.path = r.path AND NOT ($victimsPredicate)
-                             )
-                               AND NOT EXISTS (
-                                   SELECT 1 FROM hog_delete_file o
-                                    WHERE o.catalog_id = :cid AND o.path = r.path
-                               )
-                               AND NOT EXISTS (
-                                   SELECT 1 FROM hog_upload u
-                                    WHERE u.catalog_id = :cid AND u.path = r.path AND u.state = 'active'
-                               )
+                            $dataDedupClause
                             """,
                             mapOf("cid" to cid, "floor" to floor),
                         )
@@ -582,9 +586,10 @@ class MetadataDbExpiryBackend(
                 dataRows += res[deletedDataIdx].affected
             }.onFailure {
                 failures++
+                arm2Failed = true
                 truncated = true
             }
-            if (failures > 0) break
+            if (arm2Failed) break
             pages++
             if (ids.size < purgePage) break
         }

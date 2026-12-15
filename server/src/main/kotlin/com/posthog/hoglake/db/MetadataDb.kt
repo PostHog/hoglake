@@ -565,6 +565,7 @@ class PostgresMetadataDb(
         require(tx.size > 0) { "writeBatch requires at least one statement" }
         return try {
             jdbi.inTransactionUnchecked { h ->
+                applyPgDeadline(h)
                 if (commitLock != null || promoteStatsFence) {
                     val cat = CatalogRepo.require(h, catalog)
                     if (commitLock != null) {

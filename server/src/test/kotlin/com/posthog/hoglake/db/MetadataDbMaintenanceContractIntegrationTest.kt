@@ -1,6 +1,8 @@
 package com.posthog.hoglake.db
 
 import com.posthog.hoglake.model.ColType
+import com.posthog.hoglake.model.HoglakeException
+import com.posthog.hoglake.model.MaintenanceRunStatus
 import com.posthog.hoglake.model.MaintenanceTask
 import com.posthog.hoglake.model.MaintenanceTrigger
 import com.posthog.hoglake.persistence.MetadataDbMaintenanceRunStore
@@ -9,6 +11,7 @@ import com.posthog.hoglake.service.MetadataDbExpiryBackend
 import com.posthog.hoglake.service.MetadataDbRetirementBackend
 import com.posthog.hoglake.service.RemovalStore
 import org.assertj.core.api.Assertions.assertThat
+import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.junit.jupiter.api.Test
 import java.time.Instant
 import java.time.temporal.ChronoUnit
@@ -285,12 +288,18 @@ abstract class MetadataDbMaintenanceContractIntegrationTest {
                     liveDataPath,
                 ),
             )
+        if (d.engine == DbEngine.SQLITE) {
+            val unverified = MetadataDbCleanupBackend(db = db, removalStore = objects)
+            assertThatThrownBy { unverified.runOnce(catalog, batchSize = 50, trigger = MaintenanceTrigger.MANUAL) }
+                .isInstanceOf(HoglakeException.DataPathUnverified::class.java)
+        }
         val cleanup =
             MetadataDbCleanupBackend(
                 db = db,
                 removalStore = objects,
                 stagingGraceSeconds = 3_600L,
                 receiptRetentionSeconds = 7L * 24 * 60 * 60,
+                resolveExpectedDataPath = { _, cat -> cat.dataPath },
             )
         val clnRes = cleanup.runOnce(catalog, batchSize = 50, trigger = MaintenanceTrigger.MANUAL)
 
@@ -306,7 +315,8 @@ abstract class MetadataDbMaintenanceContractIntegrationTest {
         // Verify all 3 maintenance tasks recorded OK ledger rows!
         val runStore = MetadataDbMaintenanceRunStore(db)
         val runs = runStore.history(catalog, task = null, before = null, limit = 10)
-        assertThat(runs.map { it.task }).contains(
+        val okByTask = runs.filter { it.status == MaintenanceRunStatus.OK }.map { it.task }.toSet()
+        assertThat(okByTask).contains(
             MaintenanceTask.EXPIRY,
             MaintenanceTask.RETIREMENT,
             MaintenanceTask.CLEANUP,
