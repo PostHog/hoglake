@@ -65,6 +65,7 @@ class MetadataDbCrudServicesTest {
             replay: WriteReplay,
             fenced: Boolean,
             commitLock: CommitLockPath?,
+            promoteStatsFence: Boolean,
             block: MetadataTxBuilder.() -> Unit,
         ): List<MetadataResult> {
             val tx = MetadataTxBuilder().apply(block)

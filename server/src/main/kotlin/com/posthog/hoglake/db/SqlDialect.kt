@@ -133,6 +133,12 @@ sealed interface SqlDialect {
 
     /** Element count of a `bigint[]` / JSON array column, returning 0 for NULL. */
     fun longListLength(expr: String): String
+
+    /** SQL predicate testing whether a binary column holds exactly [byteCount] raw bytes. */
+    fun binaryByteLengthEquals(
+        expr: String,
+        byteCount: Int,
+    ): String
 }
 
 /** PostgreSQL implementation of [SqlDialect]. */
@@ -224,6 +230,14 @@ object PostgresSqlDialect : SqlDialect {
     override fun byteLength(expr: String): String = "octet_length($expr)"
 
     override fun longListLength(expr: String): String = "COALESCE(cardinality($expr), 0)"
+
+    override fun binaryByteLengthEquals(
+        expr: String,
+        byteCount: Int,
+    ): String {
+        require(byteCount >= 0) { "byteCount must be >= 0 (got $byteCount)" }
+        return "octet_length($expr) = $byteCount"
+    }
 }
 
 /** SQLite / Hoglite implementation of [SqlDialect]. */
@@ -323,4 +337,25 @@ object SqliteSqlDialect : SqlDialect {
     override fun byteLength(expr: String): String = "length(CAST($expr AS BLOB))"
 
     override fun longListLength(expr: String): String = "COALESCE(json_array_length($expr), 0)"
+
+    /**
+     * Binary values on SQLite are base64-encoded TEXT. Match the exact encoded
+     * length AND exact trailing `=` padding count for [byteCount] raw bytes.
+     */
+    override fun binaryByteLengthEquals(
+        expr: String,
+        byteCount: Int,
+    ): String {
+        require(byteCount >= 0) { "byteCount must be >= 0 (got $byteCount)" }
+        if (byteCount == 0) return "length($expr) = 0"
+        val encodedLen = ((byteCount + 2) / 3) * 4
+        val pad = (3 - (byteCount % 3)) % 3
+        return when (pad) {
+            0 -> "(length($expr) = $encodedLen AND substr($expr, $encodedLen, 1) != '=')"
+            1 ->
+                "(length($expr) = $encodedLen AND substr($expr, $encodedLen, 1) = '=' " +
+                    "AND substr($expr, ${encodedLen - 1}, 1) != '=')"
+            else -> "(length($expr) = $encodedLen AND substr($expr, ${encodedLen - 1}, 2) = '==')"
+        }
+    }
 }

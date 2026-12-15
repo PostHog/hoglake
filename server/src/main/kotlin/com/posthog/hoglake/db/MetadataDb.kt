@@ -472,6 +472,7 @@ interface MetadataDb {
         replay: WriteReplay = WriteReplay.CONVERGES,
         fenced: Boolean = true,
         commitLock: CommitLockPath? = null,
+        promoteStatsFence: Boolean = false,
         block: MetadataTxBuilder.() -> Unit,
     ): List<MetadataResult>
 }
@@ -557,15 +558,21 @@ class PostgresMetadataDb(
         replay: WriteReplay,
         fenced: Boolean,
         commitLock: CommitLockPath?,
+        promoteStatsFence: Boolean,
         block: MetadataTxBuilder.() -> Unit,
     ): List<MetadataResult> {
         val tx = MetadataTxBuilder().apply(block)
         require(tx.size > 0) { "writeBatch requires at least one statement" }
         return try {
             jdbi.inTransactionUnchecked { h ->
-                if (commitLock != null) {
+                if (commitLock != null || promoteStatsFence) {
                     val cat = CatalogRepo.require(h, catalog)
-                    acquireCommitLock(h, cat.catalogId, cat.name, commitLock)
+                    if (commitLock != null) {
+                        acquireCommitLock(h, cat.catalogId, cat.name, commitLock)
+                    }
+                    if (promoteStatsFence) {
+                        Locks.acquirePromoteStatsFence(h, cat.catalogId)
+                    }
                 }
                 executeTxOnHandle(h, tx)
             }
@@ -778,6 +785,7 @@ class HogliteMetadataDb(
         replay: WriteReplay,
         fenced: Boolean,
         commitLock: CommitLockPath?,
+        promoteStatsFence: Boolean,
         block: MetadataTxBuilder.() -> Unit,
     ): List<MetadataResult> {
         val tx = MetadataTxBuilder().apply(block)
