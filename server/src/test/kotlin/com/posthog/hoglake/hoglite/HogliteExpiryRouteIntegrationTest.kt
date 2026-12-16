@@ -32,7 +32,8 @@ import java.util.UUID
 class HogliteExpiryRouteIntegrationTest {
     private lateinit var engine: HogliteConformanceEngine
     private val store get() = engine.store
-    private val options get() = store.options
+    private val options get() = store.optionsBackend()
+    private val json = com.posthog.hoglake.wireObjectMapper()
 
     @BeforeAll
     fun start() {
@@ -89,17 +90,14 @@ class HogliteExpiryRouteIntegrationTest {
             ),
         )
         store.truncateTable(c, "ns", "t", table.tableUuid, "test", "end history")
-        store.options.patch(c, PatchField.Set(1L), null, "test", "short retention")
-        store.catalogOperation(c) {
-            store.runTx(
-                c,
-                HogliteCatalogStore.freshTxid("age"),
-                null,
-                HogliteTx().apply {
-                    add("UPDATE snapshots SET ts = '2001-01-01T00:00:00.000Z'")
-                },
-            )
-        }
+        store.optionsBackend().patch(c, PatchField.Set(1L), null, "test", "short retention")
+        val tenant = HogliteConformanceEngine.TENANTS.tenantFor(c)
+        engine.client.tx(
+            tenant,
+            "age-${UUID.randomUUID()}",
+            null,
+            listOf(HogliteStatement("UPDATE hog_snapshot SET snapshot_time = '2001-01-01T00:00:00.000Z'")),
+        )
         val id = UUID.randomUUID()
         val file = Files.createTempFile("options-backends", ".json")
         Files.writeString(file, """{"backends":[{"id":"$id","kind":"hoglite","url":"${engine.url()}"}]}""")
@@ -123,7 +121,6 @@ class HogliteExpiryRouteIntegrationTest {
                     backends = cfg.backendKinds,
                 ),
             )
-        val tenant = HogliteConformanceEngine.TENANTS.tenantFor(c)
         val token =
             TestTokens.mint(
                 pair,
@@ -144,8 +141,7 @@ class HogliteExpiryRouteIntegrationTest {
                             header(HttpHeaders.Authorization, "Bearer $token")
                         }
                     assertThat(response.status).isEqualTo(HttpStatusCode.OK)
-                    val body = store.json.readTree(response.bodyAsText())
-                    val tenant = HogliteConformanceEngine.TENANTS.tenantFor(c)
+                    val body = json.readTree(response.bodyAsText())
                     val convergedHead =
                         (
                             engine.client.query(
@@ -162,13 +158,13 @@ class HogliteExpiryRouteIntegrationTest {
                             header(HttpHeaders.Authorization, "Bearer $token")
                         }
                     assertThat(status.status).isEqualTo(HttpStatusCode.OK)
-                    assertThat(store.json.readTree(status.bodyAsText())["catalog"].asText()).isEqualTo(c)
+                    assertThat(json.readTree(status.bodyAsText())["catalog"].asText()).isEqualTo(c)
                     val runs =
                         client.get("/v1/catalogs/$c/maintenance/runs?task=expiry&limit=1") {
                             header(HttpHeaders.Authorization, "Bearer $token")
                         }
                     assertThat(runs.status).isEqualTo(HttpStatusCode.OK)
-                    val page = store.json.readTree(runs.bodyAsText())
+                    val page = json.readTree(runs.bodyAsText())
                     assertThat(page["has_more"].asBoolean()).isTrue()
                     assertThat(page["runs"].single()["result"]["purge_remaining"].asLong()).isEqualTo(1)
                     val before = page["runs"].single()["run_id"].asLong()
@@ -176,7 +172,7 @@ class HogliteExpiryRouteIntegrationTest {
                         client.get("/v1/catalogs/$c/maintenance/runs?before=$before") {
                             header(HttpHeaders.Authorization, "Bearer $token")
                         }
-                    val older = store.json.readTree(previous.bodyAsText())
+                    val older = json.readTree(previous.bodyAsText())
                     assertThat(older["has_more"].asBoolean()).isFalse()
                     assertThat(older["runs"].single()["status"].asText()).isEqualTo("failed")
                     assertThat(older["runs"].single()["result"].isNull).isTrue()

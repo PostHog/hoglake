@@ -17,7 +17,7 @@ import java.util.UUID
  */
 object HogliteDataPath {
     /** Default cap for a single Hoglite Parquet footer fetch (16 MiB). */
-    const val DEFAULT_MAX_FOOTER_BYTES: Long = 16L * 1024 * 1024
+    const val DEFAULT_MAX_FOOTER_BYTES: Long = 64L * 1024 * 1024
 
     /** Default per-transaction retirement batch size for single-tenant SQLite. */
     const val DEFAULT_RETIREMENT_BATCH: Int = 500

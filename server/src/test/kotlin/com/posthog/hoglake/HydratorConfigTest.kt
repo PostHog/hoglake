@@ -1,6 +1,6 @@
 package com.posthog.hoglake
 
-import com.posthog.hoglake.hoglite.HogliteHydrator
+import com.posthog.hoglake.hoglite.HogliteDataPath
 import com.posthog.hoglake.hydrator.FooterFetch
 import com.posthog.hoglake.hydrator.Hydrator
 import org.assertj.core.api.Assertions.assertThat
@@ -33,7 +33,7 @@ class HydratorConfigTest {
     @Test
     fun `the Hoglite footer cap defaults to 64 MiB and holds the tail to one array`() {
         assertThat(Config().hogliteMaxFooterBytes)
-            .isEqualTo(HogliteHydrator.DEFAULT_MAX_FOOTER_BYTES)
+            .isEqualTo(HogliteDataPath.DEFAULT_MAX_FOOTER_BYTES)
             .isEqualTo(67_108_864L)
         assertThat(Config(hogliteMaxFooterBytes = FooterFetch.MAX_FOOTER_BYTES).hogliteMaxFooterBytes)
             .isEqualTo(Int.MAX_VALUE - 8L)

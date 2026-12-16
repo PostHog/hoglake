@@ -153,7 +153,7 @@ internal object HogliteMigrations {
         ) {
             HoglakeException.AlreadyExists("catalog '$catalogName' already exists")
         }
-        tx.expectOne(HogliteCatalogStore.FOREIGN_KEYS_PROBE_SQL) {
+        tx.expectOne(HogliteDataPath.FOREIGN_KEYS_PROBE_SQL) {
             HoglakeException.BackendUnavailable(
                 "hoglite tenant connection does not enforce PRAGMA foreign_keys; refusing to bootstrap '$catalogName'",
             )
@@ -509,7 +509,7 @@ internal object HogliteMigrations {
             )
         statements +=
             HogliteStatement(
-                HogliteCatalogStore.FOREIGN_KEYS_PROBE_SQL,
+                HogliteDataPath.FOREIGN_KEYS_PROBE_SQL,
                 expectScalarInt = 1L,
             )
         for (ddl in HogliteConvergedSchema.DDL.drop(1)) {
@@ -3869,7 +3869,7 @@ internal object HogliteMigrations {
         ) { ConcurrentLegacyWriteException("meta counters or options changed during migration") }
 
         // Verify foreign-key enforcement is active on this connection before dropping legacy tables.
-        addGuard(HogliteCatalogStore.FOREIGN_KEYS_PROBE_SQL, expected = 1L) {
+        addGuard(HogliteDataPath.FOREIGN_KEYS_PROBE_SQL, expected = 1L) {
             HoglakeException.BackendUnavailable(
                 "hoglite tenant '$tenant' does not enforce PRAGMA foreign_keys; refusing to finalize migration",
             )

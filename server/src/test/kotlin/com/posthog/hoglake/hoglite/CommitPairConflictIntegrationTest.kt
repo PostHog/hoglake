@@ -75,14 +75,14 @@ class CommitPairConflictIntegrationTest {
             Backend.HOGLITE -> {
                 val engine = live ?: HogliteConformanceEngine().also { live = it }
                 val accepting =
-                    HogliteCatalogStore(
+                    HogliteConformanceEngine.createStore(
                         engine.client,
                         HogliteConformanceEngine.TENANTS,
                         collidingNames = CollidingNames.ACCEPT,
                         dataPathTemplate = HogliteConformanceEngine.DATA_PATH_TEMPLATE,
                     )
                 store = accepting
-                alters = HogliteAlters(accepting)
+                alters = accepting.altersBackend()
             }
         }
     }

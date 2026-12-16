@@ -58,7 +58,12 @@ class HogliteCatalogLifecycleIntegrationTest {
         val peer = HogliteConformanceEngine.uniqueName("pg")
         // The selector's view of the other backend, as it hands it to the store.
         val peers = listOf(CatalogInfo(1, peer, "s3://hoglake-it/$peer", 0, 0))
-        val checked = HogliteCatalogStore(engine.client, HogliteConformanceEngine.TENANTS, peerCatalogs = { peers })
+        val checked =
+            HogliteConformanceEngine.createStore(
+                engine.client,
+                HogliteConformanceEngine.TENANTS,
+                peerCatalogs = { peers },
+            )
 
         // Equal, trailing-slash, nested-under and parent-of (bucket root).
         val theirs = "s3://hoglake-it/$peer"
@@ -73,7 +78,7 @@ class HogliteCatalogLifecycleIntegrationTest {
 
         // A disjoint data_path creates as before.
         val placed =
-            HogliteCatalogStore(
+            HogliteConformanceEngine.createStore(
                 engine.client,
                 HogliteConformanceEngine.TENANTS,
                 peerCatalogs = { peers },
@@ -142,11 +147,12 @@ class HogliteCatalogLifecycleIntegrationTest {
         store.createNamespace(c, "team_42", null, null)
         store.setNamespaceContainment(c, "team_42", NamespaceContainment("team_id", 42), null)
         val table = store.createTable(c, "ns", "t", listOf(ColumnDef("id", ColType.LONG)), null, null)
-        store.views.create(c, "ns", "v", "SELECT 1", "duckdb", null, null)
+        store.viewsBackend().create(c, "ns", "v", "SELECT 1", "duckdb", null, null)
         val head = store.getCatalog(c).headSnapshotId
         val wrong = HogliteConformanceEngine.uniqueName("acme")
         // acme's name resolves to globex's tenant.
-        val misrouted = HogliteCatalogStore(engine.client, { HogliteConformanceEngine.TENANTS.tenantFor(c) })
+        val misrouted =
+            HogliteConformanceEngine.createStore(engine.client, { HogliteConformanceEngine.TENANTS.tenantFor(c) })
 
         val staleUuid = UUID.randomUUID()
         val refusals =
@@ -156,7 +162,7 @@ class HogliteCatalogLifecycleIntegrationTest {
                 { misrouted.getNamespace(wrong, "ns") },
                 { misrouted.listTables(wrong, "ns", null, null) },
                 { misrouted.getTable(wrong, "ns", "t") },
-                { misrouted.views.get(wrong, "ns", "v") },
+                { misrouted.viewsBackend().get(wrong, "ns", "v") },
                 { misrouted.storageUsage(wrong) },
                 { misrouted.createNamespace(wrong, "ns2", null, null) },
                 { misrouted.dropNamespace(wrong, "ns", null, "test", "drop", true) },
@@ -168,8 +174,8 @@ class HogliteCatalogLifecycleIntegrationTest {
                 // Would be TableRecreated, carrying globex's live table UUID.
                 { misrouted.dropTable(wrong, "ns", "t", staleUuid, "test", "drop") },
                 { misrouted.truncateTable(wrong, "ns", "t", staleUuid, "test", "truncate") },
-                { misrouted.views.create(wrong, "ns", "v2", "SELECT 1", "duckdb", null, null) },
-                { misrouted.views.drop(wrong, "ns", "v", "test", "drop") },
+                { misrouted.viewsBackend().create(wrong, "ns", "v2", "SELECT 1", "duckdb", null, null) },
+                { misrouted.viewsBackend().drop(wrong, "ns", "v", "test", "drop") },
                 { misrouted.dropCatalog(wrong, "test", "drop") },
             )
         for ((i, refusal) in refusals.withIndex()) {
@@ -186,7 +192,7 @@ class HogliteCatalogLifecycleIntegrationTest {
         assertThat(store.getCatalog(c).headSnapshotId).isEqualTo(head)
         assertThat(store.listNamespaces(c, null, null).map { it.name }).containsExactly("ns", "team_42")
         assertThat(store.getTable(c, "ns", "t").tableUuid).isEqualTo(table.tableUuid)
-        assertThat(store.views.list(c, "ns").map { it.name }).containsExactly("v")
+        assertThat(store.viewsBackend().list(c, "ns").map { it.name }).containsExactly("v")
         store.createNamespace(c, "ns2", null, null)
     }
 

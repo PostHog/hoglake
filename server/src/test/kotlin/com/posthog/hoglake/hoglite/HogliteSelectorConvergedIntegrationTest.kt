@@ -152,45 +152,51 @@ class HogliteSelectorConvergedIntegrationTest {
         val tenant = "t-$catalog"
         val dataPath = "s3://${HogliteConformanceEngine.DATA_BUCKET}/$catalog"
 
-        // Seed a legacy 22-table tenant using legacy HogliteCatalogStore.
-        val legacyStore =
-            HogliteCatalogStore(
+        // Seed a legacy 22-table tenant directly via LegacyHogliteSeeder.
+        LegacyHogliteSeeder.createCatalog(
+            engine.client,
+            tenant,
+            catalog,
+            dataPath,
+            author = "legacy",
+            message = "legacy init",
+        )
+        val nsId =
+            LegacyHogliteSeeder.createNamespace(
                 engine.client,
-                HogliteTenantResolver { if (it == catalog) tenant else throw HoglakeException.NotFound(it) },
-                dataPathTemplate = "s3://${HogliteConformanceEngine.DATA_BUCKET}/{catalog}",
-            )
-        legacyStore.createCatalog(catalog, dataPath, author = "legacy", message = "legacy init")
-        legacyStore.createNamespace(catalog, "app", author = "legacy", message = "ns")
-        val legacyTable =
-            legacyStore.createTable(
+                tenant,
                 catalog,
                 "app",
-                "metrics",
-                listOf(ColumnDef("k", ColType.STRING, nullable = false)),
+                author = "legacy",
+                message = "ns",
+            )
+        val legacyTable =
+            LegacyHogliteSeeder.createTable(
+                client = engine.client,
+                tenant = tenant,
+                catalog = catalog,
+                namespaceId = nsId,
+                namespace = "app",
+                name = "metrics",
+                columns = listOf(ColumnDef("k", ColType.STRING, nullable = false)),
                 author = "legacy",
                 message = "tbl",
             )
-        legacyStore.commit(
-            catalog,
-            CommitRequest(
-                readSnapshot = legacyStore.getCatalog(catalog).headSnapshotId,
-                appends =
-                    listOf(
-                        TableAppend(
-                            namespace = "app",
-                            table = "metrics",
-                            expectedTableUuid = legacyTable.tableUuid,
-                            files =
-                                listOf(
-                                    FileRegistration(
-                                        path = "$dataPath/data/app/metrics/part0.parquet",
-                                        recordCount = 7,
-                                        fileSizeBytes = 256,
-                                    ),
-                                ),
-                        ),
+        LegacyHogliteSeeder.appendFiles(
+            client = engine.client,
+            tenant = tenant,
+            catalog = catalog,
+            tableId = legacyTable.tableId,
+            files =
+                listOf(
+                    LegacyHogliteSeeder.LegacyFileSpec(
+                        path = "$dataPath/data/app/metrics/part0.parquet",
+                        recordCount = 7L,
+                        fileSizeBytes = 256L,
                     ),
-            ),
+                ),
+            author = "legacy",
+            message = "seed file",
         )
         assertThat(HogliteMigrations.inspectState(engine.client, tenant)).isEqualTo(TenantSchemaState.Legacy)
 

@@ -97,7 +97,7 @@ internal class HogliteInterposer(
 
     val client = HogliteClient(standardUrl = "http://127.0.0.1:${server.address.port}", sleeper = {})
     val store =
-        HogliteCatalogStore(
+        HogliteConformanceEngine.createStore(
             client,
             HogliteConformanceEngine.TENANTS,
             dataPathTemplate = HogliteConformanceEngine.DATA_PATH_TEMPLATE,
