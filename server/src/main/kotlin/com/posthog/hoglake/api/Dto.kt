@@ -67,7 +67,10 @@ import java.util.UUID
  * tables to re-read and that replaying is futile, and making it regex
  * [detail] for that would be a contract in prose. `catalog_not_empty`
  * carries [reason] for the same reason: seven preconditions, seven
- * different things to go and do, one code.
+ * different things to go and do, one code. `reconciliation_required`
+ * carries [barrierSnapshot] when caused by a truncate or replacement
+ * barrier so a caller can split or reconcile around it without parsing
+ * [detail].
  */
 data class ApiErrorDto(
     val error: String,
@@ -79,6 +82,11 @@ data class ApiErrorDto(
     val tables: List<String>? = null,
     /** `ddl_since_read_snapshot` only: the request's own read_snapshot. */
     val readSnapshot: Long? = null,
+    /**
+     * `reconciliation_required` only (when caused by a truncate or replacement
+     * barrier): the earliest barrier snapshot in the requested changefeed window.
+     */
+    val barrierSnapshot: Long? = null,
     /** The recovery, when there is exactly one: `re-prepare`. */
     val retry: String? = null,
     /** Catalog drop precondition, or the partition lookup's busy/timeout reason. */

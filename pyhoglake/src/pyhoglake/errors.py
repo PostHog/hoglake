@@ -406,7 +406,25 @@ class IdlessFilesPresentError(HoglakeError):
 
 
 class ReconciliationRequiredError(HoglakeError):
-    """409 — a changefeed window crosses TRUNCATE; reconcile before checkpointing.
+    """409 ``reconciliation_required`` — a changefeed window crosses a TRUNCATE
+    or replacement barrier (or holds withheld rows) that this feed cannot
+    represent; reconcile before checkpointing.
 
     Non-retryable: replaying the same window cannot represent this deletion.
+
+    :attr:`barrier_snapshot` is the earliest barrier snapshot in the requested
+    window, read from the server's structured ``barrier_snapshot`` field when
+    present (``None`` when omitted by an older server or when no single
+    barrier snapshot applies).
     """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        detail: str | None = None,
+        barrier_snapshot: int | None = None,
+    ) -> None:
+        super().__init__(message, status_code=status_code, detail=detail)
+        self.barrier_snapshot = barrier_snapshot

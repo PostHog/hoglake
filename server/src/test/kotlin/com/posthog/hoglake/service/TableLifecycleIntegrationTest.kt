@@ -305,6 +305,8 @@ class TableLifecycleIntegrationTest {
             assertThatThrownBy { catalogs.changes(cat, "ns", "t", from, to) }
                 .isInstanceOf(HoglakeException.ReconciliationRequired::class.java)
                 .hasMessageContaining("Reconcile")
+                .extracting { (it as HoglakeException.ReconciliationRequired).barrierSnapshot }
+                .isEqualTo(truncated)
         }
         assertThat(catalogs.changes(cat, "ns", "t", 0, before).files).hasSize(1)
         assertThat(catalogs.changes(cat, "ns", "t", truncated, truncated).files).isEmpty()
@@ -313,6 +315,8 @@ class TableLifecycleIntegrationTest {
         alter.alterTable(cat, "ns", "t", listOf(AlterOp.RenameTable("renamed")))
         assertThatThrownBy { catalogs.changes(cat, "ns", "renamed", before) }
             .isInstanceOf(HoglakeException.ReconciliationRequired::class.java)
+            .extracting { (it as HoglakeException.ReconciliationRequired).barrierSnapshot }
+            .isEqualTo(truncated)
         assertThat(catalogs.changes(cat, "ns", "renamed", after).files).isEmpty()
         catalogs.createTable(cat, "ns", "t", listOf(ColumnDef("id", ColType.LONG)))
         assertThat(catalogs.changes(cat, "ns", "t", before).files).isEmpty()

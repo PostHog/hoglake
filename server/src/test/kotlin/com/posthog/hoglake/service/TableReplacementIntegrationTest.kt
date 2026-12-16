@@ -100,6 +100,8 @@ class TableReplacementIntegrationTest {
         for (from in listOf(0L, before)) {
             assertThatThrownBy { catalogs.changes(cat, "ns", "t", from) }
                 .isInstanceOf(HoglakeException.ReconciliationRequired::class.java)
+                .extracting { (it as HoglakeException.ReconciliationRequired).barrierSnapshot }
+                .isEqualTo(receipt.snapshotId)
         }
         assertThat(catalogs.changes(cat, "ns", "t", before + 1).files).isEmpty()
         assertThat(catalogs.tableWithExactTotals(cat, "ns", "t").recordCount).isEqualTo(2)
@@ -123,6 +125,8 @@ class TableReplacementIntegrationTest {
         assertThat(catalogs.getCatalog(cat).earliestSnapshotId).isEqualTo(snapshot)
         assertThatThrownBy { catalogs.changes(cat, "ns", "t", snapshot - 1, snapshot) }
             .isInstanceOf(HoglakeException.ReconciliationRequired::class.java)
+            .extracting { (it as HoglakeException.ReconciliationRequired).barrierSnapshot }
+            .isEqualTo(snapshot)
         assertThat(catalogs.changes(cat, "ns", "t", snapshot, snapshot).files).isEmpty()
     }
 

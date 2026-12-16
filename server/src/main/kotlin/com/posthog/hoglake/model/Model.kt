@@ -2885,8 +2885,18 @@ sealed class HoglakeException(message: String) : RuntimeException(message) {
                 "which differ only by case. Spell one of them exactly",
         )
 
-    /** A changefeed window crosses a deletion it cannot represent; never blindly retry or skip it. */
-    class ReconciliationRequired(detail: String) : HoglakeException(detail)
+    /**
+     * A changefeed window crosses a deletion it cannot represent; never blindly retry or skip it.
+     *
+     * [barrierSnapshot] is the earliest snapshot in the requested `(from_snapshot, to_snapshot]`
+     * window at which the table was truncated or replaced, when the refusal is caused by a barrier
+     * change row. It is `null` when reconciliation is required without a single barrier snapshot
+     * (for example, withheld rows whose path lies outside the catalog's trusted `data_path`).
+     */
+    class ReconciliationRequired(
+        detail: String,
+        val barrierSnapshot: Long? = null,
+    ) : HoglakeException(detail)
 
     /**
      * A partition-based file end on a table that still has live files

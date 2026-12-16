@@ -24,14 +24,15 @@ class TruncateExpiryRaceIntegrationTest {
             catalogs.createNamespace("review", "ns")
             val table = catalogs.createTable("review", "ns", "t", listOf(ColumnDef("id", ColType.LONG)))
             val before = catalogs.getCatalog("review").headSnapshotId
-            catalogs.truncateTable(
-                "review",
-                "ns",
-                "t",
-                table.tableUuid,
-                author = "integration-test",
-                message = "truncate table fixture",
-            )
+            val truncated =
+                catalogs.truncateTable(
+                    "review",
+                    "ns",
+                    "t",
+                    table.tableUuid,
+                    author = "integration-test",
+                    message = "truncate table fixture",
+                ).snapshotId
             catalogs.createNamespace("review", "advance")
             db.jdbi.useHandle<Exception> { h ->
                 h.execute("UPDATE hog_catalog SET snapshot_retention_seconds = 3600, consumer_floor = false")
@@ -57,6 +58,8 @@ class TruncateExpiryRaceIntegrationTest {
             )
             assertThatThrownBy { catalogs.changes("review", "ns", "t", before) }
                 .isInstanceOf(HoglakeException.ReconciliationRequired::class.java)
+                .extracting { (it as HoglakeException.ReconciliationRequired).barrierSnapshot }
+                .isEqualTo(truncated)
             assertThat(fired.get()).isTrue()
             // A new request sees the advanced retention floor, while the in-flight
             // request above retained its truncate barrier on its original MVCC snapshot.

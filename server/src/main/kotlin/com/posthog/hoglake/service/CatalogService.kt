@@ -2172,10 +2172,12 @@ class CatalogService(
                     .mapTo(Long::class.java)
                     .findOne()
             if (truncated.isPresent) {
+                val barrierSnapshot = truncated.get()
                 throw HoglakeException.ReconciliationRequired(
-                    "table '${ns.name}.${t.name}' was truncated or replaced at snapshot ${truncated.get()}; " +
+                    "table '${ns.name}.${t.name}' was truncated or replaced at snapshot $barrierSnapshot; " +
                         "changefeed window ($fromSnapshot, $to] cannot represent this deletion. " +
                         "Reconcile the destination from a full snapshot before advancing its checkpoint.",
+                    barrierSnapshot = barrierSnapshot,
                 )
             }
             ChangesPlan(

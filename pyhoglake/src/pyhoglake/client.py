@@ -351,6 +351,23 @@ def _cache_entry(info: TableInfo) -> tuple[int, float] | None:
     return info.read_snapshot_id, time.monotonic()
 
 
+def _parse_optional_snapshot_id(raw: Any) -> int | None:
+    """Parse an optional non-negative int64 snapshot id from a JSON error body.
+
+    Accepts a bare JSON integer or an ASCII base-10 integer string (for
+    lossless int64 wire transport). Rejects booleans, floats, negative
+    numbers, and non-decimal strings, returning ``None`` rather than raising
+    while constructing an error.
+    """
+    if isinstance(raw, bool) or raw is None:
+        return None
+    if isinstance(raw, int):
+        return raw if raw >= 0 else None
+    if isinstance(raw, str) and raw.isascii() and raw.isdigit():
+        return int(raw)
+    return None
+
+
 def _re_prepare_error(code: str, body: Any, detail: str | None) -> HoglakeError:
     """Build one of the re-prepare refusals from the server's body.
 
@@ -868,10 +885,18 @@ class HoglakeClient:
             raise _CATALOG_NOT_EMPTY_ERRORS.get(reason or "", CatalogNotEmptyError)(
                 message, status_code=409, detail=detail, reason=reason
             )
-        cls: type[HoglakeError]
         if resp.status_code == 409 and message == "reconciliation_required":
-            cls = ReconciliationRequiredError
-        elif resp.status_code == 409 and message == "idless_files_present":
+            raw_barrier = (
+                body.get("barrier_snapshot") if isinstance(body, dict) else None
+            )
+            raise ReconciliationRequiredError(
+                message,
+                status_code=409,
+                detail=detail,
+                barrier_snapshot=_parse_optional_snapshot_id(raw_barrier),
+            )
+        cls: type[HoglakeError]
+        if resp.status_code == 409 and message == "idless_files_present":
             # By code, before the generic 409 below: that one is the
             # caller's `conflict` class, CommitConflictError for an
             # alter, which a retry loop reads as concurrent DDL.
@@ -2021,8 +2046,10 @@ class Table:
         """Changefeed plan for rows appended in (from_snapshot, to_snapshot].
 
         Raises :class:`ExpiredError` (410) when part of the range has been
-        expired — reconcile from a full scan. A window crossing TRUNCATE raises
-        :class:`ReconciliationRequiredError` (409); reconcile before checkpointing.
+        expired — reconcile from a full scan. A window crossing a TRUNCATE or
+        replacement barrier raises :class:`ReconciliationRequiredError` (409)
+        with :attr:`~ReconciliationRequiredError.barrier_snapshot` set to the
+        earliest barrier snapshot when available; reconcile before checkpointing.
         A remote table raises ``ValueError``: the range is in ids of this
         catalog.
         """

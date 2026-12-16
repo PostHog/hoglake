@@ -220,6 +220,157 @@ class ReadWireParityIntegrationTest {
     }
 
     @Test
+    fun `changes 409 reconciliation_required carries barrier_snapshot across PostgreSQL and Hoglite`() {
+        HogliteConformanceEngine().use { engine ->
+            PgTestSupport.freshDatabase().use { db ->
+                val postgres =
+                    PostgresCatalogStore(
+                        CatalogService(db.jdbi),
+                        CommitService(db.jdbi),
+                        ScanService(db.jdbi),
+                    )
+                val pg = barrierFixture(postgres, AlterService(db.jdbi))
+                val lite = barrierFixture(engine.store, engine.store.altersBackend())
+                assertAll(
+                    pg.map { (step, expected) ->
+                        { assertThat(lite.getValue(step)).describedAs(step).isEqualTo(expected) }
+                    },
+                )
+            }
+        }
+    }
+
+    private fun barrierFixture(
+        store: CatalogStore,
+        alter: AlterBackend,
+    ): Map<String, JsonNode> {
+        val catalog = "barrierparity"
+        val path = "s3://hoglake-it/$catalog"
+        val base = "/v1/catalogs/$catalog"
+        val table = "$base/namespaces/ns/tables/t"
+        val bodies = mutableMapOf<String, JsonNode>()
+        store.createCatalog(catalog, path)
+        testApplication {
+            application {
+                val selector = CatalogStoreSelector(store)
+                install(StatusPages) { installErrorMapping() }
+                install(ContentNegotiation) { jackson { configureHoglakeWire() } }
+                installApiRoutes(selector)
+                installScanRoutes(selector)
+                installAlterRoutes(alter, selector)
+            }
+
+            client.postJson("$base/namespaces", """{"name":"ns"}""", status = HttpStatusCode.Created)
+            val created =
+                client.postJson(
+                    "$base/namespaces/ns/tables",
+                    """{"name":"t","columns":[{"name":"part","type":"long"},{"name":"v","type":"long"}]}""",
+                    status = HttpStatusCode.Created,
+                )
+            val tableUuid = created["table_uuid"].asText()
+            val partFieldId = created["columns"][0]["field_id"].asInt()
+            val afterSpec =
+                client.postJson(
+                    "$table/alter",
+                    """{"ops":[{"op":"set_partition_spec","fields":[""" +
+                        """{"source_field_id":$partFieldId,"transform":"identity"}]}]}""",
+                )["snapshot_id"].asLong()
+
+            suspend fun append(
+                name: String,
+                part: String,
+                readSnap: Long,
+            ): Long =
+                client.postJson(
+                    "$base/commit",
+                    """{"read_snapshot":$readSnap,"appends":[{"namespace":"ns","table":"t","files":[""" +
+                        """{"path":"$path/$name.parquet","record_count":5,"file_size_bytes":100,""" +
+                        """"partition_values":["$part"]}]}]}""",
+                )["snapshot_id"].asLong()
+
+            val s1 = append("f1", "10", afterSpec)
+            val s2 = append("f2", "20", s1)
+
+            // Whole-partition drop (table_replaced barrier B1, zero appends).
+            val barrier1 =
+                client.postJson(
+                    "$base/commit/replacements/prepared",
+                    """{"idempotency_key":"${UUID.randomUUID()}","read_snapshot":$s2,"author":"test",""" +
+                        """"message":"drop partition 10","appends":[],"file_ends":[{"namespace":"ns","table":"t",""" +
+                        """"expected_table_uuid":"$tableUuid","partitions":[["10"]]}]}""",
+                ).also { assertThat(it["ended_files"].asLong()).isEqualTo(1L) }["snapshot_id"].asLong()
+
+            val s4 = append("f3", "20", barrier1)
+
+            // Second barrier via truncate (barrier B2), followed by another append.
+            val barrier2 =
+                client.postJson(
+                    "$table/truncate?expected_table_uuid=$tableUuid",
+                    """{"author":"test","message":"truncate fixture"}""",
+                )["snapshot_id"].asLong()
+
+            val s6 = append("f4", "20", barrier2)
+
+            // Full window crosses both B1 and B2: reports the earliest barrier B1.
+            val crossBoth =
+                client.get("$table/changes") {
+                    parameter("from_snapshot", afterSpec)
+                    parameter("to_snapshot", s6)
+                }.jsonBody("getChanges", status = HttpStatusCode.Conflict)
+            assertThat(crossBoth["error"].asText()).isEqualTo("reconciliation_required")
+            assertThat(crossBoth["barrier_snapshot"].asLong()).isEqualTo(barrier1)
+            bodies["cross both barriers"] = crossBoth
+
+            // Split around B1: (from, B1 - 1] succeeds with f1 and f2.
+            val beforeB1 =
+                client.get("$table/changes") {
+                    parameter("from_snapshot", afterSpec)
+                    parameter("to_snapshot", barrier1 - 1)
+                }.jsonBody("getChanges")
+            assertThat(beforeB1["files"].map { it["path"].asText() })
+                .containsExactly("$path/f1.parquet", "$path/f2.parquet")
+            bodies["split before B1"] = beforeB1.withFixtureTableUuid(tableUuid)
+
+            // Tail (B1, s6] crosses B2: reports barrier_snapshot == B2.
+            val crossSecond =
+                client.get("$table/changes") {
+                    parameter("from_snapshot", barrier1)
+                    parameter("to_snapshot", s6)
+                }.jsonBody("getChanges", status = HttpStatusCode.Conflict)
+            assertThat(crossSecond["error"].asText()).isEqualTo("reconciliation_required")
+            assertThat(crossSecond["barrier_snapshot"].asLong()).isEqualTo(barrier2)
+            bodies["cross second barrier"] = crossSecond
+
+            // Split around B2: (B1, B2 - 1] returns f3, and (B2, s6] returns f4.
+            val between =
+                client.get("$table/changes") {
+                    parameter("from_snapshot", barrier1)
+                    parameter("to_snapshot", barrier2 - 1)
+                }.jsonBody("getChanges")
+            assertThat(between["files"].map { it["path"].asText() }).containsExactly("$path/f3.parquet")
+            bodies["split between B1 and B2"] = between.withFixtureTableUuid(tableUuid)
+
+            val afterB2 =
+                client.get("$table/changes") {
+                    parameter("from_snapshot", barrier2)
+                    parameter("to_snapshot", s6)
+                }.jsonBody("getChanges")
+            assertThat(afterB2["files"].map { it["path"].asText() }).containsExactly("$path/f4.parquet")
+            bodies["split after B2"] = afterB2.withFixtureTableUuid(tableUuid)
+
+            // Unrelated error responses must omit barrier_snapshot.
+            val invalid =
+                client.get("$table/changes") {
+                    parameter("from_snapshot", -1)
+                }.jsonBody(status = HttpStatusCode.UnprocessableEntity)
+            assertThat(invalid["error"].asText()).isEqualTo("validation")
+            assertThat(invalid.has("barrier_snapshot")).isFalse()
+            bodies["unrelated validation error"] = invalid
+        }
+        return bodies
+    }
+
+    @Test
     fun `local-only DV commit is visible on both Hoglite scan routes`(
         @TempDir dir: Path,
     ) {

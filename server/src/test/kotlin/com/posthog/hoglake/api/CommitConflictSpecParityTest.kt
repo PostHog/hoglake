@@ -127,6 +127,7 @@ class CommitConflictSpecParityTest {
                 detail = "why",
                 tables = listOf("ns.t"),
                 readSnapshot = 7,
+                barrierSnapshot = 9,
                 retry = "re-prepare",
                 reason = "live_namespaces",
             )
@@ -178,6 +179,9 @@ class CommitConflictSpecParityTest {
                 // The one 422 with more than {error, detail}: it carries
                 // `tables` and `retry`, so `tables`' prose must name it.
                 bodyFor(HoglakeException.ObjectPrefixViolation("d", "ns.t"), expectedStatus = 422),
+                // Changefeed barrier refusal: carries `barrier_snapshot` when
+                // caused by a truncate or replacement barrier.
+                bodyFor(HoglakeException.ReconciliationRequired("d", barrierSnapshot = 9L)),
             ).associateBy { it["error"] as String }
         assertThat(bodies.keys)
             .containsExactlyInAnyOrder(
@@ -185,6 +189,7 @@ class CommitConflictSpecParityTest {
                 "table_recreated",
                 "catalog_not_empty",
                 "object_prefix_violation",
+                "reconciliation_required",
             )
         // Only the PRESENCE-SCOPED fields — the ones whose description
         // opens "Present on …" — make a claim about which codes carry
@@ -209,7 +214,33 @@ class CommitConflictSpecParityTest {
         }
         assertThat(scoped)
             .describedAs("the presence-scoped ApiError fields must still document their scope")
-            .contains("tables", "read_snapshot", "reason")
+            .contains("tables", "read_snapshot", "barrier_snapshot", "reason")
+    }
+
+    @Test
+    fun `reconciliation_required carries barrier_snapshot only when a barrier snapshot applies`() {
+        val withBarrier = bodyFor(HoglakeException.ReconciliationRequired("crossed barrier", barrierSnapshot = 42L))
+        assertThat(withBarrier["error"]).isEqualTo("reconciliation_required")
+        assertThat((withBarrier["barrier_snapshot"] as Number).toLong()).isEqualTo(42L)
+
+        // When reconciliation is required without a single barrier snapshot
+        // (e.g., withheld rows outside data_path), barrier_snapshot is omitted.
+        val withoutBarrier = bodyFor(HoglakeException.ReconciliationRequired("withheld rows"))
+        assertThat(withoutBarrier.keys).containsExactlyInAnyOrder("error", "detail")
+
+        // Unrelated errors never carry barrier_snapshot.
+        assertThat(bodyFor(HoglakeException.Validation("bad"), expectedStatus = 422))
+            .doesNotContainKey("barrier_snapshot")
+        assertThat(bodyFor(HoglakeException.CommitConflict("race"))).doesNotContainKey("barrier_snapshot")
+        assertThat(bodyFor(HoglakeException.NotFound("missing"), expectedStatus = 404))
+            .doesNotContainKey("barrier_snapshot")
+
+        val changesPath = pathBlock("/catalogs/{catalog}/namespaces/{namespace}/tables/{table}/changes")
+        val conflict = changesPath.substringAfter("\"409\":").substringBefore("\"410\":")
+        assertThat(conflict)
+            .contains("reconciliation_required")
+            .contains("barrier_snapshot")
+            .contains("#/components/schemas/ApiError")
     }
 
     @Test
