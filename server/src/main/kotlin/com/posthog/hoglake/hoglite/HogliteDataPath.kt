@@ -25,8 +25,8 @@ object HogliteDataPath {
     /** Catalog name placeholder inside `HOGLAKE_HOGLITE_DATA_PATH_TEMPLATE`. */
     const val CATALOG: String = "{catalog}"
 
-    /** SQLite foreign-keys enforcement probe. */
-    internal const val FOREIGN_KEYS_PROBE_SQL: String = "PRAGMA foreign_keys"
+    /** SQLite foreign-keys enforcement probe (SELECT form allowed through /query). */
+    internal const val FOREIGN_KEYS_PROBE_SQL: String = "SELECT foreign_keys FROM pragma_foreign_keys"
 
     fun isDataPathTemplate(template: String): Boolean = template.startsWith("s3://") && CATALOG in template
 

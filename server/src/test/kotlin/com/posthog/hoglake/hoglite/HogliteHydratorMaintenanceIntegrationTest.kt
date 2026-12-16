@@ -1401,8 +1401,17 @@ class HogliteHydratorMaintenanceIntegrationTest {
             assertThat(result.status).isEqualTo(HttpStatusCode.OK)
             assertThat(store.json.readTree(result.bodyAsText())["requeued"].asLong()).isEqualTo(1)
             // The routed instance then swept the requeued file: its object is absent, so it failed again.
-            assertThat(states(c).first()).isEqualTo("failed")
-            val sweep = store.json.readTree(lastRun(c)[3].asString())
+            val tenant = HogliteConformanceEngine.TENANTS.tenantFor(c)
+            val convergedStates =
+                engine.client.query(tenant, "SELECT stats_state FROM hog_data_file ORDER BY data_file_id")
+                    .rows.map { it[0].asString() }
+            assertThat(convergedStates.first()).isEqualTo("failed")
+            val lastConvergedRun =
+                engine.client.query(
+                    tenant,
+                    "SELECT task, run_trigger, status, result FROM hog_maintenance_run ORDER BY run_id DESC LIMIT 1",
+                ).firstRow()!!
+            val sweep = store.json.readTree(lastConvergedRun[3].asString())
             assertThat(listOf(sweep["claimed"].asLong(), sweep["failed"].asLong())).containsExactly(1L, 1L)
             val invalid =
                 client.post("/v1/catalogs/$c/maintenance/rehydrate?namespace=ns") {
@@ -1442,8 +1451,17 @@ class HogliteHydratorMaintenanceIntegrationTest {
                 }
             assertThat(result.status).isEqualTo(HttpStatusCode.OK)
         }
-        assertThat(fileRow(c, 1)[0]).isEqualTo("failed")
-        assertThat(lastRun(c).take(3)).containsExactly("hydrator", "manual", "ok")
+        val tenant = HogliteConformanceEngine.TENANTS.tenantFor(c)
+        val fileState =
+            engine.client.query(tenant, "SELECT stats_state FROM hog_data_file WHERE data_file_id = 1")
+                .firstRow()!![0]
+        assertThat(fileState).isEqualTo("failed")
+        val lastConvergedRun =
+            engine.client.query(
+                tenant,
+                "SELECT task, run_trigger, status FROM hog_maintenance_run ORDER BY run_id DESC LIMIT 1",
+            ).firstRow()!!
+        assertThat(lastConvergedRun.take(3)).containsExactly("hydrator", "manual", "ok")
     }
 
     private companion object {

@@ -285,7 +285,12 @@ class HogliteCleanupLifecycleIntegrationTest {
                         assertThat(json.readTree(replay.bodyAsText())["removed"].asLong()).isZero()
                     }
                 }
-                assertThat(rows(store, cat, "SELECT task,run_trigger,status FROM maintenance_runs").map { it.take(3) })
+                val runRows =
+                    engine.client.query(
+                        HogliteConformanceEngine.TENANTS.tenantFor(cat),
+                        "SELECT task, run_trigger, status FROM hog_maintenance_run ORDER BY run_id",
+                    ).rows
+                assertThat(runRows.map { it.take(3) })
                     .containsExactly(listOf("cleanup", "manual", "ok"), listOf("cleanup", "manual", "ok"))
                 engine.s3Client().use { s3 ->
                     assertThat(s3.listObjectsV2 { it.bucket("hoglake-it").prefix("$cat/") }.contents()).isEmpty()

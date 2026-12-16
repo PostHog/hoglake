@@ -50,9 +50,13 @@ class HogliteSelectorConvergedIntegrationTest {
         val file = dir.resolve("backends-${UUID.randomUUID().toString().take(8)}.json")
         Files.writeString(
             file,
-            """{"backends":{"$backendId":{"kind":"hoglite","url":"${engine.baseUrl}","auth":"none"}}}""",
+            """{"backends":[{"id":"$backendId","kind":"hoglite","url":"${engine.baseUrl}","auth":"none"}]}""",
         )
-        return Config(defaultBackend = "none", backendsFile = file.toString())
+        return Config(
+            defaultBackend = "none",
+            backendsFile = file.toString(),
+            hogliteDataPathTemplate = "s3://${HogliteConformanceEngine.DATA_BUCKET}/{catalog}",
+        )
     }
 
     @Test
@@ -152,6 +156,7 @@ class HogliteSelectorConvergedIntegrationTest {
             HogliteCatalogStore(
                 engine.client,
                 HogliteTenantResolver { if (it == catalog) tenant else throw HoglakeException.NotFound(it) },
+                dataPathTemplate = "s3://${HogliteConformanceEngine.DATA_BUCKET}/{catalog}",
             )
         legacyStore.createCatalog(catalog, dataPath, author = "legacy", message = "legacy init")
         legacyStore.createNamespace(catalog, "app", author = "legacy", message = "ns")

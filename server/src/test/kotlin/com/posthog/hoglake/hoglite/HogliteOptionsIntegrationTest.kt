@@ -119,14 +119,24 @@ class HogliteOptionsIntegrationTest {
                     val body = store.json.readTree(patched.bodyAsText())
                     assertThat(body["snapshot_retention_seconds"].asLong()).isEqualTo(3600)
                     assertThat(body["consumer_floor"].asBoolean()).isFalse()
-                    assertThat(options.get(c).snapshotRetentionSeconds).isEqualTo(3600)
+                    val tenant = HogliteConformanceEngine.TENANTS.tenantFor(c)
+                    val retention =
+                        (
+                            engine.client.query(
+                                tenant,
+                                "SELECT snapshot_retention_seconds FROM hog_catalog WHERE catalog_id = 1",
+                            ).firstRow()!![0] as Number
+                        ).toLong()
+                    assertThat(retention).isEqualTo(3600)
                     val status =
                         client.get("/v1/catalogs/$c/maintenance/status") {
                             header(HttpHeaders.Authorization, "Bearer $token")
                         }
                     assertThat(status.status).isEqualTo(HttpStatusCode.OK)
                     assertThat(store.json.readTree(status.bodyAsText())["catalog"].asText()).isEqualTo(c)
-                    assertThat(rows(c)).isEmpty()
+                    val convergedRuns =
+                        engine.client.query(tenant, "SELECT run_id FROM hog_maintenance_run").rows
+                    assertThat(convergedRuns).isEmpty()
                 }
             }
         } finally {

@@ -145,7 +145,15 @@ class HogliteExpiryRouteIntegrationTest {
                         }
                     assertThat(response.status).isEqualTo(HttpStatusCode.OK)
                     val body = store.json.readTree(response.bodyAsText())
-                    assertThat(body["new_earliest_snapshot_id"].asLong()).isEqualTo(store.getCatalog(c).headSnapshotId)
+                    val tenant = HogliteConformanceEngine.TENANTS.tenantFor(c)
+                    val convergedHead =
+                        (
+                            engine.client.query(
+                                tenant,
+                                "SELECT last_snapshot_id FROM hog_catalog WHERE catalog_id = 1",
+                            ).firstRow()!![0] as Number
+                        ).toLong()
+                    assertThat(body["new_earliest_snapshot_id"].asLong()).isEqualTo(convergedHead)
                     assertThat(body["purge_truncated"].asBoolean()).isTrue()
                     assertThat(body["purge_remaining"].asLong()).isEqualTo(1)
                     assertThat(body["data_files_purged"].asLong()).isZero()
@@ -193,10 +201,18 @@ class HogliteExpiryRouteIntegrationTest {
                         assertThat(other.status).isEqualTo(HttpStatusCode.NotFound)
                     }
                     // Only the sweep that succeeded drives retirement (#674).
-                    assertThat(rows(c)).hasSize(3)
-                    assertThat(rows(c)[0].take(3).map { it.asString() }).containsExactly("expiry", "manual", "failed")
-                    assertThat(rows(c)[1].take(3).map { it.asString() }).containsExactly("expiry", "manual", "ok")
-                    assertThat(rows(c)[2].take(3).map { it.asString() }).containsExactly("retirement", "manual", "ok")
+                    val convergedRuns =
+                        engine.client.query(
+                            tenant,
+                            "SELECT task, run_trigger, status FROM hog_maintenance_run ORDER BY run_id",
+                        ).rows
+                    assertThat(convergedRuns).hasSize(3)
+                    assertThat(convergedRuns[0].take(3).map { it.asString() })
+                        .containsExactly("expiry", "manual", "failed")
+                    assertThat(convergedRuns[1].take(3).map { it.asString() })
+                        .containsExactly("expiry", "manual", "ok")
+                    assertThat(convergedRuns[2].take(3).map { it.asString() })
+                        .containsExactly("retirement", "manual", "ok")
                 }
             }
         } finally {
