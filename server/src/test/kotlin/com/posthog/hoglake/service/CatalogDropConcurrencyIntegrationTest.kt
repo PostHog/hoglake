@@ -337,7 +337,7 @@ class CatalogDropConcurrencyIntegrationTest {
         // catalog to completion — prepare holds no lock either would wait
         // on — so the INSERT then fails the receipt's foreign key.
         // MUTATION: removing the Pg.isCatalogForeignKeyViolation mapping in
-        // TableCreationService.operationTransaction makes this an
+        // PostgresMetadataDb.inTransaction makes this an
         // UnableToExecuteStatementException (a 500).
         catalogs.createCatalog("race-prepare", "s3://bucket/race-prepare")
         catalogs.createNamespace("race-prepare", "ns")

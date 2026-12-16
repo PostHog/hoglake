@@ -677,13 +677,15 @@ class PostgresMetadataDb(
 
     /**
      * Run [block] inside a single PostgreSQL transaction on [jdbi] with the
-     * active query deadline, optional commit lock / promote stats fence, and
-     * catalog foreign-key violation mapping to [HoglakeException.NotFound].
+     * active query deadline, optional commit lock / promote stats fence /
+     * transaction-scoped `lock_timeout`, and lock-timeout / catalog foreign-key
+     * violation mapping.
      */
     internal fun <T> inTransaction(
         catalog: String,
         commitLock: CommitLockPath? = null,
         commitLockTimeoutMs: Long = 0,
+        lockTimeoutMs: Long = 0,
         promoteStatsFence: Boolean = false,
         block: (Handle) -> T,
     ): T =
@@ -691,6 +693,7 @@ class PostgresMetadataDb(
             catalog = catalog,
             commitLock = commitLock,
             commitLockTimeoutMs = commitLockTimeoutMs,
+            lockTimeoutMs = lockTimeoutMs,
             promoteStatsFence = promoteStatsFence,
         ) { h, _ -> block(h) }
 
@@ -704,13 +707,21 @@ class PostgresMetadataDb(
         catalog: String,
         commitLock: CommitLockPath? = null,
         commitLockTimeoutMs: Long = 0,
+        lockTimeoutMs: Long = 0,
         promoteStatsFence: Boolean = false,
         block: (Handle, Long?) -> T,
     ): T {
         check(boundTx.get() == null) { "nested inTransaction inside inLockedWrite is not supported" }
+        val effectiveLockTimeoutMs = if (lockTimeoutMs > 0) lockTimeoutMs else commitLockTimeoutMs
         return try {
             jdbi.inTransactionUnchecked { h ->
                 applyPgDeadline(h)
+                if (lockTimeoutMs > 0) {
+                    h.createQuery("SELECT set_config('lock_timeout', :timeout, true)")
+                        .bind("timeout", lockTimeoutMs.toString())
+                        .mapTo(String::class.java)
+                        .one()
+                }
                 var lockedCatalogId: Long? = null
                 if (commitLock != null || promoteStatsFence) {
                     val cat = CatalogRepo.require(h, catalog)
@@ -734,6 +745,11 @@ class PostgresMetadataDb(
                 block(h, lockedCatalogId)
             }
         } catch (e: UnableToExecuteStatementException) {
+            if (Pg.isLockTimeout(e)) {
+                throw HoglakeException.CommitQueueTimeout(
+                    "catalog '$catalog' lock timed out after ${effectiveLockTimeoutMs}ms",
+                )
+            }
             if (Pg.isCatalogForeignKeyViolation(e)) {
                 throw HoglakeException.NotFound("catalog '$catalog'")
             }
