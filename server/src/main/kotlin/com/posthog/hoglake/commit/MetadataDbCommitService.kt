@@ -1727,7 +1727,7 @@ class MetadataDbCommitService(
                     execute(
                         """
                         INSERT INTO hog_snapshot
-                            (catalog_id, snapshot_id, snapshot_time, schema_version, author, message)
+                            (catalog_id, snapshot_id, snapshot_time, schema_version, author, commit_message)
                         SELECT :cid,
                                c.last_snapshot_id,
                                CASE

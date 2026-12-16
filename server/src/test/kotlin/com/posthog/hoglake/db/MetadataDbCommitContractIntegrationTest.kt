@@ -58,13 +58,13 @@ abstract class MetadataDbCommitContractIntegrationTest {
             )
             execute(
                 """
-                INSERT INTO hog_namespace (catalog_id, namespace_id, name, created_snapshot, dropped)
+                INSERT INTO hog_namespace (catalog_id, namespace_id, name, dropped, created_at)
                 VALUES (
                     :cid,
                     (SELECT next_namespace_id - 1 FROM hog_catalog WHERE catalog_id = :cid),
                     :name,
-                    0,
-                    ${d.boolLit(false)}
+                    ${d.boolLit(false)},
+                    ${d.clockNowSql()}
                 )
                 """,
                 mapOf("cid" to cid, "name" to name),
