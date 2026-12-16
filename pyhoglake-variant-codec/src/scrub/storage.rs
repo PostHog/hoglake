@@ -1000,12 +1000,25 @@ impl Storage {
 
         let mut columns = Vec::with_capacity(self.fields.len());
         for f in self.fields.iter() {
-            match f.name().as_str() {
-                "metadata" => columns.push(new_meta.clone()),
-                "value" => columns.push(new_val.clone().expect("root value column exists")),
-                "typed_value" => columns.push(new_typed.clone().expect("root typed_value column exists")),
-                other => unreachable!("unexpected root column {other}"),
-            }
+            let col = match f.name().as_str() {
+                "metadata" => new_meta.clone(),
+                "value" => new_val
+                    .clone()
+                    .ok_or_else(|| (None, Fault { trail: None, ..shape("a group has no value column") }))?,
+                "typed_value" => new_typed
+                    .clone()
+                    .ok_or_else(|| (None, Fault { trail: None, ..shape("a group has no typed_value column") }))?,
+                other => {
+                    return Err((
+                        None,
+                        Fault {
+                            trail: None,
+                            ..refused(vec![text("a group has a column "), Part::Quoted(other.into())])
+                        },
+                    ));
+                }
+            };
+            columns.push(col);
         }
         let nulls = self.rows.nulls().cloned();
         let rebuilt: ArrayRef = Arc::new(StructArray::new(self.fields.clone(), columns, nulls));

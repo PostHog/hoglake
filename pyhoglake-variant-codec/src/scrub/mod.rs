@@ -92,7 +92,9 @@ pub fn scrub_blobs(
     value: &[Option<&[u8]>],
     trie: &Trie,
 ) -> Result<Vec<Option<BlobResult>>, (usize, Fault)> {
-    assert_eq!(metadata.len(), value.len(), "metadata and value must have the same length");
+    if metadata.len() != value.len() {
+        return Err((0, shape("metadata and value must have the same length")));
+    }
     let mut out = Vec::with_capacity(metadata.len());
     for (row, (meta, val)) in metadata.iter().zip(value.iter()).enumerate() {
         match (meta, val) {
