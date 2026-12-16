@@ -1482,10 +1482,14 @@ class MetadataDbCommitService(
                                     )
                             }
                         }
-                        containmentRefusal(dataPath, appends, deletes, resolvedByStoredName, nowMap)
-                            ?: HoglakeException.CommitConflict(
+                        val refusal = containmentRefusal(dataPath, appends, deletes, resolvedByStoredName, nowMap)
+                        if (refusal != null) {
+                            refusal
+                        } else {
+                            HoglakeException.CommitConflict(
                                 "a namespace this commit names changed containment during the commit; retry",
                             )
+                        }
                     }
                     for (chunk in uncontained.chunked(MetadataDbCatalogReader.IN_CHUNK_SIZE)) {
                         val params =
