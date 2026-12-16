@@ -139,6 +139,16 @@ sealed interface SqlDialect {
         expr: String,
         byteCount: Int,
     ): String
+
+    /**
+     * SQL boolean predicate testing whether the normalized partition-value tuple
+     * of `hog_data_file` aliased [fileAlias] (ordered by `key_index`) equals any
+     * tuple in the JSON array of string-or-null arrays bound at `:[tuplesParam]`.
+     */
+    fun filePartitionTupleInJsonArray(
+        fileAlias: String,
+        tuplesParam: String,
+    ): String
 }
 
 /** PostgreSQL implementation of [SqlDialect]. */
@@ -238,6 +248,15 @@ object PostgresSqlDialect : SqlDialect {
         require(byteCount >= 0) { "byteCount must be >= 0 (got $byteCount)" }
         return "octet_length($expr) = $byteCount"
     }
+
+    override fun filePartitionTupleInJsonArray(
+        fileAlias: String,
+        tuplesParam: String,
+    ): String =
+        "(SELECT jsonb_agg(v.value ORDER BY v.key_index) " +
+            "FROM hog_file_partition_value v " +
+            "WHERE v.catalog_id = $fileAlias.catalog_id AND v.data_file_id = $fileAlias.data_file_id) " +
+            "IN (SELECT jsonb_array_elements(CAST(:$tuplesParam AS jsonb)))"
 }
 
 /** SQLite / Hoglite implementation of [SqlDialect]. */
@@ -358,4 +377,13 @@ object SqliteSqlDialect : SqlDialect {
             else -> "(length($expr) = $encodedLen AND substr($expr, ${encodedLen - 1}, 2) = '==')"
         }
     }
+
+    override fun filePartitionTupleInJsonArray(
+        fileAlias: String,
+        tuplesParam: String,
+    ): String =
+        "(SELECT json_group_array(v.value ORDER BY v.key_index) " +
+            "FROM hog_file_partition_value v " +
+            "WHERE v.catalog_id = $fileAlias.catalog_id AND v.data_file_id = $fileAlias.data_file_id) " +
+            "IN (SELECT json(je.value) FROM json_each(:$tuplesParam) je)"
 }
