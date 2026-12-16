@@ -353,8 +353,11 @@ class MetadataDbAlterBackend internal constructor(
                                 if (state.needsEmptyTableGuard) {
                                     expectZero(
                                         """
-                                        SELECT COUNT(*) FROM hog_data_file
-                                         WHERE catalog_id = :cid AND table_id = :tid AND end_snapshot IS NULL
+                                        SELECT COUNT(*) FROM (
+                                            SELECT 1 FROM hog_data_file
+                                             WHERE catalog_id = :cid AND table_id = :tid AND end_snapshot IS NULL
+                                             ORDER BY begin_snapshot LIMIT 1
+                                        ) live_df
                                         """,
                                         mapOf("cid" to cid, "tid" to tid),
                                     ) {
@@ -366,8 +369,13 @@ class MetadataDbAlterBackend internal constructor(
                                     }
                                     expectZero(
                                         """
-                                        SELECT COUNT(*) FROM hog_delete_file
-                                         WHERE catalog_id = :cid AND table_id = :tid AND end_snapshot IS NULL
+                                        SELECT COUNT(*) FROM (
+                                            SELECT 1 FROM hog_delete_file
+                                             WHERE catalog_id = :cid
+                                               AND table_id >= :tid AND table_id <= :tid
+                                               AND end_snapshot IS NULL
+                                             ORDER BY table_id LIMIT 1
+                                        ) live_dv
                                         """,
                                         mapOf("cid" to cid, "tid" to tid),
                                     ) {
@@ -1420,15 +1428,23 @@ class MetadataDbAlterBackend internal constructor(
             db.readBatch(catalog) {
                 query(
                     """
-                    SELECT COUNT(*) AS n FROM hog_data_file
-                     WHERE catalog_id = :cid AND table_id = :tid AND end_snapshot IS NULL
+                    SELECT COUNT(*) AS n FROM (
+                        SELECT 1 FROM hog_data_file
+                         WHERE catalog_id = :cid AND table_id = :tid AND end_snapshot IS NULL
+                         ORDER BY begin_snapshot LIMIT 1
+                    ) live_df
                     """,
                     mapOf("cid" to catalogId, "tid" to tableId),
                 )
                 query(
                     """
-                    SELECT COUNT(*) AS n FROM hog_delete_file
-                     WHERE catalog_id = :cid AND table_id = :tid AND end_snapshot IS NULL
+                    SELECT COUNT(*) AS n FROM (
+                        SELECT 1 FROM hog_delete_file
+                         WHERE catalog_id = :cid
+                           AND table_id >= :tid AND table_id <= :tid
+                           AND end_snapshot IS NULL
+                         ORDER BY table_id LIMIT 1
+                    ) live_dv
                     """,
                     mapOf("cid" to catalogId, "tid" to tableId),
                 )

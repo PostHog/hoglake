@@ -1,15 +1,10 @@
 package com.posthog.hoglake.service
 
+import com.posthog.hoglake.db.PostgresMetadataDb
 import com.posthog.hoglake.model.HoglakeException
-import com.posthog.hoglake.model.NamespaceContainment
-import com.posthog.hoglake.model.NamespaceInfo
-import com.posthog.hoglake.persistence.CatalogRepo
-import com.posthog.hoglake.persistence.Pg
 import com.posthog.hoglake.store.NamespaceFence
 import org.jdbi.v3.core.Handle
 import org.jdbi.v3.core.Jdbi
-import org.jdbi.v3.core.kotlin.inTransactionUnchecked
-import org.jdbi.v3.core.kotlin.withHandleUnchecked
 import java.time.Instant
 import java.util.UUID
 
@@ -55,7 +50,7 @@ data class UploadClaim(
  * common case, not a corner.
  */
 class UploadService(
-    private val jdbi: Jdbi,
+    jdbi: Jdbi,
     /**
      * How long an abandoned tombstone rests between [scheduleExpired]
      * sweeps. Deliberately the DRAINED-LEDGER retention: a tombstone is
@@ -63,8 +58,10 @@ class UploadService(
      * offer could have been purged, so the sweep cannot spin on the same
      * rows (CleanupService, HOGLAKE_REMOVAL_LEDGER_RETENTION_SECONDS).
      */
-    private val ledgerRetentionSeconds: Long = CleanupService.LEDGER_RETENTION_SECONDS,
+    ledgerRetentionSeconds: Long = CleanupService.LEDGER_RETENTION_SECONDS,
 ) : UploadBackend {
+    private val backend = MetadataDbUploadBackend(PostgresMetadataDb(jdbi), ledgerRetentionSeconds)
+
     override fun claim(
         catalog: String,
         id: UUID,
@@ -72,217 +69,27 @@ class UploadService(
         prefix: String,
         kind: String,
         namespaceFence: NamespaceFence?,
-    ): UploadClaim =
-        inCatalog(catalog, "upload_claim") { h, catalogId ->
-            UploadProtocol.validateKind(kind)
-            val cat = CatalogRepo.require(h, catalog)
-            if (namespaceFence != null) {
-                val fencedNs =
-                    h.createQuery(
-                        """
-                        SELECT namespace_id, name, contained_field, contained_value, contained_org
-                        FROM hog_namespace
-                        WHERE catalog_id = :catalogId AND namespace_id = :namespaceId AND NOT dropped
-                        FOR SHARE
-                        """,
-                    )
-                        .bind("catalogId", catalogId)
-                        .bind("namespaceId", namespaceFence.expectedNamespaceId)
-                        .map { rs, _ ->
-                            val field = rs.getString("contained_field")
-                            val containment =
-                                if (field == null) {
-                                    null
-                                } else {
-                                    NamespaceContainment(
-                                        field = field,
-                                        value = rs.getLong("contained_value"),
-                                        org = rs.getString("contained_org"),
-                                    )
-                                }
-                            NamespaceInfo(
-                                namespaceId = rs.getLong("namespace_id"),
-                                name = rs.getString("name"),
-                                containment = containment,
-                            )
-                        }
-                        .findOne()
-                        .orElseThrow { HoglakeException.Forbidden("access denied") }
-                namespaceFence.check(fencedNs)
-            }
-            val (normalized, path) = UploadProtocol.buildUploadTarget(prefix, kind, cat.dataPath)
-            // The path is a fresh random UUID, so this INSERT races nothing;
-            // ON CONFLICT DO NOTHING makes a retry of the SAME upload_id
-            // idempotent, and the identity check below rejects a reuse that
-            // changed the definition.
-            h.createUpdate(
-                """
-                INSERT INTO hog_upload (catalog_id, upload_id, owner, prefix, path, file_kind)
-                VALUES (:catalog, :id, :owner, :prefix, :path, :kind)
-                ON CONFLICT (catalog_id, upload_id) DO NOTHING
-            """,
-            ).bind("catalog", catalogId).bind("id", id).bind("owner", owner)
-                .bind("prefix", normalized).bind("path", path).bind("kind", kind).execute()
-            val claim = load(h, catalogId, id)
-            UploadProtocol.verifyClaimIdentity(claim, owner, normalized, kind)
-            claim
-        }
+    ): UploadClaim = backend.claim(catalog, id, owner, prefix, kind, namespaceFence)
 
     /** Renewal may win against expiry, but can never revive a fenced claim. */
     override fun renew(
         catalog: String,
         owner: UUID,
-    ): Int = inCatalog(catalog, "upload_renew") { h, catalogId -> renewClaims(h, catalogId, owner) }
+    ): Int = backend.renew(catalog, owner)
 
     override fun abandon(
         catalog: String,
         owner: UUID,
         paths: List<String>,
-    ): Int =
-        inCatalog(catalog, "upload_abandon") { h, catalogId ->
-            UploadProtocol.validateAbandonPaths(paths)
-            // Registered claims are immutable: abort cannot retract a publication with an unknown response.
-            // The state predicate is what enforces that without the commit lock (see [renewClaims]).
-            val ids =
-                h.createQuery(LOCK_OWNER_PATHS_SQL)
-                    .bind("catalog", catalogId).bind("owner", owner).bindArray("paths", String::class.java, paths)
-                    .mapTo(UUID::class.java).list()
-            updateLocked(h, catalogId, ABANDON_SQL, ids)
-        }
+    ): Int = backend.abandon(catalog, owner, paths)
 
     /** Explicit operator action only. No new background sweep is enabled by this feature. */
     override fun scheduleExpired(
         catalog: String,
         limit: Int,
-    ): Int =
-        UploadProtocol.audited("upload_schedule_expired", catalog) {
-            UploadProtocol.validateScheduleLimit(limit)
-            val catalogId =
-                jdbi.withHandleUnchecked { h -> CatalogRepo.require(h, catalog).catalogId }
-            // Candidates: expired active claims, plus abandoned tombstones
-            // that have RESTED. Re-offering every tombstone on every sweep
-            // made the sweep's cost grow with the catalog's whole upload
-            // history and re-queued paths whose previous removal row was
-            // still in the ledger; resting them for the ledger retention
-            // means a tombstone is re-offered only once the earlier row
-            // could have been purged. (A PUT already in flight when the
-            // claim was fenced can still land after an earlier DELETE, so
-            // tombstones stay re-offerable — just not every sweep.)
-            val claims =
-                jdbi.withHandleUnchecked { h ->
-                    h.createQuery(
-                        """
-                SELECT upload_id FROM hog_upload
-                WHERE catalog_id = :catalog AND $CANDIDATE_PREDICATE
-                ORDER BY last_scheduled_at NULLS FIRST, upload_id LIMIT :limit
-            """,
-                    ).bind("catalog", catalogId).bind("limit", limit)
-                        .bind("retention", ledgerRetentionSeconds).mapTo(UUID::class.java).list()
-                }
-            // ONE SHORT TRANSACTION PER CANDIDATE, deliberately not one
-            // transaction over all of them. Each fence takes that claim's
-            // row lock, and a publication registering that very path waits
-            // on it WHILE HOLDING the catalog commit lock — so a single
-            // transaction spanning up to 10,000 rows would convoy the whole
-            // catalog behind this sweep, which is the opposite of the point
-            // of taking the commit lock off this path. Selection above is
-            // still one query; a candidate that stops qualifying between
-            // the two is rejected by the fence, not by the snapshot.
-            try {
-                claims.sumOf { id -> jdbi.inTransactionUnchecked { h -> fenceAndQueue(h, catalogId, id) } }
-            } catch (e: org.jdbi.v3.core.statement.UnableToExecuteStatementException) {
-                // The queue INSERT after a fence takes no commit lock either:
-                // a catalog drop that commits mid-sweep fails its foreign key.
-                // (Or deadlocks it first — CatalogService.dropCatalog's LOCK
-                // ORDER — which stays a 500 to retry.)
-                if (Pg.isCatalogForeignKeyViolation(e)) throw HoglakeException.NotFound("catalog '$catalog'")
-                throw e
-            }
-        }
-
-    /**
-     * Fence one claim and queue its path. Returns 1 if the claim was
-     * fenced, 0 if it stopped qualifying.
-     */
-    private fun fenceAndQueue(
-        h: Handle,
-        catalogId: Long,
-        id: UUID,
-    ): Int {
-        // Fence and read in ONE statement that RE-CHECKS the candidate
-        // predicate — not merely `state <> 'registered'`. Under READ
-        // COMMITTED this UPDATE waits on any concurrent transaction's row
-        // lock and then re-evaluates its WHERE against the committed row,
-        // which is what the catalog commit lock used to buy. Two things
-        // can have happened since the candidate query: a publication
-        // settled the claim ('registered'), or a RENEW pushed expires_at
-        // out by 24 hours. Both must win — renewUploads promises a
-        // renewal beats expiry, and abandoning a just-renewed claim would
-        // queue a path whose writer is still going to register it.
-        val fenced =
-            h.createQuery(
-                """
-            UPDATE hog_upload SET state = 'abandoned', last_scheduled_at = now()
-            WHERE catalog_id = :catalog AND upload_id = :id AND $CANDIDATE_PREDICATE
-            RETURNING path, file_kind
-        """,
-            ).bind("catalog", catalogId).bind("id", id).bind("retention", ledgerRetentionSeconds)
-                .map { rs, _ -> rs.getString("path") to rs.getString("file_kind") }
-                .findOne().orElse(null) ?: return 0
-        val (path, kind) = fenced
-        // Queue membership is never authorization (CleanupService
-        // liveness-checks every path at drain time), but a path a file row
-        // already claims must not even be OFFERED: it would show up in the
-        // drain as a still_referenced invariant violation, which is an
-        // alert, every run, forever.
-        h.createUpdate(QUEUE_ABANDONED_UPLOAD_SQL)
-            .bind("catalog", catalogId).bind("path", path).bind("kind", kind).execute()
-        return 1
-    }
-
-    private fun <T> inCatalog(
-        catalog: String,
-        action: String,
-        block: (Handle, Long) -> T,
-    ): T =
-        UploadProtocol.audited(action, catalog) {
-            try {
-                jdbi.inTransactionUnchecked { h ->
-                    val catalogId = CatalogRepo.require(h, catalog).catalogId
-                    block(h, catalogId)
-                }
-            } catch (e: org.jdbi.v3.core.statement.UnableToExecuteStatementException) {
-                // These transitions take no commit lock, so a claim that
-                // resolved the catalog and then queued on a catalog drop's
-                // row lock (CatalogRepo.lockForDrop) fails its foreign key
-                // once the drop commits. That is the drop winning a race —
-                // a 404, the same answer the request gets one millisecond
-                // later — not a server fault.
-                if (Pg.isCatalogForeignKeyViolation(e)) {
-                    throw HoglakeException.NotFound("catalog '$catalog'")
-                }
-                throw e
-            }
-        }
+    ): Int = backend.scheduleExpired(catalog, limit)
 
     companion object {
-        /**
-         * What makes a claim sweepable, used VERBATIM by both the
-         * candidate query and the fence that re-checks it. One constant,
-         * because the two drifting apart is the bug: the fence used to
-         * check only `state <> 'registered'`, so a renewal that landed
-         * between them was silently abandoned. A compile-time fragment
-         * with no interpolated values (invariant 9 intact); :retention is
-         * a bound parameter.
-         */
-        private const val CANDIDATE_PREDICATE =
-            """
-            ((state = 'active' AND expires_at <= now())
-             OR (state = 'abandoned'
-                 AND (last_scheduled_at IS NULL
-                      OR last_scheduled_at <= now() - make_interval(secs => :retention))))
-            """
-
         /**
          * [renew], in the transaction of [h]: pushes out the expiry of the
          * active claims of [owner], and returns how many it renewed.
@@ -456,18 +263,6 @@ class UploadService(
                     rs.getTimestamp("expires_at").toInstant(),
                 )
             }
-
-        private fun load(
-            h: Handle,
-            catalogId: Long,
-            id: UUID,
-        ): UploadClaim =
-            h.createQuery(
-                """
-            SELECT upload_id, owner, prefix, path, file_kind, state, expires_at FROM hog_upload
-            WHERE catalog_id = :catalog AND upload_id = :id
-        """,
-            ).bind("catalog", catalogId).bind("id", id).map(claimMapper).one()
 
         /** Called in the same transaction/lock as file registration and durable publication receipts. */
         internal fun register(
