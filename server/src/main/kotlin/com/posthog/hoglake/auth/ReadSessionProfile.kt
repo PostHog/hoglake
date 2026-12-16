@@ -108,8 +108,13 @@ internal class ReadSessionProfile(
         region: String,
         writable: Boolean,
     ): ReadSessionStorageGrants {
-        val targets = remoteTargets + catalog + backend
-        if (targets.size != 4 || grants?.isArray != true || grants.size() < targets.size) invalid()
+        val requiredTargets = remoteTargets + catalog
+        val targets = requiredTargets + backend
+        if (requiredTargets.size != 3 || targets.size != 4 ||
+            grants?.isArray != true || grants.size() < requiredTargets.size
+        ) {
+            invalid()
+        }
         var hash = 0x811c9dc5u
         for (character in tenant) hash = (hash xor character.code.toUInt()) * 0x01000193u
         val shard = (hash and 255u).toString(16).padStart(2, '0')
@@ -145,7 +150,7 @@ internal class ReadSessionProfile(
             seen.add(target)
             parsed.add(ReadSessionStorageGrant(catalog, target, bucket, region, key, prefix))
         }
-        if (seen != targets) invalid()
+        if (seen != requiredTargets && seen != targets) invalid()
         return ReadSessionStorageGrants(region, parsed, remoteTargets, writable)
     }
 

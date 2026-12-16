@@ -219,6 +219,34 @@ class ReadSessionProfileTest {
     }
 
     @Test
+    fun `read and write sessions without legacy backend manifest grant are accepted`() {
+        val readJwt = token { (it["grants"] as ArrayNode).remove(1) }
+        val (readIdentity, readGrants) = verifier().verifyReadSessionWithGrants(readJwt, profile)
+        assertThat(readIdentity.routing?.tenant).isEqualTo("fixture_3")
+        assertThat(
+            readGrants.allowsPrimaryCatalogObject("example-catalog", "s3://example-customer/tables/data.parquet"),
+        ).isTrue()
+        assertThat(readGrants.writable).isFalse()
+
+        val writeJwt =
+            token { claims ->
+                (claims["cat"] as ObjectNode).putArray("example-catalog").add("read").add("write")
+                (claims["prd"]["team_id"] as ObjectNode).put("42", "write")
+                val primary = claims["grants"][0] as ObjectNode
+                primary.remove("object_key")
+                primary.put("prefix", "data/team_42/")
+                val actions = primary.putArray("actions")
+                ReadSessionProfile.WRITE_ACTIONS.forEach { actions.add(it) }
+                (claims["grants"] as ArrayNode).remove(1)
+            }
+        val (_, writeGrants) = verifier().verifyReadSessionWithGrants(writeJwt, profile)
+        assertThat(
+            writeGrants.allowsPrimaryCatalogObject("example-catalog", "s3://example-customer/data/team_42/f.parquet"),
+        ).isTrue()
+        assertThat(writeGrants.writable).isTrue()
+    }
+
+    @Test
     fun `prefix storage grants accept valid S3 object names and reject traversal or control characters`() {
         val jwt =
             token { claims ->
