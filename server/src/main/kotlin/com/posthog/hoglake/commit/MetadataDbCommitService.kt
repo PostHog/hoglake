@@ -268,7 +268,7 @@ class MetadataDbCommitService(
             }
 
         val catRow =
-            resolveBatch[catalogIdx].firstRow()?.let { mapCatalogRow(it) }
+            resolveBatch[catalogIdx].firstRow()?.let { mapCatalogRow(it, resolveBatch[catalogIdx].servedDataPath) }
                 ?: throw HoglakeException.NotFound("catalog '$catalog'")
         val dataPath = resolveExpectedDataPath?.invoke(catalog, catRow) ?: catRow.dataPath
         val dataPathPrefix = dataPath.trimEnd('/') + "/"
@@ -2491,7 +2491,10 @@ class MetadataDbCommitService(
         return null
     }
 
-    private fun mapCatalogRow(row: MetadataRow): MetadataDbCatalogReader.CatalogRow =
+    private fun mapCatalogRow(
+        row: MetadataRow,
+        servedDataPath: String? = null,
+    ): MetadataDbCatalogReader.CatalogRow =
         MetadataDbCatalogReader.CatalogRow(
             catalogId = row.long("catalog_id"),
             name = row.string("name"),
@@ -2506,6 +2509,7 @@ class MetadataDbCommitService(
             consumerFloor = row.bool("consumer_floor"),
             earliestSnapshotId = row.long("earliest_snapshot_id"),
             earliestSnapshotTime = row.instantOrNull("earliest_snapshot_time"),
+            servedDataPath = servedDataPath,
         )
 
     private class Touched(

@@ -21,8 +21,11 @@ import java.util.UUID
  */
 class MetadataDbUploadBackend(
     private val db: MetadataDb,
-    private val ledgerRetentionSeconds: Long = CleanupService.LEDGER_RETENTION_SECONDS,
+    internal val ledgerRetentionSeconds: Long = CleanupService.LEDGER_RETENTION_SECONDS,
     private val resolveDataPath: (catalog: String, rowDataPath: String) -> String = { _, path -> path },
+    private val resolveServedDataPath: (
+        (catalog: String, rowDataPath: String, servedDataPath: String?) -> String
+    )? = null,
     private val verifyClaimPath: (
         catalog: String,
         dataPath: String,
@@ -41,13 +44,17 @@ class MetadataDbUploadBackend(
             UploadProtocol.validateKind(kind)
             val catalogId = db.resolveCatalogId(catalog)
             val d = db.dialect
-            val catRow =
+            val catRes =
                 db.query(
                     catalog,
                     "SELECT data_path FROM hog_catalog WHERE catalog_id = :catalogId AND name = :catalog",
                     mapOf("catalogId" to catalogId, "catalog" to catalog),
-                ).firstRow() ?: throw HoglakeException.NotFound("catalog '$catalog'")
-            val dataPath = resolveDataPath(catalog, catRow.string("data_path"))
+                )
+            val catRow = catRes.firstRow() ?: throw HoglakeException.NotFound("catalog '$catalog'")
+            val rowPath = catRow.string("data_path")
+            val dataPath =
+                resolveServedDataPath?.invoke(catalog, rowPath, catRes.servedDataPath)
+                    ?: resolveDataPath(catalog, rowPath)
             val (normalized, path) = UploadProtocol.buildUploadTarget(prefix, kind, dataPath)
             var readIdx = -1
             val results =

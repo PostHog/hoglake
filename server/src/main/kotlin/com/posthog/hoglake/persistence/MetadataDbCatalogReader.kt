@@ -54,6 +54,7 @@ class MetadataDbCatalogReader(
         val consumerFloor: Boolean,
         val earliestSnapshotId: Long,
         val earliestSnapshotTime: Instant?,
+        val servedDataPath: String? = null,
     ) {
         fun reachedAtSuffix(): String = earliestSnapshotTime?.let { ", reached at $it" } ?: ""
 
@@ -86,13 +87,16 @@ class MetadataDbCatalogReader(
         val replacedTableId: Long?,
     )
 
-    fun requireCatalog(catalog: String): CatalogRow =
-        db.query(
-            catalog,
-            "$CATALOG_SELECT WHERE name = :catalog",
-            mapOf("catalog" to catalog),
-        ).firstRow()?.let(::mapCatalog)
-            ?: throw HoglakeException.NotFound("catalog '$catalog'")
+    fun requireCatalog(catalog: String): CatalogRow {
+        val res =
+            db.query(
+                catalog,
+                "$CATALOG_SELECT WHERE name = :catalog",
+                mapOf("catalog" to catalog),
+            )
+        val row = res.firstRow() ?: throw HoglakeException.NotFound("catalog '$catalog'")
+        return mapCatalog(row, res.servedDataPath)
+    }
 
     fun expiryFloor(
         catalog: String,
@@ -154,7 +158,7 @@ class MetadataDbCatalogReader(
                     )
                 }
             val cat =
-                batch[0].firstRow()?.let(::mapCatalog)
+                batch[0].firstRow()?.let { mapCatalog(it, batch[0].servedDataPath) }
                     ?: throw HoglakeException.NotFound("catalog '$catalog'")
             val snapRow =
                 batch[1].firstRow()
@@ -822,7 +826,10 @@ class MetadataDbCatalogReader(
             )
             """
 
-        internal fun mapCatalog(row: MetadataRow): CatalogRow =
+        internal fun mapCatalog(
+            row: MetadataRow,
+            servedDataPath: String? = null,
+        ): CatalogRow =
             CatalogRow(
                 catalogId = row.long("catalog_id"),
                 name = row.string("name"),
@@ -837,6 +844,7 @@ class MetadataDbCatalogReader(
                 consumerFloor = row.bool("consumer_floor"),
                 earliestSnapshotId = row.long("earliest_snapshot_id"),
                 earliestSnapshotTime = row.instantOrNull("earliest_snapshot_time"),
+                servedDataPath = servedDataPath,
             )
 
         internal fun mapTableSnapshot(
