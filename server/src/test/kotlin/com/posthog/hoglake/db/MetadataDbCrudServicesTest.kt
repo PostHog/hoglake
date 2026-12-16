@@ -65,6 +65,7 @@ class MetadataDbCrudServicesTest {
             replay: WriteReplay,
             fenced: Boolean,
             commitLock: CommitLockPath?,
+            commitLockTimeoutMs: Long,
             promoteStatsFence: Boolean,
             block: MetadataTxBuilder.() -> Unit,
         ): List<MetadataResult> {
