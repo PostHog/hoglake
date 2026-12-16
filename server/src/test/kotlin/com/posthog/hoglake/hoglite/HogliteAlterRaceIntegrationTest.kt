@@ -149,7 +149,9 @@ class HogliteAlterRaceIntegrationTest {
                     try {
                         val body = ex.requestBody.readBytes()
                         val text = body.decodeToString()
-                        val alterTx = ex.requestURI.path.endsWith("/tx") && "table_altered" in text
+                        val alterTx =
+                            HogliteInterposer.isWriteTx(ex.requestMethod, ex.requestURI.path, text) &&
+                                "table_altered" in text
                         if (alterTx) {
                             bodies += text
                             if (bodies.size == 1) {
@@ -203,7 +205,7 @@ class HogliteAlterRaceIntegrationTest {
                 // runTx prepends the catalog fence. Pin the REAL failing index,
                 // including the extra read_snapshot guard on guarded requests.
                 val statements = mapper.readTree(bodies.first())["statements"]
-                val field = "snapshot_id >"
+                val field = "hog_snapshot_change"
                 val index = statements.indexOfFirst { field in it["sql"].asText() }
                 assertThat(index).isGreaterThan(0)
                 assertThat(mapper.readTree(responses.first())["guard_index"].asInt()).isEqualTo(index + 1)

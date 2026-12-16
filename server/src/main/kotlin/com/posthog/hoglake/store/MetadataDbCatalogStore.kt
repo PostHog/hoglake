@@ -1472,6 +1472,13 @@ class MetadataDbCatalogStore internal constructor(
             val cid = cat.catalogId
             val pinned = snapshot != null || atTimestamp != null
             val (_, at) = reader.resolveAt(catalog, snapshot, atTimestamp)
+            val nsMissing = {
+                if (pinned) {
+                    HoglakeException.NotFound("namespace '$namespace' in catalog '$catalog' at snapshot $at")
+                } else {
+                    HoglakeException.NotFound("namespace '$namespace' in catalog '$catalog'")
+                }
+            }
             val ns =
                 (
                     if (pinned) {
@@ -1479,10 +1486,8 @@ class MetadataDbCatalogStore internal constructor(
                     } else {
                         reader.findLiveNamespace(catalog, cid, namespace)
                     }
-                ) ?: throw HoglakeException.NotFound("namespace '$namespace' in catalog '$catalog'")
-            namespaceFence?.checkRead(ns) {
-                HoglakeException.NotFound("namespace '$namespace' in catalog '$catalog'")
-            }
+                ) ?: throw nsMissing()
+            namespaceFence?.checkRead(ns, nsMissing)
 
             val batch =
                 db.readBatch(catalog) {

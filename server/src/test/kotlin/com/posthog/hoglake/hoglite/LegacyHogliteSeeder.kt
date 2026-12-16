@@ -1,15 +1,22 @@
 package com.posthog.hoglake.hoglite
 
+import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
+import com.posthog.hoglake.commit.commitFingerprintDigest
 import com.posthog.hoglake.model.ChangeKind
 import com.posthog.hoglake.model.ColType
 import com.posthog.hoglake.model.ColumnDef
 import com.posthog.hoglake.model.ColumnStats
 import com.posthog.hoglake.model.NamespaceContainment
+import com.posthog.hoglake.model.NullOrder
 import com.posthog.hoglake.model.ObjectPrefix
+import com.posthog.hoglake.model.PartitionFieldDef
+import com.posthog.hoglake.model.SortDirection
+import com.posthog.hoglake.model.SortFieldDef
+import com.posthog.hoglake.model.Transform
 import com.posthog.hoglake.service.TableCreationDefinition
 import com.posthog.hoglake.wireObjectMapper
 import java.time.Instant
-import java.util.Base64
+import java.util.HexFormat
 import java.util.UUID
 
 /**
@@ -21,6 +28,8 @@ import java.util.UUID
 internal object LegacyHogliteSeeder {
     const val NAME_GUARD_SQL = "SELECT COUNT(*) FROM meta WHERE id = 1 AND name = ?"
     const val DROP_FENCE_SQL = "SELECT COUNT(*) FROM meta WHERE id = 1 AND dropping = 0"
+    private val legacyJson = jacksonObjectMapper()
+    private val hexFormat = HexFormat.of()
 
     data class SeededTable(
         val tableId: Long,
@@ -227,9 +236,9 @@ internal object LegacyHogliteSeeder {
                         f.specId,
                         statsState,
                         f.path,
-                        f.partitionValues?.let { wireObjectMapper().writeValueAsString(it) },
+                        f.partitionValues?.let { legacyJson.writeValueAsString(it) },
                         statsJson,
-                        f.splitOffsets?.let { wireObjectMapper().writeValueAsString(it) },
+                        f.splitOffsets?.let { legacyJson.writeValueAsString(it) },
                     ),
                 )
             totalRecords += f.recordCount
@@ -287,21 +296,7 @@ internal object LegacyHogliteSeeder {
         val specId: Long? = null,
     )
 
-    fun encodeLegacyStatsJson(stats: List<ColumnStats>): String {
-        val list =
-            stats.map { s ->
-                buildMap<String, Any?> {
-                    put("field_id", s.fieldId)
-                    put("value_count", s.valueCount)
-                    put("null_count", s.nullCount)
-                    s.nanCount?.let { put("nan_count", it) }
-                    s.sizeBytes?.let { put("size_bytes", it) }
-                    s.lowerBound?.let { put("lower_bound", Base64.getEncoder().encodeToString(it)) }
-                    s.upperBound?.let { put("upper_bound", Base64.getEncoder().encodeToString(it)) }
-                }
-            }
-        return wireObjectMapper().writeValueAsString(list)
-    }
+    fun encodeLegacyStatsJson(stats: List<ColumnStats>): String = legacyJson.writeValueAsString(stats)
 
     fun populateRichLegacyTenant(
         client: HogliteClient,
@@ -347,8 +342,12 @@ internal object LegacyHogliteSeeder {
                         "SELECT ?, 1, ?, next_snapshot FROM meta WHERE id = 1",
                     listOf(
                         table.tableId,
-                        """[{"source_id":1,"transform":"bucket","transform_param":16},""" +
-                            """{"source_id":3,"transform":"identity"}]""",
+                        legacyJson.writeValueAsString(
+                            listOf(
+                                PartitionFieldDef(1L, Transform.BUCKET, 16),
+                                PartitionFieldDef(3L, Transform.IDENTITY, null),
+                            ),
+                        ),
                     ),
                 ),
                 HogliteStatement(
@@ -356,11 +355,13 @@ internal object LegacyHogliteSeeder {
                         "SELECT ?, 1, ?, next_snapshot FROM meta WHERE id = 1",
                     listOf(
                         table.tableId,
-                        """[{"source_id":1,"direction":"asc","null_order":"nulls_last"}]""",
+                        legacyJson.writeValueAsString(
+                            listOf(SortFieldDef(1L, SortDirection.ASC, NullOrder.NULLS_LAST)),
+                        ),
                     ),
                 ),
                 HogliteStatement(
-                    "INSERT INTO table_layouts(table_id, prefix_field_id, begin_snapshot) " +
+                    "INSERT INTO table_layouts(table_id, object_prefix_field_id, begin_snapshot) " +
                         "SELECT ?, 3, next_snapshot FROM meta WHERE id = 1",
                     listOf(table.tableId),
                 ),
@@ -381,6 +382,7 @@ internal object LegacyHogliteSeeder {
         val teamBound = ObjectPrefix.expectedBound(ColType.LONG, 42L)
         val idempotencyKey = UUID.randomUUID()
         val fingerprint = """{"appends":[{"table":"events","count":3}]}"""
+        val legacyHexFingerprint = hexFormat.formatHex(commitFingerprintDigest(fingerprint))
         val (commitSnap, firstFileId) =
             appendFiles(
                 client = client,
@@ -405,7 +407,7 @@ internal object LegacyHogliteSeeder {
                         )
                     },
                 idempotencyKey = idempotencyKey,
-                fingerprint = fingerprint,
+                fingerprint = legacyHexFingerprint,
             )
 
         // Seed DV, view, offset, upload, table creation, removal, maintenance run, and compaction claim.

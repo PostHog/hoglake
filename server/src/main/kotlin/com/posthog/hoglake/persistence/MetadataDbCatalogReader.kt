@@ -283,14 +283,14 @@ class MetadataDbCatalogReader(
             if (headRead) {
                 HoglakeException.NotFound("namespace '$namespace' in catalog '$catalog'")
             } else {
-                HoglakeException.NotFound("namespace '$namespace' at snapshot $snapshot")
+                HoglakeException.NotFound("namespace '$namespace' in catalog '$catalog' at snapshot $snapshot")
             }
         }
         val tableMissing = {
             if (headRead) {
                 HoglakeException.NotFound("table '$namespace.$table' in catalog '$catalog'")
             } else {
-                HoglakeException.NotFound("table '$namespace.$table' at snapshot $snapshot")
+                HoglakeException.NotFound("table '$namespace.$table' in catalog '$catalog' at snapshot $snapshot")
             }
         }
         val ns =
