@@ -61,13 +61,22 @@ class MetadataDbOffsetStore(
     /**
      * Atomic monotonic upsert + release-on-reconcile for ancestors replaced by
      * [tableUuid]. Throws [onRegression] (and aborts before mutating anything)
-     * when a higher offset is already stored.
+     * when a higher offset is already stored. When [requireRetainedFloor] is
+     * true, also guards inside the same transaction that [snapshotId] has not
+     * fallen below `hog_catalog.earliest_snapshot_id`.
      */
     fun upsertAndReleaseAncestors(
         catalog: String,
         consumerId: String,
         tableUuid: UUID,
         snapshotId: Long,
+        requireRetainedFloor: Boolean = false,
+        onExpired: () -> HoglakeException = {
+            HoglakeException.Expired(
+                "cannot commit offset at snapshot $snapshotId: it is below the expiry floor; " +
+                    "reconcile from a full scan at a retained snapshot",
+            )
+        },
         onRegression: () -> HoglakeException = {
             HoglakeException.CommitConflict(
                 "offset regression for consumer '$consumerId' on table '$tableUuid'",
@@ -81,6 +90,17 @@ class MetadataDbOffsetStore(
         var upsertIdx = -1
         val results =
             db.writeBatch(catalog, "offset-commit", replay = WriteReplay.UNCONDITIONAL) {
+                if (requireRetainedFloor) {
+                    expectOne(
+                        """
+                        SELECT COUNT(*) FROM hog_catalog
+                         WHERE catalog_id = :catalogId
+                           AND earliest_snapshot_id <= :snapshotId
+                        """,
+                        mapOf("catalogId" to catalogId, "snapshotId" to snapshotId),
+                        onFailure = onExpired,
+                    )
+                }
                 upsertIdx =
                     query(
                         """
