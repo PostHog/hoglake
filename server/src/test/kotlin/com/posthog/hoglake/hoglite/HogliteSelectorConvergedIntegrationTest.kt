@@ -55,6 +55,7 @@ class HogliteSelectorConvergedIntegrationTest {
         return Config(
             defaultBackend = "none",
             backendsFile = file.toString(),
+            authMode = "enforce",
             hogliteDataPathTemplate = "s3://${HogliteConformanceEngine.DATA_BUCKET}/{catalog}",
         )
     }

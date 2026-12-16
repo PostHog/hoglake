@@ -336,21 +336,6 @@ class MetadataDbCatalogStore internal constructor(
                         }
 
                         if (containment != null) {
-                            expectZero(
-                                """
-                                SELECT COUNT(*) FROM hog_namespace
-                                 WHERE catalog_id = :cid
-                                   AND dropped = ${d.boolLit(false)}
-                                   AND contained_field = :cf
-                                   AND contained_value = :cv
-                                """,
-                                mapOf("cid" to cid, "cf" to containment.field, "cv" to containment.value),
-                            ) {
-                                HoglakeException.CommitConflict(
-                                    "another namespace is already contained for " +
-                                        "${containment.field} = ${containment.value}",
-                                )
-                            }
                             if (maxLiveForContainment != null) {
                                 expectZero(
                                     """
@@ -368,6 +353,22 @@ class MetadataDbCatalogStore internal constructor(
                                         "cap" to maxLiveForContainment.toLong(),
                                     ),
                                 ) { HoglakeException.Forbidden("live namespace limit reached") }
+                            } else {
+                                expectZero(
+                                    """
+                                    SELECT COUNT(*) FROM hog_namespace
+                                     WHERE catalog_id = :cid
+                                       AND dropped = ${d.boolLit(false)}
+                                       AND contained_field = :cf
+                                       AND contained_value = :cv
+                                    """,
+                                    mapOf("cid" to cid, "cf" to containment.field, "cv" to containment.value),
+                                ) {
+                                    HoglakeException.CommitConflict(
+                                        "another namespace is already contained for " +
+                                            "${containment.field} = ${containment.value}",
+                                    )
+                                }
                             }
                             emitPrefixFreeGuard(this, cid, dataPath, name, containment, checkNotNull(watermark))
                         }
