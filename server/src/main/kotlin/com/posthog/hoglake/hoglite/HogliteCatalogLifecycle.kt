@@ -396,6 +396,7 @@ class HogliteCatalogLifecycle(
         when (state) {
             TenantSchemaState.Unbootstrapped -> return DropProbe.Unbootstrapped
             TenantSchemaState.Legacy -> {
+                db.evictMigrated(tenant)
                 db.ensureMigrated(catalog, tenant)
             }
             is TenantSchemaState.Current -> db.markMigrated(tenant)
@@ -491,6 +492,7 @@ class HogliteCatalogLifecycle(
         tenant: String,
     ): HogliteQueryResult? =
         try {
+            db.evictMigrated(tenant)
             db.ensureMigrated(catalog, tenant)
             client.query(tenant, CATALOG_ROW_SQL, emptyList())
         } catch (_: HoglakeException.NotFound) {

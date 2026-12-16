@@ -826,11 +826,14 @@ class HogliteMetadataDb internal constructor(
                 migrateTenant(client, tenant)
                 migratedTenants?.add(tenant)
             }
+            inFlightMigrations.remove(tenant, ours)
             ours.complete(Unit)
         } catch (r: HogliteRejected) {
+            inFlightMigrations.remove(tenant, ours)
             ours.completeExceptionally(r)
             throw mapRejection(catalog, r)
         } catch (t: Throwable) {
+            inFlightMigrations.remove(tenant, ours)
             ours.completeExceptionally(t)
             throw t
         } finally {
