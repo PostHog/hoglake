@@ -36,30 +36,47 @@ import com.posthog.hoglake.auth.requireServedNamespaceEntitlement
 import com.posthog.hoglake.auth.verifiedBackendAuthority
 import com.posthog.hoglake.auth.verifiedBackendToken
 import com.posthog.hoglake.compaction.CompactionConfig
+import com.posthog.hoglake.compaction.MetadataDbCompactionBackend
 import com.posthog.hoglake.compaction.ParquetRewriter
-import com.posthog.hoglake.hoglite.HogliteCatalogStore
-import com.posthog.hoglake.hoglite.HogliteCleanup
+import com.posthog.hoglake.db.HogliteMetadataDb
+import com.posthog.hoglake.hoglite.HogliteCatalogLifecycle
 import com.posthog.hoglake.hoglite.HogliteClient
-import com.posthog.hoglake.hoglite.HogliteCompaction
 import com.posthog.hoglake.hoglite.HogliteCompactionCursors
-import com.posthog.hoglake.hoglite.HogliteHydrator
-import com.posthog.hoglake.hoglite.HogliteMaintenanceStatus
-import com.posthog.hoglake.hoglite.HoglitePartitionLookupAdmission
-import com.posthog.hoglake.hoglite.HogliteRetirement
+import com.posthog.hoglake.hoglite.HogliteDataPath
 import com.posthog.hoglake.hoglite.HogliteRetirementCursors
 import com.posthog.hoglake.hoglite.HogliteTenantResolver
+import com.posthog.hoglake.hydrator.MetadataDbHydratorBackend
 import com.posthog.hoglake.hydrator.ObjectStore
 import com.posthog.hoglake.model.CatalogInfo
 import com.posthog.hoglake.model.HoglakeException
 import com.posthog.hoglake.model.MAX_COLUMN_NESTING_DEPTH
+import com.posthog.hoglake.model.MaintenanceTask
+import com.posthog.hoglake.observability.Audit
+import com.posthog.hoglake.observability.Metrics
 import com.posthog.hoglake.service.AlterBackend
 import com.posthog.hoglake.service.CleanupBackend
+import com.posthog.hoglake.service.CollidingNames
 import com.posthog.hoglake.service.CompactionBackend
 import com.posthog.hoglake.service.ExpiryBackend
 import com.posthog.hoglake.service.HydratorMaintenanceBackend
 import com.posthog.hoglake.service.MaintenanceStatusBackend
+import com.posthog.hoglake.service.MaintenanceStatusService
+import com.posthog.hoglake.service.MetadataDbAlterBackend
+import com.posthog.hoglake.service.MetadataDbCleanupBackend
+import com.posthog.hoglake.service.MetadataDbExpiryBackend
+import com.posthog.hoglake.service.MetadataDbMaintenanceStatusStorage
+import com.posthog.hoglake.service.MetadataDbOptionsStorage
+import com.posthog.hoglake.service.MetadataDbPartitionLookupBackend
+import com.posthog.hoglake.service.MetadataDbPartitionsBackend
+import com.posthog.hoglake.service.MetadataDbRetirementBackend
+import com.posthog.hoglake.service.MetadataDbScanService
+import com.posthog.hoglake.service.MetadataDbTableCreationBackend
+import com.posthog.hoglake.service.MetadataDbUploadBackend
+import com.posthog.hoglake.service.MetadataDbViewBackend
 import com.posthog.hoglake.service.OptionsBackend
+import com.posthog.hoglake.service.OptionsService
 import com.posthog.hoglake.service.PartitionListingBackend
+import com.posthog.hoglake.service.PartitionLookupAdmission
 import com.posthog.hoglake.service.PartitionLookupBackend
 import com.posthog.hoglake.service.PartitionStatsBackend
 import com.posthog.hoglake.service.RemovalStore
@@ -68,6 +85,7 @@ import com.posthog.hoglake.service.TableCreationBackend
 import com.posthog.hoglake.service.TeamNamespaces
 import com.posthog.hoglake.service.UploadBackend
 import com.posthog.hoglake.service.ViewBackend
+import com.posthog.hoglake.storage.StoragePrefix
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.ktor.http.HttpMethod
 import io.ktor.server.application.ApplicationCall
@@ -202,7 +220,7 @@ class CatalogStoreSelector(
                     operatorAuthority = false,
                 )
             }
-        return Triple(store, store.alters, store.views)
+        return Triple(store, store.altersBackendDirect, store.viewsBackendDirect)
     }
 
     /** Terminal typed table read executed locally against the catalog store over generic SQL. */
@@ -512,10 +530,11 @@ class CatalogStoreSelector(
                 .build(),
         ).enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
 
-    private val lookupAdmissions = ConcurrentHashMap<UUID, HoglitePartitionLookupAdmission>()
+    private val migratedTenants = ConcurrentHashMap<UUID, MutableSet<String>>()
+    private val lookupAdmissions = ConcurrentHashMap<UUID, PartitionLookupAdmission>()
     private val compactionCursors = ConcurrentHashMap<UUID, HogliteCompactionCursors>()
     private val retirementCursors = ConcurrentHashMap<UUID, HogliteRetirementCursors>()
-    private val requestStore = AttributeKey<HogliteCatalogStore>("HoglakeCatalogStore")
+    private val requestStore = AttributeKey<MetadataDbCatalogStore>("HoglakeCatalogStore")
 
     /**
      * The binding resolved for this request's `{catalog}`, cached so the
@@ -993,7 +1012,16 @@ class CatalogStoreSelector(
         postgres: () -> CleanupBackend,
     ): CleanupBackend =
         handOut(call, catalog, postgres, ::BoundCleanup) {
-            HogliteCleanup(checkNotNull(cfg), it, removalStore())
+            val config = checkNotNull(cfg)
+            val template = config.hogliteDataPathTemplate.ifEmpty { null }
+            MetadataDbCleanupBackend(
+                cfg = config,
+                db = it.metadataDb,
+                removalStore = removalStore(),
+                resolveExpectedDataPath = { catName, catRow ->
+                    HogliteDataPath.resolveForSurface(catName, catRow, template, "cleanup")
+                },
+            )
         }
 
     fun compaction(
@@ -1008,14 +1036,37 @@ class CatalogStoreSelector(
         postgres: () -> CompactionBackend,
     ): CompactionBackend =
         handOut(call, catalog, postgres, ::BoundCompaction) {
-            HogliteCompaction(
-                it,
-                objectStore(),
-                hogliteCompactionConfig(),
+            val template = checkNotNull(cfg).hogliteDataPathTemplate.ifEmpty { null }
+            MetadataDbCompactionBackend(
+                db = it.metadataDb,
+                objectStore = objectStore(),
+                defaults = hogliteCompactionConfig(),
                 cursors =
                     compactionCursors.computeIfAbsent(checkNotNull(call.hoglakeAuth.callerOrNull?.routing).backendId) {
                         HogliteCompactionCursors()
                     },
+                resolveExpectedDataPath = { catName, catRow ->
+                    HogliteDataPath.resolveForSurface(catName, catRow, template, "compaction")
+                },
+                filterTrustedCandidate = { catName, trustedDataPath, cand ->
+                    val prefix = StoragePrefix.of(trustedDataPath)
+                    val paths = listOfNotNull(cand.path, cand.dv?.path)
+                    val outside = paths.firstOrNull { p -> !prefix.admits(p) }
+                    if (outside == null) {
+                        true
+                    } else {
+                        Metrics.pathOutsideDataPath(catName, "compaction")
+                        Audit.event(
+                            "path_outside_data_path",
+                            catName,
+                            outside,
+                            outcome = "invariant_violation",
+                            detail =
+                                "skipped from compaction planning: outside the catalog's data_path '$trustedDataPath'",
+                        )
+                        false
+                    }
+                },
             )
         }
 
@@ -1045,12 +1096,20 @@ class CatalogStoreSelector(
         handOut(call, catalog, postgres, ::BoundHydratorMaintenance) {
             // Hoglite has no hydrator loop: the requeue then hydrates pending files (#675).
             val config = checkNotNull(cfg)
-            HogliteHydrator(
-                it,
-                objectStore,
+            val template = config.hogliteDataPathTemplate.ifEmpty { null }
+            MetadataDbHydratorBackend(
+                db = it.metadataDb,
+                objects = objectStore,
                 maxWholeObjectBytes = config.hydratorMaxWholeObjectBytes,
                 maxFooterBytes = config.hogliteMaxFooterBytes,
                 minFileBytes = config.hydratorMinFileBytes,
+                resolveExpectedDataPath = { catName, catRow, base ->
+                    if (template == null && !base.scoped) {
+                        null
+                    } else {
+                        HogliteDataPath.resolveForSurface(catName, catRow, template, "hydrator")
+                    }
+                },
             )
         }
 
@@ -1067,13 +1126,18 @@ class CatalogStoreSelector(
     ): MaintenanceStatusBackend =
         handOut(call, catalog, postgres, ::BoundMaintenanceStatus) {
             val config = checkNotNull(cfg)
-            HogliteMaintenanceStatus(
-                it,
-                config.expiryIntervalMs,
-                config.cleanupIntervalMs,
-                config.compactionIntervalMs,
-                config.retirementIntervalMs,
-                config.compactionTargetBytes,
+            MaintenanceStatusService.forStorage(
+                storage =
+                    MetadataDbMaintenanceStatusStorage(
+                        db = it.metadataDb,
+                        looplessTasks = setOf(MaintenanceTask.HYDRATOR),
+                        fractionalCleanupAge = true,
+                    ),
+                expiryIntervalMs = config.expiryIntervalMs,
+                cleanupIntervalMs = config.cleanupIntervalMs,
+                compactionIntervalMs = config.compactionIntervalMs,
+                retirementIntervalMs = config.retirementIntervalMs,
+                smallFileThresholdBytes = config.compactionTargetBytes,
             )
         }
 
@@ -1180,10 +1244,10 @@ class CatalogStoreSelector(
         catalog: String,
         postgres: () -> T,
         view: (StoreGrant, T) -> T,
-        hoglite: (HogliteCatalogStore) -> T,
+        hoglite: (MetadataDbCatalogStore) -> T,
     ): T {
         val local = local(call, catalog)
-        val backend = (local.store as? HogliteCatalogStore)?.let(hoglite) ?: postgres()
+        val backend = (local.store as? MetadataDbCatalogStore)?.let(hoglite) ?: postgres()
         return local.grant?.let { view(it, backend) } ?: backend
     }
 
@@ -1382,37 +1446,123 @@ class CatalogStoreSelector(
         placement: Routing,
         client: HogliteClient,
         operatorAuthority: Boolean,
-    ): HogliteCatalogStore =
-        HogliteCatalogStore(
-            client,
+    ): MetadataDbCatalogStore {
+        val config = checkNotNull(cfg)
+        val template = config.hogliteDataPathTemplate.ifEmpty { null }
+        val tenantId = checkNotNull(placement.tenant)
+        val tenantResolver =
             HogliteTenantResolver { catalog ->
                 if (catalog == placement.catalog) {
-                    checkNotNull(placement.tenant)
+                    tenantId
                 } else {
                     throw HoglakeException.NotFound("catalog '$catalog'")
                 }
-            },
-            peerCatalogs = ::postgresPeers,
-            refuseBlindPartitionedAppends = checkNotNull(cfg).refuseBlindPartitionedAppends,
-            collidingNames = com.posthog.hoglake.service.CollidingNames(cfg.refuseCollidingNames),
-            ledgerRetentionSeconds = cfg.removalLedgerRetentionSeconds,
-            smallFileThresholdBytes = cfg.compactionTargetBytes,
-            minInputFiles = cfg.compactionMinInputFiles,
-            maxInputFiles = cfg.compactionMaxInputFiles,
-            partitionLookupAdmission =
-                lookupAdmissions.computeIfAbsent(placement.backendId) {
-                    HoglitePartitionLookupAdmission()
+            }
+        val migrated =
+            migratedTenants.computeIfAbsent(placement.backendId) {
+                ConcurrentHashMap.newKeySet()
+            }
+        val db = HogliteMetadataDb(client, tenantResolver, migrated)
+        val lifecycle =
+            HogliteCatalogLifecycle(
+                db = db,
+                peerCatalogs = ::postgresPeers,
+                operatorAuthority = operatorAuthority,
+                dataPathTemplate = template,
+            )
+        val colliding = CollidingNames(config.refuseCollidingNames)
+        val readDataPath: (String, com.posthog.hoglake.persistence.MetadataDbCatalogReader.CatalogRow) -> String =
+            { catName, catRow -> HogliteDataPath.resolveForRead(catName, catRow) }
+        val retirement =
+            MetadataDbRetirementBackend(
+                db = db,
+                batchSize = minOf(config.retirementBatch, HogliteDataPath.DEFAULT_RETIREMENT_BATCH),
+                queueCeiling = config.retirementQueueCeiling,
+                cursors = retirementCursors.computeIfAbsent(placement.backendId) { HogliteRetirementCursors() },
+                cursorKey = { tenantId },
+            )
+        val expiry =
+            MetadataDbExpiryBackend(
+                db = db,
+                purgePage = config.expiryPurgePage,
+                purgeBudgetMs = config.expiryPurgeBudgetMs,
+                retirement = retirement,
+            )
+        val uploads =
+            MetadataDbUploadBackend(
+                db = db,
+                ledgerRetentionSeconds = config.removalLedgerRetentionSeconds,
+                resolveServedDataPath = { catName, rowPath, served ->
+                    val trusted = HogliteDataPath.trustedDataPath(catName, rowPath, served, template)
+                    HogliteDataPath.placedDataPath(catName, trusted, template, "upload_claim") { placed ->
+                        HoglakeException.DataPathUnverified(
+                            "upload claim refused for catalog '$catName': its data_path does not match this " +
+                                "server's placement '$placed' (HOGLAKE_HOGLITE_DATA_PATH_TEMPLATE)",
+                        )
+                    }
                 },
-            operatorAuthority = operatorAuthority,
-            expiryPurgePage = cfg.expiryPurgePage,
-            expiryPurgeBudgetMs = cfg.expiryPurgeBudgetMs,
-            // HOGLAKE_RETIREMENT_BATCH sizes PostgreSQL batches (8,000); a Hoglite batch is one transaction.
-            retirementBatch = minOf(cfg.retirementBatch, HogliteRetirement.DEFAULT_BATCH),
-            retirementQueueCeiling = cfg.retirementQueueCeiling,
-            retirementCursors = retirementCursors.computeIfAbsent(placement.backendId) { HogliteRetirementCursors() },
-            dataPathTemplate = cfg.hogliteDataPathTemplate.ifEmpty { null },
-            scanPageLimits = cfg.scanPageLimits,
+            )
+        val partitions =
+            MetadataDbPartitionsBackend(
+                db = db,
+                smallFileThresholdBytes = config.compactionTargetBytes,
+                minInputFiles = config.compactionMinInputFiles,
+                maxInputFiles = config.compactionMaxInputFiles,
+            )
+        val lookupAdmission =
+            lookupAdmissions.computeIfAbsent(placement.backendId) {
+                PartitionLookupAdmission(2)
+            }
+        val incarnation = HogliteDataPath.incarnationId(tenantId)
+        val partitionLookup =
+            MetadataDbPartitionLookupBackend(
+                db = db,
+                admissionKey = { tenantId },
+                scopeKey = { _, _ -> incarnation },
+                admission = lookupAdmission,
+            )
+        val scan =
+            MetadataDbScanService(
+                db = db,
+                pageLimits = config.scanPageLimits,
+                scopeKey = { _, _ -> incarnation },
+            )
+        return MetadataDbCatalogStore(
+            db = db,
+            lifecycle = lifecycle,
+            collidingNames = colliding,
+            refuseBlindPartitionedAppends = config.refuseBlindPartitionedAppends,
+            resolveExpectedDataPath = readDataPath,
+            resolveTrustedDataPath = { catName, catRow ->
+                if (catRow.servedDataPath != null || template != null) {
+                    HogliteDataPath.trustedDataPath(catName, catRow.dataPath, catRow.servedDataPath, template)
+                } else {
+                    null
+                }
+            },
+            enforcesGrantAlways = client.usesStaticAuth,
+            supportsPostgresOnlyOps = false,
+            useExactHeadTotals = true,
+            smallFileThresholdBytes = config.compactionTargetBytes,
+            uploads = uploads,
+            tableCreations = MetadataDbTableCreationBackend(db, colliding),
+            alters = MetadataDbAlterBackend(db, colliding),
+            views = MetadataDbViewBackend(db, colliding),
+            partitions = partitions,
+            partitionLookup = partitionLookup,
+            options = OptionsService(MetadataDbOptionsStorage(db)),
+            expiry = expiry,
+            retirement = retirement,
+            scan = scan,
+            commits =
+                com.posthog.hoglake.commit.MetadataDbCommitService(
+                    db = db,
+                    refuseBlindPartitionedAppends = config.refuseBlindPartitionedAppends,
+                    resolveExpectedDataPath = readDataPath,
+                ),
+            offsets = com.posthog.hoglake.persistence.MetadataDbOffsetStore(db),
         )
+    }
 
     private fun hogliteCompactionConfig(): CompactionConfig {
         val c = checkNotNull(cfg)

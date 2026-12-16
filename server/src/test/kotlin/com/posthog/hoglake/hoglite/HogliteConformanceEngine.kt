@@ -33,6 +33,7 @@ internal class HogliteConformanceEngine(private val authArgs: List<String> = emp
     private var process: Process? = null
     private lateinit var builder: ProcessBuilder
     private var port: Int = 0
+    val baseUrl: String get() = "http://127.0.0.1:$port"
     lateinit var client: HogliteClient
         private set
     lateinit var store: HogliteCatalogStore

@@ -134,6 +134,7 @@ class MetadataDbCatalogStore internal constructor(
     private val collidingNames: CollidingNames = CollidingNames(),
     private val refuseBlindPartitionedAppends: Boolean = false,
     private val resolveExpectedDataPath: ((String, MetadataDbCatalogReader.CatalogRow) -> String)? = null,
+    private val resolveTrustedDataPath: ((String, MetadataDbCatalogReader.CatalogRow) -> String?)? = null,
     override val enforcesGrantAlways: Boolean = false,
     override val supportsPostgresOnlyOps: Boolean = false,
     private val useExactHeadTotals: Boolean = db.dialect.engine == DbEngine.SQLITE,
@@ -173,6 +174,17 @@ class MetadataDbCatalogStore internal constructor(
     )
 
     private val reader = MetadataDbCatalogReader(db)
+
+    internal val metadataDb: MetadataDb get() = db
+
+    internal val catalogLifecycle: MetadataDbCatalogLifecycle get() = lifecycle
+
+    internal val expectedDataPathResolver: ((String, MetadataDbCatalogReader.CatalogRow) -> String)?
+        get() = resolveExpectedDataPath
+
+    internal val altersBackendDirect: AlterBackend get() = alters
+
+    internal val viewsBackendDirect: ViewBackend get() = views
 
     // ---- CatalogSubBackends ------------------------------------------------
 
@@ -324,21 +336,6 @@ class MetadataDbCatalogStore internal constructor(
                         }
 
                         if (containment != null) {
-                            expectZero(
-                                """
-                                SELECT COUNT(*) FROM hog_namespace
-                                 WHERE catalog_id = :cid
-                                   AND dropped = ${d.boolLit(false)}
-                                   AND contained_field = :cf
-                                   AND contained_value = :cv
-                                """,
-                                mapOf("cid" to cid, "cf" to containment.field, "cv" to containment.value),
-                            ) {
-                                HoglakeException.CommitConflict(
-                                    "another namespace is already contained for " +
-                                        "${containment.field} = ${containment.value}",
-                                )
-                            }
                             if (maxLiveForContainment != null) {
                                 expectZero(
                                     """
@@ -356,6 +353,22 @@ class MetadataDbCatalogStore internal constructor(
                                         "cap" to maxLiveForContainment.toLong(),
                                     ),
                                 ) { HoglakeException.Forbidden("live namespace limit reached") }
+                            } else {
+                                expectZero(
+                                    """
+                                    SELECT COUNT(*) FROM hog_namespace
+                                     WHERE catalog_id = :cid
+                                       AND dropped = ${d.boolLit(false)}
+                                       AND contained_field = :cf
+                                       AND contained_value = :cv
+                                    """,
+                                    mapOf("cid" to cid, "cf" to containment.field, "cv" to containment.value),
+                                ) {
+                                    HoglakeException.CommitConflict(
+                                        "another namespace is already contained for " +
+                                            "${containment.field} = ${containment.value}",
+                                    )
+                                }
                             }
                             emitPrefixFreeGuard(this, cid, dataPath, name, containment, checkNotNull(watermark))
                         }
@@ -3485,6 +3498,7 @@ class MetadataDbCatalogStore internal constructor(
         catalog: String,
         cat: MetadataDbCatalogReader.CatalogRow,
     ): String? {
+        if (resolveTrustedDataPath != null) return resolveTrustedDataPath.invoke(catalog, cat)
         val resolver = resolveExpectedDataPath ?: return null
         return try {
             resolver.invoke(catalog, cat)

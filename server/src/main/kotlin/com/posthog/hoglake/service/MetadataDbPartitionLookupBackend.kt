@@ -22,14 +22,32 @@ import java.util.concurrent.TimeUnit
  * while reusing [PartitionLookupExecutor] for validation, admission control,
  * cursor scope verification, and response assembly.
  */
-class MetadataDbPartitionLookupBackend(
+class MetadataDbPartitionLookupBackend internal constructor(
     private val db: MetadataDb,
     private val candidateLimit: Int = 10_000,
     private val timeoutMs: Int = 3_000,
     maxConcurrentRequests: Int = 2,
     private val admissionKey: (catalog: String) -> String = { it },
     private val scopeKey: (catalog: String, catalogId: Long) -> Long = { _, id -> id },
+    internal val admission: PartitionLookupAdmission = PartitionLookupAdmission(maxConcurrentRequests),
 ) : PartitionLookupBackend {
+    constructor(
+        db: MetadataDb,
+        candidateLimit: Int = 10_000,
+        timeoutMs: Int = 3_000,
+        maxConcurrentRequests: Int = 2,
+        admissionKey: (catalog: String) -> String = { it },
+        scopeKey: (catalog: String, catalogId: Long) -> Long = { _, id -> id },
+    ) : this(
+        db = db,
+        candidateLimit = candidateLimit,
+        timeoutMs = timeoutMs,
+        maxConcurrentRequests = maxConcurrentRequests,
+        admissionKey = admissionKey,
+        scopeKey = scopeKey,
+        admission = PartitionLookupAdmission(maxConcurrentRequests),
+    )
+
     init {
         require(candidateLimit in 1 until Int.MAX_VALUE)
         require(timeoutMs > 0)
@@ -37,7 +55,6 @@ class MetadataDbPartitionLookupBackend(
     }
 
     private val reader = MetadataDbCatalogReader(db)
-    private val admission = PartitionLookupAdmission(maxConcurrentRequests)
 
     override fun lookup(
         catalog: String,

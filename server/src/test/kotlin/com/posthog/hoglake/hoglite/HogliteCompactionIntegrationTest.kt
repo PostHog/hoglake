@@ -1058,7 +1058,11 @@ class HogliteCompactionIntegrationTest {
         } finally {
             Files.deleteIfExists(file)
         }
-        val output = q(cat, "SELECT path FROM files WHERE end_snapshot IS NULL").rows.single()[0].asString()
+        val output =
+            engine.client.query(
+                HogliteConformanceEngine.TENANTS.tenantFor(cat),
+                "SELECT path FROM hog_data_file WHERE end_snapshot IS NULL",
+            ).rows.single()[0].asString()
         assertThat(rowIds(output)).containsExactly(0L, 1L, 2L, 3L)
     }
 

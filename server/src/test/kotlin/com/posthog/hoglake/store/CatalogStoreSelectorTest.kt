@@ -12,12 +12,17 @@ import com.posthog.hoglake.auth.StaticSigningKeys
 import com.posthog.hoglake.auth.TestTokens
 import com.posthog.hoglake.auth.installAuth
 import com.posthog.hoglake.configureHoglakeWire
-import com.posthog.hoglake.hoglite.HogliteCatalogStore
+import com.posthog.hoglake.db.HogliteMetadataDb
 import com.posthog.hoglake.hoglite.HogliteClient
-import com.posthog.hoglake.hoglite.HogliteHydrator
-import com.posthog.hoglake.hoglite.HogliteMaintenanceStatus
-import com.posthog.hoglake.hoglite.HogliteRetirement
+import com.posthog.hoglake.hoglite.HogliteDataPath
+import com.posthog.hoglake.hydrator.MetadataDbHydratorBackend
 import com.posthog.hoglake.model.HoglakeException
+import com.posthog.hoglake.service.MaintenanceStatusService
+import com.posthog.hoglake.service.MetadataDbExpiryBackend
+import com.posthog.hoglake.service.MetadataDbPartitionLookupBackend
+import com.posthog.hoglake.service.MetadataDbPartitionsBackend
+import com.posthog.hoglake.service.MetadataDbRetirementBackend
+import com.posthog.hoglake.service.MetadataDbUploadBackend
 import com.sun.net.httpserver.HttpServer
 import io.ktor.client.request.get
 import io.ktor.client.request.header
@@ -106,14 +111,17 @@ class CatalogStoreSelectorTest {
         val cfg = config("none").copy(removalLedgerRetentionSeconds = 12345)
         val selector = CatalogStoreSelector(postgres, cfg)
         val routing = Routing("lake", BackendKind.HOGLITE, id, "opaque_1")
-        val first = selector.forPlacement(routing) as HogliteCatalogStore
-        val second = selector.forPlacement(routing) as HogliteCatalogStore
+        val first = selector.forPlacement(routing) as MetadataDbCatalogStore
+        val second = selector.forPlacement(routing) as MetadataDbCatalogStore
+        val firstDb = first.metadataDb as HogliteMetadataDb
+        val secondDb = second.metadataDb as HogliteMetadataDb
         assertThat(first).isNotSameAs(second)
-        assertThat(first.client).isSameAs(second.client)
-        assertThat(first.partitionLookupAdmission).isSameAs(second.partitionLookupAdmission)
-        assertThat(first.ledgerRetentionSeconds).isEqualTo(12345)
-        assertThat(first.catalogOperation("lake") { first.boundTenant("lake") }).isEqualTo("opaque_1")
-        assertThatThrownBy { first.catalogOperation("other") { first.boundTenant("other") } }
+        assertThat(firstDb.hogliteClient).isSameAs(secondDb.hogliteClient)
+        assertThat((first.partitionLookupBackend() as MetadataDbPartitionLookupBackend).admission)
+            .isSameAs((second.partitionLookupBackend() as MetadataDbPartitionLookupBackend).admission)
+        assertThat((first.uploadsBackend() as MetadataDbUploadBackend).ledgerRetentionSeconds).isEqualTo(12345)
+        assertThat(firstDb.inOperation("lake", "test") { firstDb.resolveTenantId("lake") }).isEqualTo("opaque_1")
+        assertThatThrownBy { firstDb.inOperation("other", "test") { firstDb.resolveTenantId("other") } }
             .isInstanceOf(com.posthog.hoglake.model.HoglakeException.NotFound::class.java)
         val pg = Routing("lake", BackendKind.POSTGRES, id, null)
         assertThat(selector.forPlacement(pg)).isSameAs(postgres)
@@ -125,19 +133,19 @@ class CatalogStoreSelectorTest {
     fun `hoglite expiry hands retirement the configured ceiling and batch`() {
         val routing = Routing("lake", BackendKind.HOGLITE, id, "opaque_1")
 
-        fun handOff(cfg: Config): HogliteRetirement {
-            val store = CatalogStoreSelector(postgres, cfg).forPlacement(routing) as HogliteCatalogStore
-            assertThat(store.retirement.batchSize).isEqualTo(store.retirementBatch)
-            assertThat(store.retirement.queueCeiling).isEqualTo(store.retirementQueueCeiling)
-            assertThat(store.expiry.retirement).isSameAs(store.retirement)
-            return store.retirement
+        fun handOff(cfg: Config): MetadataDbRetirementBackend {
+            val store = CatalogStoreSelector(postgres, cfg).forPlacement(routing) as MetadataDbCatalogStore
+            val retirement = store.retirementBackend() as MetadataDbRetirementBackend
+            val expiry = store.expiryBackend() as MetadataDbExpiryBackend
+            assertThat(expiry.retirement).isSameAs(retirement)
+            return retirement
         }
         val set = handOff(config("none").copy(retirementBatch = 250, retirementQueueCeiling = 777))
         assertThat(set.batchSize).isEqualTo(250)
         assertThat(set.queueCeiling).isEqualTo(777)
         // The PostgreSQL default of 8,000 is past one Hoglite transaction's batch, so it is capped there.
         val defaults = handOff(config("none"))
-        assertThat(defaults.batchSize).isEqualTo(HogliteRetirement.DEFAULT_BATCH)
+        assertThat(defaults.batchSize).isEqualTo(HogliteDataPath.DEFAULT_RETIREMENT_BATCH)
         assertThat(defaults.queueCeiling).isEqualTo(Config().retirementQueueCeiling)
     }
 
@@ -208,42 +216,44 @@ class CatalogStoreSelectorTest {
                         // MUTATION: hand out a hoglite store or backend itself and its line fails.
                         val listed = listing.store!!.plain()
                         assertThat(listing.store).isNotSameAs(listed)
-                        assertThat(listed).isInstanceOf(HogliteCatalogStore::class.java)
+                        assertThat(listed).isInstanceOf(MetadataDbCatalogStore::class.java)
                         assertView(selector.forCatalog(call, "lake"), listed)
-                        val hoglite = listed as HogliteCatalogStore
-                        assertThat(hoglite.ledgerRetentionSeconds).isEqualTo(cfg.removalLedgerRetentionSeconds)
-                        assertThat(hoglite.smallFileThresholdBytes).isEqualTo(cfg.compactionTargetBytes)
-                        assertThat(hoglite.minInputFiles).isEqualTo(cfg.compactionMinInputFiles)
-                        assertThat(hoglite.maxInputFiles).isEqualTo(cfg.compactionMaxInputFiles)
-                        assertView(selector.uploads(call, "lake", hoglite.uploads), hoglite.uploads)
+                        val hoglite = listed as MetadataDbCatalogStore
+                        val uploads = hoglite.uploadsBackend() as MetadataDbUploadBackend
+                        val partitions = hoglite.partitionStatsBackend() as MetadataDbPartitionsBackend
+                        assertThat(uploads.ledgerRetentionSeconds).isEqualTo(cfg.removalLedgerRetentionSeconds)
+                        assertThat(partitions.smallFileThresholdBytes).isEqualTo(cfg.compactionTargetBytes)
+                        assertThat(partitions.minInputFiles).isEqualTo(cfg.compactionMinInputFiles)
+                        assertThat(partitions.maxInputFiles).isEqualTo(cfg.compactionMaxInputFiles)
+                        assertView(selector.uploads(call, "lake", uploads), uploads)
                         assertView(
-                            selector.tableCreations(call, "lake", hoglite.tableCreations),
-                            hoglite.tableCreations,
+                            selector.tableCreations(call, "lake", hoglite.tableCreationsBackend()),
+                            hoglite.tableCreationsBackend(),
                         )
-                        assertView(selector.alters(call, "lake", hoglite.alters), hoglite.alters)
-                        assertView(selector.views(call, "lake", hoglite.views), hoglite.views)
-                        assertView(selector.partitionStats(call, "lake", hoglite.partitions), hoglite.partitions)
-                        assertView(selector.partitionListing(call, "lake", hoglite.partitions), hoglite.partitions)
+                        assertView(selector.alters(call, "lake", hoglite.altersBackend()), hoglite.altersBackend())
+                        assertView(selector.views(call, "lake", hoglite.viewsBackend()), hoglite.viewsBackend())
+                        assertView(selector.partitionStats(call, "lake", partitions), partitions)
+                        assertView(selector.partitionListing(call, "lake", partitions), partitions)
                         assertView(
-                            selector.partitionLookup(call, "lake", hoglite.partitionLookup),
-                            hoglite.partitionLookup,
+                            selector.partitionLookup(call, "lake", hoglite.partitionLookupBackend()),
+                            hoglite.partitionLookupBackend(),
                         )
                         assertView(
                             selector.options(call, "lake") { error("must not construct PostgreSQL options") },
-                            hoglite.options,
+                            hoglite.optionsBackend(),
                         )
                         assertView(
                             selector.retirement(call, "lake") { error("must not construct PostgreSQL retirement") },
-                            hoglite.retirement,
+                            hoglite.retirementBackend(),
                         )
                         val hydrator =
                             selector.hydratorMaintenance(call, "lake") { error("must not build PostgreSQL hydrator") }
                         assertThat(hydrator).isNotSameAs(hydrator.plain())
-                        assertThat(hydrator.plain()).isInstanceOf(HogliteHydrator::class.java)
+                        assertThat(hydrator.plain()).isInstanceOf(MetadataDbHydratorBackend::class.java)
                         val status =
                             selector.maintenanceStatus(call, "lake") { error("must not build PostgreSQL status") }
                         assertThat(status).isNotSameAs(status.plain())
-                        assertThat(status.plain()).isInstanceOf(HogliteMaintenanceStatus::class.java)
+                        assertThat(status.plain()).isInstanceOf(MaintenanceStatusService::class.java)
                         stores.add(listed)
                         call.respondText(listing.catalogs!!.single())
                     }
@@ -260,33 +270,38 @@ class CatalogStoreSelectorTest {
                 assertThat(listing.bodyAsText()).isEqualTo("lake")
             }
             assertThat(stores[0]).isNotSameAs(stores[1])
-            val first = stores[0] as HogliteCatalogStore
-            val second = stores[1] as HogliteCatalogStore
-            assertThat(first.client).isNotSameAs(second.client)
+            val first = stores[0] as MetadataDbCatalogStore
+            val second = stores[1] as MetadataDbCatalogStore
+            val firstClient = (first.metadataDb as HogliteMetadataDb).hogliteClient
+            val secondClient = (second.metadataDb as HogliteMetadataDb).hogliteClient
+            assertThat(firstClient).isNotSameAs(secondClient)
             val sharedFields = listOf("http", "tenantRoutes", "breakers", "batchUnsupportedUntilNanos")
             for (field in sharedFields) {
-                assertThat(clientState(first.client, field)).isSameAs(clientState(second.client, field))
+                assertThat(clientState(firstClient, field)).isSameAs(clientState(secondClient, field))
             }
-            val shared = clientState(first.client, "shared") as HogliteClient
-            assertThat(shared).isSameAs(clientState(second.client, "shared"))
-            first.client.query("opaque_1", "SELECT 1")
-            second.client.query("opaque_1", "SELECT 1")
-            first.client.query("opaque_1", "SELECT 1")
+            val shared = clientState(firstClient, "shared") as HogliteClient
+            assertThat(shared).isSameAs(clientState(secondClient, "shared"))
+            firstClient.query("opaque_1", "SELECT 1")
+            secondClient.query("opaque_1", "SELECT 1")
+            firstClient.query("opaque_1", "SELECT 1")
             shared.query("opaque_1", "SELECT 1")
             // Dumb-DB mode (auth=none): caller JWTs are verified by Hoglake and never forwarded to Hoglite.
             assertThat(observed).containsExactly(null, null, null, null)
-            assertThat(first.partitionLookupAdmission).isSameAs(second.partitionLookupAdmission)
+            assertThat((first.partitionLookupBackend() as MetadataDbPartitionLookupBackend).admission)
+                .isSameAs((second.partitionLookupBackend() as MetadataDbPartitionLookupBackend).admission)
             val otherListing =
                 client.get("/v1/catalogs") {
                     header(HttpHeaders.Authorization, "Bearer ${token(backendId = otherId)}")
                 }
             assertThat(otherListing.status).isEqualTo(HttpStatusCode.OK)
-            val other = stores[2] as HogliteCatalogStore
+            val other = stores[2] as MetadataDbCatalogStore
+            val otherClient = (other.metadataDb as HogliteMetadataDb).hogliteClient
             assertThat(other).isNotSameAs(first)
             for (field in sharedFields) {
-                assertThat(clientState(other.client, field)).isNotSameAs(clientState(first.client, field))
+                assertThat(clientState(otherClient, field)).isNotSameAs(clientState(firstClient, field))
             }
-            assertThat(other.partitionLookupAdmission).isNotSameAs(first.partitionLookupAdmission)
+            assertThat((other.partitionLookupBackend() as MetadataDbPartitionLookupBackend).admission)
+                .isNotSameAs((first.partitionLookupBackend() as MetadataDbPartitionLookupBackend).admission)
             val publication =
                 client.get("/v1/catalogs/lake/publications") {
                     header(HttpHeaders.Authorization, "Bearer ${token()}")

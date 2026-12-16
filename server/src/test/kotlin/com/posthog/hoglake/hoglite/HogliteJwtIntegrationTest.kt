@@ -711,10 +711,10 @@ class HogliteJwtIntegrationTest {
                         }
                     assertThat(checkMissing.status).isEqualTo(HttpStatusCode.NotFound)
 
-                    // Direct fence check against live HogliteViews.list and HogliteCatalogStore.planScanPage:
-                    // after clearing and reassigning team_42 to team 99, a stale team 42 fence is refused (404).
-                    val store =
-                        HogliteCatalogStore(
+                    // Direct fence check against live MetadataDbCatalogStore / MetadataDbViewBackend:
+                    // after clearing and reassigning team_42 to team 99, a stale team 42 fence is refused (404/403).
+                    val db =
+                        com.posthog.hoglake.db.HogliteMetadataDb(
                             HogliteClient.fromConfig(
                                 HogliteBackend(
                                     id = UUID.fromString(backendId),
@@ -724,14 +724,18 @@ class HogliteJwtIntegrationTest {
                                 ),
                             ),
                             { "opaque_warn" },
-                            dataPathTemplate = cfg.hogliteDataPathTemplate,
+                        )
+                    val store =
+                        com.posthog.hoglake.store.MetadataDbCatalogStore(
+                            db = db,
+                            lifecycle = HogliteCatalogLifecycle(db, dataPathTemplate = cfg.hogliteDataPathTemplate),
                         )
                     val nsBefore = store.getNamespace("lake", "team_42")
                     val staleFence =
                         com.posthog.hoglake.store.NamespaceFence(nsBefore.namespaceId, nsBefore.containment)
                     // Prepare a table creation while team_42 still belongs to team 42.
                     val opId = UUID.randomUUID()
-                    store.tableCreations.prepare(
+                    store.tableCreationsBackend().prepare(
                         "lake",
                         opId,
                         com.posthog.hoglake.service.TableCreationDefinition(
@@ -759,14 +763,15 @@ class HogliteJwtIntegrationTest {
                     // and leave no table created in team 99's namespace.
                     assertThat(
                         org.assertj.core.api.Assertions.catchThrowable {
-                            store.tableCreations.publish("lake", opId, emptyList(), namespaceFence = staleFence)
+                            store.tableCreationsBackend()
+                                .publish("lake", opId, emptyList(), namespaceFence = staleFence)
                         },
                     ).isInstanceOf(HoglakeException.Forbidden::class.java)
                     // An ordinary scoped upload claim under the stale team-42 fence MUST also be refused (403)
                     // when team_42 has been reassigned to team 99, inserting no active upload reservation.
                     assertThat(
                         org.assertj.core.api.Assertions.catchThrowable {
-                            store.uploads.claim(
+                            store.uploadsBackend().claim(
                                 catalog = "lake",
                                 id = UUID.randomUUID(),
                                 owner = UUID.randomUUID(),
@@ -781,7 +786,7 @@ class HogliteJwtIntegrationTest {
                             store.getTable("lake", "team_42", "raced_created")
                         },
                     ).isInstanceOf(HoglakeException.NotFound::class.java)
-                    store.views.create("lake", "team_42", "secret_v", "SELECT 99", "trino", "op", "init")
+                    store.viewsBackend().create("lake", "team_42", "secret_v", "SELECT 99", "trino", "op", "init")
                     store.createTable(
                         "lake",
                         "team_42",
@@ -804,14 +809,14 @@ class HogliteJwtIntegrationTest {
                     )
                     assertThat(
                         org.assertj.core.api.Assertions.catchThrowable {
-                            store.views.list("lake", "team_42", namespaceFence = staleFence)
+                            store.viewsBackend().list("lake", "team_42", namespaceFence = staleFence)
                         },
                     ).isInstanceOf(HoglakeException.NotFound::class.java)
                     // Fenced view rename (including same-name no-op), replace, and drop under a stale fence
                     // must fail with Forbidden BEFORE disclosing the new team's view SQL, dialect, or existence.
                     assertThat(
                         org.assertj.core.api.Assertions.catchThrowable {
-                            store.views.rename(
+                            store.viewsBackend().rename(
                                 "lake",
                                 "team_42",
                                 "secret_v",
@@ -824,7 +829,7 @@ class HogliteJwtIntegrationTest {
                     ).isInstanceOf(HoglakeException.Forbidden::class.java)
                     assertThat(
                         org.assertj.core.api.Assertions.catchThrowable {
-                            store.views.create(
+                            store.viewsBackend().create(
                                 "lake",
                                 "team_42",
                                 "secret_v",
@@ -840,7 +845,7 @@ class HogliteJwtIntegrationTest {
                     ).isInstanceOf(HoglakeException.Forbidden::class.java)
                     assertThat(
                         org.assertj.core.api.Assertions.catchThrowable {
-                            store.views.drop(
+                            store.viewsBackend().drop(
                                 "lake",
                                 "team_42",
                                 "secret_v",
@@ -933,10 +938,10 @@ class HogliteJwtIntegrationTest {
                     proxy.createContext("/") { ex ->
                         val bodyBytes = ex.requestBody.readAllBytes()
                         if (ex.requestURI.path.endsWith("/tx") &&
-                            String(bodyBytes).contains("\"txid\":\"truncate:") &&
+                            String(bodyBytes).contains("\"txid\":\"truncate-table-") &&
                             renamedOnTx.compareAndSet(false, true)
                         ) {
-                            store.alters.alterTable(
+                            store.altersBackend().alterTable(
                                 "lake",
                                 "team_42",
                                 "trunc_old",
@@ -973,8 +978,8 @@ class HogliteJwtIntegrationTest {
                     }
                     proxy.start()
                     try {
-                        val proxyStore =
-                            HogliteCatalogStore(
+                        val proxyDb =
+                            com.posthog.hoglake.db.HogliteMetadataDb(
                                 HogliteClient.fromConfig(
                                     HogliteBackend(
                                         id = UUID.fromString(backendId),
@@ -984,6 +989,11 @@ class HogliteJwtIntegrationTest {
                                     ),
                                 ),
                                 { "opaque_warn" },
+                            )
+                        val proxyStore =
+                            com.posthog.hoglake.store.MetadataDbCatalogStore(
+                                db = proxyDb,
+                                lifecycle = HogliteCatalogLifecycle(proxyDb),
                             )
                         val racedTruncate =
                             org.assertj.core.api.Assertions.catchThrowable {
@@ -1003,7 +1013,7 @@ class HogliteJwtIntegrationTest {
                         // View replacement must never fetch the old view's sql_text from the backend.
                         val oldSentinel = "OLD_VIEW_SQL_MUST_NOT_BE_READ"
                         val sentinelView =
-                            store.views.create(
+                            store.viewsBackend().create(
                                 "lake",
                                 "team_42",
                                 "replace_sentinel_v",
@@ -1017,7 +1027,7 @@ class HogliteJwtIntegrationTest {
                             com.posthog.hoglake.store.NamespaceFence(team99Ns.namespaceId, team99Ns.containment)
                         proxyResponses.clear()
                         val replaced =
-                            proxyStore.views.create(
+                            proxyStore.viewsBackend().create(
                                 catalog = "lake",
                                 namespace = "team_42",
                                 name = "replace_sentinel_v",
@@ -1041,7 +1051,7 @@ class HogliteJwtIntegrationTest {
                         proxyResponses.clear()
                         assertThat(
                             org.assertj.core.api.Assertions.catchThrowable {
-                                proxyStore.views.rename(
+                                proxyStore.viewsBackend().rename(
                                     "lake",
                                     "team_42",
                                     "secret_v",
@@ -1058,7 +1068,7 @@ class HogliteJwtIntegrationTest {
                         proxyResponses.clear()
                         assertThat(
                             org.assertj.core.api.Assertions.catchThrowable {
-                                proxyStore.views.create(
+                                proxyStore.viewsBackend().create(
                                     "lake",
                                     "team_42",
                                     "secret_v",
@@ -1078,7 +1088,7 @@ class HogliteJwtIntegrationTest {
                         proxyResponses.clear()
                         assertThat(
                             org.assertj.core.api.Assertions.catchThrowable {
-                                proxyStore.views.drop(
+                                proxyStore.viewsBackend().drop(
                                     "lake",
                                     "team_42",
                                     "secret_v",

@@ -1,7 +1,11 @@
 package com.posthog.hoglake.db
 
+import com.fasterxml.jackson.databind.ObjectMapper
+import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
 import com.posthog.hoglake.hoglite.HogliteClient
 import com.posthog.hoglake.hoglite.HogliteGuardFailure
+import com.posthog.hoglake.hoglite.HogliteIntegrityViolation
+import com.posthog.hoglake.hoglite.HogliteMigrations
 import com.posthog.hoglake.hoglite.HogliteQueryResult
 import com.posthog.hoglake.hoglite.HogliteRejected
 import com.posthog.hoglake.hoglite.HogliteStatement
@@ -127,6 +131,7 @@ class MetadataResult(
     val cols: List<String>,
     val rows: List<MetadataRow>,
     val affected: Long,
+    val servedDataPath: String? = null,
 ) {
     fun firstRow(): MetadataRow? = rows.firstOrNull()
 
@@ -141,13 +146,14 @@ class MetadataResult(
             rawRows: List<List<Any?>>,
             affected: Long,
             dialect: SqlDialect,
+            servedDataPath: String? = null,
         ): MetadataResult {
             val indexMap =
                 buildMap(cols.size) {
                     cols.forEachIndexed { idx, col -> putIfAbsent(col.lowercase(), idx) }
                 }
             val mapped = rawRows.map { MetadataRow(it, indexMap, dialect) }
-            return MetadataResult(cols, mapped, affected)
+            return MetadataResult(cols, mapped, affected, servedDataPath)
         }
 
         fun affectedOnly(count: Long): MetadataResult = MetadataResult(emptyList(), emptyList(), count)
@@ -745,11 +751,31 @@ class PostgresMetadataDb(
  * consistency, and every write batch executes in one atomic `/v1/t/{tid}/tx`
  * with declarative `expect_affected` / `expect_scalar_int` guards.
  */
-class HogliteMetadataDb(
+class HogliteMetadataDb internal constructor(
     private val client: HogliteClient,
     private val tenants: HogliteTenantResolver,
+    private val migratedTenants: MutableSet<String>?,
 ) : MetadataDb {
+    constructor(
+        client: HogliteClient,
+        tenants: HogliteTenantResolver,
+    ) : this(client, tenants, null)
+
     private val pinnedTenant = ThreadLocal<Pair<String, String>?>()
+
+    internal val hogliteClient: HogliteClient get() = client
+
+    internal val tenantResolver: HogliteTenantResolver get() = tenants
+
+    internal fun markMigrated(tenant: String) {
+        migratedTenants?.add(tenant)
+    }
+
+    internal fun evictMigrated(tenant: String) {
+        migratedTenants?.remove(tenant)
+    }
+
+    internal fun resolveTenantId(catalog: String): String = resolveTenant(catalog)
 
     override val dialect: SqlDialect = SqliteSqlDialect
 
@@ -759,6 +785,20 @@ class HogliteMetadataDb(
         val pinned = pinnedTenant.get()
         if (pinned != null && pinned.first == catalog) return pinned.second
         return tenants.tenantFor(catalog)
+    }
+
+    private fun ensureMigratedIfNeeded(
+        catalog: String,
+        tenant: String,
+    ) {
+        val cache = migratedTenants ?: return
+        if (tenant in cache) return
+        try {
+            HogliteMigrations.ensureMigrated(client, tenant)
+            cache.add(tenant)
+        } catch (r: HogliteRejected) {
+            throw mapRejection(catalog, r)
+        }
     }
 
     override fun <T> inOperation(
@@ -796,6 +836,7 @@ class HogliteMetadataDb(
         require(batch.size > 0) { "readBatch requires at least one statement" }
         return client.underRequestPermit("read batch on catalog '$catalog'") {
             val tenant = resolveTenant(catalog)
+            ensureMigratedIfNeeded(catalog, tenant)
             val callerStatements =
                 batch.statements.map { st ->
                     val compiled = NamedSql.compilePositional(st.sql, st.params)
@@ -806,7 +847,21 @@ class HogliteMetadataDb(
                 try {
                     client.readTx(tenant, guarded)
                 } catch (r: HogliteRejected) {
-                    throw mapRejection(catalog, r)
+                    if (r.status == 404) {
+                        evictMigrated(tenant)
+                        throw mapRejection(catalog, r)
+                    }
+                    if (migratedTenants != null && isMissingConvergedTable(r)) {
+                        evictMigrated(tenant)
+                        ensureMigratedIfNeeded(catalog, tenant)
+                        try {
+                            client.readTx(tenant, guarded)
+                        } catch (r2: HogliteRejected) {
+                            throw mapRejection(catalog, r2)
+                        }
+                    } else {
+                        throw mapRejection(catalog, r)
+                    }
                 }
             val matchedCatalog = (raw[0].firstRow()?.get(0) as? Number)?.toLong() == 1L
             if (!matchedCatalog) {
@@ -830,6 +885,7 @@ class HogliteMetadataDb(
         require(tx.size > 0) { "writeBatch requires at least one statement" }
         return client.underRequestPermit("write batch on catalog '$catalog'") {
             val tenant = resolveTenant(catalog)
+            ensureMigratedIfNeeded(catalog, tenant)
             val hogliteTx = HogliteTx()
             for (st in tx.statements) {
                 val compiled = NamedSql.compilePositional(st.sql, st.params)
@@ -888,7 +944,38 @@ class HogliteMetadataDb(
                     }
                     throw hogliteTx.classify(g)
                 } catch (r: HogliteRejected) {
-                    throw mapRejection(catalog, r)
+                    if (r.status == 404) {
+                        evictMigrated(tenant)
+                        throw mapRejection(catalog, r)
+                    }
+                    if (migratedTenants != null && isMissingConvergedTable(r)) {
+                        evictMigrated(tenant)
+                        ensureMigratedIfNeeded(catalog, tenant)
+                        try {
+                            client.tx(tenant, "$txidPrefix-${UUID.randomUUID()}", null, statements)
+                        } catch (g2: HogliteGuardFailure) {
+                            if (fenced) {
+                                when (g2.statementIndex) {
+                                    0 -> throw HoglakeException.NotFound("catalog '$catalog'")
+                                    1 -> throw HoglakeException.NotFound("catalog '$catalog' (it is being dropped)")
+                                }
+                                throw hogliteTx.classify(
+                                    HogliteGuardFailure(
+                                        g2.statementIndex - FENCE_STATEMENTS,
+                                        g2.message ?: "guard failed",
+                                    ),
+                                )
+                            }
+                            throw hogliteTx.classify(g2)
+                        } catch (r2: HogliteRejected) {
+                            throw mapRejection(catalog, r2)
+                        } catch (u2: HoglakeException.CommitOutcomeUnknown) {
+                            if (replay == WriteReplay.CONVERGES) throw u2
+                            throw u2.withReplay(replay)
+                        }
+                    } else {
+                        throw mapRejection(catalog, r)
+                    }
                 } catch (u: HoglakeException.CommitOutcomeUnknown) {
                     if (replay == WriteReplay.CONVERGES) throw u
                     throw u.withReplay(replay)
@@ -899,33 +986,54 @@ class HogliteMetadataDb(
     }
 
     private fun HogliteQueryResult.toMetadataResult(): MetadataResult =
-        MetadataResult.fromRaw(cols, rows, affected, dialect)
+        MetadataResult.fromRaw(cols, rows, affected, dialect, servedDataPath = dataPath)
 
-    private fun mapRejection(
+    internal fun mapRejection(
         catalog: String,
         r: HogliteRejected,
-    ): RuntimeException =
-        when (r.status) {
-            404 -> HoglakeException.NotFound("catalog '$catalog'")
-            401 ->
+    ): RuntimeException {
+        val body = runCatching { JSON.readTree(r.body) }.getOrNull()
+        val code = body?.get("code")?.asText()
+        val detail = body?.get("error")?.asText() ?: r.body
+        return when {
+            r.status == 401 ->
                 if (client.usesStaticAuth) {
-                    HoglakeException.BackendUnavailable("hoglite rejected backend credentials (401): ${r.body}")
+                    HoglakeException.BackendUnavailable("hoglite rejected backend credentials (401): $detail")
                 } else {
                     client.authorityRefusal(r.backendClockSeconds)
                 }
-            403 ->
+            r.status == 403 ->
                 if (client.usesStaticAuth) {
-                    HoglakeException.BackendUnavailable("hoglite rejected backend credentials (403): ${r.body}")
+                    HoglakeException.BackendUnavailable("hoglite rejected backend credentials (403): $detail")
                 } else {
                     HoglakeException.Forbidden("backend refused request authority")
                 }
-            else -> r
+            r.status == 404 -> HoglakeException.NotFound("catalog '$catalog'")
+            code == "result_too_large" ->
+                HoglakeException.BackendResultTooLarge(
+                    "hoglite result exceeds the engine limit; narrow the request: $detail",
+                )
+            code == "query_timeout" ->
+                HoglakeException.BackendQueryTimeout(
+                    "hoglite query exceeded the engine deadline; narrow the request: $detail",
+                )
+            FOREIGN_KEY_REFUSAL in detail && (code == "refused" || r.status in setOf(409, 422)) ->
+                HogliteIntegrityViolation(catalog, detail)
+            code in setOf("refused", "out_of_memory") || r.status in setOf(400, 409, 422) ->
+                HoglakeException.Validation("hoglite refused the statement: $detail")
+            else -> HoglakeException.BackendUnavailable("hoglite answered ${r.status}: $detail")
         }
+    }
+
+    private fun isMissingConvergedTable(r: HogliteRejected): Boolean =
+        r.status in setOf(400, 409, 422) && "no such table: hog_catalog" in r.body
 
     companion object {
         /** Every single-tenant Hoglite SQLite catalog uses `catalog_id = 1`. */
         const val SINGLE_TENANT_CATALOG_ID: Long = 1L
 
+        private val JSON: ObjectMapper = jacksonObjectMapper()
+        private const val FOREIGN_KEY_REFUSAL: String = "FOREIGN KEY constraint failed"
         private const val FENCE_STATEMENTS: Int = 2
         private const val CATALOG_NAME_GUARD_SQL: String =
             "SELECT COUNT(*) FROM hog_catalog WHERE catalog_id = 1 AND name = ?"

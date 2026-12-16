@@ -20,9 +20,9 @@ import java.util.UUID
  */
 class MetadataDbPartitionsBackend(
     private val db: MetadataDb,
-    private val smallFileThresholdBytes: Long,
-    private val minInputFiles: Int = CompactionGrouping.DEFAULT_MIN_INPUT_FILES,
-    private val maxInputFiles: Int = CompactionGrouping.DEFAULT_MAX_INPUT_FILES,
+    internal val smallFileThresholdBytes: Long,
+    internal val minInputFiles: Int = CompactionGrouping.DEFAULT_MIN_INPUT_FILES,
+    internal val maxInputFiles: Int = CompactionGrouping.DEFAULT_MAX_INPUT_FILES,
     private val maxHeldBytes: Long = DEFAULT_MAX_HELD_BYTES,
 ) : PartitionStatsBackend, PartitionListingBackend {
     private val reader = MetadataDbCatalogReader(db)
