@@ -145,100 +145,31 @@ class HogliteSelectorConvergedIntegrationTest {
     }
 
     @Test
-    fun `selector transparently auto-migrates a pre-existing legacy tenant on first access`(
+    fun `selector fails closed on an unmigrated legacy tenant`(
         @TempDir dir: Path,
     ) {
         val catalog = "sel-legacy-${UUID.randomUUID().toString().take(8)}"
         val tenant = "t-$catalog"
         val dataPath = "s3://${HogliteConformanceEngine.DATA_BUCKET}/$catalog"
 
-        // Seed a legacy 22-table tenant directly via LegacyHogliteSeeder.
-        LegacyHogliteSeeder.createCatalog(
-            engine.client,
-            tenant,
-            catalog,
-            dataPath,
-            author = "legacy",
-            message = "legacy init",
+        engine.client.createTenant(tenant, dataPath)
+        val seed = HogliteTx()
+        seed.add(
+            "CREATE TABLE meta(id INTEGER PRIMARY KEY CHECK (id = 1), name TEXT NOT NULL, data_path TEXT NOT NULL)",
         )
-        val nsId =
-            LegacyHogliteSeeder.createNamespace(
-                engine.client,
-                tenant,
-                catalog,
-                "app",
-                author = "legacy",
-                message = "ns",
-            )
-        val legacyTable =
-            LegacyHogliteSeeder.createTable(
-                client = engine.client,
-                tenant = tenant,
-                catalog = catalog,
-                namespaceId = nsId,
-                namespace = "app",
-                name = "metrics",
-                columns = listOf(ColumnDef("k", ColType.STRING, nullable = false)),
-                author = "legacy",
-                message = "tbl",
-            )
-        LegacyHogliteSeeder.appendFiles(
-            client = engine.client,
-            tenant = tenant,
-            catalog = catalog,
-            tableId = legacyTable.tableId,
-            files =
-                listOf(
-                    LegacyHogliteSeeder.LegacyFileSpec(
-                        path = "$dataPath/data/app/metrics/part0.parquet",
-                        recordCount = 7L,
-                        fileSizeBytes = 256L,
-                    ),
-                ),
-            author = "legacy",
-            message = "seed file",
-        )
-        assertThat(HogliteMigrations.inspectState(engine.client, tenant)).isEqualTo(TenantSchemaState.Legacy)
+        seed.add("INSERT INTO meta(id, name, data_path) VALUES (1, ?, ?)", catalog, dataPath)
+        engine.client.tx(tenant, "seed-legacy-meta", null, seed.statements())
+        assertThat(HogliteMigrations.inspectState(engine.client, tenant))
+            .isEqualTo(TenantSchemaState.UnsupportedLegacy)
 
-        // First access through CatalogStoreSelector auto-migrates transparently and serves all legacy data.
         val backendId = UUID.randomUUID()
         val selector = CatalogStoreSelector(postgres = null, cfg = selectorConfig(dir, backendId))
         val unified = selector.forPlacement(Routing(catalog, BackendKind.HOGLITE, backendId, tenant))
-        val info = unified.getCatalog(catalog)
-        assertThat(info.name).isEqualTo(catalog)
-        assertThat(info.dataPath).isEqualTo(dataPath)
-        assertThat(HogliteMigrations.inspectState(engine.client, tenant))
-            .isEqualTo(TenantSchemaState.Current(HogliteMigrations.LATEST_VERSION))
-
-        val scanned = unified.planScan(catalog, "app", "metrics")
-        assertThat(scanned).hasSize(1)
-        assertThat(scanned.single().dataFile.recordCount).isEqualTo(7L)
-
-        // Subsequent writes on the auto-migrated tenant succeed cleanly.
-        val nextCommit =
-            unified.commit(
-                catalog,
-                CommitRequest(
-                    readSnapshot = unified.getCatalog(catalog).headSnapshotId,
-                    appends =
-                        listOf(
-                            TableAppend(
-                                namespace = "app",
-                                table = "metrics",
-                                expectedTableUuid = legacyTable.tableUuid,
-                                files =
-                                    listOf(
-                                        FileRegistration(
-                                            path = "$dataPath/data/app/metrics/part1.parquet",
-                                            recordCount = 9,
-                                            fileSizeBytes = 384,
-                                        ),
-                                    ),
-                            ),
-                        ),
-                ),
-            )
-        assertThat(nextCommit.snapshotId).isGreaterThan(info.headSnapshotId)
-        assertThat(unified.planScan(catalog, "app", "metrics")).hasSize(2)
+        assertThatThrownBy { unified.getCatalog(catalog) }
+            .isInstanceOf(HoglakeException.BackendUnavailable::class.java)
+            .hasMessageContaining("unsupported legacy schema")
+        assertThatThrownBy { unified.dropCatalog(catalog, author = "test", message = "drop") }
+            .isInstanceOf(HoglakeException.BackendUnavailable::class.java)
+            .hasMessageContaining("unsupported legacy schema")
     }
 }

@@ -1,11 +1,15 @@
 package com.posthog.hoglake.hoglite
 
+import java.time.Instant
+import java.time.ZoneOffset
+import java.time.format.DateTimeFormatter
+
 /**
  * Converged SQLite schema for Hoglite tenants: identical `hog_*` table and
  * column names to PostgreSQL's `server/schema.sql`, with `catalog_id = 1` on
  * every table so shared SQL executes cleanly on both engines.
  *
- * Design invariants preserved from `HogliteSchema` and `server/schema.sql`:
+ * Design invariants preserved from `server/schema.sql`:
  *  - Every connection runs under `PRAGMA foreign_keys = ON`; foreign-key parent
  *    tables carry NO closed-vocabulary `IN (...)` CHECK constraints so growing a
  *    vocabulary never requires rebuilding a parent under FK enforcement.
@@ -16,9 +20,9 @@ package com.posthog.hoglake.hoglite
  *    and `hog_sort_field` are normalized exactly like PostgreSQL, eliminating
  *    overflow JSON blobs on `hog_data_file` and enabling direct bucket lookups.
  *  - Binary values (`lower_bound`, `upper_bound`, `fingerprint`) are stored as
- *    base64/hex `TEXT` because hoglite's JSON wire format treats raw `[]byte`
+ *    base64 `TEXT` because hoglite's JSON wire format treats raw `[]byte`
  *    as UTF-8 strings.
- *  - Timestamps use fixed-width 24-byte UTC ISO-8601 millis (`HogliteSchema.NOW_SQL`),
+ *  - Timestamps use fixed-width 24-byte UTC ISO-8601 millis ([NOW_SQL]),
  *    making lexical order identical to chronological order.
  */
 internal object HogliteConvergedSchema {
@@ -27,6 +31,28 @@ internal object HogliteConvergedSchema {
 
     /** Closed-window invariant shared by every snapshot-versioned table. */
     const val WINDOW_CHECK: String = "CHECK (end_snapshot IS NULL OR end_snapshot > begin_snapshot)"
+
+    /** Identifiers.PATTERN (`^[A-Za-z_][A-Za-z0-9_-]{0,127}$`) expressed as a SQLite CHECK. */
+    internal fun identifier(column: String): String =
+        "($column GLOB '[A-Za-z_]*' AND NOT $column GLOB '*[^A-Za-z0-9_-]*' AND length($column) <= 128)"
+
+    /** Identifiers.CATALOG_NAME_PATTERN (`^[a-z0-9][a-z0-9_-]{0,62}$`) expressed as a SQLite CHECK. */
+    const val CATALOG_NAME_CHECK: String =
+        "(name GLOB '[a-z0-9]*' AND NOT name GLOB '*[^a-z0-9_-]*' AND length(name) <= 63)"
+
+    /** Fixed-width 24-byte UTC ISO-8601 millisecond format for SQLite `strftime`. */
+    const val TS_FORMAT_SQL: String = "'%Y-%m-%dT%H:%M:%fZ'"
+
+    /** SQLite engine-clock UTC timestamp in [fmt] encoding. */
+    const val NOW_SQL: String = "strftime($TS_FORMAT_SQL, 'now')"
+
+    private val TS_FORMAT: DateTimeFormatter =
+        DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'").withZone(ZoneOffset.UTC)
+
+    /** Fixed-width UTC millis timestamp encoding (lexically sortable). */
+    fun fmt(instant: Instant): String = TS_FORMAT.format(instant)
+
+    fun parse(ts: String): Instant = Instant.parse(ts)
 
     /** UUID lowercase 36-char format check for SQLite (matches `server/schema.sql` V37). */
     const val UUID_GLOB: String =
@@ -47,7 +73,7 @@ internal object HogliteConvergedSchema {
             // ---- Catalog root (one row: catalog_id = 1) ----
             """CREATE TABLE IF NOT EXISTS hog_catalog(
                 catalog_id INTEGER PRIMARY KEY CHECK (catalog_id = 1),
-                name TEXT NOT NULL UNIQUE CHECK ${HogliteSchema.CATALOG_NAME_CHECK},
+                name TEXT NOT NULL UNIQUE CHECK $CATALOG_NAME_CHECK,
                 data_path TEXT NOT NULL,
                 last_snapshot_id INTEGER NOT NULL DEFAULT 0,
                 schema_version INTEGER NOT NULL DEFAULT 0,
@@ -94,7 +120,7 @@ internal object HogliteConvergedSchema {
             """CREATE TABLE IF NOT EXISTS hog_namespace(
                 catalog_id INTEGER NOT NULL DEFAULT 1 REFERENCES hog_catalog(catalog_id) ON DELETE CASCADE,
                 namespace_id INTEGER NOT NULL,
-                name TEXT NOT NULL CHECK ${HogliteSchema.identifier("name")},
+                name TEXT NOT NULL CHECK ${identifier("name")},
                 dropped INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL,
                 contained_field TEXT,
@@ -145,7 +171,7 @@ internal object HogliteConvergedSchema {
                 begin_snapshot INTEGER NOT NULL,
                 end_snapshot INTEGER,
                 namespace_id INTEGER NOT NULL,
-                name TEXT NOT NULL CHECK ${HogliteSchema.identifier("name")},
+                name TEXT NOT NULL CHECK ${identifier("name")},
                 comment TEXT,
                 properties TEXT NOT NULL DEFAULT '{}',
                 PRIMARY KEY (catalog_id, table_id, begin_snapshot),
@@ -174,7 +200,7 @@ internal object HogliteConvergedSchema {
                 field_id INTEGER NOT NULL,
                 begin_snapshot INTEGER NOT NULL,
                 end_snapshot INTEGER,
-                name TEXT NOT NULL CHECK ${HogliteSchema.identifier("name")},
+                name TEXT NOT NULL CHECK ${identifier("name")},
                 col_type TEXT NOT NULL CHECK (col_type IN (
                     'boolean', 'int8', 'int16', 'int', 'long', 'uint8', 'uint16',
                     'uint32', 'uint64', 'float', 'double', 'decimal', 'date', 'time',
@@ -400,7 +426,7 @@ internal object HogliteConvergedSchema {
                 view_id INTEGER NOT NULL,
                 view_uuid TEXT NOT NULL,
                 namespace_id INTEGER NOT NULL,
-                name TEXT NOT NULL CHECK ${HogliteSchema.identifier("name")},
+                name TEXT NOT NULL CHECK ${identifier("name")},
                 dialect TEXT NOT NULL DEFAULT 'trino',
                 sql TEXT NOT NULL,
                 begin_snapshot INTEGER NOT NULL,
@@ -540,44 +566,5 @@ internal object HogliteConvergedSchema {
             )""",
             """CREATE INDEX IF NOT EXISTS hog_compaction_claim_expiry
                 ON hog_compaction_claim(catalog_id, expires_at)""",
-        )
-
-    /**
-     * Empty legacy `meta` table (0 rows) retained on both migrated and freshly
-     * bootstrapped v1 tenants so older legacy replicas refuse `createCatalog`
-     * retries (`META_TABLE_EXISTS_SQL`), `dropCatalog` (empty `meta` refused),
-     * legacy writes (`NAME_GUARD_SQL` / `DROP_FENCE_SQL`), and legacy reads
-     * (0 rows) before reading or mutating any legacy data table.
-     */
-    const val LEGACY_FENCE_TABLE: String = "meta"
-
-    /**
-     * All 21 legacy data/history tables in strict child-before-parent drop order
-     * so post-cutover reclamation succeeds under `PRAGMA foreign_keys = ON`.
-     * [LEGACY_FENCE_TABLE] (`meta`) is intentionally retained as a 1-row legacy fence.
-     */
-    val LEGACY_TABLES_DROP_ORDER: List<String> =
-        listOf(
-            "receipt_ended",
-            "dvs",
-            "files",
-            "table_totals",
-            "table_layouts",
-            "sort_specs",
-            "partition_specs",
-            "columns",
-            "table_versions",
-            "tables",
-            "views",
-            "namespaces",
-            "changes",
-            "snapshots",
-            "offsets",
-            "uploads",
-            "table_creations",
-            "removals",
-            "maintenance_runs",
-            "compaction_claims",
-            "receipts",
         )
 }

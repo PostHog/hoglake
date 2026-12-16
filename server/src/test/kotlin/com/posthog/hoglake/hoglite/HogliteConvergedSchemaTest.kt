@@ -181,20 +181,6 @@ class HogliteConvergedSchemaTest {
         }
     }
 
-    @Test
-    fun `legacy drop order plus retained meta fence covers every table in HogliteSchema`() {
-        val legacyTables =
-            (HogliteSchema.DDL + HogliteSchema.RECEIPT_ENDED_DDL)
-                .map(::normalized)
-                .mapNotNull { Regex("""CREATE TABLE IF NOT EXISTS (\w+)\(""").find(it)?.groupValues?.get(1) }
-                .toSet()
-
-        assertThat(HogliteConvergedSchema.LEGACY_TABLES_DROP_ORDER)
-            .doesNotContain(HogliteConvergedSchema.LEGACY_FENCE_TABLE)
-        assertThat(HogliteConvergedSchema.LEGACY_TABLES_DROP_ORDER + HogliteConvergedSchema.LEGACY_FENCE_TABLE)
-            .containsExactlyInAnyOrderElementsOf(legacyTables)
-    }
-
     private companion object {
         val EXPECTED_CONVERGED_TABLES =
             listOf(
