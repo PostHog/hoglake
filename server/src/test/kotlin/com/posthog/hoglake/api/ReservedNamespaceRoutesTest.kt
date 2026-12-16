@@ -259,6 +259,7 @@ class ReservedNamespaceRoutesTest {
             // Schema migration copies existing legacy `namespaces` rows into `hog_namespace` (no new namespace creation).
             "com/posthog/hoglake/hoglite/HogliteMigrations.kt",
             "com/posthog/hoglake/persistence/NamespaceRepo.kt",
+            "com/posthog/hoglake/store/MetadataDbCatalogStore.kt",
         )
         val routes = main.resolve("com/posthog/hoglake/api/Routes.kt").readText()
         assertThat(Regex("""\.createNamespace\(""").findAll(routes).count()).isEqualTo(1)
