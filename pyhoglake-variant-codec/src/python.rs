@@ -19,7 +19,7 @@ use crate::encode::{self, Detail, Options};
 /// The calls' arguments and results `_variant_backend` expects, and what
 /// they mean. pyhoglake checks this, not the package version, so bump it on
 /// any change a released pyhoglake would notice.
-const PROTOCOL: u32 = 3;
+const PROTOCOL: u32 = 4;
 
 /// A declaration's plan, from the write form of its storage (`Plan.write_type`):
 /// a type it does not lay out as `compile_plan` does is a ValueError.
@@ -145,6 +145,15 @@ fn signaling_nan(py: Python<'_>) -> PyResult<bool> {
 /// `_Invalid.trail`, or None where the fault has no path.
 type DecodeFault<'py> = (Option<usize>, &'static str, Option<Vec<Bound<'py, PyAny>>>, Vec<Bound<'py, PyAny>>);
 
+fn decode_fault<'py>(py: Python<'py>, row: Option<usize>, fault: crate::decode::Fault) -> PyResult<DecodeFault<'py>> {
+    let step = |step| match step {
+        Step::Key(key) => Ok(key.into_pyobject(py)?.into_any()),
+        Step::Index(index) => Ok(index.into_pyobject(py)?.into_any()),
+    };
+    let trail = fault.trail.map(|trail| trail.into_iter().map(step).collect::<PyResult<_>>()).transpose()?;
+    Ok((row, fault.reason, trail, parts(py, fault.detail)?))
+}
+
 /// Reads storage chunks (`reassemble`) up to the first fault: each row as
 /// tagged JSON when `tagged`, and the fault.
 #[pyfunction]
@@ -165,12 +174,7 @@ fn decode<'py>(
     let Some((row, fault)) = decoded.fault else {
         return Ok((decoded.rows, None));
     };
-    let step = |step| match step {
-        Step::Key(key) => Ok(key.into_pyobject(py)?.into_any()),
-        Step::Index(index) => Ok(index.into_pyobject(py)?.into_any()),
-    };
-    let trail = fault.trail.map(|trail| trail.into_iter().map(step).collect::<PyResult<_>>()).transpose()?;
-    Ok((decoded.rows, Some((row, fault.reason, trail, parts(py, fault.detail)?))))
+    Ok((decoded.rows, Some(decode_fault(py, row, fault)?)))
 }
 
 /// `structure_fault`: the detail of the first null a REQUIRED child holds
@@ -181,6 +185,85 @@ fn structure_fault(py: Python<'_>, array: PyArray) -> PyResult<Option<Vec<Bound<
     py.detach(|| crate::decode::structure_fault(&array)).map(|found| parts(py, found)).transpose()
 }
 
+type ScrubbedBlobsOut<'py> =
+    (Vec<Option<Bound<'py, PyBytes>>>, Vec<Option<Bound<'py, PyBytes>>>, Vec<bool>, Option<DecodeFault<'py>>);
+
+/// Scrubs named object key paths from a batch of optional VARIANT `(metadata, value)` blobs.
+#[pyfunction]
+#[pyo3(signature = (metadata, value, paths))]
+fn scrub_blobs<'py>(
+    py: Python<'py>,
+    metadata: Vec<Option<Vec<u8>>>,
+    value: Vec<Option<Vec<u8>>>,
+    paths: Vec<Vec<String>>,
+) -> PyResult<ScrubbedBlobsOut<'py>> {
+    if metadata.len() != value.len() {
+        return Err(PyValueError::new_err("metadata and value must have the same length"));
+    }
+    let trie = crate::scrub::Trie::from_paths(&paths).map_err(PyValueError::new_err)?;
+    let result = py.detach(|| {
+        let meta_refs: Vec<Option<&[u8]>> = metadata.iter().map(|m| m.as_deref()).collect();
+        let val_refs: Vec<Option<&[u8]>> = value.iter().map(|v| v.as_deref()).collect();
+        crate::scrub::scrub_blobs(&meta_refs, &val_refs, &trie)
+    });
+    match result {
+        Err((row, fault)) => Ok((Vec::new(), Vec::new(), Vec::new(), Some(decode_fault(py, Some(row), fault)?))),
+        Ok(rows) => {
+            let mut out_meta = Vec::with_capacity(rows.len());
+            let mut out_val = Vec::with_capacity(rows.len());
+            let mut changed = Vec::with_capacity(rows.len());
+            for row in rows {
+                match row {
+                    None => {
+                        out_meta.push(None);
+                        out_val.push(None);
+                        changed.push(false);
+                    }
+                    Some(res) => {
+                        out_meta.push(Some(PyBytes::new(py, &res.metadata)));
+                        out_val.push(Some(PyBytes::new(py, &res.value)));
+                        changed.push(res.changed);
+                    }
+                }
+            }
+            Ok((out_meta, out_val, changed, None))
+        }
+    }
+}
+
+type ScrubbedStorageOut<'py> = (Vec<Bound<'py, PyAny>>, Vec<Bound<'py, PyAny>>, usize, Option<DecodeFault<'py>>);
+
+/// Scrubs named object key paths from shredded or unshredded VARIANT Arrow storage chunks.
+#[pyfunction]
+#[pyo3(signature = (chunks, paths, *, nullable))]
+fn scrub_storage<'py>(
+    py: Python<'py>,
+    chunks: Vec<PyArray>,
+    paths: Vec<Vec<String>>,
+    nullable: bool,
+) -> PyResult<ScrubbedStorageOut<'py>> {
+    let trie = crate::scrub::Trie::from_paths(&paths).map_err(PyValueError::new_err)?;
+    let inputs: Vec<_> = chunks.into_iter().map(PyArray::into_inner).collect();
+    let fields: Vec<_> = inputs.iter().map(|(_, f)| f.clone()).collect();
+    let result = py.detach(|| crate::scrub::scrub_storage(&inputs, &trie, nullable));
+    match result {
+        Err((row, fault)) => Ok((Vec::new(), Vec::new(), 0, Some(decode_fault(py, row, fault)?))),
+        Ok(scrubbed) => {
+            let to_pyarrow = py.import("pyarrow")?.getattr("array")?;
+            let mask_field = Arc::new(Field::new("", DataType::Boolean, false));
+            let mut out_chunks = Vec::with_capacity(scrubbed.chunks.len());
+            let mut out_masks = Vec::with_capacity(scrubbed.changed_masks.len());
+            for (chunk, field) in scrubbed.chunks.into_iter().zip(fields) {
+                out_chunks.push(to_pyarrow.call1((PyArray::new(chunk, field),))?);
+            }
+            for mask in scrubbed.changed_masks {
+                out_masks.push(to_pyarrow.call1((PyArray::new(Arc::new(mask), mask_field.clone()),))?);
+            }
+            Ok((out_chunks, out_masks, scrubbed.changed_rows, None))
+        }
+    }
+}
+
 #[pymodule]
 fn pyhoglake_variant_codec(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("PROTOCOL", PROTOCOL)?;
@@ -189,5 +272,7 @@ fn pyhoglake_variant_codec(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(encode_json, m)?)?;
     m.add_function(wrap_pyfunction!(decode, m)?)?;
     m.add_function(wrap_pyfunction!(structure_fault, m)?)?;
+    m.add_function(wrap_pyfunction!(scrub_blobs, m)?)?;
+    m.add_function(wrap_pyfunction!(scrub_storage, m)?)?;
     Ok(())
 }

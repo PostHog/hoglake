@@ -65,6 +65,7 @@ import pyarrow as pa
 
 from . import _variant_backend as _backend
 from . import _variant_codec as _codec
+from . import _variant_scrub as _scrub
 from .errors import UnsupportedShreddingError, ValidationError
 from .models import Column
 
@@ -630,6 +631,141 @@ def verify(
         canonical=canonical,
         column=name,
         nullable=column is None or column.nullable,
+    )
+
+
+@dataclass(frozen=True)
+class ScrubbedBlob:
+    """Result of scrubbing object key paths from one VARIANT binary pair."""
+
+    metadata: bytes
+    value: bytes
+    changed: bool
+
+
+@dataclass(frozen=True)
+class ScrubbedBlobs:
+    """Result of scrubbing object key paths from a batch of VARIANT binary pairs."""
+
+    metadata: list[bytes | None]
+    value: list[bytes | None]
+    changed: list[bool]
+
+    @property
+    def changed_rows(self) -> int:
+        return sum(self.changed)
+
+
+@dataclass(frozen=True)
+class ScrubbedVariant:
+    """Result of scrubbing object key paths from VARIANT Arrow storage."""
+
+    array: pa.StructArray | pa.ChunkedArray
+    changed_rows: int
+    changed_mask: pa.BooleanArray | pa.ChunkedArray
+
+    @property
+    def changed(self) -> bool:
+        return self.changed_rows > 0
+
+
+def scrub_blob(
+    metadata: bytes,
+    value: bytes,
+    paths: Iterable[str | Sequence[str]],
+) -> ScrubbedBlob:
+    """Remove named object key paths from one VARIANT ``(metadata, value)`` pair.
+
+    Each entry in ``paths`` is either a ``str`` (a single top-level key, never
+    split on dots) or a non-empty sequence of ``str`` segments (e.g.
+    ``("nested", "secret")``). Path segments traverse object fields only;
+    arrays and scalar values are left untouched.
+
+    Fails closed with :class:`~pyhoglake.VariantEncodingError` on malformed
+    metadata or value bytes, even when no targeted key is present. When a row
+    is modified, its metadata dictionary is rebuilt with only surviving keys
+    and its binary containers are emitted canonically.
+    """
+    if not isinstance(metadata, bytes):
+        raise TypeError(f"metadata must be bytes, not {type(metadata).__name__}")
+    if not isinstance(value, bytes):
+        raise TypeError(f"value must be bytes, not {type(value).__name__}")
+    normalized = _scrub.normalize_paths(paths)
+    out_meta, out_val, changed = _backend.scrub_blobs([metadata], [value], normalized)
+    meta, val = out_meta[0], out_val[0]
+    assert meta is not None and val is not None
+    return ScrubbedBlob(metadata=meta, value=val, changed=changed[0])
+
+
+def scrub_blobs(
+    metadata: Sequence[bytes | None],
+    value: Sequence[bytes | None],
+    paths: Iterable[str | Sequence[str]],
+) -> ScrubbedBlobs:
+    """Remove named object key paths from a batch of VARIANT binary pairs.
+
+    Rows where both ``metadata`` and ``value`` are ``None`` are treated as SQL
+    NULL and preserved unchanged (``changed=False``). A row with only one of
+    the two set raises :class:`~pyhoglake.VariantEncodingError`.
+    """
+    normalized = _scrub.normalize_paths(paths)
+    out_meta, out_val, changed = _backend.scrub_blobs(metadata, value, normalized)
+    return ScrubbedBlobs(metadata=out_meta, value=out_val, changed=changed)
+
+
+def scrub(
+    array: pa.Array | pa.ChunkedArray,
+    paths: Iterable[str | Sequence[str]],
+    column: Column | None = None,
+    *,
+    shredding: Shredding | None = None,
+) -> ScrubbedVariant:
+    """Remove named object key paths from shredded or unshredded VARIANT storage.
+
+    Inspects both shredded typed fields (including nested shredded objects and
+    type-mismatched fallback values) and residual/unshredded binary blobs.
+    When no row matches any target path, returns ``array`` unchanged with
+    ``changed_rows == 0``; when rows are modified, nulls and clears removed
+    shredded leaves, drops emptied shredded object residuals, rebuilds each
+    modified row's ``metadata`` dictionary with only surviving keys, and remaps
+    field IDs across all surviving binary blobs of modified rows.
+
+    Each entry in ``paths`` is either a ``str`` (a single top-level key, never
+    split on dots) or a non-empty sequence of ``str`` segments. Path segments
+    traverse object fields only; arrays and scalar values are left untouched.
+    Fails closed with :class:`~pyhoglake.VariantEncodingError` on malformed
+    metadata, value bytes, or storage layout.
+    """
+    _storage_argument(array)
+    normalized = _scrub.normalize_paths(paths)
+    name, plan = _reader_target(column, shredding)
+    out_chunks, out_masks, changed_rows = _backend.scrub_storage(
+        array,
+        normalized,
+        plan,
+        column=name,
+        nullable=column is None or column.nullable,
+    )
+    if isinstance(array, pa.ChunkedArray):
+        if array.num_chunks == 0:
+            return ScrubbedVariant(
+                array=array,
+                changed_rows=0,
+                changed_mask=pa.chunked_array([], pa.bool_()),
+            )
+        out_array: pa.StructArray | pa.ChunkedArray = (
+            array if changed_rows == 0 else pa.chunked_array(out_chunks, array.type)
+        )
+        return ScrubbedVariant(
+            array=out_array,
+            changed_rows=changed_rows,
+            changed_mask=pa.chunked_array(out_masks, pa.bool_()),
+        )
+    assert isinstance(array, pa.StructArray)
+    return ScrubbedVariant(
+        array=array if changed_rows == 0 else out_chunks[0],
+        changed_rows=changed_rows,
+        changed_mask=out_masks[0],
     )
 
 
