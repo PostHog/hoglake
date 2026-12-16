@@ -391,9 +391,13 @@ class MetadataDbTableCreationBackend(
                                     break
                                 }
                             }
-                            refusal ?: HoglakeException.CommitConflict(
-                                "namespace containment changed during publication",
-                            )
+                            if (refusal != null) {
+                                refusal
+                            } else {
+                                HoglakeException.CommitConflict(
+                                    "namespace containment changed during publication",
+                                )
+                            }
                         }
                         if (containmentGuard.uncontainedNames.isNotEmpty()) {
                             val uncontainedList = containmentGuard.uncontainedNames.toList()
