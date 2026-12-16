@@ -29,6 +29,9 @@ import java.sql.ResultSet
 import java.sql.Types
 import java.time.Instant
 import java.util.UUID
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutionException
 
 /**
  * Explicit SQL null with a JDBC type hint for PostgreSQL statements where a
@@ -755,6 +758,8 @@ class HogliteMetadataDb internal constructor(
     private val client: HogliteClient,
     private val tenants: HogliteTenantResolver,
     private val migratedTenants: MutableSet<String>?,
+    private val inFlightMigrations: ConcurrentHashMap<String, CompletableFuture<Unit>> = ConcurrentHashMap(),
+    private val migrateTenant: (HogliteClient, String) -> Unit = { c, t -> HogliteMigrations.ensureMigrated(c, t) },
 ) : MetadataDb {
     constructor(
         client: HogliteClient,
@@ -791,13 +796,71 @@ class HogliteMetadataDb internal constructor(
         catalog: String,
         tenant: String,
     ) {
-        val cache = migratedTenants ?: return
-        if (tenant in cache) return
+        if (migratedTenants == null || tenant in migratedTenants) return
+        ensureMigrated(catalog, tenant)
+    }
+
+    /**
+     * Run [migrateTenant] for [tenant] with per-tenant in-process singleflight so
+     * concurrent requests on the same server share one migration pass instead of
+     * issuing redundant DDL/probe traffic against the backend.
+     */
+    internal fun ensureMigrated(
+        catalog: String,
+        tenant: String,
+    ) {
+        if (migratedTenants != null && tenant in migratedTenants) return
+        val existing = inFlightMigrations[tenant]
+        if (existing != null) {
+            awaitInFlightMigration(catalog, existing)
+            return
+        }
+        val ours = CompletableFuture<Unit>()
+        val raced = inFlightMigrations.putIfAbsent(tenant, ours)
+        if (raced != null) {
+            awaitInFlightMigration(catalog, raced)
+            return
+        }
         try {
-            HogliteMigrations.ensureMigrated(client, tenant)
-            cache.add(tenant)
+            if (migratedTenants == null || tenant !in migratedTenants) {
+                migrateTenant(client, tenant)
+                migratedTenants?.add(tenant)
+            }
+            inFlightMigrations.remove(tenant, ours)
+            ours.complete(Unit)
         } catch (r: HogliteRejected) {
+            inFlightMigrations.remove(tenant, ours)
+            ours.completeExceptionally(r)
             throw mapRejection(catalog, r)
+        } catch (t: Throwable) {
+            inFlightMigrations.remove(tenant, ours)
+            ours.completeExceptionally(t)
+            throw t
+        } finally {
+            inFlightMigrations.remove(tenant, ours)
+        }
+    }
+
+    private fun awaitInFlightMigration(
+        catalog: String,
+        future: CompletableFuture<Unit>,
+    ) {
+        try {
+            future.get()
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+            throw HoglakeException.BackendUnavailable(
+                "interrupted while waiting for migration of catalog '$catalog'",
+            ).apply { initCause(e) }
+        } catch (e: ExecutionException) {
+            when (val cause = e.cause) {
+                is HogliteRejected -> throw mapRejection(catalog, cause)
+                is RuntimeException -> throw cause
+                is Error -> throw cause
+                else -> throw HoglakeException.BackendUnavailable(
+                    "migration failed for catalog '$catalog'",
+                ).apply { initCause(cause ?: e) }
+            }
         }
     }
 

@@ -1,13 +1,22 @@
 package com.posthog.hoglake.db
 
+import com.posthog.hoglake.hoglite.HogliteClient
 import com.posthog.hoglake.hoglite.HogliteMigrations
 import com.posthog.hoglake.hoglite.HogliteRejected
+import com.posthog.hoglake.hoglite.HogliteTenantResolver
 import com.posthog.hoglake.model.HoglakeException
 import org.assertj.core.api.Assertions.assertThat
 import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.junit.jupiter.api.Test
 import java.time.Instant
 import java.util.UUID
+import java.util.concurrent.Callable
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 class MetadataDbTest {
     @Test
@@ -177,5 +186,88 @@ class MetadataDbTest {
                 throw HogliteRejected(422, """{"error":"result_too_large"}""")
             }
         }.isInstanceOf(HoglakeException.BackendResultTooLarge::class.java)
+    }
+
+    @Test
+    fun `HogliteMetadataDb deduplicates concurrent in-process migrations per tenant and retries after failure`() {
+        val migrated = ConcurrentHashMap.newKeySet<String>()
+        val inFlight = ConcurrentHashMap<String, CompletableFuture<Unit>>()
+        val calls = AtomicInteger(0)
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val dummyClient = HogliteClient(standardUrl = "http://127.0.0.1:1")
+        try {
+            val db =
+                HogliteMetadataDb(
+                    client = dummyClient,
+                    tenants = HogliteTenantResolver { "t-$it" },
+                    migratedTenants = migrated,
+                    inFlightMigrations = inFlight,
+                ) { _, _ ->
+                    calls.incrementAndGet()
+                    entered.countDown()
+                    assertThat(release.await(10, TimeUnit.SECONDS)).isTrue()
+                }
+
+            val pool = Executors.newFixedThreadPool(8)
+            try {
+                val futures =
+                    (1..8).map {
+                        pool.submit(Callable { db.ensureMigrated("cat-a", "t-cat-a") })
+                    }
+                assertThat(entered.await(10, TimeUnit.SECONDS)).isTrue()
+                // Give sibling threads a moment to join the in-flight future.
+                Thread.sleep(50)
+                assertThat(calls.get()).isEqualTo(1)
+                release.countDown()
+                futures.forEach { it.get(10, TimeUnit.SECONDS) }
+                assertThat(calls.get()).isEqualTo(1)
+                assertThat(migrated).contains("t-cat-a")
+                assertThat(inFlight).isEmpty()
+
+                // Subsequent calls hit the cache directly.
+                db.ensureMigrated("cat-a", "t-cat-a")
+                assertThat(calls.get()).isEqualTo(1)
+
+                // A failed migration propagates per-caller mapped NotFound and clears inFlight for retry.
+                val failCalls = AtomicInteger(0)
+                val failEntered = CountDownLatch(1)
+                val failRelease = CountDownLatch(1)
+                val failDb =
+                    HogliteMetadataDb(
+                        client = dummyClient,
+                        tenants = HogliteTenantResolver { "t-$it" },
+                        migratedTenants = ConcurrentHashMap.newKeySet(),
+                        inFlightMigrations = ConcurrentHashMap(),
+                    ) { _, _ ->
+                        val n = failCalls.incrementAndGet()
+                        if (n == 1) {
+                            failEntered.countDown()
+                            assertThat(failRelease.await(10, TimeUnit.SECONDS)).isTrue()
+                            throw HogliteRejected(404, """{"error":"tenant_not_found"}""")
+                        }
+                    }
+                val f1 = pool.submit(Callable { failDb.ensureMigrated("cat-one", "t-missing") })
+                assertThat(failEntered.await(10, TimeUnit.SECONDS)).isTrue()
+                val f2 = pool.submit(Callable { failDb.ensureMigrated("cat-two", "t-missing") })
+                Thread.sleep(50)
+                failRelease.countDown()
+                assertThatThrownBy { f1.get(10, TimeUnit.SECONDS) }
+                    .hasCauseInstanceOf(HoglakeException.NotFound::class.java)
+                    .hasMessageContaining("cat-one")
+                assertThatThrownBy { f2.get(10, TimeUnit.SECONDS) }
+                    .hasCauseInstanceOf(HoglakeException.NotFound::class.java)
+                    .hasMessageContaining("cat-two")
+                assertThat(failCalls.get()).isEqualTo(1)
+
+                // Retry after failure succeeds cleanly.
+                failDb.ensureMigrated("cat-one", "t-missing")
+                assertThat(failCalls.get()).isEqualTo(2)
+            } finally {
+                pool.shutdownNow()
+            }
+        } finally {
+            dummyClient.close()
+        }
     }
 }
