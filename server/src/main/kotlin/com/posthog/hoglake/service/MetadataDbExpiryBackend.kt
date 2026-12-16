@@ -2,7 +2,7 @@ package com.posthog.hoglake.service
 
 import com.posthog.hoglake.db.DbEngine
 import com.posthog.hoglake.db.MetadataDb
-import com.posthog.hoglake.hoglite.HogliteCatalogStore
+import com.posthog.hoglake.hoglite.HogliteDataPath
 import com.posthog.hoglake.model.ExpiryResult
 import com.posthog.hoglake.model.HoglakeException
 import com.posthog.hoglake.model.MaintenanceTask
@@ -119,7 +119,7 @@ class MetadataDbExpiryBackend(
             ret.runUntil(catalog, trigger, arrived + window * 1_000_000, owed = true, allowance = queued)
         } catch (e: Exception) {
             if (e is InterruptedException) Thread.currentThread().interrupt()
-            HogliteCatalogStore.tokenLapse(e)?.let { lapse ->
+            HogliteDataPath.tokenLapse(e)?.let { lapse ->
                 if (lapse !== e) log.warn(e) { "retirement after expiry failed for catalog '$catalog'" }
                 throw lapse
             }

@@ -3,8 +3,7 @@ package com.posthog.hoglake.hydrator
 import com.posthog.hoglake.db.DbEngine
 import com.posthog.hoglake.db.MetadataDb
 import com.posthog.hoglake.db.TypedNull
-import com.posthog.hoglake.hoglite.HogliteCatalogStore
-import com.posthog.hoglake.hoglite.HogliteHydrator
+import com.posthog.hoglake.hoglite.HogliteDataPath
 import com.posthog.hoglake.model.ColType
 import com.posthog.hoglake.model.Column
 import com.posthog.hoglake.model.ColumnStats
@@ -147,7 +146,7 @@ class MetadataDbHydratorBackend(
                     hydratePending(catalog, scope.tableId, MaintenanceTrigger.MANUAL, scope.after)
                 } catch (e: Exception) {
                     if (e is InterruptedException) Thread.currentThread().interrupt()
-                    HogliteCatalogStore.tokenLapse(e)?.let { lapse ->
+                    HogliteDataPath.tokenLapse(e)?.let { lapse ->
                         if (lapse !== e) log.warn(e) { "hydration after rehydrate failed for catalog '$catalog'" }
                         throw lapse
                     }
@@ -756,7 +755,7 @@ class MetadataDbHydratorBackend(
 
     companion object {
         const val DEFAULT_SWEEP_BUDGET_MS: Long = ExpiryService.PURGE_BUDGET_MS
-        const val DEFAULT_MAX_FOOTER_BYTES: Long = HogliteHydrator.DEFAULT_MAX_FOOTER_BYTES
+        const val DEFAULT_MAX_FOOTER_BYTES: Long = HogliteDataPath.DEFAULT_MAX_FOOTER_BYTES
         private const val PAGE_ROWS: Int = 100
         private val HYDRATE_CHANGED = HoglakeException.CommitConflict("file or table changed under hydration")
         private val refusalCursors = ConcurrentHashMap<Pair<String, Long?>, Long>()

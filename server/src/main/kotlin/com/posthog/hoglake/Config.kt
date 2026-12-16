@@ -11,7 +11,7 @@ import com.posthog.hoglake.auth.ReadSessionProfile
 import com.posthog.hoglake.auth.ReadWriteOperator
 import com.posthog.hoglake.hoglite.HogliteBackend
 import com.posthog.hoglake.hoglite.HogliteClient
-import com.posthog.hoglake.hoglite.HogliteHydrator
+import com.posthog.hoglake.hoglite.HogliteDataPath
 import com.posthog.hoglake.hydrator.FooterFetch
 import com.posthog.hoglake.service.OperatorTeamNamespaces
 import com.posthog.hoglake.service.ReservedNamespaces
@@ -591,7 +591,7 @@ data class Config(
      * Default 64 MiB. The PostgreSQL hydrator has no footer cap.
      */
     val hogliteMaxFooterBytes: Long =
-        env("HOGLAKE_HOGLITE_MAX_FOOTER_BYTES", "${HogliteHydrator.DEFAULT_MAX_FOOTER_BYTES}").toLong(),
+        env("HOGLAKE_HOGLITE_MAX_FOOTER_BYTES", "${HogliteDataPath.DEFAULT_MAX_FOOTER_BYTES}").toLong(),
     /**
      * The operator's `data_path` for every Hoglite catalog, `{catalog}`
      * replaced by the catalog's name (`s3://warehouse/{catalog}`): the
@@ -1799,8 +1799,8 @@ data class Config(
             storageBrokerAudience,
             readOnlyAudience,
         )
-        require(hogliteDataPathTemplate.isEmpty() || HogliteHydrator.isDataPathTemplate(hogliteDataPathTemplate)) {
-            "HOGLAKE_HOGLITE_DATA_PATH_TEMPLATE must be an s3:// URI containing ${HogliteHydrator.CATALOG}"
+        require(hogliteDataPathTemplate.isEmpty() || HogliteDataPath.isDataPathTemplate(hogliteDataPathTemplate)) {
+            "HOGLAKE_HOGLITE_DATA_PATH_TEMPLATE must be an s3:// URI containing ${HogliteDataPath.CATALOG}"
         }
         if (hogliteBackends.isNotEmpty() && hogliteDataPathTemplate.isEmpty() &&
             effectiveStorageProvider != StorageProviderKind.BROKER

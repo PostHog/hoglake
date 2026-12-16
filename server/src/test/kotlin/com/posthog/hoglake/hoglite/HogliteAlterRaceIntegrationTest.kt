@@ -71,7 +71,7 @@ class HogliteAlterRaceIntegrationTest {
             }
             Backend.HOGLITE -> {
                 val live = engine ?: HogliteConformanceEngine().also { engine = it }
-                Fixture(live.store, HogliteAlters(live.store))
+                Fixture(live.store, live.store.altersBackend())
             }
         }
 
@@ -181,8 +181,8 @@ class HogliteAlterRaceIntegrationTest {
                 }
                 proxy.start()
                 proxyClient = HogliteClient(standardUrl = "http://127.0.0.1:${proxy.address.port}", sleeper = {})
-                val store = HogliteCatalogStore(proxyClient, HogliteConformanceEngine.TENANTS)
-                b = pool.submit<TableInfo> { publish(HogliteAlters(store), opsB, "B") }
+                val store = HogliteConformanceEngine.createStore(proxyClient, HogliteConformanceEngine.TENANTS)
+                b = pool.submit<TableInfo> { publish(store.altersBackend(), opsB, "B") }
                 assertThat(entered.await(20, TimeUnit.SECONDS)).describedAs("B fully materialized before A").isTrue()
                 a = pool.submit<TableInfo> { publish(f.alter, opsA, "A") }
                 a.get(20, TimeUnit.SECONDS)
@@ -203,7 +203,7 @@ class HogliteAlterRaceIntegrationTest {
                 // runTx prepends the catalog fence. Pin the REAL failing index,
                 // including the extra read_snapshot guard on guarded requests.
                 val statements = mapper.readTree(bodies.first())["statements"]
-                val field = if (readSnapshot == null) "schema_version" else "snapshot_id >"
+                val field = "snapshot_id >"
                 val index = statements.indexOfFirst { field in it["sql"].asText() }
                 assertThat(index).isGreaterThan(0)
                 assertThat(mapper.readTree(responses.first())["guard_index"].asInt()).isEqualTo(index + 1)
