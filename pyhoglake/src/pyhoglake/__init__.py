@@ -3,7 +3,7 @@
 import importlib.metadata
 import logging
 
-from . import object_prefix, ops, transforms, upload, variant, writer
+from . import object_prefix, ops, puffin, transforms, upload, variant, writer
 from .auth import BearerToken, ClientCredentials
 from .bounds import decode_bound, encode_bound
 from .client import (
@@ -167,6 +167,7 @@ __all__ = [
     "object_prefix",
     "ops",
     "parquet_write_options",
+    "puffin",
     "transforms",
     "upload",
     "variant",
