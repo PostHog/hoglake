@@ -331,7 +331,7 @@ internal object CommitTail {
                AND NOT EXISTS (SELECT 1 FROM receipt)
         ),
         live_dvs AS (
-            SELECT data_file_id, delete_file_id, delete_count, begin_snapshot
+            SELECT data_file_id, delete_file_id, delete_count, begin_snapshot, purge_by
               FROM hog_delete_file
              WHERE catalog_id = :catalogId AND data_file_id = ANY(CAST(:targetIds AS bigint[]))
                AND end_snapshot IS NULL
@@ -518,13 +518,15 @@ internal object CommitTail {
         ),
         delete_files AS (
             INSERT INTO hog_delete_file (catalog_id, delete_file_id, table_id, data_file_id,
-                                         begin_snapshot, path, delete_count, file_size_bytes)
+                                         begin_snapshot, path, delete_count, file_size_bytes, purge_by)
             SELECT s.catalog_id, d.delete_file_id, d.table_id, d.data_file_id,
-                   s.snapshot_id, d.path, d.delete_count, d.file_size_bytes
+                   s.snapshot_id, d.path, d.delete_count, d.file_size_bytes,
+                   CAST(d.purge_by AS timestamptz)
               FROM snapshot s,
                    unnest(CAST(:dvIds AS bigint[]), CAST(:dvTables AS bigint[]), CAST(:dvTargets AS bigint[]),
-                          CAST(:dvPaths AS text[]), CAST(:dvCounts AS bigint[]), CAST(:dvBytes AS bigint[]))
-                       AS d(delete_file_id, table_id, data_file_id, path, delete_count, file_size_bytes)
+                          CAST(:dvPaths AS text[]), CAST(:dvCounts AS bigint[]), CAST(:dvBytes AS bigint[]),
+                          CAST(:dvPurgeBys AS text[]))
+                       AS d(delete_file_id, table_id, data_file_id, path, delete_count, file_size_bytes, purge_by)
              WHERE (SELECT count(*) FROM ended_dvs) >= 0
             RETURNING 1
         ),
@@ -679,7 +681,13 @@ internal object CommitTail {
         val prefixValues: List<String?>? = null,
     )
 
-    data class LiveDv(val dataFileId: Long, val deleteFileId: Long, val deleteCount: Long, val beginSnapshot: Long)
+    data class LiveDv(
+        val dataFileId: Long,
+        val deleteFileId: Long,
+        val deleteCount: Long,
+        val beginSnapshot: Long,
+        val purgeBy: Instant? = null,
+    )
 
     /** Everything [READ_SQL] returned. Sections keyed by table are empty on a receipt hit. */
     class ReadSet(
@@ -846,6 +854,7 @@ internal object CommitTail {
         val path: String,
         val deleteCount: Long,
         val fileSizeBytes: Long,
+        val purgeBy: Instant? = null,
     )
 
     /** The DVs a commit supersedes (by delete_file_id) and the ones it registers. */
@@ -946,6 +955,7 @@ internal object CommitTail {
             .bindArray("dvPaths", String::class.java, set.deletes.files.map { it.path })
             .bindArray("dvCounts", LONG, set.deletes.files.map { it.deleteCount })
             .bindArray("dvBytes", LONG, set.deletes.files.map { it.fileSizeBytes })
+            .bindArray("dvPurgeBys", String::class.java, set.deletes.files.map { it.purgeBy?.toString() })
             .bindArray("uploadIds", UUID::class.java, set.settleUploads)
             .bindByType("idempotencyKey", set.idempotencyKey, UUID::class.java)
             .bind("fingerprint", set.fingerprint)

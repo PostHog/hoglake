@@ -5937,6 +5937,18 @@ components:
             DV's count (vectors only grow) and <= the data file's
             record_count.
         file_size_bytes: { type: integer, format: int64 }
+        purge_by:
+          type: string
+          format: date-time
+          nullable: true
+          description: >
+            Optional wall-clock deadline (ISO-8601 instant with UTC offset,
+            between 0001-01-01T00:00:00Z and 9999-12-31T23:59:59.999Z) by
+            which this deletion vector should be materialized. When a new
+            deletion vector supersedes an existing live deletion vector on the
+            same data file, the server carries forward the minimum non-null
+            `purge_by`: an existing deadline is never cleared or pushed back
+            by a replacement.
 
     TableDeletes:
       type: object
@@ -5967,6 +5979,13 @@ components:
         delete_count: { type: integer, format: int64 }
         file_size_bytes: { type: integer, format: int64 }
         begin_snapshot: { type: integer, format: int64 }
+        purge_by:
+          type: string
+          format: date-time
+          nullable: true
+          description: >
+            Optional wall-clock purge deadline carried on this deletion vector
+            (ISO-8601 instant). Omitted when unset.
 
     ScanFile:
       type: object

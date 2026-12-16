@@ -2251,7 +2251,7 @@ class MetadataDbCatalogStore internal constructor(
                     query(
                         """
                         SELECT delete_file_id, data_file_id, path, file_format, delete_count,
-                               file_size_bytes, begin_snapshot
+                               file_size_bytes, begin_snapshot, purge_by
                           FROM hog_delete_file
                          WHERE catalog_id = :cid
                            AND table_id = :tid
@@ -2291,6 +2291,7 @@ class MetadataDbCatalogStore internal constructor(
                         deleteCount = r.long("delete_count"),
                         fileSizeBytes = r.long("file_size_bytes"),
                         beginSnapshot = r.long("begin_snapshot"),
+                        purgeBy = r.instantOrNull("purge_by"),
                     )
                 }
             val trustedPrefix = trustedDataPathForRead(catalog, cat)

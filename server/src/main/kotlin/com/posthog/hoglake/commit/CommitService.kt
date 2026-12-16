@@ -2061,6 +2061,7 @@ class CommitService(
                         path = reg.path,
                         deleteCount = reg.deleteCount,
                         fileSizeBytes = reg.fileSizeBytes,
+                        purgeBy = DeleteFilePurgeBy.effective(current?.purgeBy, reg.purgeBy),
                     )
             }
         }
@@ -2521,6 +2522,7 @@ class CommitService(
                             "${reg.dataFileId} in $qualified",
                     )
                 }
+                DeleteFilePurgeBy.validate(reg.purgeBy, reg.dataFileId, qualified)
                 if (reg.dataFilePath != null && (reg.dataFileId != 0L || reg.dataFilePath.isBlank())) {
                     throw HoglakeException.Validation(
                         "pending delete requires data_file_id zero and a nonblank data_file_path",

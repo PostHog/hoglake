@@ -928,6 +928,7 @@ class MetadataDbCommitService(
                         "delete_count must be > 0 for data_file_id ${dv.dataFileId} in $qname, got ${dv.deleteCount}",
                     )
                 }
+                DeleteFilePurgeBy.validate(dv.purgeBy, dv.dataFileId, qname)
                 val staged = dv.dataFilePath
                 if (staged != null) {
                     if (dv.fileSizeBytes < 0) {
@@ -1962,10 +1963,10 @@ class MetadataDbCommitService(
                                 """
                                 INSERT INTO hog_delete_file
                                     (catalog_id, delete_file_id, table_id, data_file_id, begin_snapshot,
-                                     path, file_format, delete_count, file_size_bytes)
+                                     path, file_format, delete_count, file_size_bytes, purge_by)
                                 VALUES (
                                     :cid, $idSql, :tid, ${appendedIdByIndex.getValue(p.stagedTarget)}, $headSql,
-                                    :path, 'puffin-dv', :dc, :bytes
+                                    :path, 'puffin-dv', :dc, :bytes, :purgeBy
                                 )
                                 """,
                                 mapOf(
@@ -1974,6 +1975,7 @@ class MetadataDbCommitService(
                                     "path" to dv.path,
                                     "dc" to dv.deleteCount,
                                     "bytes" to dv.fileSizeBytes,
+                                    "purgeBy" to (dv.purgeBy ?: TypedNull.TIMESTAMP),
                                 ),
                             )
                         } else {
@@ -1986,15 +1988,25 @@ class MetadataDbCommitService(
                                 """,
                                 mapOf("cid" to cid, "fid" to target),
                             )
+                            val incomingPurgeBy = d.timestampParam("purgeBy")
                             execute(
                                 """
                                 INSERT INTO hog_delete_file
                                     (catalog_id, delete_file_id, table_id, data_file_id, begin_snapshot,
-                                     path, file_format, delete_count, file_size_bytes)
-                                VALUES (
-                                    :cid, $idSql, :tid, :fid, $headSql,
-                                    :path, 'puffin-dv', :dc, :bytes
-                                )
+                                     path, file_format, delete_count, file_size_bytes, purge_by)
+                                SELECT :cid, $idSql, :tid, :fid, $headSql,
+                                       :path, 'puffin-dv', :dc, :bytes,
+                                       CASE
+                                           WHEN prev.purge_by IS NULL THEN $incomingPurgeBy
+                                           WHEN $incomingPurgeBy IS NULL THEN prev.purge_by
+                                           WHEN prev.purge_by < $incomingPurgeBy THEN prev.purge_by
+                                           ELSE $incomingPurgeBy
+                                       END
+                                  FROM (SELECT 1 AS _one) _single
+                                  LEFT JOIN hog_delete_file prev
+                                    ON prev.catalog_id = :cid
+                                   AND prev.data_file_id = :fid
+                                   AND prev.end_snapshot = $headSql
                                 """,
                                 mapOf(
                                     "cid" to cid,
@@ -2003,6 +2015,7 @@ class MetadataDbCommitService(
                                     "path" to dv.path,
                                     "dc" to dv.deleteCount,
                                     "bytes" to dv.fileSizeBytes,
+                                    "purgeBy" to (dv.purgeBy ?: TypedNull.TIMESTAMP),
                                 ),
                             )
                             expectOne(

@@ -583,6 +583,7 @@ CREATE TABLE hog_delete_file (
                     CHECK (file_format IN ('puffin-dv')),
     delete_count    bigint NOT NULL CHECK (delete_count > 0),
     file_size_bytes bigint NOT NULL CHECK (file_size_bytes >= 0),
+    purge_by        timestamptz,
     PRIMARY KEY (catalog_id, delete_file_id),
     FOREIGN KEY (catalog_id, table_id) REFERENCES hog_table ON DELETE CASCADE,
     FOREIGN KEY (catalog_id, data_file_id)

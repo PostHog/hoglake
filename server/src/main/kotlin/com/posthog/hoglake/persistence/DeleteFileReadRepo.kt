@@ -3,6 +3,7 @@ package com.posthog.hoglake.persistence
 import com.posthog.hoglake.model.DeleteFile
 import org.jdbi.v3.core.Handle
 import org.jdbi.v3.core.mapper.RowMapper
+import java.time.OffsetDateTime
 
 /**
  * hog_delete_file range reads for the changefeed. DV INSERTs and the
@@ -21,6 +22,7 @@ object DeleteFileReadRepo {
                 deleteCount = rs.getLong("delete_count"),
                 fileSizeBytes = rs.getLong("file_size_bytes"),
                 beginSnapshot = rs.getLong("begin_snapshot"),
+                purgeBy = rs.getObject("purge_by", OffsetDateTime::class.java)?.toInstant(),
             )
         }
 
@@ -41,7 +43,7 @@ object DeleteFileReadRepo {
         handle.createQuery(
             """
             SELECT delete_file_id, data_file_id, path, file_format,
-                   delete_count, file_size_bytes, begin_snapshot
+                   delete_count, file_size_bytes, begin_snapshot, purge_by
             FROM hog_delete_file
             WHERE catalog_id = :catalogId AND table_id = :tableId
               AND begin_snapshot > :fromSnapshot

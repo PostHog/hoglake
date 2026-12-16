@@ -168,6 +168,7 @@ class ScanPagingTest {
                 Long.MAX_VALUE,
                 Long.MAX_VALUE,
                 Long.MAX_VALUE,
+                java.time.Instant.parse("9999-12-31T23:59:59.999999999Z"),
             )
 
         fun stat(

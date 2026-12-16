@@ -102,4 +102,78 @@ class HogliteMigrationsIntegrationTest {
             .isInstanceOf(HoglakeException.BackendUnavailable::class.java)
             .hasMessageContaining("newer than supported version")
     }
+
+    @Test
+    fun `v1 tenant upgrades atomically to v2 preserving existing delete files with null purge_by`() {
+        val (cat, tenant) = freshTenant("mig-v1-to-v2")
+        val dataPath = "s3://${HogliteConformanceEngine.DATA_BUCKET}/$cat"
+
+        // Seed a realistic converged v1 tenant: every table except `purge_by` on hog_delete_file,
+        // version = 1 in hog_schema_migrations, plus an existing live DV row.
+        val seed = HogliteTx()
+        for (ddl in HogliteConvergedSchema.DDL) {
+            val v1Ddl =
+                if (ddl.contains("CREATE TABLE IF NOT EXISTS hog_delete_file(")) {
+                    ddl.replace("purge_by TEXT,\n", "")
+                } else {
+                    ddl
+                }
+            seed.add(v1Ddl)
+        }
+        seed.add(
+            "INSERT INTO hog_catalog(" +
+                "catalog_id, name, data_path, last_snapshot_id, schema_version, " +
+                "next_table_id, next_file_id, next_namespace_id, consumer_floor, " +
+                "earliest_snapshot_id, next_view_id, created_at, dropping" +
+                ") VALUES (1, ?, ?, 2, 1, 2, 3, 2, 1, 0, 1, ${HogliteConvergedSchema.NOW_SQL}, 0)",
+            cat,
+            dataPath,
+        )
+        seed.add(
+            "INSERT INTO hog_snapshot(catalog_id, snapshot_id, snapshot_time, schema_version) " +
+                "VALUES (1, 0, ${HogliteConvergedSchema.NOW_SQL}, 0)",
+        )
+        seed.add(
+            "INSERT INTO hog_table(catalog_id, table_id, table_uuid, created_snapshot) " +
+                "VALUES (1, 1, '11111111-1111-1111-1111-111111111111', 1)",
+        )
+        seed.add(
+            "INSERT INTO hog_data_file(" +
+                "catalog_id, data_file_id, table_id, begin_snapshot, record_count, file_size_bytes, " +
+                "row_id_start, path) VALUES (1, 1, 1, 1, 100, 1024, 0, ?)",
+            "$dataPath/d1.parquet",
+        )
+        seed.add(
+            "INSERT INTO hog_delete_file(" +
+                "catalog_id, delete_file_id, table_id, data_file_id, begin_snapshot, " +
+                "path, delete_count, file_size_bytes) VALUES (1, 2, 1, 1, 2, ?, 3, 64)",
+            "$dataPath/dv1.puffin",
+        )
+        seed.add(
+            "INSERT INTO hog_schema_migrations(version, description, applied_at) " +
+                "VALUES (1, 'converged_hog_schema', ${HogliteConvergedSchema.NOW_SQL})",
+        )
+        engine.client.tx(tenant, "seed-v1-$cat", null, seed.statements())
+
+        assertThat(HogliteMigrations.inspectState(engine.client, tenant))
+            .isEqualTo(TenantSchemaState.NeedsMigration(1L))
+
+        assertThat(HogliteMigrations.ensureMigrated(engine.client, tenant))
+            .isEqualTo(MigrationOutcome.MIGRATED)
+
+        assertThat(HogliteMigrations.inspectState(engine.client, tenant))
+            .isEqualTo(TenantSchemaState.Current(HogliteMigrations.LATEST_VERSION))
+
+        val existing =
+            engine.client.query(
+                tenant,
+                "SELECT delete_file_id, purge_by FROM hog_delete_file WHERE catalog_id = 1 AND delete_file_id = 2",
+            ).firstRow()!!
+        assertThat((existing[0] as Number).toLong()).isEqualTo(2L)
+        assertThat(existing[1]).isNull()
+
+        // Idempotent second call sees Current and does not re-run DDL.
+        assertThat(HogliteMigrations.ensureMigrated(engine.client, tenant))
+            .isEqualTo(MigrationOutcome.ALREADY_CURRENT)
+    }
 }
