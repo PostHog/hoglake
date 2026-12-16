@@ -255,8 +255,6 @@ class ReservedNamespaceRoutesTest {
             "com/posthog/hoglake/service/CatalogService.kt",
         )
         assertThat(filesMatching("""(?i)INSERT\s+INTO\s+(hog_namespace|namespaces)\b""")).containsExactly(
-            // Schema migration copies existing legacy `namespaces` rows into `hog_namespace` (no new namespace creation).
-            "com/posthog/hoglake/hoglite/HogliteMigrations.kt",
             "com/posthog/hoglake/persistence/NamespaceRepo.kt",
             "com/posthog/hoglake/store/MetadataDbCatalogStore.kt",
         )

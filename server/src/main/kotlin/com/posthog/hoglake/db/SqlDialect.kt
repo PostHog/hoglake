@@ -3,7 +3,7 @@ package com.posthog.hoglake.db
 import com.fasterxml.jackson.core.type.TypeReference
 import com.fasterxml.jackson.databind.ObjectMapper
 import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
-import com.posthog.hoglake.hoglite.HogliteSchema
+import com.posthog.hoglake.hoglite.HogliteConvergedSchema
 import java.sql.Timestamp
 import java.time.Instant
 import java.time.OffsetDateTime
@@ -266,9 +266,9 @@ object SqliteSqlDialect : SqlDialect {
 
     override val engine: DbEngine = DbEngine.SQLITE
 
-    override fun nowSql(): String = HogliteSchema.NOW_SQL
+    override fun nowSql(): String = HogliteConvergedSchema.NOW_SQL
 
-    override fun clockNowSql(): String = HogliteSchema.NOW_SQL
+    override fun clockNowSql(): String = HogliteConvergedSchema.NOW_SQL
 
     override fun nowMinusSecondsSql(secondsParam: String): String =
         "strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-' || CAST(:$secondsParam AS TEXT) || ' seconds')"
@@ -296,12 +296,12 @@ object SqliteSqlDialect : SqlDialect {
             else -> throw IllegalStateException("expected UUID string, got $value")
         }
 
-    override fun bindInstant(value: Instant): Any = HogliteSchema.fmt(value)
+    override fun bindInstant(value: Instant): Any = HogliteConvergedSchema.fmt(value)
 
     override fun readInstant(value: Any?): Instant =
         when (value) {
             is Instant -> value
-            is String -> HogliteSchema.parse(value)
+            is String -> HogliteConvergedSchema.parse(value)
             else -> throw IllegalStateException("expected ISO-8601 timestamp string, got $value")
         }
 

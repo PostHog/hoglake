@@ -395,10 +395,11 @@ class HogliteCatalogLifecycle(
             }
         when (state) {
             TenantSchemaState.Unbootstrapped -> return DropProbe.Unbootstrapped
-            TenantSchemaState.Legacy -> {
-                db.evictMigrated(tenant)
-                db.ensureMigrated(catalog, tenant)
-            }
+            TenantSchemaState.UnsupportedLegacy ->
+                throw HoglakeException.BackendUnavailable(
+                    "hoglite tenant '$tenant' is on an unsupported legacy schema " +
+                        "below v${HogliteMigrations.LATEST_VERSION}",
+                )
             is TenantSchemaState.Current -> db.markMigrated(tenant)
             is TenantSchemaState.UnsupportedFutureVersion ->
                 throw HoglakeException.BackendUnavailable(

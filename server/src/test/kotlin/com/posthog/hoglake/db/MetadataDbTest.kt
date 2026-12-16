@@ -1,7 +1,6 @@
 package com.posthog.hoglake.db
 
 import com.posthog.hoglake.hoglite.HogliteClient
-import com.posthog.hoglake.hoglite.HogliteMigrations
 import com.posthog.hoglake.hoglite.HogliteRejected
 import com.posthog.hoglake.hoglite.HogliteTenantResolver
 import com.posthog.hoglake.model.HoglakeException
@@ -148,15 +147,6 @@ class MetadataDbTest {
     }
 
     @Test
-    fun `hexFingerprintToBase64 converts legacy hex SHA-256 digests cleanly`() {
-        val raw = byteArrayOf(0x00, 0x0f, 0x7f, 0x80.toByte(), 0xff.toByte(), 0xab.toByte())
-        val hex = "000f7f80ffab"
-        val converted = HogliteMigrations.hexFingerprintToBase64(hex)
-        assertThat(SqliteSqlDialect.readBytes(converted)).isEqualTo(raw)
-        assertThat(HogliteMigrations.hexFingerprintToBase64(null)).isNull()
-    }
-
-    @Test
     fun `normalizePlainSelect normalizes multiline SELECT and rejects CTEs and DML`() {
         assertThat(normalizePlainSelect("\n  SELECT\n  catalog_id FROM hog_catalog"))
             .isEqualTo("SELECT catalog_id FROM hog_catalog")
@@ -164,28 +154,6 @@ class MetadataDbTest {
             .isInstanceOf(IllegalArgumentException::class.java)
         assertThatThrownBy { normalizePlainSelect("DELETE FROM hog_catalog") }
             .isInstanceOf(IllegalArgumentException::class.java)
-    }
-
-    @Test
-    fun `readWithShrinkingPage halves page limit on result_too_large and fails closed at 1`() {
-        val seenLimits = mutableListOf<Int>()
-        val (result, usedLimit) =
-            HogliteMigrations.readWithShrinkingPage(200) { lim ->
-                seenLimits += lim
-                if (lim > 25) {
-                    throw HogliteRejected(422, """{"error":"result_too_large"}""")
-                }
-                "ok-$lim"
-            }
-        assertThat(result).isEqualTo("ok-25")
-        assertThat(usedLimit).isEqualTo(25)
-        assertThat(seenLimits).containsExactly(200, 100, 50, 25)
-
-        assertThatThrownBy {
-            HogliteMigrations.readWithShrinkingPage(2) {
-                throw HogliteRejected(422, """{"error":"result_too_large"}""")
-            }
-        }.isInstanceOf(HoglakeException.BackendResultTooLarge::class.java)
     }
 
     @Test
