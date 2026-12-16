@@ -96,6 +96,7 @@ import org.jdbi.v3.core.ConnectionException
 import java.sql.SQLException
 import java.sql.SQLTransientConnectionException
 import java.util.UUID
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
 
 private val log = KotlinLogging.logger {}
@@ -531,6 +532,7 @@ class CatalogStoreSelector(
         ).enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
 
     private val migratedTenants = ConcurrentHashMap<UUID, MutableSet<String>>()
+    private val inFlightMigrations = ConcurrentHashMap<UUID, ConcurrentHashMap<String, CompletableFuture<Unit>>>()
     private val lookupAdmissions = ConcurrentHashMap<UUID, PartitionLookupAdmission>()
     private val compactionCursors = ConcurrentHashMap<UUID, HogliteCompactionCursors>()
     private val retirementCursors = ConcurrentHashMap<UUID, HogliteRetirementCursors>()
@@ -1462,7 +1464,8 @@ class CatalogStoreSelector(
             migratedTenants.computeIfAbsent(placement.backendId) {
                 ConcurrentHashMap.newKeySet()
             }
-        val db = HogliteMetadataDb(client, tenantResolver, migrated)
+        val inFlight = inFlightMigrations.computeIfAbsent(placement.backendId) { ConcurrentHashMap() }
+        val db = HogliteMetadataDb(client, tenantResolver, migrated, inFlight)
         val lifecycle =
             HogliteCatalogLifecycle(
                 db = db,
