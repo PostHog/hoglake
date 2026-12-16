@@ -354,6 +354,53 @@ abstract class MetadataDbCommitContractIntegrationTest {
                 allowedAppendTableUuids = setOf(tableUuid.toString()),
             )
         }.isInstanceOf(HoglakeException.Validation::class.java)
+        // Cross-table path and percent-encoded suffix are refused for `tab` tokens.
+        assertThatThrownBy {
+            commits.commit(
+                catalog,
+                CommitRequest(
+                    appends =
+                        listOf(
+                            TableAppend(
+                                namespace = "analytics",
+                                table = "events",
+                                files =
+                                    listOf(
+                                        FileRegistration(
+                                            "$dataPath/data/analytics/other_table/cross.parquet",
+                                            recordCount = 5,
+                                            fileSizeBytes = 128,
+                                        ),
+                                    ),
+                            ),
+                        ),
+                ),
+                allowedAppendTableUuids = setOf(tableUuid.toString()),
+            )
+        }.isInstanceOf(HoglakeException.Validation::class.java)
+        assertThatThrownBy {
+            commits.commit(
+                catalog,
+                CommitRequest(
+                    appends =
+                        listOf(
+                            TableAppend(
+                                namespace = "analytics",
+                                table = "events",
+                                files =
+                                    listOf(
+                                        FileRegistration(
+                                            "$dataPath/data/analytics/events/part%20encoded.parquet",
+                                            recordCount = 5,
+                                            fileSizeBytes = 128,
+                                        ),
+                                    ),
+                            ),
+                        ),
+                ),
+                allowedAppendTableUuids = setOf(tableUuid.toString()),
+            )
+        }.isInstanceOf(HoglakeException.Validation::class.java)
         assertThatThrownBy {
             commits.commit(
                 catalog,
@@ -412,7 +459,8 @@ abstract class MetadataDbCommitContractIntegrationTest {
         creations.publish(catalog, opCreate, emptyList())
         val tableUuid = prep.tableUuid
 
-        // Append 3 files across 3 partition tuples including one with NULL region.
+        // Append 3 files across 3 partition tuples including one with NULL region and one with U+000B control char.
+        val escapedDay = "2026\u000B12-15"
         val snap1 =
             commits.commit(
                 catalog,
@@ -430,7 +478,7 @@ abstract class MetadataDbCommitContractIntegrationTest {
                                             "$dataPath/data/analytics/metrics/p1.parquet",
                                             recordCount = 10,
                                             fileSizeBytes = 100,
-                                            partitionValues = listOf("2026-12-15", null),
+                                            partitionValues = listOf(escapedDay, null),
                                         ),
                                         FileRegistration(
                                             "$dataPath/data/analytics/metrics/p2.parquet",
@@ -489,7 +537,7 @@ abstract class MetadataDbCommitContractIntegrationTest {
                             namespace = "analytics",
                             table = "metrics",
                             expectedTableUuid = tableUuid,
-                            partitions = listOf(listOf("2026-12-15", null)),
+                            partitions = listOf(listOf(escapedDay, null)),
                         ),
                     ),
                 appends =
@@ -504,7 +552,7 @@ abstract class MetadataDbCommitContractIntegrationTest {
                                         "$dataPath/data/analytics/metrics/p1-new.parquet",
                                         recordCount = 12,
                                         fileSizeBytes = 120,
-                                        partitionValues = listOf("2026-12-15", null),
+                                        partitionValues = listOf(escapedDay, null),
                                     ),
                                 ),
                         ),

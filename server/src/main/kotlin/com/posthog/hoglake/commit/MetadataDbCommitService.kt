@@ -1022,8 +1022,34 @@ class MetadataDbCommitService(
         }
         containmentRefusal(dataPath, appends, deletes, resolvedByStoredName, containedMap)?.let { throw it }
 
-        // Restricted append-only token (`tab`) duplicate-path check (in-request & previously recorded).
+        // Restricted append-only token (`tab`) table-prefix, percent-encoding, and duplicate-path checks.
         if (appendTableRestricted && appends.isNotEmpty()) {
+            for (append in appends) {
+                val nsRoot =
+                    containedMap[append.namespace]?.let { Containment.namespaceRoot(dataPath, append.namespace, it) }
+                        ?: "${dataPath.trimEnd('/')}/data/${append.namespace}/"
+                val tablePrefix = "$nsRoot${append.table}/"
+                val offending = append.files.map { it.path }.filter { !pathStaysUnder(it, tablePrefix) }.distinct()
+                if (offending.isNotEmpty()) {
+                    throw HoglakeException.Validation(
+                        "table '${append.namespace}.${append.table}': append path(s) outside table prefix " +
+                            "'$tablePrefix': " +
+                            offending.sorted().take(5).joinToString(", ") +
+                            (if (offending.size > 5) " (+${offending.size - 5} more)" else ""),
+                        auditAt = "append_path",
+                    )
+                }
+                val encoded =
+                    append.files.map { it.path }.filter { '%' in it.removePrefix(tablePrefix) }.distinct()
+                if (encoded.isNotEmpty()) {
+                    throw HoglakeException.Validation(
+                        "table '${append.namespace}.${append.table}': append path(s) must not contain '%': " +
+                            encoded.sorted().take(5).joinToString(", ") +
+                            (if (encoded.size > 5) " (+${encoded.size - 5} more)" else ""),
+                        auditAt = "append_path",
+                    )
+                }
+            }
             val seenPaths = HashSet<String>(plannedAppends.size)
             val dupPath = plannedAppends.firstOrNull { !seenPaths.add(it.file.path) }
             if (dupPath != null) {
@@ -1204,21 +1230,22 @@ class MetadataDbCommitService(
                         }
                     }
 
-                    // 2a. Per-table DDL/schema fence (replan if concurrent DDL altered any touched table
-                    // or expiry advanced past planHead).
+                    // 2a. Per-table DDL/schema fence anchored at the Phase 1 resolution head
+                    // so any concurrent rename or alter between table resolution and commit replans.
+                    val ddlFenceHead = minOf(catRow.headSnapshotId, planHead)
                     expectZero(
                         """
                         SELECT COUNT(*) FROM hog_catalog
                          WHERE catalog_id = :cid AND earliest_snapshot_id > :planHead
                         """,
-                        mapOf("cid" to cid, "planHead" to planHead),
+                        mapOf("cid" to cid, "planHead" to ddlFenceHead),
                     ) { SCHEMA_CHANGED }
 
                     for (chunk in allTableIds.chunked(MetadataDbCatalogReader.IN_CHUNK_SIZE)) {
                         val params =
                             buildMap<String, Any?>(chunk.size + 2) {
                                 put("cid", cid)
-                                put("planHead", planHead)
+                                put("planHead", ddlFenceHead)
                                 chunk.forEachIndexed { i, id -> put("t$i", id) }
                             }
                         val ph = chunk.indices.joinToString(", ") { ":t$it" }
@@ -1732,37 +1759,45 @@ class MetadataDbCommitService(
                     }
 
                     // 4b. Execute `file_ends` before inserting this commit's own appended files.
+                    // Narrow by first partition key before full-tuple comparison, mark matched
+                    // data files once with end_snapshot = headSql, and reuse end_snapshot = headSql
+                    // for DV retirement and ended-file count while preserving gross hog_table_stats.
                     for (end in ends) {
                         val table = resolvedByStoredName.getValue(end.namespace to end.table)
-                        val tuplesJson = end.partitions?.let { JSON.writeValueAsString(it.distinct()) }
-                        val byTuple =
-                            if (tuplesJson != null) " AND ${d.filePartitionTupleInJsonArray("f", "tuples")}" else ""
-                        val matchWhere =
-                            "f.catalog_id = :cid AND f.table_id = :tid AND f.end_snapshot IS NULL " +
-                                "AND f.begin_snapshot < $headSql$byTuple"
+                        val distinctTuples = end.partitions?.distinct()
+                        val tuplesJson = distinctTuples?.let { JSON.writeValueAsString(it) }
                         val matchParams =
-                            buildMap<String, Any?> {
+                            LinkedHashMap<String, Any?>().apply {
                                 put("cid", cid)
                                 put("tid", table.tableId)
                                 if (tuplesJson != null) put("tuples", tuplesJson)
                             }
-                        endedCountIndices +=
-                            query("SELECT COUNT(*) FROM hog_data_file f WHERE $matchWhere", matchParams)
+                        val firstKeyNarrow =
+                            if (distinctTuples != null) {
+                                buildFirstKeyNarrowingSql("f", distinctTuples, matchParams)
+                            } else {
+                                ""
+                            }
+                        val byTuple =
+                            if (tuplesJson != null) {
+                                "$firstKeyNarrow AND ${d.filePartitionTupleInJsonArray("f", "tuples")}"
+                            } else {
+                                ""
+                            }
                         execute(
                             """
-                            UPDATE hog_table_stats
-                               SET record_count = record_count - (
-                                       SELECT COALESCE(SUM(f.record_count), 0) FROM hog_data_file f WHERE $matchWhere
-                                   ),
-                                   file_size_bytes = CASE
-                                       WHEN file_size_bytes < (
-                                           SELECT COALESCE(SUM(f.file_size_bytes), 0) FROM hog_data_file f WHERE $matchWhere
-                                       ) THEN 0
-                                       ELSE file_size_bytes - (
-                                           SELECT COALESCE(SUM(f.file_size_bytes), 0) FROM hog_data_file f WHERE $matchWhere
-                                       )
-                                   END
-                             WHERE catalog_id = :cid AND table_id = :tid
+                            UPDATE hog_data_file
+                               SET end_snapshot = $headSql
+                             WHERE catalog_id = :cid
+                               AND table_id = :tid
+                               AND data_file_id IN (
+                                   SELECT f.data_file_id
+                                     FROM hog_data_file f
+                                    WHERE f.catalog_id = :cid
+                                      AND f.table_id = :tid
+                                      AND f.end_snapshot IS NULL
+                                      AND f.begin_snapshot < $headSql$byTuple
+                               )
                             """,
                             matchParams,
                         )
@@ -1771,20 +1806,28 @@ class MetadataDbCommitService(
                             UPDATE hog_delete_file
                                SET end_snapshot = $headSql
                              WHERE catalog_id = :cid
+                               AND table_id = :tid
                                AND end_snapshot IS NULL
-                               AND data_file_id IN (SELECT f.data_file_id FROM hog_data_file f WHERE $matchWhere)
+                               AND data_file_id IN (
+                                   SELECT data_file_id
+                                     FROM hog_data_file
+                                    WHERE catalog_id = :cid
+                                      AND table_id = :tid
+                                      AND end_snapshot = $headSql
+                               )
                             """,
-                            matchParams,
+                            mapOf("cid" to cid, "tid" to table.tableId),
                         )
-                        execute(
-                            """
-                            UPDATE hog_data_file
-                               SET end_snapshot = $headSql
-                             WHERE catalog_id = :cid
-                               AND data_file_id IN (SELECT f.data_file_id FROM hog_data_file f WHERE $matchWhere)
-                            """,
-                            matchParams,
-                        )
+                        endedCountIndices +=
+                            query(
+                                """
+                                SELECT COUNT(*) FROM hog_data_file
+                                 WHERE catalog_id = :cid
+                                   AND table_id = :tid
+                                   AND end_snapshot = $headSql
+                                """,
+                                mapOf("cid" to cid, "tid" to table.tableId),
+                            )
                     }
 
                     // 5. Insert appended data files, partition values, and column stats in bounded batches.
@@ -1977,22 +2020,32 @@ class MetadataDbCommitService(
                         }
                     }
 
-                    // 7. Settle upload claims.
-                    for (claimId in claimsToSettle) {
-                        affectOne(
+                    // 7. Settle upload claims in bounded UUID-ordered batches.
+                    val boundOwner = request.idempotencyKey?.let { d.bindUuid(it) }
+                    for (chunk in claimsToSettle.chunked(BULK_SETTLE_CLAIMS_CHUNK)) {
+                        val params =
+                            buildMap<String, Any?>(chunk.size + 2) {
+                                put("cid", cid)
+                                put("owner", checkNotNull(boundOwner))
+                                chunk.forEachIndexed { i, uid -> put("u$i", d.bindUuid(uid)) }
+                            }
+                        val ph = chunk.indices.joinToString(", ") { ":u$it" }
+                        expectAffected(
+                            chunk.size.toLong(),
                             """
                             UPDATE hog_upload
                                SET state = 'registered'
                              WHERE catalog_id = :cid
-                               AND upload_id = :uid
                                AND state = 'active'
                                AND owner = :owner
+                               AND upload_id IN (
+                                   SELECT upload_id FROM hog_upload
+                                    WHERE catalog_id = :cid
+                                      AND upload_id IN ($ph)
+                                    ORDER BY upload_id ASC${d.forUpdate()}
+                               )
                             """,
-                            mapOf(
-                                "cid" to cid,
-                                "uid" to d.bindUuid(claimId),
-                                "owner" to d.bindUuid(checkNotNull(request.idempotencyKey)),
-                            ),
+                            params,
                         ) {
                             HoglakeException.CommitConflict(
                                 "upload is fenced, already registered, or belongs to another operation",
@@ -2349,6 +2402,36 @@ class MetadataDbCommitService(
         )
     }
 
+    private fun buildFirstKeyNarrowingSql(
+        fileAlias: String,
+        tuples: List<List<String?>>,
+        params: MutableMap<String, Any?>,
+    ): String {
+        val firstVals = tuples.map { it.firstOrNull() }.distinct()
+        val nonNull = firstVals.filterNotNull()
+        val hasNull = firstVals.any { it == null }
+        if (nonNull.size > MAX_FIRST_KEY_NARROW_VALUES) return ""
+        val arms = mutableListOf<String>()
+        if (nonNull.isNotEmpty()) {
+            val ph =
+                nonNull.mapIndexed { i, v ->
+                    params["fk0_$i"] = v
+                    ":fk0_$i"
+                }.joinToString(", ")
+            arms += "pv0.value IN ($ph)"
+        }
+        if (hasNull) {
+            arms += "pv0.value IS NULL"
+        }
+        if (arms.isEmpty()) return ""
+        return " AND EXISTS (" +
+            "SELECT 1 FROM hog_file_partition_value pv0 " +
+            "WHERE pv0.catalog_id = $fileAlias.catalog_id " +
+            "AND pv0.data_file_id = $fileAlias.data_file_id " +
+            "AND pv0.key_index = 0 " +
+            "AND (${arms.joinToString(" OR ")}))"
+    }
+
     private fun tupleConflictSql(d: com.posthog.hoglake.db.SqlDialect): String {
         fun compactedAt(col: String): String =
             "EXISTS (SELECT 1 FROM hog_snapshot_change c " +
@@ -2468,6 +2551,8 @@ class MetadataDbCommitService(
         private const val BULK_INSERT_FILES_CHUNK = 100
         private const val BULK_INSERT_CHILDREN_CHUNK = 250
         private const val BULK_INSERT_STATS_CHUNK = 100
+        private const val BULK_SETTLE_CLAIMS_CHUNK = 200
+        private const val MAX_FIRST_KEY_NARROW_VALUES = 250
 
         private val SCHEMA_CHANGED =
             HoglakeException.CommitConflict("concurrent DDL changed the schema while this commit was being planned")

@@ -382,8 +382,15 @@ object SqliteSqlDialect : SqlDialect {
         fileAlias: String,
         tuplesParam: String,
     ): String =
-        "(SELECT json_group_array(v.value ORDER BY v.key_index) " +
-            "FROM hog_file_partition_value v " +
-            "WHERE v.catalog_id = $fileAlias.catalog_id AND v.data_file_id = $fileAlias.data_file_id) " +
-            "IN (SELECT json(je.value) FROM json_each(:$tuplesParam) je)"
+        "EXISTS (" +
+            "SELECT 1 FROM json_each(:$tuplesParam) jt " +
+            "WHERE (SELECT COUNT(*) FROM hog_file_partition_value v " +
+            "JOIN json_each(jt.value) je ON CAST(je.key AS INTEGER) = v.key_index " +
+            "WHERE v.catalog_id = $fileAlias.catalog_id " +
+            "AND v.data_file_id = $fileAlias.data_file_id " +
+            "AND v.value IS je.value) = json_array_length(jt.value) " +
+            "AND (SELECT COUNT(*) FROM hog_file_partition_value v " +
+            "WHERE v.catalog_id = $fileAlias.catalog_id " +
+            "AND v.data_file_id = $fileAlias.data_file_id) = json_array_length(jt.value)" +
+            ")"
 }
