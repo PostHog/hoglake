@@ -365,6 +365,8 @@ class PostgresCatalogStore(
         columnStats: ScanService.ColumnStatsRequest?,
         splitOffsets: Boolean,
         paging: ScanPaging,
+        partitionFilter: Map<Int, String>,
+        minBeginSnapshot: Long?,
         namespaceFence: NamespaceFence?,
     ): ScanPage =
         scans.planScanPage(
@@ -376,6 +378,8 @@ class PostgresCatalogStore(
             columnStats,
             splitOffsets,
             paging,
+            partitionFilter,
+            minBeginSnapshot,
             namespaceFence,
         )
 

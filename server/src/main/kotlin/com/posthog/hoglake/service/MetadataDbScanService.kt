@@ -149,13 +149,15 @@ class MetadataDbScanService(
         columnStats: ScanService.ColumnStatsRequest?,
         splitOffsets: Boolean,
         paging: ScanPaging,
+        partitionFilter: Map<Int, String> = emptyMap(),
+        minBeginSnapshot: Long? = null,
         namespaceFence: NamespaceFence? = null,
     ): ScanPage =
         db.inOperation(catalog, "plan scan page") {
             val (cat, at) = paging.resolving { reader.resolveAt(catalog, snapshot, atTimestamp) }
             val pinned = snapshot != null || atTimestamp != null
             try {
-                val (_, resolved) =
+                val (ns, resolved) =
                     reader.resolveTableAt(
                         catalog = catalog,
                         catalogId = cat.catalogId,
@@ -166,6 +168,7 @@ class MetadataDbScanService(
                         namespaceFence = namespaceFence,
                     )
                 val pageSize = paging.requestedPageSize(pageLimits)
+                val order = ScanPageToken.orderFor(partitionFilter, minBeginSnapshot)
                 val scope =
                     ScanPageToken.scopeOf(
                         scopeKey(catalog, cat.catalogId),
@@ -175,8 +178,22 @@ class MetadataDbScanService(
                         pageSize,
                         columnStats,
                         splitOffsets,
+                        partitionFilter,
+                        minBeginSnapshot,
+                        order,
                     )
-                paging.requireScope(scope)
+                paging.requireScope(scope, order)
+                if (partitionFilter.isNotEmpty()) {
+                    val arity =
+                        reader.loadPartitionSpecAt(catalog, cat.catalogId, resolved.tableId, at)?.fields?.size ?: 0
+                    val bad = partitionFilter.keys.firstOrNull { it < 0 || it >= arity }
+                    if (bad != null) {
+                        throw HoglakeException.Validation(
+                            "partition key_index $bad is out of range for table " +
+                                "'${ns.name}.${resolved.name}' ($arity partition keys)",
+                        )
+                    }
+                }
 
                 val byFieldId =
                     columnStats?.let {
@@ -188,7 +205,12 @@ class MetadataDbScanService(
                 val budget = ScanPageBudget(pageLimits.pageTargetBytes)
 
                 val accepted = mutableListOf<ScanFile>()
-                var lastRowIdStart = paging.token?.afterRow ?: -1L
+                var lastPrimary =
+                    when (order) {
+                        ScanPageToken.Order.ROW_ID -> paging.token?.afterRow ?: -1L
+                        ScanPageToken.Order.BEGIN_SNAPSHOT -> paging.token?.afterRow ?: (minBeginSnapshot!! - 1L)
+                        ScanPageToken.Order.FILE_ID -> -1L
+                    }
                 var lastFileId = paging.token?.afterId ?: -1L
                 var consumedAny = false
                 var skipLeft = pageLimits.skipAllowance.toLong()
@@ -198,16 +220,47 @@ class MetadataDbScanService(
                 walk@ while (true) {
                     val chunkLimit = minOf(chunk, limit - accepted.size)
                     val examine = (chunkLimit + minOf(skipLeft, pageLimits.readBackChunk.toLong())).toInt()
-                    val keyRows =
-                        loadKeyWindow(
-                            catalog = catalog,
-                            catalogId = cat.catalogId,
-                            tableId = resolved.tableId,
-                            snapshot = at,
-                            afterRow = lastRowIdStart,
-                            afterId = lastFileId,
-                            examine = examine,
-                        )
+                    val (keyRows, windowHasMore) =
+                        when (order) {
+                            ScanPageToken.Order.ROW_ID -> {
+                                val rows =
+                                    loadKeyWindow(
+                                        catalog = catalog,
+                                        catalogId = cat.catalogId,
+                                        tableId = resolved.tableId,
+                                        snapshot = at,
+                                        afterRow = lastPrimary,
+                                        afterId = lastFileId,
+                                        examine = examine,
+                                    )
+                                rows to (rows.size >= examine)
+                            }
+                            ScanPageToken.Order.BEGIN_SNAPSHOT -> {
+                                val rows =
+                                    loadKeyWindowByBeginSnapshot(
+                                        catalog = catalog,
+                                        catalogId = cat.catalogId,
+                                        tableId = resolved.tableId,
+                                        snapshot = at,
+                                        minBeginSnapshot = checkNotNull(minBeginSnapshot),
+                                        afterSnap = lastPrimary,
+                                        afterId = lastFileId,
+                                        examine = examine,
+                                    )
+                                rows to (rows.size >= examine)
+                            }
+                            ScanPageToken.Order.FILE_ID ->
+                                loadKeyWindowByPartition(
+                                    catalog = catalog,
+                                    catalogId = cat.catalogId,
+                                    tableId = resolved.tableId,
+                                    snapshot = at,
+                                    partitionFilter = partitionFilter,
+                                    minBeginSnapshot = minBeginSnapshot,
+                                    afterId = lastFileId,
+                                    examine = examine,
+                                )
+                        }
                     val visibleIds = keyRows.filter { it.visible }.take(chunkLimit).map { it.dataFileId }
                     val inlineSplitCap =
                         if (splitOffsets && visibleIds.isNotEmpty()) {
@@ -276,11 +329,11 @@ class MetadataDbScanService(
                         } else {
                             skipLeft--
                         }
-                        lastRowIdStart = kr.rowIdStart
+                        lastPrimary = kr.cursorKey
                         lastFileId = kr.dataFileId
                         consumedAny = true
                     }
-                    if (!readOn && keyRows.size < examine) {
+                    if (!readOn && !windowHasMore) {
                         more = false
                         break
                     }
@@ -292,10 +345,11 @@ class MetadataDbScanService(
                     if (more && consumedAny) {
                         ScanPageToken(
                             snapshot = at,
-                            afterRow = lastRowIdStart,
+                            afterRow = if (order == ScanPageToken.Order.FILE_ID) -1L else lastPrimary,
                             afterId = lastFileId,
                             pageSize = pageSize,
                             scope = scope,
+                            order = order,
                         ).encode()
                     } else {
                         null
@@ -378,7 +432,7 @@ class MetadataDbScanService(
         }
 
     private data class KeyRow(
-        val rowIdStart: Long,
+        val cursorKey: Long,
         val dataFileId: Long,
         val visible: Boolean,
     )
@@ -417,11 +471,160 @@ class MetadataDbScanService(
             ),
         ).rows.map { r ->
             KeyRow(
-                rowIdStart = r.long("row_id_start"),
+                cursorKey = r.long("row_id_start"),
                 dataFileId = r.long("data_file_id"),
                 visible = r.bool("visible"),
             )
         }
+    }
+
+    private fun loadKeyWindowByBeginSnapshot(
+        catalog: String,
+        catalogId: Long,
+        tableId: Long,
+        snapshot: Long,
+        minBeginSnapshot: Long,
+        afterSnap: Long,
+        afterId: Long,
+        examine: Int,
+    ): List<KeyRow> {
+        val d = db.dialect
+        return db.query(
+            catalog,
+            """
+            SELECT begin_snapshot, data_file_id,
+                   CASE WHEN begin_snapshot <= :snapshot
+                             AND (end_snapshot IS NULL OR :snapshot < end_snapshot)
+                        THEN ${d.boolLit(true)} ELSE ${d.boolLit(false)} END AS visible
+              FROM hog_data_file
+             WHERE catalog_id = :catalogId
+               AND table_id = :tableId
+               AND begin_snapshot >= :startSnapshot
+               AND begin_snapshot <= :snapshot
+               AND (begin_snapshot > :afterSnap
+                    OR (begin_snapshot = :afterSnap AND data_file_id > :afterId))
+             ORDER BY begin_snapshot ASC, data_file_id ASC
+             LIMIT :examine
+            """,
+            mapOf(
+                "catalogId" to catalogId,
+                "tableId" to tableId,
+                "snapshot" to snapshot,
+                "startSnapshot" to maxOf(minBeginSnapshot, afterSnap),
+                "afterSnap" to afterSnap,
+                "afterId" to afterId,
+                "examine" to examine,
+            ),
+        ).rows.map { r ->
+            KeyRow(
+                cursorKey = r.long("begin_snapshot"),
+                dataFileId = r.long("data_file_id"),
+                visible = r.bool("visible"),
+            )
+        }
+    }
+
+    private fun loadKeyWindowByPartition(
+        catalog: String,
+        catalogId: Long,
+        tableId: Long,
+        snapshot: Long,
+        partitionFilter: Map<Int, String>,
+        minBeginSnapshot: Long?,
+        afterId: Long,
+        examine: Int,
+    ): Pair<List<KeyRow>, Boolean> {
+        val sortedEntries = partitionFilter.entries.sortedBy { it.key }
+        val probeLimit = examine + 1
+        val probeResults =
+            db.readBatch(catalog) {
+                for ((keyIdx, value) in sortedEntries) {
+                    query(
+                        """
+                        SELECT data_file_id
+                          FROM hog_file_partition_value
+                         WHERE catalog_id = :catalogId
+                           AND key_index = :keyIdx
+                           AND value = :val
+                           AND data_file_id > :afterId
+                         ORDER BY value ASC, data_file_id ASC
+                         LIMIT :probeLimit
+                        """,
+                        mapOf(
+                            "catalogId" to catalogId,
+                            "keyIdx" to keyIdx,
+                            "val" to value,
+                            "afterId" to afterId,
+                            "probeLimit" to probeLimit,
+                        ),
+                    )
+                }
+            }
+        val candidatesByKey =
+            sortedEntries.indices.map { i ->
+                sortedEntries[i].key to probeResults[i].rows.map { it.long("data_file_id") }
+            }
+        // Smallest candidate count, widest covered data_file_id tiebreak, lowest key_index tiebreak.
+        val (_, pivotIds) =
+            candidatesByKey.minWith(
+                compareBy<Pair<Int, List<Long>>> { it.second.size }
+                    .thenByDescending { it.second.lastOrNull() ?: -1L }
+                    .thenBy { it.first },
+            )
+        val hasMore = pivotIds.size > examine
+        val windowIds = pivotIds.take(examine)
+        if (windowIds.isEmpty()) return emptyList<KeyRow>() to false
+
+        val matchedIds = HashSet<Long>(windowIds.size)
+        val minSnapClause = if (minBeginSnapshot != null) " AND df.begin_snapshot >= :minBeginSnapshot" else ""
+        val extraPartitionClause =
+            if (sortedEntries.size > 1) {
+                sortedEntries.indices.joinToString("") { i ->
+                    "\n AND EXISTS (" +
+                        "SELECT 1 FROM hog_file_partition_value pv$i " +
+                        "WHERE pv$i.catalog_id = df.catalog_id " +
+                        "AND pv$i.data_file_id = df.data_file_id " +
+                        "AND pv$i.key_index = :pk$i " +
+                        "AND pv$i.value = :pv$i)"
+                }
+            } else {
+                ""
+            }
+        for (chunk in windowIds.chunked(MetadataDbCatalogReader.IN_CHUNK_SIZE)) {
+            val placeholders = chunk.indices.joinToString(", ") { ":id$it" }
+            val params =
+                buildMap<String, Any?> {
+                    put("catalogId", catalogId)
+                    put("tableId", tableId)
+                    put("snapshot", snapshot)
+                    if (minBeginSnapshot != null) put("minBeginSnapshot", minBeginSnapshot)
+                    chunk.forEachIndexed { i, id -> put("id$i", id) }
+                    if (sortedEntries.size > 1) {
+                        sortedEntries.forEachIndexed { i, (k, v) ->
+                            put("pk$i", k)
+                            put("pv$i", v)
+                        }
+                    }
+                }
+            val rows =
+                db.query(
+                    catalog,
+                    """
+                    SELECT df.data_file_id
+                      FROM hog_data_file df
+                     WHERE df.catalog_id = :catalogId
+                       AND df.table_id = :tableId
+                       AND df.data_file_id IN ($placeholders)
+                       AND df.begin_snapshot <= :snapshot
+                       AND (df.end_snapshot IS NULL OR :snapshot < df.end_snapshot)$minSnapClause$extraPartitionClause
+                    """,
+                    params,
+                ).rows
+            for (r in rows) matchedIds += r.long("data_file_id")
+        }
+        return windowIds.map { id ->
+            KeyRow(cursorKey = -1L, dataFileId = id, visible = id in matchedIds)
+        } to hasMore
     }
 
     private fun loadVisibleFilePage(

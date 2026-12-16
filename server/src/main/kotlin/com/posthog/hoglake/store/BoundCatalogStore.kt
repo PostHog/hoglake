@@ -463,6 +463,8 @@ internal class BoundCatalogStore(
         columnStats: ScanService.ColumnStatsRequest?,
         splitOffsets: Boolean,
         paging: ScanPaging,
+        partitionFilter: Map<Int, String>,
+        minBeginSnapshot: Long?,
         namespaceFence: NamespaceFence?,
     ): ScanPage {
         // The grant resolves the snapshot first: a token past head is refused as the store refuses it.
@@ -477,6 +479,8 @@ internal class BoundCatalogStore(
             columnStats,
             splitOffsets,
             paging,
+            partitionFilter,
+            minBeginSnapshot,
             fence,
         )
     }

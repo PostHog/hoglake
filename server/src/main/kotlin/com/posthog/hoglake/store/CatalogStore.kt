@@ -460,6 +460,8 @@ interface CatalogStore {
         columnStats: ScanService.ColumnStatsRequest?,
         splitOffsets: Boolean,
         paging: ScanPaging,
+        partitionFilter: Map<Int, String> = emptyMap(),
+        minBeginSnapshot: Long? = null,
         namespaceFence: NamespaceFence? = null,
     ): ScanPage
 

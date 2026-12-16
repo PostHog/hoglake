@@ -642,6 +642,73 @@ class ServedStreamIntegrationTest {
     }
 
     @Test
+    fun `scan page partition and min_begin_snapshot filters intersect with scoped stream predicate and never widen`() {
+        withHost { port, _ ->
+            // Asking for another team's partition value (43) with a token scoped to team 42 MUST return empty.
+            val crossTeam = json(get(port, "$ns/tables/events/scan/pages?partition=0:43", scoped()))
+            assertThat(crossTeam["files"]).isEmpty()
+            assertThat(crossTeam["next_page_token"].isNull).isTrue()
+
+            // Asking for the authorized team's partition value (42) returns only team 42's proven files + live DV.
+            val sameTeam = json(get(port, "$ns/tables/events/scan/pages?partition=0:42", scoped()))
+            assertThat(ids(sameTeam["files"])).containsExactly(1L, 2L)
+            assertThat(teams(sameTeam["files"])).containsExactly(42L)
+            val withDv = sameTeam["files"].single { it["data_file"]["data_file_id"].asLong() == 1L }
+            assertThat(withDv["delete_file"]["delete_file_id"].asLong()).isEqualTo(9001L)
+
+            // Out-of-range partition key_index returns 422 without leaking stream namespace or claiming snapshot range.
+            val badKey = get(port, "$ns/tables/events/scan/pages?partition=9:42", scoped())
+            assertThat(badKey.statusCode()).describedAs(badKey.body()).isEqualTo(422)
+            assertThat(badKey.body())
+                .contains("partition key_index 9")
+                .doesNotContain(streamNamespace)
+                .doesNotContain("snapshot is out of range")
+
+            // Import table out-of-range partition key_index also returns 422 without leaking stored namespace.
+            val importBadKey = get(port, "$ns/tables/pageviews/scan/pages?partition=0:42", scoped())
+            assertThat(importBadKey.statusCode()).describedAs(importBadKey.body()).isEqualTo(422)
+            assertThat(importBadKey.body())
+                .contains("partition key_index 0")
+                .doesNotContain("snapshot is out of range")
+
+            // min_begin_snapshot filters the scoped stream table cleanly (inclusive boundary).
+            val headSnap = sameTeam["snapshot_id"].asLong()
+            val minZero = json(get(port, "$ns/tables/events/scan/pages?min_begin_snapshot=0", scoped()))
+            assertThat(ids(minZero["files"])).containsExactly(1L, 2L)
+            val minPast = json(get(port, "$ns/tables/events/scan/pages?min_begin_snapshot=${headSnap + 1}", scoped()))
+            assertThat(minPast["files"]).isEmpty()
+        }
+        // On the history stream namespace, file 20 begins at historyEarly and file 21 begins later (both team 42; 23 is 43).
+        withHost(namespace = "history") { port, _ ->
+            val allHistory = json(get(port, "$ns/tables/events/scan/pages", scoped()))
+            assertThat(ids(allHistory["files"])).containsExactly(20L, 21L)
+            val file21Snap =
+                allHistory["files"]
+                    .single { it["data_file"]["data_file_id"].asLong() == 21L }["data_file"]["begin_snapshot"]
+                    .asLong()
+            assertThat(file21Snap).isGreaterThan(historyEarly)
+
+            // Exact boundary == file21Snap includes 21, excludes 20, and never leaks 23 (team 43).
+            val onlyNew = json(get(port, "$ns/tables/events/scan/pages?min_begin_snapshot=$file21Snap", scoped()))
+            assertThat(ids(onlyNew["files"])).containsExactly(21L)
+            assertThat(teams(onlyNew["files"])).containsExactly(42L)
+            // Inclusive boundary == historyEarly includes both 20 and 21, still never 23.
+            val both = json(get(port, "$ns/tables/events/scan/pages?min_begin_snapshot=$historyEarly", scoped()))
+            assertThat(ids(both["files"])).containsExactly(20L, 21L)
+            // Cross-team partition + min_begin_snapshot still returns empty.
+            val cross =
+                json(
+                    get(
+                        port,
+                        "$ns/tables/events/scan/pages?partition=0:43&min_begin_snapshot=$historyEarly",
+                        scoped(),
+                    ),
+                )
+            assertThat(cross["files"]).isEmpty()
+        }
+    }
+
+    @Test
     fun `a token holding two teams reads each team's stream rows in that team's schema only`() {
         val both = scoped(prd = """{"team_id":{"42":"read","43":"read"}}""")
         withHost { port, _ ->

@@ -43,6 +43,10 @@ class ScanPageSpecParityTest {
         assertThat(block).startsWith("    get:\n      operationId: planScanPages\n")
         assertThat(block).contains(
             "schema: { \$ref: \"#/components/schemas/ScanPage\" }",
+            "        - name: partition",
+            "          schema: { type: array, items: { type: string } }",
+            "        - name: min_begin_snapshot",
+            "          schema: { type: integer, format: int64, minimum: 0 }",
             "        - name: page_size",
             "          schema: { type: integer, minimum: 1, maximum: ${ScanPageLimits.MAX_PAGE_SIZE_CEILING} }",
             "        - name: page_token",

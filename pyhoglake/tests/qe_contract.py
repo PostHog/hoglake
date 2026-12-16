@@ -386,6 +386,23 @@ def test_op_plan_scan_pages(client, httpx_mock):
         params={"page_size": "10000", "at_timestamp": "2026-09-04T12:00:00+00:00"},
     )
 
+    httpx_mock.add_response(method="GET", json=page("tok"))
+    httpx_mock.add_response(method="GET", json=page(None))
+    list(
+        t.scan_pages(
+            snapshot=8,
+            page_size=10,
+            partition_filter={0: "20698", 1: "u2"},
+            min_begin_snapshot=3,
+        )
+    )
+    f_first, f_second = httpx_mock.get_requests()[-2:]
+    assert f_first.url.params.get_list("partition") == ["0:20698", "1:u2"]
+    assert f_first.url.params["min_begin_snapshot"] == "3"
+    assert f_second.url.params["page_token"] == "tok"
+    assert f_second.url.params.get_list("partition") == ["0:20698", "1:u2"]
+    assert f_second.url.params["min_begin_snapshot"] == "3"
+
 
 def test_op_list_files(client, httpx_mock):
     t = _table(client, httpx_mock)

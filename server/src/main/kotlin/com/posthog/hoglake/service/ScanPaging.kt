@@ -141,13 +141,16 @@ data class ScanPaging(
         }
     }
 
-    /** Refuse a continuation minted for a different request than the one [scope] digests. */
-    fun requireScope(scope: String) {
-        if (token != null && token.scope != scope) {
+    /** Refuse a continuation minted for a different request than [scope] / [expectedOrder]. */
+    fun requireScope(
+        scope: String,
+        expectedOrder: ScanPageToken.Order = ScanPageToken.Order.ROW_ID,
+    ) {
+        if (token != null && (token.order != expectedOrder || token.scope != scope)) {
             throw HoglakeException.ScanPageTokenInvalid(
                 "mismatch",
-                "page_token belongs to a different scan (another table incarnation, page_size, include " +
-                    "or stats_fields); plan again from the first page",
+                "page_token belongs to a different scan (another table incarnation, page_size, include, " +
+                    "stats_fields, partition or min_begin_snapshot); plan again from the first page",
             )
         }
     }

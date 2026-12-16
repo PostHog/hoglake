@@ -29,6 +29,8 @@ class ScanPageTokenTest {
             ScanPageToken(0, -1, -1, 1, hash),
             ScanPageToken(Long.MAX_VALUE, Long.MAX_VALUE, Long.MAX_VALUE, ScanPageLimits.MAX_PAGE_SIZE_CEILING, hash),
             ScanPageToken(7, 0, 12, 3, hash),
+            ScanPageToken(7, -1, 12, 3, hash, ScanPageToken.Order.FILE_ID),
+            ScanPageToken(7, 5, 12, 3, hash, ScanPageToken.Order.BEGIN_SNAPSHOT),
         ).forEach { token ->
             assertThat(ScanPageToken.parse(token.encode())).isEqualTo(token)
         }
@@ -40,6 +42,12 @@ class ScanPageTokenTest {
         assertThat(Base64.getUrlDecoder().decode(raw).toString(Charsets.US_ASCII))
             .isEqualTo("1|r|42|100|7|500|$hash")
         assertThat(raw).matches("[A-Za-z0-9_-]+")
+        val fileRaw = ScanPageToken(42, -1, 7, 500, hash, ScanPageToken.Order.FILE_ID).encode()
+        assertThat(Base64.getUrlDecoder().decode(fileRaw).toString(Charsets.US_ASCII))
+            .isEqualTo("1|f|42|-1|7|500|$hash")
+        val beginRaw = ScanPageToken(42, 10, 7, 500, hash, ScanPageToken.Order.BEGIN_SNAPSHOT).encode()
+        assertThat(Base64.getUrlDecoder().decode(beginRaw).toString(Charsets.US_ASCII))
+            .isEqualTo("1|b|42|10|7|500|$hash")
     }
 
     private fun assertMalformed(raw: String) {
@@ -58,7 +66,10 @@ class ScanPageTokenTest {
             listOf(
                 // version, order, part count
                 "2|r|2|3|10|100|$hash",
+                "1|x|2|3|10|100|$hash",
+                // FILE_ID order requires afterRow == -1
                 "1|f|2|3|10|100|$hash",
+                "1|f|2|0|10|100|$hash",
                 "1|r|2|3|10|100",
                 "1|r|2|3|10|100|$hash|x",
                 // ranges: snapshot >= 0, after keys >= -1, page size 1..ceiling
@@ -120,7 +131,19 @@ class ScanPageTokenTest {
             pageSize: Int = 100,
             stats: ScanService.ColumnStatsRequest? = null,
             offsets: Boolean = false,
-        ) = ScanPageToken.scopeOf(catalog, table, tableUuid, snapshot, pageSize, stats, offsets)
+            partitionFilter: Map<Int, String> = emptyMap(),
+            minBeginSnapshot: Long? = null,
+        ) = ScanPageToken.scopeOf(
+            catalog,
+            table,
+            tableUuid,
+            snapshot,
+            pageSize,
+            stats,
+            offsets,
+            partitionFilter,
+            minBeginSnapshot,
+        )
         val base = scope()
         val variants =
             listOf(
@@ -136,6 +159,14 @@ class ScanPageTokenTest {
                 scope(stats = ScanService.ColumnStatsRequest(setOf(1, 2))),
                 scope(stats = ScanService.ColumnStatsRequest(setOf(-1))),
                 scope(stats = ScanService.ColumnStatsRequest(), offsets = true),
+                scope(minBeginSnapshot = 0),
+                scope(minBeginSnapshot = 1),
+                scope(partitionFilter = mapOf(0 to "20698")),
+                scope(partitionFilter = mapOf(0 to "20699")),
+                scope(partitionFilter = mapOf(1 to "20698")),
+                scope(partitionFilter = mapOf(0 to "20698", 1 to "u2")),
+                scope(partitionFilter = mapOf(0 to "20698"), minBeginSnapshot = 0),
+                scope(partitionFilter = mapOf(0 to "20698"), minBeginSnapshot = 3),
             )
         variants.forEach { assertThat(it).isNotEqualTo(base).matches("[0-9a-f]{64}") }
         assertThat(variants.toSet()).hasSize(variants.size)
@@ -165,9 +196,34 @@ class ScanPageTokenTest {
     }
 
     @Test
-    fun `scope does not depend on the order stats_fields were named in`() {
+    fun `scope does not depend on the order stats_fields or partition filters were named in`() {
         val a = ScanPageToken.scopeOf(1, 2, uuid, 5, 100, ScanService.ColumnStatsRequest(linkedSetOf(3, 1, 2)), false)
         val b = ScanPageToken.scopeOf(1, 2, uuid, 5, 100, ScanService.ColumnStatsRequest(linkedSetOf(1, 2, 3)), false)
         assertThat(a).isEqualTo(b)
+        val pfA =
+            ScanPageToken.scopeOf(
+                1,
+                2,
+                uuid,
+                5,
+                100,
+                null,
+                false,
+                linkedMapOf(1 to "u2", 0 to "20698"),
+                3L,
+            )
+        val pfB =
+            ScanPageToken.scopeOf(
+                1,
+                2,
+                uuid,
+                5,
+                100,
+                null,
+                false,
+                linkedMapOf(0 to "20698", 1 to "u2"),
+                3L,
+            )
+        assertThat(pfA).isEqualTo(pfB)
     }
 }

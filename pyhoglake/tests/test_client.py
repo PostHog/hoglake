@@ -1249,6 +1249,104 @@ def test_scan_pages_refuses_a_token_that_repeats_the_one_sent(client, httpx_mock
         next(pages)
 
 
+def test_scan_pages_forwards_partition_filter_and_min_begin_snapshot_across_pages(
+    client, httpx_mock
+):
+    t = _table(client, httpx_mock)
+    httpx_mock.add_response(
+        method="GET",
+        url=(
+            f"{PAGES_URL}?page_size=2&snapshot=9"
+            "&partition=0%3A20698&partition=1%3Au2&min_begin_snapshot=4"
+        ),
+        json=_page([10, 11], "tok1", snapshot=9),
+    )
+    httpx_mock.add_response(
+        method="GET",
+        url=(
+            f"{PAGES_URL}?page_token=tok1"
+            "&partition=0%3A20698&partition=1%3Au2&min_begin_snapshot=4"
+        ),
+        json=_page([12], None, snapshot=9),
+    )
+    pages = list(
+        t.scan_pages(
+            snapshot=9,
+            page_size=2,
+            partition_filter={1: "u2", 0: "20698"},
+            min_begin_snapshot=4,
+        )
+    )
+    assert [[f.data_file.data_file_id for f in p.files] for p in pages] == [
+        [10, 11],
+        [12],
+    ]
+    first_req, second_req = httpx_mock.get_requests()[-2:]
+    assert first_req.url.params.get_list("partition") == ["0:20698", "1:u2"]
+    assert first_req.url.params["min_begin_snapshot"] == "4"
+    assert second_req.url.params.get_list("partition") == ["0:20698", "1:u2"]
+    assert second_req.url.params["min_begin_snapshot"] == "4"
+    assert second_req.url.params["page_token"] == "tok1"
+
+
+def test_scan_files_forwards_zero_min_begin_snapshot_and_empty_partition_filter(
+    client, httpx_mock
+):
+    t = _table(client, httpx_mock)
+    httpx_mock.add_response(
+        method="GET",
+        url=f"{PAGES_URL}?page_size=1&min_begin_snapshot=0",
+        json=_page([5], "tok0"),
+    )
+    httpx_mock.add_response(
+        method="GET",
+        url=f"{PAGES_URL}?page_token=tok0&min_begin_snapshot=0",
+        json=_page([6], None),
+    )
+    files = list(t.scan_files(page_size=1, partition_filter={}, min_begin_snapshot=0))
+    assert [f.data_file.data_file_id for f in files] == [5, 6]
+    for req in httpx_mock.get_requests()[-2:]:
+        assert "partition" not in req.url.params
+        assert req.url.params["min_begin_snapshot"] == "0"
+
+
+@pytest.mark.parametrize("bad", [-1, True, False, 1.5, "5"])
+def test_scan_pages_refuses_bad_min_begin_snapshot_before_any_request(
+    client, httpx_mock, bad
+):
+    t = _table(client, httpx_mock)
+    before = len(httpx_mock.get_requests())
+    with pytest.raises(ValueError, match="min_begin_snapshot"):
+        t.scan_pages(min_begin_snapshot=bad)
+    with pytest.raises(ValueError, match="min_begin_snapshot"):
+        t.scan_files(min_begin_snapshot=bad)
+    assert len(httpx_mock.get_requests()) == before
+
+
+@pytest.mark.parametrize(
+    ("bad", "exc"),
+    [
+        ("0:20698", TypeError),
+        ([("0", "20698")], TypeError),
+        ({-1: "a"}, ValueError),
+        ({True: "a"}, ValueError),
+        ({"0": "a"}, ValueError),
+        ({0: 42}, TypeError),
+        ({0: None}, TypeError),
+    ],
+)
+def test_scan_pages_refuses_bad_partition_filter_before_any_request(
+    client, httpx_mock, bad, exc
+):
+    t = _table(client, httpx_mock)
+    before = len(httpx_mock.get_requests())
+    with pytest.raises(exc, match="partition_filter"):
+        t.scan_pages(partition_filter=bad)
+    with pytest.raises(exc, match="partition_filter"):
+        t.scan_files(partition_filter=bad)
+    assert len(httpx_mock.get_requests()) == before
+
+
 def test_changes_params_and_expired(client, httpx_mock):
     t = _table(client, httpx_mock)
     httpx_mock.add_response(

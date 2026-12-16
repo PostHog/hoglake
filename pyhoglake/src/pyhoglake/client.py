@@ -1951,16 +1951,25 @@ class Table:
         at_timestamp: datetime | str | None = None,
         *,
         page_size: int = 10_000,
+        partition_filter: Mapping[int, str] | None = None,
+        min_begin_snapshot: int | None = None,
     ) -> Iterator[ScanPage]:
         """The scan plan one page at a time (``GET .../scan/pages``).
 
-        The same files as :meth:`scan_plan`, in ``(row_id_start,
-        data_file_id)`` order, every page read at the snapshot the first
-        page pins (``ScanPage.snapshot_id``). Travel resolves as in
+        The same files as :meth:`scan_plan`, every page read at the snapshot
+        the first page pins (``ScanPage.snapshot_id``). Travel resolves as in
         :meth:`scan_plan`. A page holds at most ``page_size`` files
         (1..50,000; a server serves at most its configured maximum), and
         may hold fewer, or none, and still not be the last: iteration ends
         when ``next_page_token`` is None.
+
+        ``partition_filter`` narrows the plan to files whose stored
+        transformed partition values match every ``key_index: value`` entry
+        (sent as repeatable ``partition=key_index:value`` query parameters).
+        ``min_begin_snapshot`` narrows the plan to data files whose
+        ``begin_snapshot >= min_begin_snapshot`` (inclusive). Both filters
+        are forwarded on every continuation page and preserve each matching
+        file's live deletion vector at ``snapshot_id``.
 
         A paged scan must finish within the catalog's snapshot retention.
         When the pinned snapshot expires between pages the next request
@@ -1978,13 +1987,63 @@ class Table:
             raise ValueError(
                 f"page_size must be an integer in 1..50000, got {page_size!r}"
             )
+        repeat: dict[str, Any] = {}
+        if partition_filter is not None:
+            if not isinstance(partition_filter, Mapping):
+                raise TypeError(
+                    "partition_filter must be a mapping of int key_index to str value, "
+                    f"got {partition_filter!r}"
+                )
+            encoded_parts: list[str] = []
+            for key_index, value in sorted(
+                partition_filter.items(),
+                key=lambda kv: (
+                    isinstance(kv[0], bool) or not isinstance(kv[0], int),
+                    kv[0]
+                    if isinstance(kv[0], int) and not isinstance(kv[0], bool)
+                    else 0,
+                ),
+            ):
+                if (
+                    isinstance(key_index, bool)
+                    or not isinstance(key_index, int)
+                    or key_index < 0
+                ):
+                    raise ValueError(
+                        "partition_filter keys must be non-negative integers, "
+                        f"got {key_index!r}"
+                    )
+                if not isinstance(value, str):
+                    raise TypeError(
+                        "partition_filter values must be strings, "
+                        f"got {value!r} for key_index {key_index}"
+                    )
+                encoded_parts.append(f"{key_index}:{value}")
+            if encoded_parts:
+                repeat["partition"] = encoded_parts
+        if min_begin_snapshot is not None:
+            if (
+                isinstance(min_begin_snapshot, bool)
+                or not isinstance(min_begin_snapshot, int)
+                or min_begin_snapshot < 0
+            ):
+                raise ValueError(
+                    "min_begin_snapshot must be a non-negative integer, "
+                    f"got {min_begin_snapshot!r}"
+                )
+            repeat["min_begin_snapshot"] = min_begin_snapshot
         first = {
             "page_size": page_size,
             **_travel_params(self._read_snapshot(snapshot, at_timestamp), at_timestamp),
+            **repeat,
         }
-        return self._scan_pages(first)
+        return self._scan_pages(first, repeat)
 
-    def _scan_pages(self, first: dict[str, Any]) -> Iterator[ScanPage]:
+    def _scan_pages(
+        self,
+        first: dict[str, Any],
+        repeat: dict[str, Any] | None = None,
+    ) -> Iterator[ScanPage]:
         client = self._namespace._catalog._client
         params = first
         while True:
@@ -2002,7 +2061,8 @@ class Table:
             if page.next_page_token is None:
                 return
             # The token carries the snapshot and the page size; repeating them is optional.
-            params = {"page_token": page.next_page_token}
+            # Active filters must be repeated unchanged on every continuation page.
+            params = {"page_token": page.next_page_token, **(repeat or {})}
 
     def scan_files(
         self,
@@ -2010,9 +2070,17 @@ class Table:
         at_timestamp: datetime | str | None = None,
         *,
         page_size: int = 10_000,
+        partition_filter: Mapping[int, str] | None = None,
+        min_begin_snapshot: int | None = None,
     ) -> Iterator[ScanFile]:
         """:meth:`scan_pages` flattened: each file of the plan, page by page."""
-        pages = self.scan_pages(snapshot, at_timestamp, page_size=page_size)
+        pages = self.scan_pages(
+            snapshot,
+            at_timestamp,
+            page_size=page_size,
+            partition_filter=partition_filter,
+            min_begin_snapshot=min_begin_snapshot,
+        )
         return (f for page in pages for f in page.files)
 
     def changes(

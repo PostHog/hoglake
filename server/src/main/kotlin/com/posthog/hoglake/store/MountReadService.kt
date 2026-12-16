@@ -253,12 +253,24 @@ class MountReadService(
         splitOffsets: Boolean,
         validateFiles: ((List<ScanFile>) -> Unit)? = null,
         expectedTableUuid: UUID? = null,
+        partitionFilter: Map<Int, String> = emptyMap(),
+        minBeginSnapshot: Long? = null,
     ): ScanPage =
         underCap(half.label) {
             inScanTransaction(half.label) { h ->
                 val target = requireStreamTable(h, half, name, snapshot, atTimestamp)
                 if (expectedTableUuid != null && target.table.tableUuid != expectedTableUuid) {
                     throw HoglakeException.NotFound("table")
+                }
+                if (partitionFilter.isNotEmpty()) {
+                    val arity =
+                        SpecRepo.specAt(h, target.table.catalogId, target.table.tableId, target.at)?.fields?.size ?: 0
+                    val bad = partitionFilter.keys.firstOrNull { it < 0 || it >= arity }
+                    if (bad != null) {
+                        throw HoglakeException.Validation(
+                            "partition key_index $bad is out of range ($arity partition keys)",
+                        )
+                    }
                 }
                 val scope = streamScope(h, half, target.table, target.fieldId, target.at)
                 ScanPage(
@@ -274,6 +286,8 @@ class MountReadService(
                         splitOffsets,
                         validateFiles,
                         target.byFieldId,
+                        partitionFilter,
+                        minBeginSnapshot,
                     ),
                     null,
                 )
@@ -493,13 +507,29 @@ class MountReadService(
         splitOffsets: Boolean,
         validateFiles: ((List<ScanFile>) -> Unit)? = null,
         byFieldId: Map<Long, Pair<String, Column>>,
+        partitionFilter: Map<Int, String> = emptyMap(),
+        minBeginSnapshot: Long? = null,
     ): List<ScanFile> {
         if (scope.isEmpty) return emptyList()
         // key_index of the source field per spec, so each file's team id is
         // read from its own partition values (ReadScope keeps key_indexes
         // contiguous from 0, so the array index is the key_index).
         val keyBySpec = scope.arms.flatMap { arm -> arm.specIds.map { it to arm.keyIndex } }.toMap()
-        val files =
+        val sortedPartition = partitionFilter.entries.sortedBy { it.key }
+        val minSnapClause =
+            if (minBeginSnapshot != null) {
+                "\n                       AND df.begin_snapshot >= :minBeginSnapshot"
+            } else {
+                ""
+            }
+        val partitionClause =
+            sortedPartition.indices.joinToString("") { i ->
+                """
+                       AND EXISTS (SELECT 1 FROM hog_file_partition_value pf$i
+                                    WHERE pf$i.catalog_id = df.catalog_id AND pf$i.data_file_id = df.data_file_id
+                                      AND pf$i.key_index = :pfk$i AND pf$i.value = :pfv$i)"""
+            }
+        val query =
             scope.bind(
                 h.createQuery(
                     """
@@ -536,7 +566,7 @@ class MountReadService(
                              WHERE v.catalog_id = df.catalog_id
                                AND v.data_file_id = df.data_file_id
                            ) pv ON true
-                     WHERE ${FileRepo.visibleAt("df")} AND ${scope.sql("df")}
+                     WHERE ${FileRepo.visibleAt("df")} AND ${scope.sql("df")}$minSnapClause$partitionClause
                      ORDER BY df.row_id_start, df.data_file_id
                      LIMIT :fileLimit
                     """,
@@ -546,6 +576,15 @@ class MountReadService(
                 .bind("splitOffsets", splitOffsets)
                 // One over the budget, so a result AT the budget is served and only a true overflow is refused.
                 .bind("fileLimit", fileBudget.toLong() + 1)
+        if (minBeginSnapshot != null) {
+            query.bind("minBeginSnapshot", minBeginSnapshot)
+        }
+        sortedPartition.forEachIndexed { i, (keyIndex, value) ->
+            query.bind("pfk$i", keyIndex)
+            query.bind("pfv$i", value)
+        }
+        val files =
+            query
                 .map { rs, _ -> scanRow(rs, keyBySpec) }
                 .list()
         // Authorize or validate the bare plan before any count-bearing cap or stats read.
