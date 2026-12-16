@@ -12,6 +12,7 @@ import com.posthog.hoglake.model.SortFieldDef
 import com.posthog.hoglake.model.Transform
 import com.posthog.hoglake.service.MetadataDbScanService
 import com.posthog.hoglake.service.MetadataDbTableCreationBackend
+import com.posthog.hoglake.service.MetadataDbUploadBackend
 import com.posthog.hoglake.service.ReplacementTarget
 import com.posthog.hoglake.service.ScanService
 import com.posthog.hoglake.service.TableCreationDefinition
@@ -68,6 +69,7 @@ abstract class MetadataDbTableCreationContractIntegrationTest {
 
         val creations = MetadataDbTableCreationBackend(db)
         val scan = MetadataDbScanService(db)
+        val uploads = MetadataDbUploadBackend(db)
 
         val def1 =
             TableCreationDefinition(
@@ -96,12 +98,14 @@ abstract class MetadataDbTableCreationContractIntegrationTest {
         assertThatThrownBy { creations.prepare(catalog, op1, def1.copy(comment = "different")) }
             .isInstanceOf(HoglakeException.CommitConflict::class.java)
 
-        // Publish with 1 initial file carrying stats and partition values.
+        // Publish with 1 initial file carrying stats, partition values, footer_size, and a real upload claim!
+        val claim = uploads.claim(catalog, UUID.randomUUID(), op1, prepared.writePath, "data")
         val initialFile =
             FileRegistration(
-                path = "${prepared.writePath}part-0.parquet",
+                path = claim.path,
                 recordCount = 50,
                 fileSizeBytes = 2048,
+                footerSize = 128L,
                 partitionValues = listOf("2026-12-15"),
                 columnStats =
                     listOf(
@@ -119,6 +123,13 @@ abstract class MetadataDbTableCreationContractIntegrationTest {
         val committed = creations.publish(catalog, op1, listOf(initialFile))
         assertThat(committed.state).isEqualTo("committed")
         assertThat(committed.snapshotId).isEqualTo(1L)
+        val claimState =
+            db.query(
+                catalog,
+                "SELECT state FROM hog_upload WHERE catalog_id = :cid AND upload_id = :uid",
+                mapOf("cid" to db.resolveCatalogId(catalog), "uid" to db.dialect.bindUuid(claim.uploadId)),
+            ).firstRow()!!.string("state")
+        assertThat(claimState).isEqualTo("registered")
 
         // Idempotent publish replay returns the same receipt; different files fails 409.
         assertThat(creations.publish(catalog, op1, listOf(initialFile)).snapshotId).isEqualTo(1L)

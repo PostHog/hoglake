@@ -13,6 +13,7 @@ import com.posthog.hoglake.model.Column
 import com.posthog.hoglake.model.Containment
 import com.posthog.hoglake.model.FileRegistration
 import com.posthog.hoglake.model.HoglakeException
+import com.posthog.hoglake.model.NamespaceContainment
 import com.posthog.hoglake.model.NamespaceInfo
 import com.posthog.hoglake.model.WriteReplay
 import com.posthog.hoglake.model.initialColumns
@@ -98,45 +99,33 @@ class MetadataDbTableCreationBackend(
                 val expiresAt = Instant.now().plus(24, ChronoUnit.HOURS)
                 val d = db.dialect
 
-                try {
-                    db.writeBatch(catalog, "prepare", replay = WriteReplay.DDL) {
-                        namespaceFence?.let { MetadataDbFences.addNamespaceFence(this, d, cid, it) }
-                        expectZero(
-                            """
-                            SELECT COUNT(*) FROM hog_table_creation
-                             WHERE catalog_id = :cid AND operation_id = :opId
-                            """,
-                            mapOf("cid" to cid, "opId" to d.bindUuid(operationId)),
-                        ) {
-                            val stored = loadOrThrow(catalog, cid, operationId)
-                            if (stored.definition == definition) {
-                                throw PrepareRaceWon(stored)
-                            }
-                            HoglakeException.CommitConflict("operation id reused with a different definition")
-                        }
-                        execute(
-                            """
-                            INSERT INTO hog_table_creation
-                                (catalog_id, operation_id, namespace_id, definition, table_uuid,
-                                 write_path, state, expires_at)
-                            VALUES (:cid, :opId, :nsId, ${d.jsonParam("def")}, :uuid, :wp, 'prepared', :exp)
-                            """,
-                            mapOf(
-                                "cid" to cid,
-                                "opId" to d.bindUuid(operationId),
-                                "nsId" to ns.namespaceId,
-                                "def" to encoded,
-                                "uuid" to d.bindUuid(tableUuid),
-                                "wp" to writePath,
-                                "exp" to expiresAt,
-                            ),
-                        )
-                    }
-                } catch (won: PrepareRaceWon) {
-                    replay = true
-                    return@inOperation won.receipt
+                db.writeBatch(catalog, "prepare", replay = WriteReplay.DDL) {
+                    namespaceFence?.let { MetadataDbFences.addNamespaceFence(this, d, cid, it) }
+                    execute(
+                        """
+                        ${d.insertIgnorePrefix()} hog_table_creation
+                            (catalog_id, operation_id, namespace_id, definition, table_uuid,
+                             write_path, state, expires_at)
+                        VALUES (:cid, :opId, :nsId, ${d.jsonParam("def")}, :uuid, :wp, 'prepared', :exp)
+                        ${d.insertIgnoreSuffix("catalog_id, operation_id")}
+                        """,
+                        mapOf(
+                            "cid" to cid,
+                            "opId" to d.bindUuid(operationId),
+                            "nsId" to ns.namespaceId,
+                            "def" to encoded,
+                            "uuid" to d.bindUuid(tableUuid),
+                            "wp" to writePath,
+                            "exp" to expiresAt,
+                        ),
+                    )
                 }
-                loadOrThrow(catalog, cid, operationId)
+                val stored = loadOrThrow(catalog, cid, operationId)
+                if (stored.tableUuid != tableUuid) {
+                    requireSameDefinition(stored, definition)
+                    replay = true
+                }
+                stored
             }
         }
     }
@@ -313,6 +302,10 @@ class MetadataDbTableCreationBackend(
                 val cols = initialColumns(definition.columns)
                 try {
                     TableCreationProtocol.validateDefinition(definition, assignedColumns = cols)
+                    ColumnTrees.validate(
+                        definition.columns,
+                        colliding = collidingNames.at(cat.name, nsInfo!!.namespaceId),
+                    )
                     if (replacement != null && targetId != null && hasLiveLayout(catalog, cid, targetId)) {
                         throw HoglakeException.Validation(
                             "cannot replace table '${definition.namespace}.${definition.name}': it has the " +
@@ -326,8 +319,8 @@ class MetadataDbTableCreationBackend(
                 }
 
                 val storedNamespace = nsInfo!!.name
-                val uncontainedToGuard =
-                    preflightContainment(catalog, cid, cat.dataPath, storedNamespace, definition.name, files)
+                val containmentGuard =
+                    preflightContainment(catalog, cid, cat.dataPath, nsInfo, definition.name, files)
                 val retiredId = targetId.takeIf { replacement != null }
                 val postCommitWarnings = mutableListOf<() -> Unit>()
                 checkPublishNameCollisions(
@@ -355,12 +348,14 @@ class MetadataDbTableCreationBackend(
                                 liveColumnTypes,
                             )
                     }
-                val claimsToSettle =
+                val claimPlan =
                     if (files.isNotEmpty()) {
                         decideUploadClaims(catalog, cid, files, operationId)
                     } else {
-                        emptyList()
+                        ClaimPlan(emptyList(), emptyList())
                     }
+                val claimsToSettle = claimPlan.toSettle
+                val registeredPathsToVerify = claimPlan.registeredToVerify
                 val maxFieldId = cols.flatMap { it.selfAndDescendants() }.maxOf { it.fieldId }
                 val preparedAndLive = "state = 'prepared' AND expires_at > ${d.clockNowSql()}"
                 val headSql = "(SELECT last_snapshot_id FROM hog_catalog WHERE catalog_id = :cid)"
@@ -376,36 +371,63 @@ class MetadataDbTableCreationBackend(
                     ) {
                         namespaceFence?.let { MetadataDbFences.addNamespaceFence(this, d, cid, it) }
 
-                        if (uncontainedToGuard.isNotEmpty()) {
-                            val params =
-                                buildMap<String, Any?>(uncontainedToGuard.size + 1) {
-                                    put("cid", cid)
-                                    uncontainedToGuard.forEachIndexed { i, n -> put("u$i", n) }
+                        val containmentError = {
+                            val current =
+                                queryContained(
+                                    catalog,
+                                    cid,
+                                    containmentGuard.allNames,
+                                    containmentGuard.allHiveHeads,
+                                )
+                            var refusal: HoglakeException? = null
+                            for (file in files) {
+                                val why = Containment.violation(cat.dataPath, storedNamespace, file.path, current)
+                                if (why != null) {
+                                    refusal =
+                                        HoglakeException.ContainmentViolation(
+                                            "$why; refused $storedNamespace.${definition.name} path '${file.path}'",
+                                            "$storedNamespace.${definition.name}",
+                                        )
+                                    break
                                 }
-                            val placeholders = uncontainedToGuard.indices.joinToString(", ") { ":u$it" }
+                            }
+                            refusal ?: HoglakeException.CommitConflict(
+                                "namespace containment changed during publication",
+                            )
+                        }
+                        if (containmentGuard.uncontainedNames.isNotEmpty()) {
+                            val uncontainedList = containmentGuard.uncontainedNames.toList()
+                            for (chunk in uncontainedList.chunked(MetadataDbCatalogReader.IN_CHUNK_SIZE)) {
+                                val params =
+                                    buildMap<String, Any?>(chunk.size + 1) {
+                                        put("cid", cid)
+                                        chunk.forEachIndexed { i, n -> put("u$i", n) }
+                                    }
+                                val placeholders = chunk.indices.joinToString(", ") { ":u$it" }
+                                expectZero(
+                                    """
+                                    SELECT COUNT(*) FROM hog_namespace
+                                     WHERE catalog_id = :cid
+                                       AND dropped = ${d.boolLit(false)}
+                                       AND contained_field IS NOT NULL
+                                       AND name IN ($placeholders)
+                                    """,
+                                    params,
+                                ) { containmentError() }
+                            }
+                        }
+                        for (head in containmentGuard.unownedHiveHeads) {
                             expectZero(
                                 """
                                 SELECT COUNT(*) FROM hog_namespace
                                  WHERE catalog_id = :cid
                                    AND dropped = ${d.boolLit(false)}
-                                   AND contained_field IS NOT NULL
-                                   AND name IN ($placeholders)
+                                   AND contained_field = :cf
+                                   AND contained_value = :cv
+                                   AND contained_org = :co
                                 """,
-                                params,
-                            ) {
-                                val current =
-                                    queryContainedNames(catalog, cid, setOf(storedNamespace) + uncontainedToGuard)
-                                for (file in files) {
-                                    val why = Containment.violation(cat.dataPath, storedNamespace, file.path, current)
-                                    if (why != null) {
-                                        return@expectZero HoglakeException.ContainmentViolation(
-                                            "$why; refused $storedNamespace.${definition.name} path '${file.path}'",
-                                            "$storedNamespace.${definition.name}",
-                                        )
-                                    }
-                                }
-                                HoglakeException.CommitConflict("namespace containment changed during publication")
-                            }
+                                mapOf("cid" to cid, "cf" to head.field, "cv" to head.value, "co" to head.org),
+                            ) { containmentError() }
                         }
 
                         affectOne(
@@ -426,6 +448,18 @@ class MetadataDbTableCreationBackend(
                             """,
                             mapOf("cid" to cid, "nsId" to originalNamespace),
                         ) { nsChangedRace }
+                        if (storedNamespace != definition.namespace) {
+                            expectZero(
+                                """
+                                SELECT COUNT(*) FROM hog_namespace
+                                 WHERE catalog_id = :cid
+                                   AND namespace_id <> :nsId
+                                   AND dropped = ${d.boolLit(false)}
+                                   AND ${d.foldedEquals("name", "reqNs")}
+                                """,
+                                mapOf("cid" to cid, "nsId" to originalNamespace, "reqNs" to definition.namespace),
+                            ) { nsChangedRace }
+                        }
 
                         if (replacement != null) {
                             expectZero(
@@ -469,6 +503,25 @@ class MetadataDbTableCreationBackend(
                                         "tid" to tid,
                                         "nsId" to originalNamespace,
                                         "uuid" to d.bindUuid(expectedUuid),
+                                    ),
+                                ) { targetChangedRace }
+                                expectZero(
+                                    """
+                                    SELECT COUNT(*) FROM hog_table t
+                                      JOIN hog_table_version tv
+                                        ON tv.catalog_id = t.catalog_id AND tv.table_id = t.table_id
+                                       AND tv.end_snapshot IS NULL
+                                     WHERE t.catalog_id = :cid
+                                       AND t.table_id <> :tid
+                                       AND tv.namespace_id = :nsId
+                                       AND t.dropped_snapshot IS NULL
+                                       AND ${d.foldedEquals("tv.name", "name")}
+                                    """,
+                                    mapOf(
+                                        "cid" to cid,
+                                        "tid" to tid,
+                                        "nsId" to originalNamespace,
+                                        "name" to definition.name,
                                     ),
                                 ) { targetChangedRace }
                                 expectZero(
@@ -722,66 +775,114 @@ class MetadataDbTableCreationBackend(
                                     )
                                 }
                             }
+                            for (regPath in registeredPathsToVerify) {
+                                expectOne(
+                                    """
+                                    SELECT CASE WHEN EXISTS (
+                                        SELECT 1 FROM hog_data_file WHERE catalog_id = :cid AND path = :path
+                                    ) THEN 1 ELSE 0 END
+                                    """,
+                                    mapOf("cid" to cid, "path" to regPath),
+                                ) {
+                                    HoglakeException.CommitConflict(
+                                        "upload is fenced, already registered, or belongs to another operation",
+                                    )
+                                }
+                            }
                             val specId: Long? = if (specFieldCount != null) 1L else null
+                            val fileOffsets = ArrayList<Long>(sanitizedFiles.size)
                             var rowOffset = 0L
-                            sanitizedFiles.forEachIndexed { i, (f, stats) ->
-                                val offset = sanitizedFiles.size - i
-                                val fileIdSql =
-                                    "(SELECT next_file_id - $offset FROM hog_catalog WHERE catalog_id = :cid)"
+                            for ((f, _) in sanitizedFiles) {
+                                fileOffsets += rowOffset
+                                rowOffset = Math.addExact(rowOffset, f.recordCount)
+                            }
+                            for (chunk in sanitizedFiles.withIndex().chunked(BULK_INSERT_FILES_CHUNK)) {
+                                val params = LinkedHashMap<String, Any?>(chunk.size * 8 + 1)
+                                params["cid"] = cid
+                                val tuples =
+                                    chunk.joinToString(", ") { (i, pair) ->
+                                        val (f, stats) = pair
+                                        val offset = sanitizedFiles.size - i
+                                        val fileIdSql =
+                                            "(SELECT next_file_id - $offset FROM hog_catalog WHERE catalog_id = :cid)"
+                                        params["path$i"] = f.path
+                                        params["rc$i"] = f.recordCount
+                                        params["bytes$i"] = f.fileSizeBytes
+                                        params["footer$i"] = f.footerSize ?: TypedNull.BIGINT
+                                        params["rowStart$i"] = fileOffsets[i]
+                                        params["specId$i"] = specId ?: TypedNull.BIGINT
+                                        params["statsState$i"] = if (stats == null) "pending" else "provided"
+                                        params["splits$i"] = d.bindLongList(f.splitOffsets)
+                                        "(:cid, $fileIdSql, $newTableIdSql, $headSql, :path$i, 'parquet', " +
+                                            ":rc$i, :bytes$i, :footer$i, :rowStart$i, " +
+                                            ":specId$i, :statsState$i, :splits$i)"
+                                    }
                                 execute(
                                     """
                                     INSERT INTO hog_data_file
                                         (catalog_id, data_file_id, table_id, begin_snapshot, path, file_format,
                                          record_count, file_size_bytes, footer_size, row_id_start,
                                          spec_id, stats_state, split_offsets)
-                                    VALUES (
-                                        :cid, $fileIdSql, $newTableIdSql, $headSql, :path, :fmt,
-                                        :rc, :bytes, :footer, :rowStart, :specId, :statsState, :splits
-                                    )
+                                    VALUES $tuples
                                     """,
-                                    mapOf(
-                                        "cid" to cid,
-                                        "path" to f.path,
-                                        "fmt" to "parquet",
-                                        "rc" to f.recordCount,
-                                        "bytes" to f.fileSizeBytes,
-                                        "footer" to (f.footerSize ?: TypedNull.BIGINT),
-                                        "rowStart" to rowOffset,
-                                        "specId" to (specId ?: TypedNull.BIGINT),
-                                        "statsState" to (if (stats == null) "pending" else "provided"),
-                                        "splits" to d.bindLongList(f.splitOffsets),
-                                    ),
+                                    params,
                                 )
-                                f.partitionValues?.forEachIndexed { ki, pv ->
-                                    execute(
-                                        """
-                                        INSERT INTO hog_file_partition_value (catalog_id, data_file_id, key_index, value)
-                                        VALUES (:cid, $fileIdSql, :ki, :val)
-                                        """,
-                                        mapOf("cid" to cid, "ki" to ki, "val" to (pv ?: TypedNull.VARCHAR)),
-                                    )
+                            }
+                            val partRows =
+                                sanitizedFiles.withIndex().flatMap { (i, pair) ->
+                                    pair.first.partitionValues.orEmpty().mapIndexed { ki, pv -> Triple(i, ki, pv) }
                                 }
-                                stats?.forEach { st ->
-                                    execute(
-                                        """
-                                        INSERT INTO hog_file_column_stats
-                                            (catalog_id, data_file_id, field_id, value_count, null_count,
-                                             nan_count, size_bytes, lower_bound, upper_bound)
-                                        VALUES (:cid, $fileIdSql, :fid, :vc, :nc, :nan, :sb, :lo, :hi)
-                                        """,
-                                        mapOf(
-                                            "cid" to cid,
-                                            "fid" to st.fieldId,
-                                            "vc" to st.valueCount,
-                                            "nc" to st.nullCount,
-                                            "nan" to (st.nanCount ?: TypedNull.BIGINT),
-                                            "sb" to (st.sizeBytes ?: TypedNull.BIGINT),
-                                            "lo" to (st.lowerBound?.let(d::bindBytes) ?: TypedNull.BINARY),
-                                            "hi" to (st.upperBound?.let(d::bindBytes) ?: TypedNull.BINARY),
-                                        ),
-                                    )
+                            for (chunk in partRows.chunked(BULK_INSERT_CHILDREN_CHUNK)) {
+                                val params = LinkedHashMap<String, Any?>(chunk.size * 2 + 1)
+                                params["cid"] = cid
+                                val tuples =
+                                    chunk.mapIndexed { idx, (fileIdx, ki, pv) ->
+                                        val offset = sanitizedFiles.size - fileIdx
+                                        val fileIdSql =
+                                            "(SELECT next_file_id - $offset FROM hog_catalog WHERE catalog_id = :cid)"
+                                        params["ki$idx"] = ki
+                                        params["val$idx"] = pv ?: TypedNull.VARCHAR
+                                        "(:cid, $fileIdSql, :ki$idx, :val$idx)"
+                                    }.joinToString(", ")
+                                execute(
+                                    """
+                                    INSERT INTO hog_file_partition_value (catalog_id, data_file_id, key_index, value)
+                                    VALUES $tuples
+                                    """,
+                                    params,
+                                )
+                            }
+                            val statRows =
+                                sanitizedFiles.withIndex().flatMap { (i, pair) ->
+                                    pair.second.orEmpty().map { st -> i to st }
                                 }
-                                rowOffset = Math.addExact(rowOffset, f.recordCount)
+                            for (chunk in statRows.chunked(BULK_INSERT_STATS_CHUNK)) {
+                                val params = LinkedHashMap<String, Any?>(chunk.size * 7 + 1)
+                                params["cid"] = cid
+                                val tuples =
+                                    chunk.mapIndexed { idx, (fileIdx, st) ->
+                                        val offset = sanitizedFiles.size - fileIdx
+                                        val fileIdSql =
+                                            "(SELECT next_file_id - $offset FROM hog_catalog WHERE catalog_id = :cid)"
+                                        params["fid$idx"] = st.fieldId
+                                        params["vc$idx"] = st.valueCount
+                                        params["nc$idx"] = st.nullCount
+                                        params["nan$idx"] = st.nanCount ?: TypedNull.BIGINT
+                                        params["sb$idx"] = st.sizeBytes ?: TypedNull.BIGINT
+                                        params["lo$idx"] = st.lowerBound?.let(d::bindBytes) ?: TypedNull.BINARY
+                                        params["hi$idx"] = st.upperBound?.let(d::bindBytes) ?: TypedNull.BINARY
+                                        "(:cid, $fileIdSql, :fid$idx, :vc$idx, :nc$idx, " +
+                                            ":nan$idx, :sb$idx, :lo$idx, :hi$idx)"
+                                    }.joinToString(", ")
+                                execute(
+                                    """
+                                    INSERT INTO hog_file_column_stats
+                                        (catalog_id, data_file_id, field_id, value_count, null_count,
+                                         nan_count, size_bytes, lower_bound, upper_bound)
+                                    VALUES $tuples
+                                    """,
+                                    params,
+                                )
                             }
                             execute(
                                 """
@@ -803,7 +904,7 @@ class MetadataDbTableCreationBackend(
                                     mapOf(
                                         "cid" to cid,
                                         "uid" to d.bindUuid(uploadId),
-                                        "owner" to operationId.toString(),
+                                        "owner" to d.bindUuid(operationId),
                                     ),
                                 ) {
                                     HoglakeException.CommitConflict(
@@ -1021,17 +1122,27 @@ class MetadataDbTableCreationBackend(
             mapOf("cid" to cid, "tid" to tableId),
         ).firstRow()!!.long("n") > 0L
 
+    private data class ContainmentGuard(
+        val allNames: Set<String>,
+        val uncontainedNames: Set<String>,
+        val allHiveHeads: List<Containment.HiveHead>,
+        val unownedHiveHeads: List<Containment.HiveHead>,
+    )
+
     private fun preflightContainment(
         catalog: String,
         cid: Long,
         dataPath: String,
-        namespace: String,
+        nsInfo: NamespaceInfo,
         table: String,
         files: List<FileRegistration>,
-    ): Set<String> {
-        if (files.isEmpty()) return emptySet()
+    ): ContainmentGuard {
+        if (files.isEmpty()) return ContainmentGuard(emptySet(), emptySet(), emptyList(), emptyList())
+        val namespace = nsInfo.name
         val names = setOf(namespace) + files.flatMap { Containment.segments(dataPath, it.path) }
-        val current = queryContainedNames(catalog, cid, names)
+        val hiveHeads = files.flatMap { Containment.hiveHeads(dataPath, it.path) }.distinct()
+        val current = queryContained(catalog, cid, names, hiveHeads).toMutableMap()
+        nsInfo.containment?.let { current[namespace] = it }
         for (file in files) {
             val why = Containment.violation(dataPath, namespace, file.path, current)
             if (why != null) {
@@ -1041,17 +1152,26 @@ class MetadataDbTableCreationBackend(
                 )
             }
         }
-        return names - current
+        val unownedHeads =
+            hiveHeads.filter { h ->
+                current.values.none { c -> c.org == h.org && c.field == h.field && c.value == h.value }
+            }
+        return ContainmentGuard(
+            allNames = names,
+            uncontainedNames = names - current.keys,
+            allHiveHeads = hiveHeads,
+            unownedHiveHeads = unownedHeads,
+        )
     }
 
-    private fun queryContainedNames(
+    private fun queryContained(
         catalog: String,
         cid: Long,
         names: Set<String>,
-    ): Set<String> {
-        if (names.isEmpty()) return emptySet()
+        hiveHeads: List<Containment.HiveHead>,
+    ): Map<String, NamespaceContainment> {
         val d = db.dialect
-        val out = mutableSetOf<String>()
+        val out = LinkedHashMap<String, NamespaceContainment>()
         for (chunk in names.chunked(MetadataDbCatalogReader.IN_CHUNK_SIZE)) {
             val params =
                 buildMap<String, Any?>(chunk.size + 1) {
@@ -1063,7 +1183,8 @@ class MetadataDbTableCreationBackend(
                 db.query(
                     catalog,
                     """
-                    SELECT name FROM hog_namespace
+                    SELECT name, contained_field, contained_value, contained_org
+                      FROM hog_namespace
                      WHERE catalog_id = :cid
                        AND dropped = ${d.boolLit(false)}
                        AND contained_field IS NOT NULL
@@ -1071,7 +1192,38 @@ class MetadataDbTableCreationBackend(
                     """,
                     params,
                 ).rows
-            for (r in rows) out += r.string("name")
+            for (r in rows) {
+                out[r.string("name")] =
+                    NamespaceContainment(
+                        field = r.string("contained_field"),
+                        value = r.long("contained_value"),
+                        org = r.stringOrNull("contained_org"),
+                    )
+            }
+        }
+        for (head in hiveHeads) {
+            val rows =
+                db.query(
+                    catalog,
+                    """
+                    SELECT name, contained_field, contained_value, contained_org
+                      FROM hog_namespace
+                     WHERE catalog_id = :cid
+                       AND dropped = ${d.boolLit(false)}
+                       AND contained_field = :cf
+                       AND contained_value = :cv
+                       AND contained_org IS NOT NULL
+                    """,
+                    mapOf("cid" to cid, "cf" to head.field, "cv" to head.value),
+                ).rows
+            for (r in rows) {
+                out[r.string("name")] =
+                    NamespaceContainment(
+                        field = r.string("contained_field"),
+                        value = r.long("contained_value"),
+                        org = r.stringOrNull("contained_org"),
+                    )
+            }
         }
         return out
     }
@@ -1180,12 +1332,17 @@ class MetadataDbTableCreationBackend(
         ) { targetExistsRace }
     }
 
+    private data class ClaimPlan(
+        val toSettle: List<UUID>,
+        val registeredToVerify: List<String>,
+    )
+
     private fun decideUploadClaims(
         catalog: String,
         cid: Long,
         files: List<FileRegistration>,
         operationId: UUID,
-    ): List<UUID> {
+    ): ClaimPlan {
         val paths = files.map { it.path }.distinct()
         val kinds = paths.associateWith { "data" }
         val claims = mutableListOf<ClaimSettlementRow<UUID>>()
@@ -1219,7 +1376,7 @@ class MetadataDbTableCreationBackend(
                 claims +=
                     ClaimSettlementRow(
                         id = r.uuid("upload_id"),
-                        owner = r.string("owner"),
+                        owner = r.uuid("owner").toString(),
                         path = r.string("path"),
                         fileKind = r.string("file_kind"),
                         state = r.string("state"),
@@ -1229,7 +1386,14 @@ class MetadataDbTableCreationBackend(
                 retained += r.string("path") to "data"
             }
         }
-        return CommitProtocol.claimsToSettle(claims, retained, kinds, operationId)
+        val toSettle =
+            CommitProtocol.claimsToSettle(claims, retained, kinds, operationId)
+                .sortedBy { it.toString() }
+        val registeredToVerify =
+            claims.filter { it.state == "registered" && it.fileKind == "data" }
+                .map { it.path }
+                .distinct()
+        return ClaimPlan(toSettle, registeredToVerify)
     }
 
     private fun emitInsertColumns(
@@ -1276,7 +1440,9 @@ class MetadataDbTableCreationBackend(
         existing: TableCreation,
         requested: TableCreationDefinition,
     ) {
-        if (existing.definition != requested) {
+        val a = TableCreationDefinitionCodec.encode(existing.definition)
+        val b = TableCreationDefinitionCodec.encode(requested)
+        if (a != b) {
             throw HoglakeException.CommitConflict("operation id reused with a different definition")
         }
     }
@@ -1305,11 +1471,12 @@ class MetadataDbTableCreationBackend(
         if (!same) throw HoglakeException.CommitConflict("operation id reused with a different files")
     }
 
-    private class PrepareRaceWon(val receipt: TableCreation) : RuntimeException("prepare race won")
-
     private class PublishRace(val receipt: TableCreation) : RuntimeException("publish race")
 
     private companion object {
+        private const val BULK_INSERT_FILES_CHUNK = 100
+        private const val BULK_INSERT_CHILDREN_CHUNK = 250
+        private const val BULK_INSERT_STATS_CHUNK = 100
         private val JSON: ObjectMapper = jacksonObjectMapper()
         private val nsChangedRace = HoglakeException.NotFound("namespace changed during publication")
         private val targetChangedRace = HoglakeException.CommitConflict("replacement target changed during publication")
