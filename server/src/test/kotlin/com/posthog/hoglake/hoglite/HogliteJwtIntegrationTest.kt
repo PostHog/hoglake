@@ -978,8 +978,8 @@ class HogliteJwtIntegrationTest {
                     }
                     proxy.start()
                     try {
-                        val proxyStore =
-                            HogliteCatalogStore(
+                        val proxyDb =
+                            com.posthog.hoglake.db.HogliteMetadataDb(
                                 HogliteClient.fromConfig(
                                     HogliteBackend(
                                         id = UUID.fromString(backendId),
@@ -989,6 +989,11 @@ class HogliteJwtIntegrationTest {
                                     ),
                                 ),
                                 { "opaque_warn" },
+                            )
+                        val proxyStore =
+                            com.posthog.hoglake.store.MetadataDbCatalogStore(
+                                db = proxyDb,
+                                lifecycle = HogliteCatalogLifecycle(proxyDb),
                             )
                         val racedTruncate =
                             org.assertj.core.api.Assertions.catchThrowable {
@@ -1022,7 +1027,7 @@ class HogliteJwtIntegrationTest {
                             com.posthog.hoglake.store.NamespaceFence(team99Ns.namespaceId, team99Ns.containment)
                         proxyResponses.clear()
                         val replaced =
-                            proxyStore.views.create(
+                            proxyStore.viewsBackend().create(
                                 catalog = "lake",
                                 namespace = "team_42",
                                 name = "replace_sentinel_v",
@@ -1046,7 +1051,7 @@ class HogliteJwtIntegrationTest {
                         proxyResponses.clear()
                         assertThat(
                             org.assertj.core.api.Assertions.catchThrowable {
-                                proxyStore.views.rename(
+                                proxyStore.viewsBackend().rename(
                                     "lake",
                                     "team_42",
                                     "secret_v",
@@ -1063,7 +1068,7 @@ class HogliteJwtIntegrationTest {
                         proxyResponses.clear()
                         assertThat(
                             org.assertj.core.api.Assertions.catchThrowable {
-                                proxyStore.views.create(
+                                proxyStore.viewsBackend().create(
                                     "lake",
                                     "team_42",
                                     "secret_v",
@@ -1083,7 +1088,7 @@ class HogliteJwtIntegrationTest {
                         proxyResponses.clear()
                         assertThat(
                             org.assertj.core.api.Assertions.catchThrowable {
-                                proxyStore.views.drop(
+                                proxyStore.viewsBackend().drop(
                                     "lake",
                                     "team_42",
                                     "secret_v",
