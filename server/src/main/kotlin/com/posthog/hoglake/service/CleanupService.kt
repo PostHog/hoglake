@@ -561,7 +561,7 @@ open class RemovalStore private constructor(
  *         commit can be registering it. (The RE-stage on the
  *         `SkippedConflict` path does run under the commit lock, because
  *         it is inside `commitGroup`'s transaction.)
- *      3. `UploadService.fenceAndQueue` takes NO commit lock either, and
+ *      3. `MetadataDbUploadBackend.fenceAndQueuePg` takes NO commit lock either, and
  *         deliberately — its own comment says taking one would convoy
  *         the catalog. It is serialized against a concurrent
  *         registration by the `hog_upload` ROW LOCK:

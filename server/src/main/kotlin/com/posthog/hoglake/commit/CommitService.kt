@@ -187,7 +187,7 @@ class CommitService(
          *    lock (autocommit, before the rewrite), safe because the path
          *    is a UUID that sweep just minted and nobody else knows. Its
          *    re-stage runs inside `commitGroup` and so under the lock;
-         *  - `UploadService.fenceAndQueue`: NO commit lock, deliberately.
+         *  - `MetadataDbUploadBackend.fenceAndQueuePg`: NO commit lock, deliberately.
          *    Serialized by the `hog_upload` ROW LOCK — `UploadService
          *    .register` takes `FOR UPDATE` on the claim rows inside THIS
          *    transaction and raises `CommitConflict` unless the claim is
