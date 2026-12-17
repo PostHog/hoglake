@@ -203,7 +203,6 @@ class CommitLockCallSitesTest {
                 "CompactionService.commitGroup" to "COMPACTION",
                 "ExpiryService.advanceFloor" to "EXPIRY",
                 "RetirementService.batch" to "RETIREMENT",
-                "AlterService.alterTable" to "DDL",
                 "TableCreationService.publish" to "DDL",
                 "CatalogService.createNamespace" to "DDL",
                 "CatalogService.createTable" to "DDL",
@@ -228,6 +227,7 @@ class CommitLockCallSitesTest {
          */
         val EXPECTED_METADATA_DB: List<Pair<String, String>> =
             listOf(
+                "MetadataDbAlterBackend.alterTable[inLockedWrite]" to "DDL",
                 "MetadataDbAlterBackend.alterTable[writeBatch]" to "DDL",
                 "MetadataDbCatalogStore.createNamespace[writeBatch]" to "DDL",
                 "MetadataDbCatalogStore.createOrReplaceTable[writeBatch]" to "DDL",

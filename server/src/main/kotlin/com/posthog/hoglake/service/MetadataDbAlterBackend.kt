@@ -5,6 +5,7 @@ import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
 import com.posthog.hoglake.db.DbEngine
 import com.posthog.hoglake.db.MetadataDb
 import com.posthog.hoglake.db.MetadataTxBuilder
+import com.posthog.hoglake.db.PostgresMetadataDb
 import com.posthog.hoglake.db.TypedNull
 import com.posthog.hoglake.model.AlterOp
 import com.posthog.hoglake.model.BoundReencode
@@ -23,9 +24,13 @@ import com.posthog.hoglake.model.allNodes
 import com.posthog.hoglake.model.boundReencodeFor
 import com.posthog.hoglake.model.canPromoteTo
 import com.posthog.hoglake.persistence.CommitLockPath
+import com.posthog.hoglake.persistence.Locks
 import com.posthog.hoglake.persistence.MetadataDbCatalogReader
+import com.posthog.hoglake.persistence.Pg
 import com.posthog.hoglake.stats.IcebergSingleValue
 import com.posthog.hoglake.store.NamespaceFence
+import org.jdbi.v3.core.statement.UnableToExecuteStatementException
+import org.slf4j.LoggerFactory
 import java.util.UUID
 
 /**
@@ -40,11 +45,12 @@ class MetadataDbAlterBackend internal constructor(
     private val db: MetadataDb,
     internal val collidingNames: CollidingNames = CollidingNames(),
     private val noopTotalsProvider: ((catalog: String, catalogId: Long, tableId: Long) -> SampledTotals?)? = null,
+    private val commitLockTimeoutMs: Long = 0,
 ) : AlterBackend {
     constructor(
         db: MetadataDb,
         collidingNames: CollidingNames = CollidingNames(),
-    ) : this(db, collidingNames, null)
+    ) : this(db, collidingNames, null, 0)
 
     private val reader = MetadataDbCatalogReader(db)
 
@@ -62,684 +68,777 @@ class MetadataDbAlterBackend internal constructor(
     ): TableInfo =
         AlterProtocol.auditedAlter(catalog, namespace, table, ops, author, message) {
             db.inOperation(catalog, "alter table") {
-                var original: Triple<Long, Long, UUID>? = null
-                var schemaReplans = 0
-                var fileSetReplans = 0
-                while (true) {
-                    val plan =
-                        loadPlanSnapshot(
-                            catalog = catalog,
-                            namespace = namespace,
-                            table = table,
-                            namespaceFence = namespaceFence,
-                        )
-                    val target = Triple(plan.ns.namespaceId, plan.table.tableId, plan.table.tableUuid)
-                    val first = original
-                    if (first == null) {
-                        original = target
-                    } else if (target != first) {
-                        throw HoglakeException.TableRecreated(
-                            "table '${plan.ns.name}.${plan.table.name}' was recreated under the alter; " +
-                                "re-read and retry",
-                            table = "${plan.ns.name}.${plan.table.name}",
-                            expectedTableUuid = first.third,
-                            currentTableUuid = plan.table.tableUuid,
-                        )
-                    }
-                    AlterProtocol.checkExpectedTableUuid(
-                        plan.ns.name,
-                        plan.table.name,
-                        expectedTableUuid,
-                        plan.table.tableUuid,
-                    )
-                    AlterProtocol.checkReadSnapshot(
-                        readSnapshot = readSnapshot,
-                        headSnapshotId = plan.cat.headSnapshotId,
-                        earliestSnapshotId = plan.cat.earliestSnapshotId,
-                        namespace = plan.ns.name,
-                        table = plan.table.name,
-                    ) { snap -> ddlChangedSince(catalog, plan.cat.catalogId, plan.table.tableId, snap) }
-
-                    val state =
-                        TableState(
-                            catalogName = plan.cat.name,
-                            ns = plan.ns,
-                            cols = plan.cols,
-                            name = plan.table.name,
-                            comment = plan.table.comment,
-                            properties = plan.table.properties,
-                            spec = plan.spec,
-                            sortSpec = plan.sortSpec,
-                            objectPrefixFieldId = plan.objectPrefixFieldId,
-                            nextFieldId = plan.table.nextFieldId,
-                            maxSpecId = plan.maxSpecId,
-                            maxSortId = plan.maxSortId,
-                        )
-
-                    // No-op fast path: every op is a SetVariantShredding re-declaring what its column
-                    // already declares -> mint NO snapshot, matching AlterService.
-                    if (ops.all {
-                            it is AlterOp.SetVariantShredding &&
-                                AlterProtocol.unchangedVariantShredding(state.cols, state.where, it)
+                db.inLockedWrite(
+                    catalog,
+                    commitLock = CommitLockPath.DDL,
+                    commitLockTimeoutMs = commitLockTimeoutMs,
+                ) {
+                    val isPostgres = db is PostgresMetadataDb
+                    val alterSchemaChanged =
+                        HoglakeException.CommitConflict("table schema changed while planning alter")
+                    val alterFileSetChanged =
+                        HoglakeException.CommitConflict("file set changed while planning alter")
+                    val alterTableGone =
+                        HoglakeException.CommitConflict("table dropped or recreated while planning alter")
+                    var original: Triple<Long, Long, UUID>? = null
+                    var schemaReplans = 0
+                    var fileSetReplans = 0
+                    while (true) {
+                        val plan =
+                            loadPlanSnapshot(
+                                catalog = catalog,
+                                namespace = namespace,
+                                table = table,
+                                namespaceFence = namespaceFence,
+                            )
+                        val target = Triple(plan.ns.namespaceId, plan.table.tableId, plan.table.tableUuid)
+                        val first = original
+                        if (first == null) {
+                            original = target
+                        } else if (target != first && expectedTableUuid != null) {
+                            throw HoglakeException.TableRecreated(
+                                "table '${plan.ns.name}.${plan.table.name}' was recreated under the alter; " +
+                                    "re-read and retry",
+                                table = "${plan.ns.name}.${plan.table.name}",
+                                expectedTableUuid = expectedTableUuid,
+                                currentTableUuid = plan.table.tableUuid,
+                            )
                         }
-                    ) {
-                        val sortedCols = state.cols.sortedBy { it.ordinal }
+                        AlterProtocol.checkExpectedTableUuid(
+                            plan.ns.name,
+                            plan.table.name,
+                            expectedTableUuid,
+                            plan.table.tableUuid,
+                        )
+                        AlterProtocol.checkReadSnapshot(
+                            readSnapshot = readSnapshot,
+                            headSnapshotId = plan.cat.headSnapshotId,
+                            earliestSnapshotId = plan.cat.earliestSnapshotId,
+                            namespace = plan.ns.name,
+                            table = plan.table.name,
+                        ) { snap -> ddlChangedSince(catalog, plan.cat.catalogId, plan.table.tableId, snap) }
+
+                        val state =
+                            TableState(
+                                catalogName = plan.cat.name,
+                                ns = plan.ns,
+                                cols = plan.cols,
+                                name = plan.table.name,
+                                comment = plan.table.comment,
+                                properties = plan.table.properties,
+                                spec = plan.spec,
+                                sortSpec = plan.sortSpec,
+                                objectPrefixFieldId = plan.objectPrefixFieldId,
+                                nextFieldId = plan.table.nextFieldId,
+                                maxSpecId = plan.maxSpecId,
+                                maxSortId = plan.maxSortId,
+                            )
+
+                        // No-op fast path: every op is a SetVariantShredding re-declaring what its column
+                        // already declares -> mint NO snapshot.
+                        if (ops.all {
+                                it is AlterOp.SetVariantShredding &&
+                                    AlterProtocol.unchangedVariantShredding(state.cols, state.where, it)
+                            }
+                        ) {
+                            val sortedCols = state.cols.sortedBy { it.ordinal }
+                            if (maxResponseBytes != null) {
+                                TableResponseBudget.checkLocalTable(
+                                    maxResponseBytes,
+                                    plan.ns,
+                                    state.name,
+                                    sortedCols,
+                                    tableId = plan.table.tableId,
+                                    tableUuid = plan.table.tableUuid,
+                                    readSnapshotId = plan.cat.headSnapshotId,
+                                )
+                            }
+                            val sampled = noopTotalsProvider?.invoke(catalog, plan.cat.catalogId, plan.table.tableId)
+                            val exact =
+                                if (
+                                    sampled == null &&
+                                    noopTotalsProvider == null &&
+                                    db.dialect.engine == DbEngine.SQLITE
+                                ) {
+                                    readExactTotalsAt(
+                                        catalog,
+                                        plan.cat.catalogId,
+                                        plan.table.tableId,
+                                        plan.cat.headSnapshotId,
+                                    )
+                                } else {
+                                    null
+                                }
+                            return@inLockedWrite TableInfo(
+                                tableId = plan.table.tableId,
+                                tableUuid = plan.table.tableUuid,
+                                namespace = plan.ns.name,
+                                name = state.name,
+                                comment = state.comment,
+                                properties = state.properties,
+                                columns = sortedCols,
+                                readSnapshotId = plan.cat.headSnapshotId,
+                                recordCount = exact?.recordCount ?: sampled?.recordCount,
+                                fileCount = exact?.fileCount ?: sampled?.fileCount,
+                                fileSizeBytes = exact?.fileSizeBytes ?: sampled?.fileSizeBytes,
+                                totalsSnapshotId = sampled?.snapshotId,
+                                totalsAsOf = sampled?.asOf,
+                                partitionSpec = state.spec,
+                                sortSpec = state.sortSpec,
+                                objectPrefixField =
+                                    state.objectPrefixFieldId?.let { id ->
+                                        state.cols.single { it.fieldId == id }.def.name
+                                    },
+                                snapshotId = plan.cat.headSnapshotId,
+                            )
+                        }
+
+                        // Apply all ops in order against the evolving in-memory table state.
+                        for (op in ops) {
+                            applyOpInMemory(catalog, plan.cat.catalogId, plan.table.tableId, state, op)
+                        }
+
                         if (maxResponseBytes != null) {
                             TableResponseBudget.checkLocalTable(
                                 maxResponseBytes,
                                 plan.ns,
                                 state.name,
-                                sortedCols,
+                                state.cols.sortedBy { it.ordinal },
                                 tableId = plan.table.tableId,
                                 tableUuid = plan.table.tableUuid,
-                                readSnapshotId = plan.cat.headSnapshotId,
                             )
                         }
-                        val sampled = noopTotalsProvider?.invoke(catalog, plan.cat.catalogId, plan.table.tableId)
-                        val exact =
-                            if (sampled == null && noopTotalsProvider == null && db.dialect.engine == DbEngine.SQLITE) {
-                                readExactTotals(
-                                    catalog,
-                                    plan.cat.catalogId,
-                                    plan.table.tableId,
-                                    plan.cat.headSnapshotId,
-                                )
-                            } else {
-                                null
-                            }
-                        return@inOperation TableInfo(
-                            tableId = plan.table.tableId,
-                            tableUuid = plan.table.tableUuid,
-                            namespace = plan.ns.name,
-                            name = state.name,
-                            comment = state.comment,
-                            properties = state.properties,
-                            columns = sortedCols,
-                            readSnapshotId = plan.cat.headSnapshotId,
-                            recordCount = exact?.recordCount ?: sampled?.recordCount,
-                            fileCount = exact?.fileCount ?: sampled?.fileCount,
-                            fileSizeBytes = exact?.fileSizeBytes ?: sampled?.fileSizeBytes,
-                            totalsSnapshotId = sampled?.snapshotId,
-                            totalsAsOf = sampled?.asOf,
-                            partitionSpec = state.spec,
-                            sortSpec = state.sortSpec,
-                            objectPrefixField =
-                                state.objectPrefixFieldId?.let { id ->
-                                    state.cols.single { it.fieldId == id }.def.name
-                                },
-                            snapshotId = plan.cat.headSnapshotId,
-                        )
-                    }
 
-                    // Apply all ops in order against the evolving in-memory table state.
-                    for (op in ops) {
-                        applyOpInMemory(catalog, plan.cat.catalogId, plan.table.tableId, state, op)
-                    }
+                        val initialNodes = flattenWithParents(plan.cols)
+                        val finalNodes = flattenWithParents(state.cols)
 
-                    if (maxResponseBytes != null) {
-                        TableResponseBudget.checkLocalTable(
-                            maxResponseBytes,
-                            plan.ns,
-                            state.name,
-                            state.cols.sortedBy { it.ordinal },
-                            tableId = plan.table.tableId,
-                            tableUuid = plan.table.tableUuid,
-                        )
-                    }
-
-                    val initialNodes = flattenWithParents(plan.cols)
-                    val finalNodes = flattenWithParents(state.cols)
-
-                    // Determine width-changing promotions on pre-existing fields (chained promotions
-                    // collapse cleanly from initial type -> final type).
-                    val widenPlans =
-                        initialNodes.mapNotNull { (fid, initial) ->
-                            val final = finalNodes[fid] ?: return@mapNotNull null
-                            val reencode = boundReencodeFor(initial.column.def.type, final.column.def.type)
-                            if (reencode == BoundReencode.NONE) {
-                                null
-                            } else {
-                                WidenPlan(
-                                    fieldId = fid,
-                                    reencode = reencode,
-                                    staleRows =
-                                        loadStaleFourByteBounds(
-                                            catalog,
-                                            plan.cat.catalogId,
-                                            plan.table.tableId,
-                                            fid,
-                                        ),
-                                )
-                            }
-                        }
-
-                    val cid = plan.cat.catalogId
-                    val tid = plan.table.tableId
-                    val d = db.dialect
-
-                    var readbackIdx = -1
-                    var totalsIdx = -1
-                    val results =
-                        try {
-                            db.writeBatch(
-                                catalog = catalog,
-                                txidPrefix = "alter",
-                                replay = WriteReplay.DDL,
-                                commitLock = CommitLockPath.DDL,
-                                promoteStatsFence = widenPlans.isNotEmpty(),
-                            ) {
-                                // 1. Namespace fence (live + matching containment).
-                                namespaceFence?.let { MetadataDbFences.addNamespaceFence(this, d, cid, it) }
-
-                                // 2. Table incarnation + allocator fence.
-                                expectOne(
-                                    """
-                                    SELECT COUNT(*) FROM hog_table
-                                     WHERE catalog_id = :cid
-                                       AND table_id = :tid
-                                       AND dropped_snapshot IS NULL
-                                       AND table_uuid = :uuid
-                                    """,
-                                    mapOf("cid" to cid, "tid" to tid, "uuid" to d.bindUuid(plan.table.tableUuid)),
-                                ) {
-                                    HoglakeException.TableRecreated(
-                                        "table '${plan.ns.name}.${plan.table.name}' was recreated under the alter",
-                                        table = "${plan.ns.name}.${plan.table.name}",
-                                        expectedTableUuid = plan.table.tableUuid,
-                                        currentTableUuid = plan.table.tableUuid,
+                        // Determine width-changing promotions on pre-existing fields (chained promotions
+                        // collapse cleanly from initial type -> final type). On PostgreSQL we re-encode
+                        // stale 4-byte bounds inside the locked + promote-fenced transaction with a single
+                        // scan + JDBC batch and no row cap; on embedded SQLite we page + CAS with a cap.
+                        val widenPlans =
+                            initialNodes.mapNotNull { (fid, initial) ->
+                                val final = finalNodes[fid] ?: return@mapNotNull null
+                                val reencode = boundReencodeFor(initial.column.def.type, final.column.def.type)
+                                if (reencode == BoundReencode.NONE) {
+                                    null
+                                } else {
+                                    WidenPlan(
+                                        fieldId = fid,
+                                        reencode = reencode,
+                                        staleRows =
+                                            if (isPostgres) {
+                                                emptyList()
+                                            } else {
+                                                loadStaleFourByteBounds(
+                                                    catalog,
+                                                    plan.cat.catalogId,
+                                                    plan.table.tableId,
+                                                    fid,
+                                                )
+                                            },
                                     )
                                 }
+                            }
 
-                                // 3. Optional caller read_snapshot expiry-floor + DDL fence.
-                                if (readSnapshot != null) {
+                        val cid = plan.cat.catalogId
+                        val tid = plan.table.tableId
+                        val d = db.dialect
+
+                        var readbackIdx = -1
+                        var totalsIdx = -1
+                        val results =
+                            try {
+                                db.writeBatch(
+                                    catalog = catalog,
+                                    txidPrefix = "alter",
+                                    replay = WriteReplay.DDL,
+                                    commitLock = CommitLockPath.DDL,
+                                    promoteStatsFence = !isPostgres && widenPlans.isNotEmpty(),
+                                ) {
+                                    // 1. Namespace fence (live + matching containment).
+                                    namespaceFence?.let { MetadataDbFences.addNamespaceFence(this, d, cid, it) }
+
+                                    // 2. Table incarnation + allocator fence.
+                                    expectOne(
+                                        """
+                                        SELECT COUNT(*) FROM hog_table
+                                         WHERE catalog_id = :cid
+                                           AND table_id = :tid
+                                           AND dropped_snapshot IS NULL
+                                           AND table_uuid = :uuid
+                                        """,
+                                        mapOf("cid" to cid, "tid" to tid, "uuid" to d.bindUuid(plan.table.tableUuid)),
+                                    ) { alterTableGone }
+
+                                    // 3. Optional caller read_snapshot expiry-floor + DDL fence.
+                                    if (readSnapshot != null) {
+                                        expectZero(
+                                            """
+                                            SELECT COUNT(*) FROM hog_catalog
+                                             WHERE catalog_id = :cid AND earliest_snapshot_id > :readSnap
+                                            """,
+                                            mapOf("cid" to cid, "readSnap" to readSnapshot),
+                                        ) {
+                                            HoglakeException.Expired("read_snapshot is below the expiry floor")
+                                        }
+                                        expectZero(
+                                            """
+                                            SELECT COUNT(*) FROM hog_snapshot_change
+                                             WHERE catalog_id = :cid
+                                               AND object_id = :tid
+                                               AND snapshot_id > :readSnap
+                                               AND kind IN ('table_altered', 'table_dropped')
+                                            """,
+                                            mapOf("cid" to cid, "tid" to tid, "readSnap" to readSnapshot),
+                                        ) {
+                                            HoglakeException.DdlSinceReadSnapshot(
+                                                "concurrent DDL since snapshot $readSnapshot on table(s): " +
+                                                    "${plan.ns.name}.${plan.table.name}; " +
+                                                    "re-read the table and re-issue the alter, " +
+                                                    "replaying this request cannot succeed",
+                                                tables = listOf("${plan.ns.name}.${plan.table.name}"),
+                                                readSnapshot = readSnapshot,
+                                            )
+                                        }
+                                    }
+
+                                    // 4. Per-table schema & expiry-floor fence since planHead.
                                     expectZero(
                                         """
                                         SELECT COUNT(*) FROM hog_catalog
-                                         WHERE catalog_id = :cid AND earliest_snapshot_id > :readSnap
+                                         WHERE catalog_id = :cid AND earliest_snapshot_id > :planHead
                                         """,
-                                        mapOf("cid" to cid, "readSnap" to readSnapshot),
-                                    ) {
-                                        HoglakeException.Expired("read_snapshot is below the expiry floor")
-                                    }
+                                        mapOf("cid" to cid, "planHead" to plan.cat.headSnapshotId),
+                                    ) { alterSchemaChanged }
+
                                     expectZero(
                                         """
                                         SELECT COUNT(*) FROM hog_snapshot_change
                                          WHERE catalog_id = :cid
                                            AND object_id = :tid
-                                           AND snapshot_id > :readSnap
+                                           AND snapshot_id > :planHead
                                            AND kind IN ('table_altered', 'table_dropped')
                                         """,
-                                        mapOf("cid" to cid, "tid" to tid, "readSnap" to readSnapshot),
-                                    ) {
-                                        HoglakeException.DdlSinceReadSnapshot(
-                                            "concurrent DDL since snapshot $readSnapshot on table(s): " +
-                                                "${plan.ns.name}.${plan.table.name}; " +
-                                                "re-read the table and re-issue the alter, " +
-                                                "replaying this request cannot succeed",
-                                            tables = listOf("${plan.ns.name}.${plan.table.name}"),
-                                            readSnapshot = readSnapshot,
+                                        mapOf("cid" to cid, "tid" to tid, "planHead" to plan.cat.headSnapshotId),
+                                    ) { alterSchemaChanged }
+
+                                    expectOne(
+                                        """
+                                        SELECT COUNT(*) FROM hog_table
+                                         WHERE catalog_id = :cid AND table_id = :tid AND next_field_id = :nextFid
+                                        """,
+                                        mapOf("cid" to cid, "tid" to tid, "nextFid" to plan.table.nextFieldId),
+                                    ) { alterSchemaChanged }
+
+                                    if (state.specChanged) {
+                                        expectScalarInt(
+                                            plan.maxSpecId,
+                                            """
+                                            SELECT COALESCE(MAX(spec_id), 0) FROM hog_partition_spec
+                                             WHERE catalog_id = :cid AND table_id = :tid
+                                            """,
+                                            mapOf("cid" to cid, "tid" to tid),
+                                        ) { alterSchemaChanged }
+                                    }
+                                    if (state.sortSpecChanged) {
+                                        expectScalarInt(
+                                            plan.maxSortId,
+                                            """
+                                            SELECT COALESCE(MAX(sort_id), 0) FROM hog_sort_spec
+                                             WHERE catalog_id = :cid AND table_id = :tid
+                                            """,
+                                            mapOf("cid" to cid, "tid" to tid),
+                                        ) { alterSchemaChanged }
+                                    }
+
+                                    // 5. In-tx field-id guard, empty-table guard, and rename uniqueness guard.
+                                    // On PostgreSQL the preflight checks already ran inside inLockedWrite under
+                                    // the commit lock using PG_REQUIRE_FIELD_IDS_SQL / PG_TABLE_HAS_LIVE_FILES_SQL.
+                                    if (!isPostgres && state.needsFieldIdGuard) {
+                                        expectZero(
+                                            """
+                                            SELECT COUNT(*) FROM hog_data_file
+                                             WHERE catalog_id = :cid
+                                               AND table_id = :tid
+                                               AND missing_field_ids = ${d.boolLit(true)}
+                                               AND end_snapshot IS NULL
+                                            """,
+                                            mapOf("cid" to cid, "tid" to tid),
+                                        ) {
+                                            HoglakeException.IdlessFilesPresent(
+                                                "${state.fieldIdGuardAction}: id-less live data file(s) " +
+                                                    "bind columns by name; rewrite (compact) or retire them first",
+                                            )
+                                        }
+                                    }
+                                    if (!isPostgres && state.needsEmptyTableGuard) {
+                                        expectZero(
+                                            """
+                                            SELECT CASE WHEN EXISTS (
+                                                SELECT 1 FROM hog_data_file
+                                                 WHERE catalog_id = :cid AND table_id = :tid
+                                                   AND end_snapshot IS NULL
+                                                 ORDER BY begin_snapshot LIMIT 1
+                                            ) THEN 1 ELSE 0 END
+                                            """,
+                                            mapOf("cid" to cid, "tid" to tid),
+                                        ) {
+                                            HoglakeException.Validation(
+                                                "set_object_prefix_field: the table has live data files or " +
+                                                    "deletion vectors; the option can only be set on an empty table, " +
+                                                    "so that no file predates the layout",
+                                            )
+                                        }
+                                        expectZero(
+                                            """
+                                            SELECT CASE WHEN EXISTS (
+                                                SELECT 1 FROM hog_delete_file
+                                                 WHERE catalog_id = :cid AND table_id >= :tid AND table_id <= :tid
+                                                   AND end_snapshot IS NULL
+                                                 ORDER BY table_id LIMIT 1
+                                            ) THEN 1 ELSE 0 END
+                                            """,
+                                            mapOf("cid" to cid, "tid" to tid),
+                                        ) {
+                                            HoglakeException.Validation(
+                                                "set_object_prefix_field: the table has live data files or " +
+                                                    "deletion vectors; the option can only be set on an empty table, " +
+                                                    "so that no file predates the layout",
+                                            )
+                                        }
+                                    }
+                                    if (state.renamed) {
+                                        addRenameUniquenessGuards(
+                                            tx = this,
+                                            cid = cid,
+                                            ns = plan.ns,
+                                            tableId = tid,
+                                            newName = state.name,
                                         )
                                     }
-                                }
 
-                                // 4. Per-table schema & expiry-floor fence since planHead (prevents stale DDL
-                                // overwrite without blocking on unrelated appends to other tables).
-                                expectZero(
-                                    """
-                                    SELECT COUNT(*) FROM hog_catalog
-                                     WHERE catalog_id = :cid AND earliest_snapshot_id > :planHead
-                                    """,
-                                    mapOf("cid" to cid, "planHead" to plan.cat.headSnapshotId),
-                                ) { ALTER_SCHEMA_CHANGED }
-
-                                expectZero(
-                                    """
-                                    SELECT COUNT(*) FROM hog_snapshot_change
-                                     WHERE catalog_id = :cid
-                                       AND object_id = :tid
-                                       AND snapshot_id > :planHead
-                                       AND kind IN ('table_altered', 'table_dropped')
-                                    """,
-                                    mapOf("cid" to cid, "tid" to tid, "planHead" to plan.cat.headSnapshotId),
-                                ) { ALTER_SCHEMA_CHANGED }
-
-                                expectOne(
-                                    """
-                                    SELECT COUNT(*) FROM hog_table
-                                     WHERE catalog_id = :cid AND table_id = :tid AND next_field_id = :nextFid
-                                    """,
-                                    mapOf("cid" to cid, "tid" to tid, "nextFid" to plan.table.nextFieldId),
-                                ) { ALTER_SCHEMA_CHANGED }
-
-                                if (state.specChanged) {
-                                    expectScalarInt(
-                                        plan.maxSpecId,
-                                        """
-                                        SELECT COALESCE(MAX(spec_id), 0) FROM hog_partition_spec
-                                         WHERE catalog_id = :cid AND table_id = :tid
-                                        """,
-                                        mapOf("cid" to cid, "tid" to tid),
-                                    ) { ALTER_SCHEMA_CHANGED }
-                                }
-                                if (state.sortSpecChanged) {
-                                    expectScalarInt(
-                                        plan.maxSortId,
-                                        """
-                                        SELECT COALESCE(MAX(sort_id), 0) FROM hog_sort_spec
-                                         WHERE catalog_id = :cid AND table_id = :tid
-                                        """,
-                                        mapOf("cid" to cid, "tid" to tid),
-                                    ) { ALTER_SCHEMA_CHANGED }
-                                }
-
-                                // 5. In-tx field-id guard, empty-table guard, and rename uniqueness guard.
-                                if (state.needsFieldIdGuard) {
-                                    expectZero(
-                                        """
-                                        SELECT COUNT(*) FROM hog_data_file
-                                         WHERE catalog_id = :cid
-                                           AND table_id = :tid
-                                           AND missing_field_ids = ${d.boolLit(true)}
-                                           AND end_snapshot IS NULL
-                                        """,
-                                        mapOf("cid" to cid, "tid" to tid),
-                                    ) {
-                                        HoglakeException.IdlessFilesPresent(
-                                            "${state.fieldIdGuardAction}: id-less live data file(s) " +
-                                                "bind columns by name; rewrite (compact) or retire them first",
-                                        )
-                                    }
-                                }
-                                if (state.needsEmptyTableGuard) {
-                                    expectZero(
-                                        """
-                                        SELECT COUNT(*) FROM hog_data_file
-                                         WHERE catalog_id = :cid AND table_id = :tid AND end_snapshot IS NULL
-                                        """,
-                                        mapOf("cid" to cid, "tid" to tid),
-                                    ) {
-                                        HoglakeException.Validation(
-                                            "set_object_prefix_field: the table has live data files or " +
-                                                "deletion vectors; the option can only be set on an empty table, " +
-                                                "so that no file predates the layout",
-                                        )
-                                    }
-                                    expectZero(
-                                        """
-                                        SELECT COUNT(*) FROM hog_delete_file
-                                         WHERE catalog_id = :cid AND table_id = :tid AND end_snapshot IS NULL
-                                        """,
-                                        mapOf("cid" to cid, "tid" to tid),
-                                    ) {
-                                        HoglakeException.Validation(
-                                            "set_object_prefix_field: the table has live data files or " +
-                                                "deletion vectors; the option can only be set on an empty table, " +
-                                                "so that no file predates the layout",
-                                        )
-                                    }
-                                }
-                                if (state.renamed) {
-                                    addRenameUniquenessGuards(
-                                        tx = this,
-                                        cid = cid,
-                                        ns = plan.ns,
-                                        tableId = tid,
-                                        newName = state.name,
-                                    )
-                                }
-
-                                // 6. Allocate DDL snapshot + record snapshot & change rows using the DB clock
-                                // clamped monotonically against the predecessor snapshot's timestamp.
-                                affectOne(
-                                    """
-                                    UPDATE hog_catalog
-                                       SET last_snapshot_id = last_snapshot_id + 1,
-                                           schema_version = schema_version + 1
-                                     WHERE catalog_id = :cid
-                                    """,
-                                    mapOf("cid" to cid),
-                                ) { HoglakeException.NotFound("catalog '$catalog'") }
-
-                                val clockSql = d.clockNowSql()
-                                execute(
-                                    """
-                                    INSERT INTO hog_snapshot
-                                        (catalog_id, snapshot_id, snapshot_time, schema_version, author, commit_message)
-                                    VALUES (
-                                        :cid,
-                                        (SELECT last_snapshot_id FROM hog_catalog WHERE catalog_id = :cid),
-                                        CASE
-                                            WHEN (SELECT snapshot_time FROM hog_snapshot
-                                                   WHERE catalog_id = :cid
-                                                     AND snapshot_id = (
-                                                         SELECT last_snapshot_id - 1 FROM hog_catalog
-                                                          WHERE catalog_id = :cid
-                                                     )) > $clockSql
-                                            THEN (SELECT snapshot_time FROM hog_snapshot
-                                                   WHERE catalog_id = :cid
-                                                     AND snapshot_id = (
-                                                         SELECT last_snapshot_id - 1 FROM hog_catalog
-                                                          WHERE catalog_id = :cid
-                                                     ))
-                                            ELSE $clockSql
-                                        END,
-                                        (SELECT schema_version FROM hog_catalog WHERE catalog_id = :cid),
-                                        :author,
-                                        :message
-                                    )
-                                    """,
-                                    mapOf(
-                                        "cid" to cid,
-                                        "author" to (author ?: TypedNull.VARCHAR),
-                                        "message" to (message ?: TypedNull.VARCHAR),
-                                    ),
-                                )
-                                execute(
-                                    """
-                                    INSERT INTO hog_snapshot_change (catalog_id, snapshot_id, kind, object_id)
-                                    VALUES (
-                                        :cid,
-                                        (SELECT last_snapshot_id FROM hog_catalog WHERE catalog_id = :cid),
-                                        :kind,
-                                        :tid
-                                    )
-                                    """,
-                                    mapOf("cid" to cid, "kind" to ChangeKind.TABLE_ALTERED.wire, "tid" to tid),
-                                )
-
-                                // 7. Advance next_field_id if any new columns were allocated.
-                                if (state.nextFieldId != plan.table.nextFieldId) {
+                                    // 6. Allocate DDL snapshot + record snapshot & change rows using the DB clock
+                                    // clamped monotonically against the predecessor snapshot's timestamp.
                                     affectOne(
                                         """
-                                        UPDATE hog_table
-                                           SET next_field_id = :nextFid
-                                         WHERE catalog_id = :cid AND table_id = :tid
+                                        UPDATE hog_catalog
+                                           SET last_snapshot_id = last_snapshot_id + 1,
+                                               schema_version = schema_version + 1
+                                         WHERE catalog_id = :cid
                                         """,
-                                        mapOf("cid" to cid, "tid" to tid, "nextFid" to state.nextFieldId),
-                                    ) { ALTER_SCHEMA_CHANGED }
-                                }
+                                        mapOf("cid" to cid),
+                                    ) { HoglakeException.NotFound("catalog '$catalog'") }
 
-                                // 8. Emit net column diffs (dropped / modified / added).
-                                emitColumnDiffs(this, cid, tid, initialNodes, finalNodes)
-
-                                // 9. Emit table version row if name, comment, or properties changed.
-                                if (state.versionChanged) {
+                                    val clockSql = d.clockNowSql()
                                     execute(
                                         """
-                                        UPDATE hog_table_version
-                                           SET end_snapshot = (SELECT last_snapshot_id FROM hog_catalog WHERE catalog_id = :cid)
-                                         WHERE catalog_id = :cid AND table_id = :tid AND end_snapshot IS NULL
-                                        """,
-                                        mapOf("cid" to cid, "tid" to tid),
-                                    )
-                                    execute(
-                                        """
-                                        INSERT INTO hog_table_version
-                                            (catalog_id, table_id, begin_snapshot, namespace_id, name, comment, properties)
+                                        INSERT INTO hog_snapshot
+                                            (catalog_id, snapshot_id, snapshot_time, schema_version, author,
+                                             commit_message)
                                         VALUES (
                                             :cid,
-                                            :tid,
                                             (SELECT last_snapshot_id FROM hog_catalog WHERE catalog_id = :cid),
-                                            :nsId,
-                                            :name,
-                                            :comment,
-                                            ${d.jsonParam("props")}
+                                            CASE
+                                                WHEN (SELECT snapshot_time FROM hog_snapshot
+                                                       WHERE catalog_id = :cid
+                                                         AND snapshot_id = (
+                                                             SELECT last_snapshot_id - 1 FROM hog_catalog
+                                                              WHERE catalog_id = :cid
+                                                         )) > $clockSql
+                                                THEN (SELECT snapshot_time FROM hog_snapshot
+                                                       WHERE catalog_id = :cid
+                                                         AND snapshot_id = (
+                                                             SELECT last_snapshot_id - 1 FROM hog_catalog
+                                                              WHERE catalog_id = :cid
+                                                         ))
+                                                ELSE $clockSql
+                                            END,
+                                            (SELECT schema_version FROM hog_catalog WHERE catalog_id = :cid),
+                                            :author,
+                                            :message
                                         )
                                         """,
                                         mapOf(
                                             "cid" to cid,
-                                            "tid" to tid,
-                                            "nsId" to plan.ns.namespaceId,
-                                            "name" to state.name,
-                                            "comment" to (state.comment ?: TypedNull.VARCHAR),
-                                            "props" to JSON.writeValueAsString(state.properties),
+                                            "author" to (author ?: TypedNull.VARCHAR),
+                                            "message" to (message ?: TypedNull.VARCHAR),
                                         ),
                                     )
-                                }
-
-                                // 10. Partition spec replacement.
-                                if (state.specChanged) {
                                     execute(
                                         """
-                                        UPDATE hog_partition_spec
-                                           SET end_snapshot = (SELECT last_snapshot_id FROM hog_catalog WHERE catalog_id = :cid)
-                                         WHERE catalog_id = :cid AND table_id = :tid AND end_snapshot IS NULL
-                                        """,
-                                        mapOf("cid" to cid, "tid" to tid),
-                                    )
-                                    state.spec?.let { spec ->
-                                        execute(
-                                            """
-                                            INSERT INTO hog_partition_spec (catalog_id, table_id, spec_id, begin_snapshot)
-                                            VALUES (
-                                                :cid,
-                                                :tid,
-                                                :specId,
-                                                (SELECT last_snapshot_id FROM hog_catalog WHERE catalog_id = :cid)
-                                            )
-                                            """,
-                                            mapOf("cid" to cid, "tid" to tid, "specId" to spec.specId),
-                                        )
-                                        spec.fields.forEachIndexed { idx, f ->
-                                            execute(
-                                                """
-                                                INSERT INTO hog_partition_field
-                                                    (catalog_id, table_id, spec_id, key_index, source_field_id,
-                                                     transform, transform_param)
-                                                VALUES (:cid, :tid, :specId, :keyIndex, :srcId, :transform, :param)
-                                                """,
-                                                mapOf(
-                                                    "cid" to cid,
-                                                    "tid" to tid,
-                                                    "specId" to spec.specId,
-                                                    "keyIndex" to idx,
-                                                    "srcId" to f.sourceFieldId,
-                                                    "transform" to f.transform.wire,
-                                                    "param" to (f.transformParam ?: TypedNull.INTEGER),
-                                                ),
-                                            )
-                                        }
-                                    }
-                                }
-
-                                // 11. Sort spec replacement.
-                                if (state.sortSpecChanged) {
-                                    execute(
-                                        """
-                                        UPDATE hog_sort_spec
-                                           SET end_snapshot = (SELECT last_snapshot_id FROM hog_catalog WHERE catalog_id = :cid)
-                                         WHERE catalog_id = :cid AND table_id = :tid AND end_snapshot IS NULL
-                                        """,
-                                        mapOf("cid" to cid, "tid" to tid),
-                                    )
-                                    state.sortSpec?.let { sortSpec ->
-                                        execute(
-                                            """
-                                            INSERT INTO hog_sort_spec (catalog_id, table_id, sort_id, begin_snapshot)
-                                            VALUES (
-                                                :cid,
-                                                :tid,
-                                                :sortId,
-                                                (SELECT last_snapshot_id FROM hog_catalog WHERE catalog_id = :cid)
-                                            )
-                                            """,
-                                            mapOf("cid" to cid, "tid" to tid, "sortId" to sortSpec.sortId),
-                                        )
-                                        sortSpec.fields.forEachIndexed { idx, f ->
-                                            execute(
-                                                """
-                                                INSERT INTO hog_sort_field
-                                                    (catalog_id, table_id, sort_id, key_index, source_field_id,
-                                                     direction, null_order)
-                                                VALUES (:cid, :tid, :sortId, :keyIndex, :srcId, :dir, :nullOrder)
-                                                """,
-                                                mapOf(
-                                                    "cid" to cid,
-                                                    "tid" to tid,
-                                                    "sortId" to sortSpec.sortId,
-                                                    "keyIndex" to idx,
-                                                    "srcId" to f.sourceFieldId,
-                                                    "dir" to f.direction.wire,
-                                                    "nullOrder" to f.nullOrder.wire,
-                                                ),
-                                            )
-                                        }
-                                    }
-                                }
-
-                                // 12. Object-prefix layout opt-in.
-                                if (state.layoutAdded) {
-                                    execute(
-                                        """
-                                        INSERT INTO hog_table_layout
-                                            (catalog_id, table_id, begin_snapshot, object_prefix_field_id)
+                                        INSERT INTO hog_snapshot_change (catalog_id, snapshot_id, kind, object_id)
                                         VALUES (
                                             :cid,
-                                            :tid,
                                             (SELECT last_snapshot_id FROM hog_catalog WHERE catalog_id = :cid),
-                                            :fieldId
+                                            :kind,
+                                            :tid
                                         )
                                         """,
-                                        mapOf("cid" to cid, "tid" to tid, "fieldId" to state.objectPrefixFieldId!!),
+                                        mapOf("cid" to cid, "kind" to ChangeKind.TABLE_ALTERED.wire, "tid" to tid),
                                     )
-                                }
 
-                                // 13. Width-changing promote bound widening with old-value CAS + post-update
-                                // fence so no concurrently committed or hydrated 4-byte bound can slip through.
-                                for (wp in widenPlans) {
-                                    for (row in wp.staleRows) {
-                                        val widenedLower =
-                                            row.lower?.let {
-                                                if (it.size == 4) IcebergSingleValue.widen(wp.reencode, it) else it
-                                            }
-                                        val widenedUpper =
-                                            row.upper?.let {
-                                                if (it.size == 4) IcebergSingleValue.widen(wp.reencode, it) else it
-                                            }
-                                        val loMatch =
-                                            if (row.lower == null) {
-                                                "lower_bound IS NULL"
-                                            } else {
-                                                "lower_bound = :oldLo"
-                                            }
-                                        val hiMatch =
-                                            if (row.upper == null) {
-                                                "upper_bound IS NULL"
-                                            } else {
-                                                "upper_bound = :oldHi"
-                                            }
+                                    // 7. Advance next_field_id relatively if any new columns were allocated.
+                                    val fieldIdDelta = state.nextFieldId - plan.table.nextFieldId
+                                    if (fieldIdDelta > 0L) {
                                         affectOne(
                                             """
-                                            UPDATE hog_file_column_stats
-                                               SET lower_bound = :lo, upper_bound = :hi
-                                             WHERE catalog_id = :cid
-                                               AND data_file_id = :fid
-                                               AND field_id = :fieldId
-                                               AND $loMatch
-                                               AND $hiMatch
+                                            UPDATE hog_table
+                                               SET next_field_id = next_field_id + :delta
+                                             WHERE catalog_id = :cid AND table_id = :tid
                                             """,
-                                            buildMap<String, Any?> {
-                                                put("cid", cid)
-                                                put("fid", row.dataFileId)
-                                                put("fieldId", wp.fieldId)
-                                                put("lo", widenedLower?.let(d::bindBytes) ?: TypedNull.BINARY)
-                                                put("hi", widenedUpper?.let(d::bindBytes) ?: TypedNull.BINARY)
-                                                if (row.lower != null) put("oldLo", d.bindBytes(row.lower))
-                                                if (row.upper != null) put("oldHi", d.bindBytes(row.upper))
-                                            },
-                                        ) { ALTER_FILE_SET_CHANGED }
+                                            mapOf("cid" to cid, "tid" to tid, "delta" to fieldIdDelta),
+                                        ) { alterSchemaChanged }
                                     }
-                                    expectZero(
-                                        """
-                                        SELECT COUNT(*)
-                                          FROM hog_file_column_stats s
-                                          JOIN hog_data_file f
-                                            ON f.catalog_id = s.catalog_id AND f.data_file_id = s.data_file_id
-                                         WHERE s.catalog_id = :cid
-                                           AND f.table_id = :tid
-                                           AND s.field_id = :fieldId
-                                           AND (
-                                               ${d.binaryByteLengthEquals("s.lower_bound", 4)}
-                                               OR ${d.binaryByteLengthEquals("s.upper_bound", 4)}
-                                           )
-                                        """,
-                                        mapOf("cid" to cid, "tid" to tid, "fieldId" to wp.fieldId),
-                                    ) { ALTER_FILE_SET_CHANGED }
+
+                                    // 8. Emit net column diffs (dropped / modified / added).
+                                    emitColumnDiffs(this, cid, tid, initialNodes, finalNodes)
+
+                                    // 9. Emit table version row if name, comment, or properties changed.
+                                    if (state.versionChanged) {
+                                        execute(
+                                            """
+                                            UPDATE hog_table_version
+                                               SET end_snapshot = (SELECT last_snapshot_id FROM hog_catalog WHERE catalog_id = :cid)
+                                             WHERE catalog_id = :cid AND table_id = :tid AND end_snapshot IS NULL
+                                            """,
+                                            mapOf("cid" to cid, "tid" to tid),
+                                        )
+                                        execute(
+                                            """
+                                            INSERT INTO hog_table_version
+                                                (catalog_id, table_id, begin_snapshot, namespace_id, name, comment, properties)
+                                            VALUES (
+                                                :cid,
+                                                :tid,
+                                                (SELECT last_snapshot_id FROM hog_catalog WHERE catalog_id = :cid),
+                                                :nsId,
+                                                :name,
+                                                :comment,
+                                                ${d.jsonParam("props")}
+                                            )
+                                            """,
+                                            mapOf(
+                                                "cid" to cid,
+                                                "tid" to tid,
+                                                "nsId" to plan.ns.namespaceId,
+                                                "name" to state.name,
+                                                "comment" to (state.comment ?: TypedNull.VARCHAR),
+                                                "props" to JSON.writeValueAsString(state.properties),
+                                            ),
+                                        )
+                                    }
+
+                                    // 10. Partition spec replacement.
+                                    if (state.specChanged) {
+                                        execute(
+                                            """
+                                            UPDATE hog_partition_spec
+                                               SET end_snapshot = (SELECT last_snapshot_id FROM hog_catalog WHERE catalog_id = :cid)
+                                             WHERE catalog_id = :cid AND table_id = :tid AND end_snapshot IS NULL
+                                            """,
+                                            mapOf("cid" to cid, "tid" to tid),
+                                        )
+                                        state.spec?.let { spec ->
+                                            execute(
+                                                """
+                                                INSERT INTO hog_partition_spec (catalog_id, table_id, spec_id, begin_snapshot)
+                                                VALUES (
+                                                    :cid,
+                                                    :tid,
+                                                    :specId,
+                                                    (SELECT last_snapshot_id FROM hog_catalog WHERE catalog_id = :cid)
+                                                )
+                                                """,
+                                                mapOf("cid" to cid, "tid" to tid, "specId" to spec.specId),
+                                            )
+                                            spec.fields.forEachIndexed { idx, f ->
+                                                execute(
+                                                    """
+                                                    INSERT INTO hog_partition_field
+                                                        (catalog_id, table_id, spec_id, key_index, source_field_id,
+                                                         transform, transform_param)
+                                                    VALUES (:cid, :tid, :specId, :keyIndex, :srcId, :transform, :param)
+                                                    """,
+                                                    mapOf(
+                                                        "cid" to cid,
+                                                        "tid" to tid,
+                                                        "specId" to spec.specId,
+                                                        "keyIndex" to idx,
+                                                        "srcId" to f.sourceFieldId,
+                                                        "transform" to f.transform.wire,
+                                                        "param" to (f.transformParam ?: TypedNull.INTEGER),
+                                                    ),
+                                                )
+                                            }
+                                        }
+                                    }
+
+                                    // 11. Sort spec replacement.
+                                    if (state.sortSpecChanged) {
+                                        execute(
+                                            """
+                                            UPDATE hog_sort_spec
+                                               SET end_snapshot = (SELECT last_snapshot_id FROM hog_catalog WHERE catalog_id = :cid)
+                                             WHERE catalog_id = :cid AND table_id = :tid AND end_snapshot IS NULL
+                                            """,
+                                            mapOf("cid" to cid, "tid" to tid),
+                                        )
+                                        state.sortSpec?.let { sortSpec ->
+                                            execute(
+                                                """
+                                                INSERT INTO hog_sort_spec (catalog_id, table_id, sort_id, begin_snapshot)
+                                                VALUES (
+                                                    :cid,
+                                                    :tid,
+                                                    :sortId,
+                                                    (SELECT last_snapshot_id FROM hog_catalog WHERE catalog_id = :cid)
+                                                )
+                                                """,
+                                                mapOf("cid" to cid, "tid" to tid, "sortId" to sortSpec.sortId),
+                                            )
+                                            sortSpec.fields.forEachIndexed { idx, f ->
+                                                execute(
+                                                    """
+                                                    INSERT INTO hog_sort_field
+                                                        (catalog_id, table_id, sort_id, key_index, source_field_id,
+                                                         direction, null_order)
+                                                    VALUES (:cid, :tid, :sortId, :keyIndex, :srcId, :dir, :nullOrder)
+                                                    """,
+                                                    mapOf(
+                                                        "cid" to cid,
+                                                        "tid" to tid,
+                                                        "sortId" to sortSpec.sortId,
+                                                        "keyIndex" to idx,
+                                                        "srcId" to f.sourceFieldId,
+                                                        "dir" to f.direction.wire,
+                                                        "nullOrder" to f.nullOrder.wire,
+                                                    ),
+                                                )
+                                            }
+                                        }
+                                    }
+
+                                    // 12. Object-prefix layout opt-in.
+                                    if (state.layoutAdded) {
+                                        execute(
+                                            """
+                                            INSERT INTO hog_table_layout
+                                                (catalog_id, table_id, begin_snapshot, object_prefix_field_id)
+                                            VALUES (
+                                                :cid,
+                                                :tid,
+                                                (SELECT last_snapshot_id FROM hog_catalog WHERE catalog_id = :cid),
+                                                :fieldId
+                                            )
+                                            """,
+                                            mapOf("cid" to cid, "tid" to tid, "fieldId" to state.objectPrefixFieldId!!),
+                                        )
+                                    }
+
+                                    // 13. Width-changing promote bound widening (SQLite CAS path; PG runs
+                                    // reencodeStatsOnPromotePg below inside the locked transaction).
+                                    if (!isPostgres) {
+                                        for (wp in widenPlans) {
+                                            for (row in wp.staleRows) {
+                                                val widenedLower =
+                                                    row.lower?.let {
+                                                        if (it.size == 4) {
+                                                            IcebergSingleValue.widen(wp.reencode, it)
+                                                        } else {
+                                                            it
+                                                        }
+                                                    }
+                                                val widenedUpper =
+                                                    row.upper?.let {
+                                                        if (it.size == 4) {
+                                                            IcebergSingleValue.widen(wp.reencode, it)
+                                                        } else {
+                                                            it
+                                                        }
+                                                    }
+                                                val loMatch =
+                                                    if (row.lower == null) {
+                                                        "lower_bound IS NULL"
+                                                    } else {
+                                                        "lower_bound = :oldLo"
+                                                    }
+                                                val hiMatch =
+                                                    if (row.upper == null) {
+                                                        "upper_bound IS NULL"
+                                                    } else {
+                                                        "upper_bound = :oldHi"
+                                                    }
+                                                affectOne(
+                                                    """
+                                                    UPDATE hog_file_column_stats
+                                                       SET lower_bound = :lo, upper_bound = :hi
+                                                     WHERE catalog_id = :cid
+                                                       AND data_file_id = :fid
+                                                       AND field_id = :fieldId
+                                                       AND $loMatch
+                                                       AND $hiMatch
+                                                    """,
+                                                    buildMap<String, Any?> {
+                                                        put("cid", cid)
+                                                        put("fid", row.dataFileId)
+                                                        put("fieldId", wp.fieldId)
+                                                        put("lo", widenedLower?.let(d::bindBytes) ?: TypedNull.BINARY)
+                                                        put("hi", widenedUpper?.let(d::bindBytes) ?: TypedNull.BINARY)
+                                                        if (row.lower != null) put("oldLo", d.bindBytes(row.lower))
+                                                        if (row.upper != null) put("oldHi", d.bindBytes(row.upper))
+                                                    },
+                                                ) { alterFileSetChanged }
+                                            }
+                                            expectZero(
+                                                """
+                                                SELECT COUNT(*)
+                                                  FROM hog_file_column_stats s
+                                                  JOIN hog_data_file f
+                                                    ON f.catalog_id = s.catalog_id AND f.data_file_id = s.data_file_id
+                                                 WHERE s.catalog_id = :cid
+                                                   AND f.table_id = :tid
+                                                   AND s.field_id = :fieldId
+                                                   AND (
+                                                       ${d.binaryByteLengthEquals("s.lower_bound", 4)}
+                                                       OR ${d.binaryByteLengthEquals("s.upper_bound", 4)}
+                                                   )
+                                                """,
+                                                mapOf("cid" to cid, "tid" to tid, "fieldId" to wp.fieldId),
+                                            ) { alterFileSetChanged }
+                                        }
+                                    }
+
+                                    // 14. In-transaction readback of allocated snapshot (+ exact totals on SQLite).
+                                    readbackIdx =
+                                        query(
+                                            "SELECT last_snapshot_id FROM hog_catalog WHERE catalog_id = :cid",
+                                            mapOf("cid" to cid),
+                                        )
+                                    if (!isPostgres) {
+                                        totalsIdx =
+                                            query(
+                                                """
+                                                SELECT COUNT(*) AS fc,
+                                                       COALESCE(SUM(record_count), 0) AS rc,
+                                                       COALESCE(SUM(file_size_bytes), 0) AS fb
+                                                  FROM hog_data_file
+                                                 WHERE catalog_id = :cid
+                                                   AND table_id = :tid
+                                                   AND begin_snapshot <= (SELECT last_snapshot_id FROM hog_catalog WHERE catalog_id = :cid)
+                                                   AND (
+                                                       end_snapshot IS NULL
+                                                       OR (SELECT last_snapshot_id FROM hog_catalog WHERE catalog_id = :cid) < end_snapshot
+                                                   )
+                                                """,
+                                                mapOf("cid" to cid, "tid" to tid),
+                                            )
+                                    }
                                 }
+                            } catch (e: UnableToExecuteStatementException) {
+                                if (state.renamed && Pg.isUniqueViolation(e)) {
+                                    throw HoglakeException.AlreadyExists("table '${state.name}' already exists")
+                                }
+                                throw e
+                            } catch (e: HoglakeException.CommitConflict) {
+                                // Inside a PostgreSQL inLockedWrite transaction, statements may
+                                // already have mutated the transaction; never loop/replan in place.
+                                if (isPostgres) throw e
+                                when {
+                                    e === alterTableGone -> {
+                                        val currentCat = reader.requireCatalog(catalog)
+                                        val currentTable =
+                                            reader.findTableAt(
+                                                catalog,
+                                                cid,
+                                                plan.ns.namespaceId,
+                                                plan.ns.name,
+                                                table,
+                                                currentCat.headSnapshotId,
+                                            )
+                                        if (currentTable == null) {
+                                            throw HoglakeException.NotFound(
+                                                "table '$namespace.$table' in catalog '$catalog'",
+                                            )
+                                        }
+                                        if (expectedTableUuid != null) {
+                                            throw HoglakeException.TableRecreated(
+                                                "table '${plan.ns.name}.${plan.table.name}' was recreated under the " +
+                                                    "alter; re-read and retry",
+                                                table = "${plan.ns.name}.${plan.table.name}",
+                                                expectedTableUuid = expectedTableUuid,
+                                                currentTableUuid = currentTable.tableUuid,
+                                            )
+                                        }
+                                        if (schemaReplans < 1) {
+                                            schemaReplans++
+                                            continue
+                                        }
+                                        throw HoglakeException.CommitConflict(
+                                            "table ${plan.ns.name}.${plan.table.name} changed under the alter; " +
+                                                "re-read and retry",
+                                        )
+                                    }
+                                    e === alterSchemaChanged && readSnapshot == null && schemaReplans < 1 ->
+                                        schemaReplans++
+                                    e === alterFileSetChanged && fileSetReplans < MAX_FILE_SET_REPLANS ->
+                                        fileSetReplans++
+                                    e === alterSchemaChanged || e === alterFileSetChanged ->
+                                        throw HoglakeException.CommitConflict(
+                                            "table ${plan.ns.name}.${plan.table.name} changed under the alter; " +
+                                                "re-read and retry",
+                                        )
+                                    else -> throw e
+                                }
+                                continue
+                            }
 
-                                // 14. In-transaction readback of allocated snapshot + exact live file totals.
-                                readbackIdx =
-                                    query(
-                                        "SELECT last_snapshot_id FROM hog_catalog WHERE catalog_id = :cid",
-                                        mapOf("cid" to cid),
-                                    )
-                                totalsIdx =
-                                    query(
-                                        """
-                                        SELECT COUNT(*) AS fc,
-                                               COALESCE(SUM(record_count), 0) AS rc,
-                                               COALESCE(SUM(file_size_bytes), 0) AS fb
-                                          FROM hog_data_file
-                                         WHERE catalog_id = :cid
-                                           AND table_id = :tid
-                                           AND begin_snapshot <= (SELECT last_snapshot_id FROM hog_catalog WHERE catalog_id = :cid)
-                                           AND (
-                                               end_snapshot IS NULL
-                                               OR (SELECT last_snapshot_id FROM hog_catalog WHERE catalog_id = :cid) < end_snapshot
-                                           )
-                                        """,
-                                        mapOf("cid" to cid, "tid" to tid),
-                                    )
-                            }
-                        } catch (e: HoglakeException.CommitConflict) {
-                            when {
-                                e === ALTER_SCHEMA_CHANGED && readSnapshot == null && schemaReplans < 1 ->
-                                    schemaReplans++
-                                e === ALTER_FILE_SET_CHANGED && fileSetReplans < MAX_FILE_SET_REPLANS ->
-                                    fileSetReplans++
-                                e === ALTER_SCHEMA_CHANGED || e === ALTER_FILE_SET_CHANGED ->
-                                    throw HoglakeException.CommitConflict(
-                                        "table ${plan.ns.name}.${plan.table.name} changed under the alter; " +
-                                            "re-read and retry",
-                                    )
-                                else -> throw e
-                            }
-                            continue
+                        if (isPostgres && widenPlans.isNotEmpty()) {
+                            reencodeStatsOnPromotePg(db, catalog, cid, tid, widenPlans)
                         }
 
-                    // Staged non-refusing collision warnings run ONLY after commit succeeded.
-                    state.postCommitWarnings.forEach { it() }
+                        // Staged non-refusing collision warnings run after the writeBatch
+                        // (on PostgreSQL, right before inLockedWrite commits, matching main;
+                        // on stateless SQLite, after writeBatch committed).
+                        state.postCommitWarnings.forEach { it() }
 
-                    val snapshotId = results[readbackIdx].firstRow()!!.long("last_snapshot_id")
-                    val aggRow = results[totalsIdx].firstRow()!!
-                    val finalSortSpec =
-                        if (state.sortSpecChanged) {
-                            state.sortSpec?.copy(beginSnapshot = snapshotId)
-                        } else {
-                            state.sortSpec
-                        }
-                    return@inOperation TableInfo(
-                        tableId = tid,
-                        tableUuid = plan.table.tableUuid,
-                        namespace = plan.ns.name,
-                        name = state.name,
-                        comment = state.comment,
-                        properties = state.properties,
-                        columns = state.cols.sortedBy { it.ordinal },
-                        readSnapshotId = snapshotId,
-                        recordCount = aggRow.long("rc"),
-                        fileCount = aggRow.long("fc"),
-                        fileSizeBytes = aggRow.long("fb"),
-                        partitionSpec = state.spec,
-                        sortSpec = finalSortSpec,
-                        objectPrefixField =
-                            state.objectPrefixFieldId?.let { id ->
-                                state.cols.single { it.fieldId == id }.def.name
-                            },
-                        snapshotId = snapshotId,
-                    )
+                        val snapshotId = results[readbackIdx].firstRow()!!.long("last_snapshot_id")
+                        val totals =
+                            if (isPostgres) {
+                                readLiveTotals(catalog, cid, tid)
+                            } else {
+                                val aggRow = results[totalsIdx].firstRow()!!
+                                Totals(aggRow.long("fc"), aggRow.long("rc"), aggRow.long("fb"))
+                            }
+                        val finalSortSpec =
+                            if (state.sortSpecChanged) {
+                                state.sortSpec?.copy(beginSnapshot = snapshotId)
+                            } else {
+                                state.sortSpec
+                            }
+                        return@inLockedWrite TableInfo(
+                            tableId = tid,
+                            tableUuid = plan.table.tableUuid,
+                            namespace = plan.ns.name,
+                            name = state.name,
+                            comment = state.comment,
+                            properties = state.properties,
+                            columns = state.cols.sortedBy { it.ordinal },
+                            readSnapshotId = snapshotId,
+                            recordCount = totals.recordCount,
+                            fileCount = totals.fileCount,
+                            fileSizeBytes = totals.fileSizeBytes,
+                            partitionSpec = state.spec,
+                            sortSpec = finalSortSpec,
+                            objectPrefixField =
+                                state.objectPrefixFieldId?.let { id ->
+                                    state.cols.single { it.fieldId == id }.def.name
+                                },
+                            snapshotId = snapshotId,
+                        )
+                    }
+                    error("unreachable")
                 }
-                error("unreachable")
             }
         }
 
@@ -901,7 +1000,38 @@ class MetadataDbAlterBackend internal constructor(
             mapOf("cid" to catalogId, "tid" to tableId, "snap" to snapshot),
         ).firstRow()!!.long("n") > 0L
 
-    private fun readExactTotals(
+    /**
+     * Exact live totals at head under the PostgreSQL commit lock — uses
+     * `end_snapshot IS NULL` so PostgreSQL stays on the live-files partial
+     * index without walking ended file rows.
+     */
+    private fun readLiveTotals(
+        catalog: String,
+        catalogId: Long,
+        tableId: Long,
+    ): Totals {
+        val row =
+            db.query(
+                catalog,
+                """
+                SELECT COUNT(*) AS fc,
+                       COALESCE(SUM(record_count), 0) AS rc,
+                       COALESCE(SUM(file_size_bytes), 0) AS fb
+                  FROM hog_data_file
+                 WHERE catalog_id = :cid AND table_id = :tid
+                   AND end_snapshot IS NULL
+                """,
+                mapOf("cid" to catalogId, "tid" to tableId),
+            ).firstRow()!!
+        return Totals(row.long("fc"), row.long("rc"), row.long("fb"))
+    }
+
+    /**
+     * Snapshot-pinned totals for stateless SQLite no-op alters so a concurrent
+     * append or truncate between planning at [snapshot] and reading totals
+     * cannot skew the receipt for [snapshot].
+     */
+    private fun readExactTotalsAt(
         catalog: String,
         catalogId: Long,
         tableId: Long,
@@ -1417,22 +1547,37 @@ class MetadataDbAlterBackend internal constructor(
             )
         }
         val hasFiles =
-            db.readBatch(catalog) {
-                query(
-                    """
-                    SELECT COUNT(*) AS n FROM hog_data_file
-                     WHERE catalog_id = :cid AND table_id = :tid AND end_snapshot IS NULL
-                    """,
-                    mapOf("cid" to catalogId, "tid" to tableId),
-                )
-                query(
-                    """
-                    SELECT COUNT(*) AS n FROM hog_delete_file
-                     WHERE catalog_id = :cid AND table_id = :tid AND end_snapshot IS NULL
-                    """,
-                    mapOf("cid" to catalogId, "tid" to tableId),
-                )
-            }.any { it.firstRow()!!.long("n") > 0L }
+            if (db.dialect.engine == DbEngine.POSTGRES) {
+                db.query(
+                    catalog,
+                    PG_TABLE_HAS_LIVE_FILES_SQL,
+                    mapOf("catalogId" to catalogId, "tableId" to tableId),
+                ).firstRow()!!.bool(0)
+            } else {
+                db.readBatch(catalog) {
+                    query(
+                        """
+                        SELECT CASE WHEN EXISTS (
+                            SELECT 1 FROM hog_data_file
+                             WHERE catalog_id = :cid AND table_id = :tid AND end_snapshot IS NULL
+                             ORDER BY begin_snapshot LIMIT 1
+                        ) THEN 1 ELSE 0 END AS n
+                        """,
+                        mapOf("cid" to catalogId, "tid" to tableId),
+                    )
+                    query(
+                        """
+                        SELECT CASE WHEN EXISTS (
+                            SELECT 1 FROM hog_delete_file
+                             WHERE catalog_id = :cid AND table_id >= :tid AND table_id <= :tid
+                               AND end_snapshot IS NULL
+                             ORDER BY table_id LIMIT 1
+                        ) THEN 1 ELSE 0 END AS n
+                        """,
+                        mapOf("cid" to catalogId, "tid" to tableId),
+                    )
+                }.any { it.firstRow()!!.long("n") > 0L }
+            }
         if (hasFiles) {
             throw HoglakeException.Validation(
                 "set_object_prefix_field: the table has live data files or deletion vectors; the option can " +
@@ -1461,24 +1606,109 @@ class MetadataDbAlterBackend internal constructor(
         tableId: Long,
         action: String,
     ) {
-        val d = db.dialect
         val idlessLive =
-            db.query(
-                catalog,
-                """
-                SELECT COUNT(*) AS n
-                  FROM hog_data_file
-                 WHERE catalog_id = :cid
-                   AND table_id = :tid
-                   AND missing_field_ids = ${d.boolLit(true)}
-                   AND end_snapshot IS NULL
-                """,
-                mapOf("cid" to catalogId, "tid" to tableId),
-            ).firstRow()!!.long("n")
+            if (db.dialect.engine == DbEngine.POSTGRES) {
+                db.query(
+                    catalog,
+                    PG_REQUIRE_FIELD_IDS_SQL,
+                    mapOf("catalogId" to catalogId, "tableId" to tableId),
+                ).firstRow()!!.long(0)
+            } else {
+                val d = db.dialect
+                db.query(
+                    catalog,
+                    """
+                    SELECT COUNT(*) AS n
+                      FROM hog_data_file
+                     WHERE catalog_id = :cid
+                       AND table_id = :tid
+                       AND missing_field_ids = ${d.boolLit(true)}
+                       AND end_snapshot IS NULL
+                    """,
+                    mapOf("cid" to catalogId, "tid" to tableId),
+                ).firstRow()!!.long("n")
+            }
         if (idlessLive > 0) {
             throw HoglakeException.IdlessFilesPresent(
                 "$action: $idlessLive id-less live data file(s) bind columns by name; " +
                     "rewrite (compact) or retire them first",
+            )
+        }
+    }
+
+    /**
+     * Re-encodes existing 4-byte column stats bounds to 8-byte bounds on
+     * PostgreSQL inside the active DDL transaction under the promote stats
+     * fence (preserving `main` behavior; tracked for paged or read-time
+     * widening in #867).
+     */
+    private fun reencodeStatsOnPromotePg(
+        pg: PostgresMetadataDb,
+        catalog: String,
+        catalogId: Long,
+        tableId: Long,
+        widenPlans: List<WidenPlan>,
+    ) {
+        val startNanos = System.nanoTime()
+        var totalWidened = 0
+        pg.withHandle { h ->
+            Locks.acquirePromoteStatsFence(h, catalogId)
+            for (wp in widenPlans) {
+                val stale =
+                    h.createQuery(
+                        """
+                        SELECT s.data_file_id, s.lower_bound, s.upper_bound
+                        FROM hog_file_column_stats s
+                        JOIN hog_data_file f
+                          ON f.catalog_id = s.catalog_id AND f.data_file_id = s.data_file_id
+                        WHERE s.catalog_id = :catalogId AND f.table_id = :tableId
+                          AND s.field_id = :fieldId
+                          AND (octet_length(s.lower_bound) = 4 OR octet_length(s.upper_bound) = 4)
+                        """,
+                    )
+                        .bind("catalogId", catalogId)
+                        .bind("tableId", tableId)
+                        .bind("fieldId", wp.fieldId)
+                        .map { rs, _ ->
+                            StaleBound(
+                                rs.getLong("data_file_id"),
+                                rs.getBytes("lower_bound"),
+                                rs.getBytes("upper_bound"),
+                            )
+                        }
+                        .list()
+                if (stale.isEmpty()) continue
+                val batch =
+                    h.prepareBatch(
+                        """
+                        UPDATE hog_file_column_stats
+                           SET lower_bound = :lower, upper_bound = :upper
+                         WHERE catalog_id = :catalogId AND data_file_id = :dataFileId AND field_id = :fieldId
+                        """,
+                    )
+                for (row in stale) {
+                    batch
+                        .bind("lower", row.lower?.let { IcebergSingleValue.widen(wp.reencode, it) })
+                        .bind("upper", row.upper?.let { IcebergSingleValue.widen(wp.reencode, it) })
+                        .bind("catalogId", catalogId)
+                        .bind("dataFileId", row.dataFileId)
+                        .bind("fieldId", wp.fieldId)
+                        .add()
+                }
+                batch.execute()
+                totalWidened += stale.size
+            }
+        }
+        if (totalWidened > 0) {
+            val elapsedMs = (System.nanoTime() - startNanos) / 1_000_000L
+            LOG.info(
+                "promote_column re-encoded {} stats rows under commit lock " +
+                    "(catalog={}, table_id={}, fields={}, elapsed_ms={})",
+                totalWidened,
+                catalog,
+                tableId,
+                widenPlans.map { it.fieldId },
+                elapsedMs,
             )
         }
     }
@@ -1582,12 +1812,47 @@ class MetadataDbAlterBackend internal constructor(
             a.column.def.comment == b.column.def.comment &&
             a.column.def.typeParams == b.column.def.typeParams
 
-    private companion object {
+    internal companion object {
+        private val LOG = LoggerFactory.getLogger(MetadataDbAlterBackend::class.java)
         private val JSON: ObjectMapper = jacksonObjectMapper()
         private const val MAX_FILE_SET_REPLANS: Int = 3
         private const val STALE_BOUND_PAGE_SIZE: Int = 500
         private const val MAX_WIDEN_ROWS: Int = 10_000
-        private val ALTER_SCHEMA_CHANGED = HoglakeException.CommitConflict("table schema changed while planning alter")
-        private val ALTER_FILE_SET_CHANGED = HoglakeException.CommitConflict("file set changed while planning alter")
+
+        /**
+         * The PostgreSQL field-id guard count executed under the commit lock.
+         * Hits the partial index on `(catalog_id, table_id) WHERE
+         * missing_field_ids AND end_snapshot IS NULL` so well-formed tables
+         * answer in a single index-only probe with zero heap fetches.
+         * Exposed `internal` so `AlterGuardPlanIntegrationTest` EXPLAINs the
+         * exact statement production runs.
+         */
+        internal const val PG_REQUIRE_FIELD_IDS_SQL: String =
+            """
+            SELECT count(*)
+            FROM hog_data_file
+            WHERE catalog_id = :catalogId AND table_id = :tableId
+              AND missing_field_ids AND end_snapshot IS NULL
+            """
+
+        /**
+         * The PostgreSQL `set_object_prefix_field` emptiness probe executed
+         * under the commit lock. Uses ordered `LIMIT 1` subqueries (not
+         * `EXISTS`, which drops `ORDER BY` and can regress to a sequential
+         * scan after a truncate) and range-bounds `table_id` on
+         * `hog_delete_file` so both arms stay on their live-file indexes.
+         * Exposed `internal` so `AlterGuardPlanIntegrationTest` EXPLAINs the
+         * exact statement production runs.
+         */
+        internal const val PG_TABLE_HAS_LIVE_FILES_SQL: String =
+            """
+            SELECT (SELECT true FROM hog_data_file
+                     WHERE catalog_id = :catalogId AND table_id = :tableId AND end_snapshot IS NULL
+                     ORDER BY begin_snapshot LIMIT 1) IS NOT NULL
+                OR (SELECT true FROM hog_delete_file
+                     WHERE catalog_id = :catalogId AND table_id >= :tableId AND table_id <= :tableId
+                       AND end_snapshot IS NULL
+                     ORDER BY table_id LIMIT 1) IS NOT NULL
+            """
     }
 }
