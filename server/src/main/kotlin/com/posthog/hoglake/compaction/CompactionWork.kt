@@ -84,6 +84,14 @@ internal object CompactionWork {
          * roots the output paths under its prefix ([ObjectPrefix.dataFilePath]).
          */
         val containment: NamespaceContainment? = null,
+        /**
+         * The table's timestamp partition/sort column at the planning head,
+         * used to derive per-file time buckets when
+         * `HOGLAKE_COMPACTION_TIME_BUCKET_HOURS > 0` (PostHog/hogtower#533).
+         * Null when time-bucketed grouping is disabled or the table has no
+         * timestamp partition/sort column.
+         */
+        val timeColumn: Column? = null,
     ) {
         /** A plan reuses this schema fingerprint across all groups and borrow checks. */
         val memoryRefusalIdentity: MemoryRefusalMemory.Identity by lazy(LazyThreadSafetyMode.PUBLICATION) {

@@ -1652,6 +1652,22 @@ data class Config(
      */
     val compactionVariantCatalogs: Set<String> =
         nameList(env("HOGLAKE_COMPACTION_VARIANT_CATALOGS", "")),
+    /**
+     * Time-bucket width, in hours, for time-locality compaction grouping
+     * (`HOGLAKE_COMPACTION_TIME_BUCKET_HOURS`, PostHog/hogtower#533).
+     *
+     * 0 (the default) disables time-bucketed grouping and preserves
+     * size-only bin-packing. A positive value (e.g., 24 for daily buckets)
+     * packs candidates within each time bucket first, then groups low-volume
+     * tail buckets chronologically with adjacent buckets so distant days
+     * are not merged into a single output file. See
+     * `CompactionConfig.timeBucketHours`.
+     */
+    val compactionTimeBucketHours: Int =
+        env(
+            "HOGLAKE_COMPACTION_TIME_BUCKET_HOURS",
+            "${com.posthog.hoglake.compaction.CompactionConfig.DEFAULT_TIME_BUCKET_HOURS}",
+        ).toInt(),
     /** Dashboard sampling: one bounded metadata page per tick, persisted between ticks/restarts. */
     val maintenanceSummaryIntervalMs: Long =
         MaintenanceService.MAINTENANCE_SUMMARY.configuredInterval(
@@ -2078,6 +2094,11 @@ data class Config(
             "HOGLAKE_COMPACTION_VERIFY_MIN_BYTES=$compactionVerifyMinBytes must not be negative " +
                 "(0 verifies every input of known size; the default is " +
                 "${com.posthog.hoglake.compaction.CompactionConfig.DEFAULT_VERIFY_MIN_BYTES})"
+        }
+        require(compactionTimeBucketHours >= 0) {
+            "HOGLAKE_COMPACTION_TIME_BUCKET_HOURS=$compactionTimeBucketHours must not be negative " +
+                "(0 disables time-bucketed grouping; the default is " +
+                "${com.posthog.hoglake.compaction.CompactionConfig.DEFAULT_TIME_BUCKET_HOURS})"
         }
         if (compactionIntervalMs > 0) {
             com.posthog.hoglake.compaction.SpillDirectory.requireUsable(java.nio.file.Path.of(compactionSpillDir))

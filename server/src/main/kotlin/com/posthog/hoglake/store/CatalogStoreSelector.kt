@@ -1594,6 +1594,7 @@ class CatalogStoreSelector(
                 ),
             variantCompaction = c.compactionVariant,
             variantCompactionCatalogs = c.compactionVariantCatalogs,
+            timeBucketHours = c.compactionTimeBucketHours,
         )
     }
 

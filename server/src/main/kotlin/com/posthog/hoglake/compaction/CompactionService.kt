@@ -17,12 +17,16 @@ import com.posthog.hoglake.model.Column
 import com.posthog.hoglake.model.ColumnStats
 import com.posthog.hoglake.model.CompactionResult
 import com.posthog.hoglake.model.HoglakeException
+import com.posthog.hoglake.model.IcebergType
 import com.posthog.hoglake.model.MaintenanceTask
 import com.posthog.hoglake.model.MaintenanceTrigger
 import com.posthog.hoglake.model.ObjectPrefix
 import com.posthog.hoglake.model.ObjectPrefixLayout
+import com.posthog.hoglake.model.PartitionFieldDef
+import com.posthog.hoglake.model.SortFieldDef
 import com.posthog.hoglake.model.allNodes
 import com.posthog.hoglake.model.boundReencodeFor
+import com.posthog.hoglake.model.icebergType
 import com.posthog.hoglake.persistence.CatalogRepo
 import com.posthog.hoglake.persistence.CommitLockPath
 import com.posthog.hoglake.persistence.LayoutRepo
@@ -553,6 +557,18 @@ data class CompactionConfig(
      */
     val variantCompaction: Boolean = false,
     val variantCompactionCatalogs: Set<String> = emptySet(),
+    /**
+     * Width of the time bucket, in hours, used to preserve time locality
+     * when grouping small files within a partition
+     * (`HOGLAKE_COMPACTION_TIME_BUCKET_HOURS`, PostHog/hogtower#533).
+     *
+     * 0 (the default) disables time-bucketed grouping and packs strictly by
+     * size ascending. A positive value (e.g., 24 for daily buckets) groups
+     * candidates within the same time bucket first, then groups low-volume
+     * tail buckets chronologically with adjacent buckets so distant days
+     * are not merged into one output file.
+     */
+    val timeBucketHours: Int = DEFAULT_TIME_BUCKET_HOURS,
 ) {
     /** Whether [catalog]'s variant tables compact: see [variantCompaction]. */
     fun variantCompactionFor(catalog: String): Boolean =
@@ -647,6 +663,10 @@ data class CompactionConfig(
             "HOGLAKE_COMPACTION_MAX_FAN_IN $maxFanIn is below " +
                 "HOGLAKE_COMPACTION_MAX_INPUT_FILES $maxInputFiles: the fan-in ceiling cannot be " +
                 "under its floor"
+        }
+        require(timeBucketHours >= 0) {
+            "HOGLAKE_COMPACTION_TIME_BUCKET_HOURS must not be negative, got $timeBucketHours " +
+                "(0 disables time-bucketed grouping)"
         }
     }
 
@@ -926,6 +946,12 @@ data class CompactionConfig(
          * typo without blessing a value nobody has reasoned about.
          */
         const val MAX_MAX_CANDIDATES = 200_000
+
+        /**
+         * See [timeBucketHours]: 0 = disabled by default for safe rollout
+         * (PostHog/hogtower#533).
+         */
+        const val DEFAULT_TIME_BUCKET_HOURS = 0
     }
 }
 
@@ -974,6 +1000,13 @@ data class CompactionCandidate(
      * live spec's begin never is at or below, so it is never trusted.
      */
     val beginSnapshot: Long = 0,
+    /**
+     * Optional time-bucket index (epoch-hour / `timeBucketHours`) derived
+     * from the table's timestamp partition/sort column `lower_bound` in
+     * `hog_file_column_stats` (falling back to snapshot creation time), or
+     * null when time-bucketed grouping is disabled or no timestamp exists.
+     */
+    val timeBucket: Long? = null,
 ) {
     /** Rows the rewrite will read from this file: registered records minus its planned DV's deletes. */
     val survivingRecords: Long get() = recordCount - (dv?.deleteCount ?: 0)
@@ -1435,6 +1468,18 @@ class CompactionService(
                         ObjectPrefix.keyIndex(SpecRepo.fields(h, cat.catalogId, t.tableId, specId), id)
                     }
             }
+        val timeColumn =
+            if (cfg.timeBucketHours > 0) {
+                val partitionFields =
+                    SpecRepo.specAt(h, cat.catalogId, t.tableId, cat.headSnapshotId)?.fields.orEmpty()
+                resolveTimeColumn(
+                    columns = columns,
+                    partitionFields = partitionFields,
+                    sortFields = sortFields,
+                )
+            } else {
+                null
+            }
         return TableContext(
             catalogId = cat.catalogId,
             catalog = cat.name,
@@ -1459,6 +1504,7 @@ class CompactionService(
                     ?.let { ObjectPrefixLayout(it.fieldId, it.def.name, it.def.type) },
             prefixKeyIndex = prefixKeyIndex.orEmpty(),
             containment = ns.containment,
+            timeColumn = timeColumn,
         )
     }
 
@@ -1743,10 +1789,12 @@ class CompactionService(
             }
             rememberCursor(ctx, bucket)
         }
+        val enriched =
+            if (cfg.timeBucketHours > 0) enrichTimeBuckets(h, ctx, byBucket, cfg.timeBucketHours) else byBucket
         return CandidateFetch(
             ctx = ctx,
             budget = budget,
-            byBucket = byBucket,
+            byBucket = enriched,
             candidatesFetched = fetched,
             bucketsConsidered = considered,
             bucketsAvailable = sampled.size.toLong(),
@@ -2769,7 +2817,10 @@ class CompactionService(
                         )
                 }
                 .list()
-        val byBucket = rows.groupBy({ it.second }, { it.first })
+        val byBucket =
+            rows.groupBy({ it.second }, { it.first }).let { raw ->
+                if (cfg.timeBucketHours > 0) enrichTimeBuckets(h, ctx, raw, cfg.timeBucketHours) else raw
+            }
         if (rows.size >= cfg.maxCandidates) {
             log.debug {
                 "compaction candidate fetch for ${ctx.namespace}.${ctx.table} hit its cap of " +
@@ -2791,6 +2842,106 @@ class CompactionService(
             bucketsAvailable = 0,
             truncated = rows.size >= cfg.maxCandidates,
         )
+    }
+
+    /**
+     * Populate [CompactionCandidate.timeBucket] for all fetched candidates
+     * from the table's timestamp partition/sort column `lower_bound` in
+     * `hog_file_column_stats`, falling back to `hog_snapshot.snapshot_time`
+     * when a file has no stats row (e.g., pending stats or below the
+     * hydrator's size floor).
+     *
+     * Runs as a single batch PK lookup over the already-bounded candidate
+     * list so [candidateSql]'s query plan stays untouched.
+     */
+    private fun enrichTimeBuckets(
+        h: Handle,
+        ctx: TableContext,
+        byBucket: Map<Bucket, List<CompactionCandidate>>,
+        bucketHours: Int,
+    ): Map<Bucket, List<CompactionCandidate>> {
+        val timeCol = ctx.timeColumn ?: return byBucket
+        if (bucketHours <= 0 || byBucket.isEmpty()) return byBucket
+        val allCandidates = byBucket.values.flatten()
+        if (allCandidates.isEmpty()) return byBucket
+
+        val fileIds = allCandidates.map { it.dataFileId }.distinct()
+        val boundsByFile =
+            h.createQuery(
+                """
+                SELECT data_file_id, lower_bound
+                  FROM hog_file_column_stats
+                 WHERE catalog_id = :catalogId
+                   AND data_file_id = ANY(:fileIds)
+                   AND field_id = :fieldId
+                   AND lower_bound IS NOT NULL
+                """,
+            )
+                .bind("catalogId", ctx.catalogId)
+                .bindArray("fileIds", Long::class.javaObjectType, fileIds)
+                .bind("fieldId", timeCol.fieldId)
+                .map { rs, _ -> rs.getLong("data_file_id") to rs.getBytes("lower_bound") }
+                .list()
+                .toMap()
+
+        val bucketByFile = HashMap<Long, Long>(allCandidates.size)
+        val missingSnapshotIds = HashSet<Long>()
+        for (c in allCandidates) {
+            val bucket =
+                boundsByFile[c.dataFileId]?.let { bytes ->
+                    decodeTimeBucket(timeCol.def.type, bytes, bucketHours)
+                }
+            if (bucket != null) {
+                bucketByFile[c.dataFileId] = bucket
+            } else if (c.beginSnapshot > 0) {
+                missingSnapshotIds += c.beginSnapshot
+            }
+        }
+
+        val snapshotBucketById =
+            if (missingSnapshotIds.isNotEmpty()) {
+                h.createQuery(
+                    """
+                    SELECT snapshot_id, snapshot_time
+                      FROM hog_snapshot
+                     WHERE catalog_id = :catalogId
+                       AND snapshot_id = ANY(:snapshotIds)
+                    """,
+                )
+                    .bind("catalogId", ctx.catalogId)
+                    .bindArray("snapshotIds", Long::class.javaObjectType, missingSnapshotIds.toList())
+                    .map { rs, _ ->
+                        val snapId = rs.getLong("snapshot_id")
+                        val instant = rs.getTimestamp("snapshot_time")?.toInstant()
+                        snapId to instant?.let { epochSecondsToTimeBucket(it.epochSecond, bucketHours) }
+                    }
+                    .list()
+                    .mapNotNull { (id, b) -> b?.let { id to it } }
+                    .toMap()
+            } else {
+                emptyMap()
+            }
+
+        var fromStats = 0
+        var fromSnapshot = 0
+        var unbucketed = 0
+        val enriched = LinkedHashMap<Bucket, List<CompactionCandidate>>(byBucket.size)
+        for ((bucket, candidates) in byBucket) {
+            enriched[bucket] =
+                candidates.map { c ->
+                    val tb =
+                        bucketByFile[c.dataFileId]?.also { fromStats++ }
+                            ?: snapshotBucketById[c.beginSnapshot]?.also { fromSnapshot++ }
+                            ?: null.also { unbucketed++ }
+                    if (tb == c.timeBucket) c else c.copy(timeBucket = tb)
+                }
+        }
+        log.debug {
+            "compaction time buckets for ${ctx.namespace}.${ctx.table} " +
+                "(col=${timeCol.def.name}, hours=$bucketHours): " +
+                "fromStats=$fromStats fromSnapshot=$fromSnapshot unbucketed=$unbucketed"
+        }
+        return enriched
     }
 
     /** One candidate row. */
@@ -4210,5 +4361,80 @@ class CompactionService(
             java.nio.ByteBuffer.wrap(
                 java.security.MessageDigest.getInstance("SHA-256").digest(identity.toByteArray(Charsets.UTF_8)),
             ).long
+
+        /**
+         * Pick the table's timestamp column for time-bucketed compaction
+         * grouping: first a timestamp/date partition source column, else a
+         * timestamp/date sort column, else null.
+         */
+        internal fun resolveTimeColumn(
+            columns: List<Column>,
+            partitionFields: List<PartitionFieldDef>,
+            sortFields: List<SortFieldDef>,
+        ): Column? {
+            val byId = columns.allNodes().associateBy { it.fieldId }
+
+            fun isTimeType(col: Column): Boolean =
+                when (col.def.type.icebergType) {
+                    IcebergType.TIMESTAMP,
+                    IcebergType.TIMESTAMPTZ,
+                    IcebergType.TIMESTAMP_NS,
+                    IcebergType.DATE,
+                    -> true
+                    else -> false
+                }
+            for (pf in partitionFields) {
+                val col = byId[pf.sourceFieldId]
+                if (col != null && isTimeType(col)) return col
+            }
+            for (sf in sortFields) {
+                val col = byId[sf.sourceFieldId]
+                if (col != null && isTimeType(col)) return col
+            }
+            return null
+        }
+
+        /**
+         * Decode an Iceberg single-value `lower_bound` for a timestamp or
+         * date column into a time-bucket index (`floorDiv(epochHours, bucketHours)`).
+         * Returns null if [lowerBound] is malformed or [type] is not a
+         * timestamp/date type.
+         */
+        internal fun decodeTimeBucket(
+            type: ColType,
+            lowerBound: ByteArray,
+            bucketHours: Int,
+        ): Long? {
+            if (bucketHours <= 0) return null
+            val epochHours =
+                when (type.icebergType) {
+                    IcebergType.TIMESTAMP, IcebergType.TIMESTAMPTZ -> {
+                        if (lowerBound.size != 8) return null
+                        val micros =
+                            java.nio.ByteBuffer.wrap(lowerBound).order(java.nio.ByteOrder.LITTLE_ENDIAN).long
+                        Math.floorDiv(Math.floorDiv(micros, 1_000_000L), 3_600L)
+                    }
+                    IcebergType.TIMESTAMP_NS -> {
+                        if (lowerBound.size != 8) return null
+                        val nanos =
+                            java.nio.ByteBuffer.wrap(lowerBound).order(java.nio.ByteOrder.LITTLE_ENDIAN).long
+                        Math.floorDiv(Math.floorDiv(nanos, 1_000_000_000L), 3_600L)
+                    }
+                    IcebergType.DATE -> {
+                        if (lowerBound.size != 4) return null
+                        val days =
+                            java.nio.ByteBuffer.wrap(lowerBound).order(java.nio.ByteOrder.LITTLE_ENDIAN).int
+                        days.toLong() * 24L
+                    }
+                    else -> return null
+                }
+            return Math.floorDiv(epochHours, bucketHours.toLong())
+        }
+
+        /** Convert Unix epoch seconds into a time-bucket index of width [bucketHours]. */
+        internal fun epochSecondsToTimeBucket(
+            epochSeconds: Long,
+            bucketHours: Int,
+        ): Long = Math.floorDiv(Math.floorDiv(epochSeconds, 3_600L), bucketHours.toLong())
     }
 }
