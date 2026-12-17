@@ -19,11 +19,13 @@ class ViewService(
      * case folding. See [CollidingNames].
      */
     internal val collidingNames: CollidingNames = CollidingNames(),
+    commitLockTimeoutMs: Long = 0,
 ) : ViewBackend {
     private val delegate =
         MetadataDbViewBackend(
             db = PostgresMetadataDb(jdbi),
             collidingNames = collidingNames,
+            commitLockTimeoutMs = commitLockTimeoutMs,
         )
 
     override fun create(

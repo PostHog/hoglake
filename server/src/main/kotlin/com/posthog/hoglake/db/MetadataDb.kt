@@ -649,14 +649,14 @@ class PostgresMetadataDb(
         block: () -> T,
     ): T {
         check(boundTx.get() == null) { "nested inLockedWrite is not supported" }
-        return inTransaction(
+        return inTransactionWithCatalog(
             catalog = catalog,
             commitLock = commitLock,
             commitLockTimeoutMs = commitLockTimeoutMs,
             promoteStatsFence = promoteStatsFence,
-        ) { h ->
-            val cat = CatalogRepo.require(h, catalog)
-            boundTx.set(BoundTx(h, catalog, cat.catalogId, commitLock))
+        ) { h, lockedCatalogId ->
+            val cid = checkNotNull(lockedCatalogId) { "commitLock requires resolved catalogId" }
+            boundTx.set(BoundTx(h, catalog, cid, commitLock))
             try {
                 block()
             } finally {
@@ -664,6 +664,7 @@ class PostgresMetadataDb(
             }
         }
     }
+
     /**
      * Run [block] inside a single PostgreSQL transaction on [jdbi] with the
      * active query deadline, optional commit lock / promote stats fence, and
@@ -676,19 +677,51 @@ class PostgresMetadataDb(
         promoteStatsFence: Boolean = false,
         block: (Handle) -> T,
     ): T =
-        try {
+        inTransactionWithCatalog(
+            catalog = catalog,
+            commitLock = commitLock,
+            commitLockTimeoutMs = commitLockTimeoutMs,
+            promoteStatsFence = promoteStatsFence,
+        ) { h, _ -> block(h) }
+
+    /**
+     * Resolves [catalog] once before acquiring any commit lock, then re-checks
+     * that the exact locked `catalog_id` still exists once the lock is granted
+     * so a drop-and-recreate under the same name while queued fails with 404
+     * rather than running unprotected against the new catalog id.
+     */
+    private fun <T> inTransactionWithCatalog(
+        catalog: String,
+        commitLock: CommitLockPath? = null,
+        commitLockTimeoutMs: Long = 0,
+        promoteStatsFence: Boolean = false,
+        block: (Handle, Long?) -> T,
+    ): T {
+        check(boundTx.get() == null) { "nested inTransaction inside inLockedWrite is not supported" }
+        return try {
             jdbi.inTransactionUnchecked { h ->
                 applyPgDeadline(h)
+                var lockedCatalogId: Long? = null
                 if (commitLock != null || promoteStatsFence) {
                     val cat = CatalogRepo.require(h, catalog)
+                    lockedCatalogId = cat.catalogId
                     if (commitLock != null) {
                         acquireCommitLock(h, cat.catalogId, cat.name, commitLock, commitLockTimeoutMs)
+                        val stillPresent =
+                            h.createQuery("SELECT 1 FROM hog_catalog WHERE catalog_id = :cid")
+                                .bind("cid", cat.catalogId)
+                                .mapTo(Int::class.javaObjectType)
+                                .findOne()
+                                .isPresent
+                        if (!stillPresent) {
+                            throw CatalogRepo.droppedWhileQueued(cat.catalogId)
+                        }
                     }
                     if (promoteStatsFence) {
                         Locks.acquirePromoteStatsFence(h, cat.catalogId)
                     }
                 }
-                block(h)
+                block(h, lockedCatalogId)
             }
         } catch (e: UnableToExecuteStatementException) {
             if (Pg.isCatalogForeignKeyViolation(e)) {
@@ -696,6 +729,7 @@ class PostgresMetadataDb(
             }
             throw e
         }
+    }
 
     private fun acquireCommitLock(
         handle: Handle,

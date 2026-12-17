@@ -1,6 +1,7 @@
 package com.posthog.hoglake.persistence
 
 import com.posthog.hoglake.Database
+import com.posthog.hoglake.service.MetadataDbViewBackend
 import com.posthog.hoglake.testing.PgTestSupport
 import org.assertj.core.api.Assertions.assertThat
 import org.flywaydb.core.api.MigrationVersion
@@ -187,7 +188,7 @@ class V38FoldedNameIndexMigrationIntegrationTest {
                 ),
             "view" to
                 Probe(
-                    ViewRepo.FIND_LIVE_SQL,
+                    MetadataDbViewBackend.PG_FIND_LIVE_SQL,
                     "hog_view",
                     mapOf("catalogId" to catalogId, "namespaceId" to bigNamespaceId, "name" to "view_4001"),
                 ),

@@ -35,6 +35,7 @@ class CommitLockCallSitesTest {
     private val acquire = "acquireCatalog" + "CommitLock("
     private val lockedWrite = "inLocked" + "Write("
     private val writeBatchCall = "write" + "Batch("
+    private val inTransactionCall = "in" + "Transaction("
 
     private fun sources(): Sequence<Pair<String, List<String>>> =
         Files.walk(main).asSequence()
@@ -135,7 +136,18 @@ class CommitLockCallSitesTest {
                                         ?: "<no path in: $call>"
                                 "$name.${enclosingFunction(lines, i)}[writeBatch]" to path
                             }
-                    (lockedSites + batchSites).asSequence()
+                    val txSites =
+                        lines.withIndex()
+                            .filter { (_, l) -> isCode(l) && inTransactionCall in l }
+                            .mapNotNull { (i, _) ->
+                                val call = callText(lines, i, inTransactionCall)
+                                if ("commitLock" !in call) return@mapNotNull null
+                                val path =
+                                    Regex("""CommitLockPath\.(\w+)""").find(call)?.groupValues?.get(1)
+                                        ?: "<no path in: $call>"
+                                "$name.${enclosingFunction(lines, i)}[inTransaction]" to path
+                            }
+                    (lockedSites + batchSites + txSites).asSequence()
                 }
                 .toList()
                 .sortedBy { it.first }
