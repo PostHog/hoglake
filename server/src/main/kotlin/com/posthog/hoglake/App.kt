@@ -199,7 +199,7 @@ class App private constructor(
     }
 
     private val viewService by lazy {
-        ViewService(jdbi, collidingNames)
+        ViewService(jdbi, collidingNames, cfg.commitLockTimeoutMs)
     }
 
     private val tableCreationService by lazy {

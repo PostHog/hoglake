@@ -485,6 +485,21 @@ interface MetadataDb {
         promoteStatsFence: Boolean = false,
         block: MetadataTxBuilder.() -> Unit,
     ): List<MetadataResult>
+
+    /**
+     * Run a read-then-write operation inside a single commit-locked database
+     * transaction on engines that support interactive transactions
+     * ([PostgresMetadataDb]). On stateless single-request engines (SQLite over
+     * HTTP), this is a pass-through and [writeBatch] enforces declarative
+     * optimistic guards.
+     */
+    fun <T> inLockedWrite(
+        catalog: String,
+        commitLock: CommitLockPath,
+        commitLockTimeoutMs: Long = 0,
+        promoteStatsFence: Boolean = false,
+        block: () -> T,
+    ): T = block()
 }
 
 /**
@@ -498,10 +513,24 @@ class PostgresMetadataDb(
 ) : MetadataDb {
     override val dialect: SqlDialect = PostgresSqlDialect
 
-    private val queryDeadlineNanos = ThreadLocal<Long?>()
+    private data class BoundTx(
+        val handle: Handle,
+        val catalog: String,
+        val catalogId: Long,
+        val commitLock: CommitLockPath,
+    )
 
-    override fun resolveCatalogId(catalog: String): Long =
-        jdbi.withHandleUnchecked { h -> CatalogRepo.require(h, catalog).catalogId }
+    private val queryDeadlineNanos = ThreadLocal<Long?>()
+    private val boundTx = ThreadLocal<BoundTx?>()
+
+    override fun resolveCatalogId(catalog: String): Long {
+        val active = boundTx.get()
+        if (active != null) {
+            if (active.catalog == catalog) return active.catalogId
+            return CatalogRepo.require(active.handle, catalog).catalogId
+        }
+        return jdbi.withHandleUnchecked { h -> CatalogRepo.require(h, catalog).catalogId }
+    }
 
     override fun <T> withDeadline(
         deadlineNanos: Long,
@@ -538,6 +567,11 @@ class PostgresMetadataDb(
         params: Map<String, Any?>,
     ): MetadataResult {
         val normalized = normalizePlainSelect(sql)
+        val active = boundTx.get()
+        if (active != null) {
+            applyPgDeadline(active.handle)
+            return executeQuery(active.handle, normalized, params)
+        }
         return if (queryDeadlineNanos.get() != null) {
             jdbi.inTransactionUnchecked { h ->
                 applyPgDeadline(h)
@@ -554,6 +588,13 @@ class PostgresMetadataDb(
     ): List<MetadataResult> {
         val batch = MetadataReadBatch().apply(block)
         require(batch.size > 0) { "readBatch requires at least one statement" }
+        val active = boundTx.get()
+        if (active != null) {
+            return batch.statements.map { st ->
+                applyPgDeadline(active.handle)
+                executeQuery(active.handle, st.sql, st.params)
+            }
+        }
         return jdbi.inTransactionUnchecked(TransactionIsolationLevel.REPEATABLE_READ) { h ->
             batch.statements.map { st ->
                 applyPgDeadline(h)
@@ -574,6 +615,22 @@ class PostgresMetadataDb(
     ): List<MetadataResult> {
         val tx = MetadataTxBuilder().apply(block)
         require(tx.size > 0) { "writeBatch requires at least one statement" }
+        val active = boundTx.get()
+        if (active != null) {
+            require(active.catalog == catalog) {
+                "nested writeBatch catalog '$catalog' does not match active locked catalog '${active.catalog}'"
+            }
+            if (commitLock != null) {
+                require(active.commitLock == commitLock) {
+                    "nested writeBatch commitLock $commitLock does not match active ${active.commitLock}"
+                }
+            }
+            require(!promoteStatsFence) {
+                "nested writeBatch cannot acquire promoteStatsFence; pass it to inLockedWrite or acquire on handle"
+            }
+            applyPgDeadline(active.handle)
+            return executeTxOnHandle(active.handle, tx)
+        }
         return inTransaction(
             catalog = catalog,
             commitLock = commitLock,
@@ -581,6 +638,30 @@ class PostgresMetadataDb(
             promoteStatsFence = promoteStatsFence,
         ) { h ->
             executeTxOnHandle(h, tx)
+        }
+    }
+
+    override fun <T> inLockedWrite(
+        catalog: String,
+        commitLock: CommitLockPath,
+        commitLockTimeoutMs: Long,
+        promoteStatsFence: Boolean,
+        block: () -> T,
+    ): T {
+        check(boundTx.get() == null) { "nested inLockedWrite is not supported" }
+        return inTransactionWithCatalog(
+            catalog = catalog,
+            commitLock = commitLock,
+            commitLockTimeoutMs = commitLockTimeoutMs,
+            promoteStatsFence = promoteStatsFence,
+        ) { h, lockedCatalogId ->
+            val cid = checkNotNull(lockedCatalogId) { "commitLock requires resolved catalogId" }
+            boundTx.set(BoundTx(h, catalog, cid, commitLock))
+            try {
+                block()
+            } finally {
+                boundTx.remove()
+            }
         }
     }
 
@@ -596,19 +677,51 @@ class PostgresMetadataDb(
         promoteStatsFence: Boolean = false,
         block: (Handle) -> T,
     ): T =
-        try {
+        inTransactionWithCatalog(
+            catalog = catalog,
+            commitLock = commitLock,
+            commitLockTimeoutMs = commitLockTimeoutMs,
+            promoteStatsFence = promoteStatsFence,
+        ) { h, _ -> block(h) }
+
+    /**
+     * Resolves [catalog] once before acquiring any commit lock, then re-checks
+     * that the exact locked `catalog_id` still exists once the lock is granted
+     * so a drop-and-recreate under the same name while queued fails with 404
+     * rather than running unprotected against the new catalog id.
+     */
+    private fun <T> inTransactionWithCatalog(
+        catalog: String,
+        commitLock: CommitLockPath? = null,
+        commitLockTimeoutMs: Long = 0,
+        promoteStatsFence: Boolean = false,
+        block: (Handle, Long?) -> T,
+    ): T {
+        check(boundTx.get() == null) { "nested inTransaction inside inLockedWrite is not supported" }
+        return try {
             jdbi.inTransactionUnchecked { h ->
                 applyPgDeadline(h)
+                var lockedCatalogId: Long? = null
                 if (commitLock != null || promoteStatsFence) {
                     val cat = CatalogRepo.require(h, catalog)
+                    lockedCatalogId = cat.catalogId
                     if (commitLock != null) {
                         acquireCommitLock(h, cat.catalogId, cat.name, commitLock, commitLockTimeoutMs)
+                        val stillPresent =
+                            h.createQuery("SELECT 1 FROM hog_catalog WHERE catalog_id = :cid")
+                                .bind("cid", cat.catalogId)
+                                .mapTo(Int::class.javaObjectType)
+                                .findOne()
+                                .isPresent
+                        if (!stillPresent) {
+                            throw CatalogRepo.droppedWhileQueued(cat.catalogId)
+                        }
                     }
                     if (promoteStatsFence) {
                         Locks.acquirePromoteStatsFence(h, cat.catalogId)
                     }
                 }
-                block(h)
+                block(h, lockedCatalogId)
             }
         } catch (e: UnableToExecuteStatementException) {
             if (Pg.isCatalogForeignKeyViolation(e)) {
@@ -616,6 +729,7 @@ class PostgresMetadataDb(
             }
             throw e
         }
+    }
 
     private fun acquireCommitLock(
         handle: Handle,
