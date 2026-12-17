@@ -403,6 +403,7 @@ class MetadataDbUploadBackend(
         val d = db.dialect
         val predicate = candidatePredicate(d)
         val boundId = d.bindUuid(id)
+        var notQualified: HoglakeException.CommitConflict? = null
         return try {
             db.writeBatch(catalog, "upload-sweep") {
                 affectOne(
@@ -418,7 +419,11 @@ class MetadataDbUploadBackend(
                         "uploadId" to boundId,
                         "retention" to ledgerRetentionSeconds,
                     ),
-                ) { CandidateNotQualified() }
+                ) {
+                    HoglakeException.CommitConflict("upload candidate no longer qualifies").also {
+                        notQualified = it
+                    }
+                }
                 execute(
                     """
                     INSERT INTO hog_file_removal (catalog_id, path, file_kind, reason, scheduled_at)
@@ -450,13 +455,10 @@ class MetadataDbUploadBackend(
                 )
             }
             1
-        } catch (_: CandidateNotQualified) {
-            0
+        } catch (e: HoglakeException.CommitConflict) {
+            if (e === notQualified) 0 else throw e
         }
     }
-
-    private class CandidateNotQualified :
-        HoglakeException.CommitConflict("upload candidate no longer qualifies")
 
     private fun mapClaim(row: MetadataRow): UploadClaim =
         UploadClaim(
