@@ -574,7 +574,29 @@ class PostgresMetadataDb(
     ): List<MetadataResult> {
         val tx = MetadataTxBuilder().apply(block)
         require(tx.size > 0) { "writeBatch requires at least one statement" }
-        return try {
+        return inTransaction(
+            catalog = catalog,
+            commitLock = commitLock,
+            commitLockTimeoutMs = commitLockTimeoutMs,
+            promoteStatsFence = promoteStatsFence,
+        ) { h ->
+            executeTxOnHandle(h, tx)
+        }
+    }
+
+    /**
+     * Run [block] inside a single PostgreSQL transaction on [jdbi] with the
+     * active query deadline, optional commit lock / promote stats fence, and
+     * catalog foreign-key violation mapping to [HoglakeException.NotFound].
+     */
+    internal fun <T> inTransaction(
+        catalog: String,
+        commitLock: CommitLockPath? = null,
+        commitLockTimeoutMs: Long = 0,
+        promoteStatsFence: Boolean = false,
+        block: (Handle) -> T,
+    ): T =
+        try {
             jdbi.inTransactionUnchecked { h ->
                 applyPgDeadline(h)
                 if (commitLock != null || promoteStatsFence) {
@@ -586,7 +608,7 @@ class PostgresMetadataDb(
                         Locks.acquirePromoteStatsFence(h, cat.catalogId)
                     }
                 }
-                executeTxOnHandle(h, tx)
+                block(h)
             }
         } catch (e: UnableToExecuteStatementException) {
             if (Pg.isCatalogForeignKeyViolation(e)) {
@@ -594,7 +616,6 @@ class PostgresMetadataDb(
             }
             throw e
         }
-    }
 
     private fun acquireCommitLock(
         handle: Handle,

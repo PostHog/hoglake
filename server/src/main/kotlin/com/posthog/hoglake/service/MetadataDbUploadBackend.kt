@@ -1,13 +1,16 @@
 package com.posthog.hoglake.service
 
-import com.posthog.hoglake.db.DbEngine
 import com.posthog.hoglake.db.MetadataDb
 import com.posthog.hoglake.db.MetadataRow
+import com.posthog.hoglake.db.PostgresMetadataDb
 import com.posthog.hoglake.db.SqlDialect
-import com.posthog.hoglake.db.StringArrayParam
 import com.posthog.hoglake.model.HoglakeException
+import com.posthog.hoglake.model.NamespaceContainment
+import com.posthog.hoglake.model.NamespaceInfo
 import com.posthog.hoglake.model.pathStaysUnder
+import com.posthog.hoglake.persistence.CatalogRepo
 import com.posthog.hoglake.store.NamespaceFence
+import org.jdbi.v3.core.Handle
 import java.util.UUID
 
 /**
@@ -15,9 +18,15 @@ import java.util.UUID
  * and `hog_file_removal` schema.
  *
  * Implements the full upload-claim state machine (`claim`, `renew`, `abandon`,
- * `scheduleExpired`) identically on PostgreSQL and converged SQLite. Optional
- * [resolveDataPath] and [verifyClaimPath] hooks let Hoglite enforce its
- * trusted manifest `data_path` placement without duplicating the state machine.
+ * `scheduleExpired`) across PostgreSQL and converged SQLite. Optional
+ * [resolveDataPath] and [verifyClaimPath] hooks let embedded single-tenant
+ * backends enforce placement `data_path` without duplicating the state machine.
+ *
+ * On PostgreSQL, claim/renew/abandon run in a single JDBI transaction without
+ * taking the per-catalog commit lock, using two-statement `upload_id`-ordered
+ * row locking (`PG_LOCK_OWNER_CLAIMS_SQL` / `PG_LOCK_OWNER_PATHS_SQL` followed
+ * by `PG_RENEW_SQL` / `PG_ABANDON_SQL`) so concurrent renewals do not deadlock
+ * or re-check rewritten rows quadratically.
  */
 class MetadataDbUploadBackend(
     private val db: MetadataDb,
@@ -41,7 +50,9 @@ class MetadataDbUploadBackend(
         namespaceFence: NamespaceFence?,
     ): UploadClaim =
         UploadProtocol.audited("upload_claim", catalog) {
-            UploadProtocol.validateKind(kind)
+            if (db is PostgresMetadataDb) {
+                return@audited claimPg(db, catalog, id, owner, prefix, kind, namespaceFence)
+            }
             val catalogId = db.resolveCatalogId(catalog)
             val d = db.dialect
             val catRes =
@@ -51,6 +62,7 @@ class MetadataDbUploadBackend(
                     mapOf("catalogId" to catalogId, "catalog" to catalog),
                 )
             val catRow = catRes.firstRow() ?: throw HoglakeException.NotFound("catalog '$catalog'")
+            UploadProtocol.validateKind(kind)
             val rowPath = catRow.string("data_path")
             val dataPath =
                 resolveServedDataPath?.invoke(catalog, rowPath, catRes.servedDataPath)
@@ -97,21 +109,107 @@ class MetadataDbUploadBackend(
             val claim =
                 results[readIdx].firstRow()?.let(::mapClaim)
                     ?: throw HoglakeException.NotFound("upload '$id'")
-            UploadProtocol.verifyClaimIdentity(claim, owner, normalized, kind)
-            if (!verifyClaimPath(catalog, dataPath, claim) || !pathStaysUnder(claim.path, "$normalized/")) {
-                throw HoglakeException.CommitConflict(
-                    "upload '$id' has a stored path outside its prefix or the catalog data_path; " +
-                        "claim a new upload id",
-                )
-            }
+            verifyStoredClaim(catalog, id, owner, normalized, kind, dataPath, claim)
             claim
         }
+
+    private fun claimPg(
+        pg: PostgresMetadataDb,
+        catalog: String,
+        id: UUID,
+        owner: UUID,
+        prefix: String,
+        kind: String,
+        namespaceFence: NamespaceFence?,
+    ): UploadClaim =
+        pg.inTransaction(catalog) { h ->
+            val cat = CatalogRepo.require(h, catalog)
+            UploadProtocol.validateKind(kind)
+            if (namespaceFence != null) {
+                val fencedNs =
+                    h.createQuery(
+                        """
+                        SELECT namespace_id, name, contained_field, contained_value, contained_org
+                        FROM hog_namespace
+                        WHERE catalog_id = :catalogId AND namespace_id = :namespaceId AND NOT dropped
+                        FOR SHARE
+                        """,
+                    )
+                        .bind("catalogId", cat.catalogId)
+                        .bind("namespaceId", namespaceFence.expectedNamespaceId)
+                        .map { rs, _ ->
+                            val field = rs.getString("contained_field")
+                            val containment =
+                                if (field == null) {
+                                    null
+                                } else {
+                                    NamespaceContainment(
+                                        field = field,
+                                        value = rs.getLong("contained_value"),
+                                        org = rs.getString("contained_org"),
+                                    )
+                                }
+                            NamespaceInfo(
+                                namespaceId = rs.getLong("namespace_id"),
+                                name = rs.getString("name"),
+                                containment = containment,
+                            )
+                        }
+                        .findOne()
+                        .orElseThrow { HoglakeException.Forbidden("access denied") }
+                namespaceFence.check(fencedNs)
+            }
+            val dataPath = resolveDataPath(catalog, cat.dataPath)
+            val (normalized, path) = UploadProtocol.buildUploadTarget(prefix, kind, dataPath)
+            h.createUpdate(
+                """
+                INSERT INTO hog_upload (catalog_id, upload_id, owner, prefix, path, file_kind)
+                VALUES (:catalog, :id, :owner, :prefix, :path, :kind)
+                ON CONFLICT (catalog_id, upload_id) DO NOTHING
+                """,
+            ).bind("catalog", cat.catalogId).bind("id", id).bind("owner", owner)
+                .bind("prefix", normalized).bind("path", path).bind("kind", kind).execute()
+            val claim =
+                h.createQuery(
+                    """
+                    SELECT upload_id, owner, prefix, path, file_kind, state, expires_at
+                    FROM hog_upload
+                    WHERE catalog_id = :catalog AND upload_id = :id
+                    """,
+                ).bind("catalog", cat.catalogId).bind("id", id).map(pgClaimMapper).one()
+            verifyStoredClaim(catalog, id, owner, normalized, kind, dataPath, claim)
+            claim
+        }
+
+    private fun verifyStoredClaim(
+        catalog: String,
+        id: UUID,
+        owner: UUID,
+        normalized: String,
+        kind: String,
+        dataPath: String,
+        claim: UploadClaim,
+    ) {
+        UploadProtocol.verifyClaimIdentity(claim, owner, normalized, kind)
+        if (!verifyClaimPath(catalog, dataPath, claim) || !pathStaysUnder(claim.path, "$normalized/")) {
+            throw HoglakeException.CommitConflict(
+                "upload '$id' has a stored path outside its prefix or the catalog data_path; " +
+                    "claim a new upload id",
+            )
+        }
+    }
 
     override fun renew(
         catalog: String,
         owner: UUID,
     ): Int =
         UploadProtocol.audited("upload_renew", catalog) {
+            if (db is PostgresMetadataDb) {
+                return@audited db.inTransaction(catalog) { h ->
+                    val catalogId = CatalogRepo.require(h, catalog).catalogId
+                    renewClaimsPg(h, catalogId, owner)
+                }
+            }
             val catalogId = db.resolveCatalogId(catalog)
             val d = db.dialect
             val boundOwner = d.bindUuid(owner)
@@ -123,42 +221,18 @@ class MetadataDbUploadBackend(
                         mapOf("catalogId" to catalogId, "catalog" to catalog),
                     ) { HoglakeException.NotFound("catalog '$catalog'") }
                     updateIdx =
-                        if (d.engine == DbEngine.POSTGRES) {
-                            // Lock active claims in upload_id order and update ONLY the locked
-                            // rows so newly inserted claims cannot be touched out of lock order.
-                            execute(
-                                """
-                                WITH locked AS (
-                                    SELECT upload_id FROM hog_upload
-                                     WHERE catalog_id = :catalogId AND owner = :owner AND state = 'active'
-                                     ORDER BY upload_id
-                                     FOR NO KEY UPDATE
-                                )
-                                UPDATE hog_upload u
-                                   SET expires_at = ${d.nowPlusSecondsSql("ttl")}
-                                  FROM locked
-                                 WHERE u.catalog_id = :catalogId AND u.upload_id = locked.upload_id
-                                """,
-                                mapOf(
-                                    "catalogId" to catalogId,
-                                    "owner" to boundOwner,
-                                    "ttl" to CLAIM_TTL_SECONDS,
-                                ),
-                            )
-                        } else {
-                            execute(
-                                """
-                                UPDATE hog_upload
-                                   SET expires_at = ${d.nowPlusSecondsSql("ttl")}
-                                 WHERE catalog_id = :catalogId AND owner = :owner AND state = 'active'
-                                """,
-                                mapOf(
-                                    "catalogId" to catalogId,
-                                    "owner" to boundOwner,
-                                    "ttl" to CLAIM_TTL_SECONDS,
-                                ),
-                            )
-                        }
+                        execute(
+                            """
+                            UPDATE hog_upload
+                               SET expires_at = ${d.nowPlusSecondsSql("ttl")}
+                             WHERE catalog_id = :catalogId AND owner = :owner AND state = 'active'
+                            """,
+                            mapOf(
+                                "catalogId" to catalogId,
+                                "owner" to boundOwner,
+                                "ttl" to CLAIM_TTL_SECONDS,
+                            ),
+                        )
                 }
             results[updateIdx].affected.toInt()
         }
@@ -169,8 +243,23 @@ class MetadataDbUploadBackend(
         paths: List<String>,
     ): Int =
         UploadProtocol.audited("upload_abandon", catalog) {
-            UploadProtocol.validateAbandonPaths(paths)
+            if (db is PostgresMetadataDb) {
+                return@audited db.inTransaction(catalog) { h ->
+                    val catalogId = CatalogRepo.require(h, catalog).catalogId
+                    UploadProtocol.validateAbandonPaths(paths)
+                    if (paths.isEmpty()) return@inTransaction 0
+                    val ids =
+                        h.createQuery(PG_LOCK_OWNER_PATHS_SQL)
+                            .bind("catalog", catalogId)
+                            .bind("owner", owner)
+                            .bindArray("paths", String::class.java, paths)
+                            .mapTo(UUID::class.java)
+                            .list()
+                    updateLockedPg(h, catalogId, PG_ABANDON_SQL, ids)
+                }
+            }
             val catalogId = db.resolveCatalogId(catalog)
+            UploadProtocol.validateAbandonPaths(paths)
             if (paths.isEmpty()) {
                 db.query(
                     catalog,
@@ -189,54 +278,26 @@ class MetadataDbUploadBackend(
                         "SELECT COUNT(*) FROM hog_catalog WHERE catalog_id = :catalogId AND name = :catalog",
                         mapOf("catalogId" to catalogId, "catalog" to catalog),
                     ) { HoglakeException.NotFound("catalog '$catalog'") }
-                    if (d.engine == DbEngine.POSTGRES) {
-                        // Lock all matching rows for the entire request in catalog-wide
-                        // upload_id order and update ONLY those locked rows in one statement.
+                    for (chunk in distinctPaths.chunked(PATH_IN_CHUNK_SIZE)) {
+                        val params =
+                            buildMap<String, Any?>(chunk.size + 2) {
+                                put("catalogId", catalogId)
+                                put("owner", boundOwner)
+                                chunk.forEachIndexed { i, p -> put("p$i", p) }
+                            }
+                        val placeholders = chunk.indices.joinToString(", ") { ":p$it" }
                         updateIndices +=
                             execute(
                                 """
-                                WITH locked AS (
-                                    SELECT upload_id FROM hog_upload
-                                     WHERE catalog_id = :catalogId
-                                       AND owner = :owner
-                                       AND state = 'active'
-                                       AND path = ANY(:paths)
-                                     ORDER BY upload_id
-                                     FOR NO KEY UPDATE
-                                )
-                                UPDATE hog_upload u
+                                UPDATE hog_upload
                                    SET state = 'abandoned'
-                                  FROM locked
-                                 WHERE u.catalog_id = :catalogId AND u.upload_id = locked.upload_id
+                                 WHERE catalog_id = :catalogId
+                                   AND owner = :owner
+                                   AND state = 'active'
+                                   AND path IN ($placeholders)
                                 """,
-                                mapOf(
-                                    "catalogId" to catalogId,
-                                    "owner" to boundOwner,
-                                    "paths" to StringArrayParam(distinctPaths),
-                                ),
+                                params,
                             )
-                    } else {
-                        for (chunk in distinctPaths.chunked(PATH_IN_CHUNK_SIZE)) {
-                            val params =
-                                buildMap<String, Any?>(chunk.size + 2) {
-                                    put("catalogId", catalogId)
-                                    put("owner", boundOwner)
-                                    chunk.forEachIndexed { i, p -> put("p$i", p) }
-                                }
-                            val placeholders = chunk.indices.joinToString(", ") { ":p$it" }
-                            updateIndices +=
-                                execute(
-                                    """
-                                    UPDATE hog_upload
-                                       SET state = 'abandoned'
-                                     WHERE catalog_id = :catalogId
-                                       AND owner = :owner
-                                       AND state = 'active'
-                                       AND path IN ($placeholders)
-                                    """,
-                                    params,
-                                )
-                        }
                     }
                 }
             updateIndices.sumOf { results[it].affected.toInt() }
@@ -276,9 +337,36 @@ class MetadataDbUploadBackend(
                     throw HoglakeException.NotFound("catalog '$catalog'")
                 }
                 val candidateIds = readResults[1].rows.map { it.uuid("upload_id") }
-                candidateIds.sumOf { id -> fenceAndQueue(catalog, catalogId, id) }
+                if (db is PostgresMetadataDb) {
+                    candidateIds.sumOf { id ->
+                        db.inTransaction(catalog) { h -> fenceAndQueuePg(h, catalogId, id) }
+                    }
+                } else {
+                    candidateIds.sumOf { id -> fenceAndQueue(catalog, catalogId, id) }
+                }
             }
         }
+
+    private fun fenceAndQueuePg(
+        h: Handle,
+        catalogId: Long,
+        id: UUID,
+    ): Int {
+        val fenced =
+            h.createQuery(
+                """
+                UPDATE hog_upload SET state = 'abandoned', last_scheduled_at = now()
+                WHERE catalog_id = :catalog AND upload_id = :id AND $PG_CANDIDATE_PREDICATE
+                RETURNING path, file_kind
+                """,
+            ).bind("catalog", catalogId).bind("id", id).bind("retention", ledgerRetentionSeconds)
+                .map { rs, _ -> rs.getString("path") to rs.getString("file_kind") }
+                .findOne().orElse(null) ?: return 0
+        val (path, kind) = fenced
+        h.createUpdate(PG_QUEUE_ABANDONED_UPLOAD_SQL)
+            .bind("catalog", catalogId).bind("path", path).bind("kind", kind).execute()
+        return 1
+    }
 
     private fun fenceAndQueue(
         catalog: String,
@@ -288,6 +376,7 @@ class MetadataDbUploadBackend(
         val d = db.dialect
         val predicate = candidatePredicate(d)
         val boundId = d.bindUuid(id)
+        val notQualified = HoglakeException.CommitConflict("upload candidate no longer qualifies")
         return try {
             db.writeBatch(catalog, "upload-sweep") {
                 affectOne(
@@ -303,7 +392,7 @@ class MetadataDbUploadBackend(
                         "uploadId" to boundId,
                         "retention" to ledgerRetentionSeconds,
                     ),
-                ) { NOT_QUALIFIED }
+                ) { notQualified }
                 execute(
                     """
                     INSERT INTO hog_file_removal (catalog_id, path, file_kind, reason, scheduled_at)
@@ -336,7 +425,7 @@ class MetadataDbUploadBackend(
             }
             1
         } catch (e: HoglakeException.CommitConflict) {
-            if (e === NOT_QUALIFIED) 0 else throw e
+            if (e === notQualified) 0 else throw e
         }
     }
 
@@ -351,10 +440,115 @@ class MetadataDbUploadBackend(
             expiresAt = row.instant("expires_at"),
         )
 
-    private companion object {
+    internal companion object {
         private const val CLAIM_TTL_SECONDS: Long = 24L * 60L * 60L
         private const val PATH_IN_CHUNK_SIZE: Int = 200
-        private val NOT_QUALIFIED = HoglakeException.CommitConflict("upload candidate no longer qualifies")
+
+        private const val PG_CANDIDATE_PREDICATE =
+            """
+            ((state = 'active' AND expires_at <= now())
+             OR (state = 'abandoned'
+                 AND (last_scheduled_at IS NULL
+                      OR last_scheduled_at <= now() - make_interval(secs => :retention))))
+            """
+
+        /**
+         * Locks the active claims of `:owner` in `upload_id` order and returns
+         * their ids (`FOR NO KEY UPDATE`). EXPLAINed directly by
+         * `UploadLockPlanIntegrationTest`.
+         */
+        internal const val PG_LOCK_OWNER_CLAIMS_SQL: String =
+            """
+            SELECT upload_id FROM hog_upload
+            WHERE catalog_id = :catalog AND owner = :owner AND state = 'active'
+            ORDER BY upload_id
+            FOR NO KEY UPDATE
+            """
+
+        /**
+         * Locks the active claims of `:owner` among `:paths` in `upload_id`
+         * order (`FOR NO KEY UPDATE`). EXPLAINed by
+         * `UploadLockPlanIntegrationTest`.
+         */
+        internal const val PG_LOCK_OWNER_PATHS_SQL: String =
+            """
+            SELECT upload_id FROM hog_upload
+            WHERE catalog_id = :catalog AND owner = :owner AND path = ANY(:paths) AND state = 'active'
+            ORDER BY upload_id
+            FOR NO KEY UPDATE
+            """
+
+        /**
+         * Pushes out the expiry of the locked claims `:ids` via the primary
+         * key. Kept as a separate statement after [PG_LOCK_OWNER_CLAIMS_SQL] so
+         * concurrent renewals of one owner do not re-check rewritten rows
+         * quadratically. EXPLAINed by `UploadLockPlanIntegrationTest`.
+         */
+        internal const val PG_RENEW_SQL: String =
+            """
+            UPDATE hog_upload SET expires_at = now() + interval '24 hours'
+            WHERE catalog_id = :catalog AND upload_id = ANY(:ids)
+            """
+
+        /**
+         * Fences the locked claims `:ids` via the primary key, like
+         * [PG_RENEW_SQL]. EXPLAINed by `UploadLockPlanIntegrationTest`.
+         */
+        internal const val PG_ABANDON_SQL: String =
+            """
+            UPDATE hog_upload SET state = 'abandoned'
+            WHERE catalog_id = :catalog AND upload_id = ANY(:ids)
+            """
+
+        /**
+         * Reclaim insert for a fenced upload claim on PostgreSQL. EXPLAINed by
+         * `V16FileRemovalPathIndexMigrationIntegrationTest`.
+         */
+        internal const val PG_QUEUE_ABANDONED_UPLOAD_SQL: String =
+            """
+            INSERT INTO hog_file_removal (catalog_id, path, file_kind, reason)
+            SELECT :catalog, :path, :kind, 'trino_upload'
+            WHERE NOT EXISTS (SELECT 1 FROM hog_file_removal
+                    WHERE catalog_id = :catalog AND path = :path AND drained_at IS NULL)
+              AND NOT EXISTS (SELECT 1 FROM hog_data_file
+                    WHERE catalog_id = :catalog AND path = :path)
+              AND NOT EXISTS (SELECT 1 FROM hog_delete_file
+                    WHERE catalog_id = :catalog AND path = :path)
+            """
+
+        private val pgClaimMapper =
+            org.jdbi.v3.core.mapper.RowMapper { rs, _ ->
+                UploadClaim(
+                    rs.getObject("upload_id", UUID::class.java),
+                    rs.getObject("owner", UUID::class.java),
+                    rs.getString("prefix"),
+                    rs.getString("path"),
+                    rs.getString("file_kind"),
+                    rs.getString("state"),
+                    rs.getTimestamp("expires_at").toInstant(),
+                )
+            }
+
+        internal fun renewClaimsPg(
+            h: Handle,
+            catalogId: Long,
+            owner: UUID,
+        ): Int {
+            val ids =
+                h.createQuery(PG_LOCK_OWNER_CLAIMS_SQL).bind("catalog", catalogId).bind("owner", owner)
+                    .mapTo(UUID::class.java).list()
+            return updateLockedPg(h, catalogId, PG_RENEW_SQL, ids)
+        }
+
+        private fun updateLockedPg(
+            h: Handle,
+            catalogId: Long,
+            sql: String,
+            ids: List<UUID>,
+        ): Int {
+            if (ids.isEmpty()) return 0
+            return h.createUpdate(sql).bind("catalog", catalogId).bindArray("ids", UUID::class.java, ids).execute()
+        }
 
         private fun candidatePredicate(d: SqlDialect): String =
             """

@@ -4,7 +4,7 @@ import com.posthog.hoglake.Database
 import com.posthog.hoglake.commit.CommitService
 import com.posthog.hoglake.service.CleanupService
 import com.posthog.hoglake.service.ExpiryService
-import com.posthog.hoglake.service.UploadService
+import com.posthog.hoglake.service.MetadataDbUploadBackend
 import com.posthog.hoglake.testing.PgTestSupport
 import org.assertj.core.api.Assertions.assertThat
 import org.jdbi.v3.core.Handle
@@ -360,7 +360,7 @@ class V16FileRemovalPathIndexMigrationIntegrationTest {
                 h.execute("SET LOCAL max_parallel_workers_per_gather = 0")
                 h.createQuery(
                     "EXPLAIN (ANALYZE, BUFFERS, TIMING false, COSTS false, SUMMARY false) " +
-                        UploadService.QUEUE_ABANDONED_UPLOAD_SQL,
+                        MetadataDbUploadBackend.PG_QUEUE_ABANDONED_UPLOAD_SQL,
                 )
                     .bind("catalog", catalogId)
                     .bind("path", "s3://v16/abandoned/upload.parquet")
