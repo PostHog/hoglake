@@ -2,13 +2,22 @@ package com.posthog.hoglake.service
 
 import com.posthog.hoglake.model.ChangeKind
 import com.posthog.hoglake.model.HoglakeException
+import com.posthog.hoglake.persistence.CatalogRepo
+import com.posthog.hoglake.persistence.CommitLockPath
+import com.posthog.hoglake.persistence.Locks
+import com.posthog.hoglake.persistence.SnapshotRepo
 import com.posthog.hoglake.testing.PgTestSupport
 import org.assertj.core.api.Assertions.assertThat
 import org.assertj.core.api.Assertions.assertThatThrownBy
+import org.jdbi.v3.core.kotlin.withHandleUnchecked
 import org.junit.jupiter.api.AfterAll
 import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.TestInstance
+import java.time.Instant
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 /**
  * View lifecycle: create/get/list/drop as DDL commits with typed
@@ -134,5 +143,70 @@ class ViewServiceIntegrationTest {
         assertThatThrownBy { views.create(cat, "bad", "v", "") }
             .isInstanceOf(HoglakeException.Validation::class.java)
         assertThat(catalogs.getCatalog(cat).headSnapshotId).isEqualTo(head)
+    }
+
+    @Test
+    fun `view DDL queued behind commit lock stamps monotonic clock_timestamp`() {
+        catalogs.createNamespace(cat, "clock")
+        val catId = catalogs.getCatalog(cat).catalogId
+        val executor = Executors.newSingleThreadExecutor()
+        try {
+            db.jdbi.open().use { holder ->
+                holder.begin()
+                Locks.acquireCatalogCommitLock(holder, catId, cat, CommitLockPath.COMMIT)
+                val queued =
+                    executor.submit<com.posthog.hoglake.model.ViewInfo> {
+                        views.create(cat, "clock", "queued_v", "SELECT 1")
+                    }
+                // Let the queued view transaction begin and block on the commit lock
+                // before the holder advances a snapshot with a later wall-clock time.
+                Thread.sleep(250)
+                val alloc = CatalogRepo.allocateSnapshot(holder, catId)
+                SnapshotRepo.insert(holder, catId, alloc.snapshotId, alloc.schemaVersion, "holder", "advance")
+                holder.commit()
+
+                val created = queued.get(10, TimeUnit.SECONDS)
+                val viewSnap = checkNotNull(created.createdSnapshotId)
+                val times =
+                    db.jdbi.withHandleUnchecked { h ->
+                        h.createQuery(
+                            "SELECT snapshot_id, snapshot_time FROM hog_snapshot " +
+                                "WHERE catalog_id = :cid AND snapshot_id IN (:s1, :s2)",
+                        ).bind("cid", catId).bind("s1", alloc.snapshotId).bind("s2", viewSnap)
+                            .map { rs, _ -> rs.getLong("snapshot_id") to rs.getTimestamp("snapshot_time").toInstant() }
+                            .list().toMap()
+                    }
+                val holderTime: Instant = checkNotNull(times[alloc.snapshotId])
+                val viewTime: Instant = checkNotNull(times[viewSnap])
+                assertThat(viewSnap).isGreaterThan(alloc.snapshotId)
+                assertThat(viewTime).isAfterOrEqualTo(holderTime)
+            }
+        } finally {
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun `concurrent replace racing replace serializes cleanly`() {
+        catalogs.createNamespace(cat, "race")
+        views.create(cat, "race", "v", "SELECT 0")
+        val threads = 6
+        val gate = CountDownLatch(1)
+        val pool = Executors.newFixedThreadPool(threads)
+        try {
+            val futures =
+                (1..threads).map { i ->
+                    pool.submit<com.posthog.hoglake.model.ViewInfo> {
+                        gate.await(5, TimeUnit.SECONDS)
+                        views.create(cat, "race", "v", "SELECT $i", replace = true)
+                    }
+                }
+            gate.countDown()
+            val results = futures.map { it.get(10, TimeUnit.SECONDS) }
+            assertThat(results).hasSize(threads)
+            assertThat(views.get(cat, "race", "v").sql).startsWith("SELECT ")
+        } finally {
+            pool.shutdownNow()
+        }
     }
 }

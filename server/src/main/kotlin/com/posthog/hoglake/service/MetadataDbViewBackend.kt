@@ -40,111 +40,77 @@ class MetadataDbViewBackend(
     ): ViewInfo =
         ViewProtocol.auditedCreate(catalog, namespace, name, dialect, author, message, replace) {
             ViewProtocol.validateCreate(name, sql, dialect, replace, expectedViewUuid, expectedDialect)
-            val catalogId = db.resolveCatalogId(catalog)
-            val d = db.dialect
-            val ns = resolveLiveNamespace(catalog, catalogId, namespace)
-            namespaceFence?.check(ns)
+            db.inLockedWrite(catalog, commitLock = CommitLockPath.DDL) {
+                val catalogId = db.resolveCatalogId(catalog)
+                val d = db.dialect
+                val ns = resolveLiveNamespace(catalog, catalogId, namespace)
+                namespaceFence?.check(ns)
 
-            val (viewCandidates, tableCandidates) = loadRelationCandidates(catalog, catalogId, ns.namespaceId, name)
-            val existing =
-                if (replace) {
-                    NameResolution.resolve(
-                        "view",
-                        name,
-                        viewCandidates,
-                        NameResolution.inNamespace(ns.name),
-                    ) { it.name }
-                } else {
-                    null
-                }
-            ViewProtocol.checkReplaceExpectations(
-                namespace,
-                name,
-                existing?.viewUuid,
-                existing?.dialect,
-                expectedViewUuid,
-                expectedDialect,
-            )
-            checkViewNameFree(
-                catalog = catalog,
-                ns = ns,
-                name = name,
-                viewCandidates = viewCandidates,
-                tableCandidates = tableCandidates,
-                selfViewId = existing?.viewId,
-            )
-
-            val newUuid = UUID.randomUUID()
-            val selfViewId = existing?.viewId ?: -1L
-            var allocIdx = -1
-            val results =
-                db.writeBatch(
-                    catalog,
-                    "view-create",
-                    replay = WriteReplay.DDL,
-                    commitLock = CommitLockPath.DDL,
-                ) {
-                    if (d.forUpdate().isNotEmpty()) {
-                        query(
-                            """
-                            SELECT catalog_id FROM hog_catalog
-                             WHERE catalog_id = :catalogId AND name = :catalog${d.forUpdate()}
-                            """,
-                            mapOf("catalogId" to catalogId, "catalog" to catalog),
-                        )
-                    }
-                    expectOne(
-                        "SELECT COUNT(*) FROM hog_catalog WHERE catalog_id = :catalogId AND name = :catalog",
-                        mapOf("catalogId" to catalogId, "catalog" to catalog),
-                    ) { HoglakeException.NotFound("catalog '$catalog'") }
-
-                    if (namespaceFence != null) {
-                        MetadataDbFences.addNamespaceFence(this, d, catalogId, namespaceFence)
+                val (viewCandidates, tableCandidates) = loadRelationCandidates(catalog, catalogId, ns.namespaceId, name)
+                val existing =
+                    if (replace) {
+                        NameResolution.resolve(
+                            "view",
+                            name,
+                            viewCandidates,
+                            NameResolution.inNamespace(ns.name),
+                        ) { it.name }
                     } else {
-                        expectOne(
-                            """
-                            SELECT COUNT(*) FROM hog_namespace
-                             WHERE catalog_id = :catalogId
-                               AND namespace_id = :nsId
-                               AND dropped = ${d.boolLit(false)}
-                            """,
-                            mapOf("catalogId" to catalogId, "nsId" to ns.namespaceId),
-                        ) { HoglakeException.NotFound("namespace '$namespace' in catalog '$catalog'") }
+                        null
                     }
+                ViewProtocol.checkReplaceExpectations(
+                    namespace,
+                    name,
+                    existing?.viewUuid,
+                    existing?.dialect,
+                    expectedViewUuid,
+                    expectedDialect,
+                )
+                checkViewNameFree(
+                    catalog = catalog,
+                    ns = ns,
+                    name = name,
+                    viewCandidates = viewCandidates,
+                    tableCandidates = tableCandidates,
+                    selfViewId = existing?.viewId,
+                )
 
-                    // Exact duplicate guard against other live views.
-                    expectZero(
-                        """
-                        SELECT COUNT(*) FROM hog_view
-                         WHERE catalog_id = :catalogId
-                           AND namespace_id = :nsId
-                           AND name = :name
-                           AND end_snapshot IS NULL
-                           AND view_id <> :selfViewId
-                        """,
-                        mapOf(
-                            "catalogId" to catalogId,
-                            "nsId" to ns.namespaceId,
-                            "name" to name,
-                            "selfViewId" to selfViewId,
-                        ),
+                val newUuid = UUID.randomUUID()
+                val selfViewId = existing?.viewId ?: -1L
+                var allocIdx = -1
+                val results =
+                    db.writeBatch(
+                        catalog,
+                        "view-create",
+                        replay = WriteReplay.DDL,
+                        commitLock = CommitLockPath.DDL,
                     ) {
-                        if (replace && existing == null) {
-                            HoglakeException.CommitConflict(
-                                "view '$namespace.$name' appeared concurrently during replace",
-                            )
-                        } else {
-                            CollidingNames.viewExists(name, ns.name)
-                        }
-                    }
+                        expectOne(
+                            "SELECT COUNT(*) FROM hog_catalog WHERE catalog_id = :catalogId AND name = :catalog",
+                            mapOf("catalogId" to catalogId, "catalog" to catalog),
+                        ) { HoglakeException.NotFound("catalog '$catalog'") }
 
-                    if (collidingNames.refuse) {
+                        if (namespaceFence != null) {
+                            MetadataDbFences.addNamespaceFence(this, d, catalogId, namespaceFence)
+                        } else {
+                            expectOne(
+                                """
+                                SELECT COUNT(*) FROM hog_namespace
+                                 WHERE catalog_id = :catalogId
+                                   AND namespace_id = :nsId
+                                   AND dropped = ${d.boolLit(false)}
+                                """,
+                                mapOf("catalogId" to catalogId, "nsId" to ns.namespaceId),
+                            ) { HoglakeException.NotFound("namespace '$namespace' in catalog '$catalog'") }
+                        }
+
+                        // Exact duplicate guard against other live views.
                         expectZero(
                             """
                             SELECT COUNT(*) FROM hog_view
                              WHERE catalog_id = :catalogId
                                AND namespace_id = :nsId
-                               AND ${d.foldedEquals("name", "name")}
+                               AND name = :name
                                AND end_snapshot IS NULL
                                AND view_id <> :selfViewId
                             """,
@@ -154,56 +120,104 @@ class MetadataDbViewBackend(
                                 "name" to name,
                                 "selfViewId" to selfViewId,
                             ),
-                        ) { CollidingNames.viewExists(name, ns.name) }
-                        expectZero(
-                            """
-                            SELECT COUNT(*) FROM hog_table_version
-                             WHERE catalog_id = :catalogId
-                               AND namespace_id = :nsId
-                               AND ${d.foldedEquals("name", "name")}
-                               AND end_snapshot IS NULL
-                            """,
-                            mapOf(
-                                "catalogId" to catalogId,
-                                "nsId" to ns.namespaceId,
-                                "name" to name,
-                            ),
-                        ) { CollidingNames.tableExists(name, ns.name) }
-                    }
-
-                    if (replace && existing != null) {
-                        if (expectedViewUuid != null) {
-                            expectOne(
-                                """
-                                SELECT COUNT(*) FROM hog_view
-                                 WHERE catalog_id = :catalogId
-                                   AND view_id = :viewId
-                                   AND end_snapshot IS NULL
-                                   AND view_uuid = :expectedUuid
-                                """,
-                                mapOf(
-                                    "catalogId" to catalogId,
-                                    "viewId" to existing.viewId,
-                                    "expectedUuid" to d.bindUuid(expectedViewUuid),
-                                ),
-                            ) {
+                        ) {
+                            if (replace && existing == null) {
                                 HoglakeException.CommitConflict(
-                                    "view '$namespace.$name' expected_view_uuid mismatch",
+                                    "view '$namespace.$name' appeared concurrently during replace",
                                 )
+                            } else {
+                                CollidingNames.viewExists(name, ns.name)
                             }
                         }
-                        if (expectedDialect != null) {
+
+                        if (collidingNames.refuse) {
                             expectZero(
                                 """
                                 SELECT COUNT(*) FROM hog_view
                                  WHERE catalog_id = :catalogId
-                                   AND view_id = :viewId
+                                   AND namespace_id = :nsId
+                                   AND ${d.foldedEquals("name", "name")}
+                                   AND end_snapshot IS NULL
+                                   AND view_id <> :selfViewId
+                                """,
+                                mapOf(
+                                    "catalogId" to catalogId,
+                                    "nsId" to ns.namespaceId,
+                                    "name" to name,
+                                    "selfViewId" to selfViewId,
+                                ),
+                            ) { CollidingNames.viewExists(name, ns.name) }
+                            expectZero(
+                                """
+                                SELECT COUNT(*) FROM hog_table_version
+                                 WHERE catalog_id = :catalogId
+                                   AND namespace_id = :nsId
+                                   AND ${d.foldedEquals("name", "name")}
+                                   AND end_snapshot IS NULL
+                                """,
+                                mapOf(
+                                    "catalogId" to catalogId,
+                                    "nsId" to ns.namespaceId,
+                                    "name" to name,
+                                ),
+                            ) { CollidingNames.tableExists(name, ns.name) }
+                        }
+
+                        if (replace && existing != null) {
+                            if (expectedViewUuid != null) {
+                                expectOne(
+                                    """
+                                    SELECT COUNT(*) FROM hog_view
+                                     WHERE catalog_id = :catalogId
+                                       AND view_id = :viewId
+                                       AND end_snapshot IS NULL
+                                       AND view_uuid = :expectedUuid
+                                    """,
+                                    mapOf(
+                                        "catalogId" to catalogId,
+                                        "viewId" to existing.viewId,
+                                        "expectedUuid" to d.bindUuid(expectedViewUuid),
+                                    ),
+                                ) {
+                                    HoglakeException.CommitConflict(
+                                        "view '$namespace.$name' expected_view_uuid mismatch",
+                                    )
+                                }
+                            }
+                            if (expectedDialect != null) {
+                                expectZero(
+                                    """
+                                    SELECT COUNT(*) FROM hog_view
+                                     WHERE catalog_id = :catalogId
+                                       AND view_id = :viewId
+                                       AND end_snapshot IS NULL
+                                       AND lower(dialect) <> lower(:expectedDialect)
+                                    """,
+                                    mapOf(
+                                        "catalogId" to catalogId,
+                                        "viewId" to existing.viewId,
+                                        "expectedDialect" to expectedDialect,
+                                    ),
+                                ) {
+                                    HoglakeException.CommitConflict(
+                                        "view '$namespace.$name' dialect mismatch",
+                                    )
+                                }
+                            }
+                        } else if (replace && expectedDialect != null) {
+                            expectZero(
+                                """
+                                SELECT COUNT(*) FROM hog_view
+                                 WHERE catalog_id = :catalogId
+                                   AND namespace_id = :nsId
+                                   AND ${d.foldedEquals("name", "name")}
                                    AND end_snapshot IS NULL
                                    AND lower(dialect) <> lower(:expectedDialect)
                                 """,
                                 mapOf(
                                     "catalogId" to catalogId,
-                                    "viewId" to existing.viewId,
+                                    "nsId" to ns.namespaceId,
+                                    "name" to name,
                                     "expectedDialect" to expectedDialect,
                                 ),
                             ) {
@@ -212,135 +226,109 @@ class MetadataDbViewBackend(
                                 )
                             }
                         }
-                    } else if (replace && expectedDialect != null) {
-                        expectZero(
+
+                        affectOne(
                             """
-                            SELECT COUNT(*) FROM hog_view
-                             WHERE catalog_id = :catalogId
-                               AND namespace_id = :nsId
-                               AND ${d.foldedEquals("name", "name")}
-                               AND end_snapshot IS NULL
-                               AND lower(dialect) <> lower(:expectedDialect)
+                            UPDATE hog_catalog
+                               SET last_snapshot_id = last_snapshot_id + 1,
+                                   schema_version = schema_version + 1,
+                                   next_view_id = next_view_id + 1
+                             WHERE catalog_id = :catalogId AND name = :catalog
                             """,
+                            mapOf("catalogId" to catalogId, "catalog" to catalog),
+                        ) { HoglakeException.NotFound("catalog '$catalog'") }
+
+                        execute(
+                            monotonicSnapshotInsertSql(d.clockNowSql()),
                             mapOf(
                                 "catalogId" to catalogId,
-                                "nsId" to ns.namespaceId,
-                                "name" to name,
-                                "expectedDialect" to expectedDialect,
+                                "author" to (author ?: TypedNull.VARCHAR),
+                                "message" to (message ?: TypedNull.VARCHAR),
                             ),
-                        ) {
-                            HoglakeException.CommitConflict(
-                                "view '$namespace.$name' dialect mismatch",
+                        )
+
+                        if (existing != null) {
+                            execute(
+                                """
+                                INSERT INTO hog_snapshot_change (catalog_id, snapshot_id, kind, object_id)
+                                SELECT catalog_id, last_snapshot_id, :kind, :viewId
+                                  FROM hog_catalog
+                                 WHERE catalog_id = :catalogId
+                                """,
+                                mapOf(
+                                    "catalogId" to catalogId,
+                                    "kind" to ChangeKind.VIEW_DROPPED.wire,
+                                    "viewId" to existing.viewId,
+                                ),
                             )
+                            affectOne(
+                                """
+                                UPDATE hog_view
+                                   SET end_snapshot = (
+                                       SELECT last_snapshot_id FROM hog_catalog WHERE catalog_id = :catalogId
+                                   )
+                                 WHERE catalog_id = :catalogId
+                                   AND view_id = :viewId
+                                   AND end_snapshot IS NULL
+                                """,
+                                mapOf("catalogId" to catalogId, "viewId" to existing.viewId),
+                            ) {
+                                HoglakeException.CommitConflict(
+                                    "view '$namespace.$name' changed concurrently during replace",
+                                )
+                            }
                         }
-                    }
 
-                    affectOne(
-                        """
-                        UPDATE hog_catalog
-                           SET last_snapshot_id = last_snapshot_id + 1,
-                               schema_version = schema_version + 1,
-                               next_view_id = next_view_id + 1
-                         WHERE catalog_id = :catalogId AND name = :catalog
-                        """,
-                        mapOf("catalogId" to catalogId, "catalog" to catalog),
-                    ) { HoglakeException.NotFound("catalog '$catalog'") }
-
-                    execute(
-                        """
-                        INSERT INTO hog_snapshot
-                            (catalog_id, snapshot_id, snapshot_time, schema_version, author, commit_message)
-                        SELECT catalog_id, last_snapshot_id, ${d.nowSql()}, schema_version, :author, :message
-                          FROM hog_catalog
-                         WHERE catalog_id = :catalogId
-                        """,
-                        mapOf(
-                            "catalogId" to catalogId,
-                            "author" to (author ?: TypedNull.VARCHAR),
-                            "message" to (message ?: TypedNull.VARCHAR),
-                        ),
-                    )
-
-                    if (existing != null) {
                         execute(
                             """
                             INSERT INTO hog_snapshot_change (catalog_id, snapshot_id, kind, object_id)
-                            SELECT catalog_id, last_snapshot_id, :kind, :viewId
+                            SELECT catalog_id, last_snapshot_id, :kind, next_view_id - 1
+                              FROM hog_catalog
+                             WHERE catalog_id = :catalogId
+                            """,
+                            mapOf("catalogId" to catalogId, "kind" to ChangeKind.VIEW_CREATED.wire),
+                        )
+
+                        execute(
+                            """
+                            INSERT INTO hog_view
+                                (catalog_id, view_id, view_uuid, namespace_id, name, dialect, sql, begin_snapshot)
+                            SELECT catalog_id, next_view_id - 1, :viewUuid, :nsId, :name, :dialect, :sql,
+                                   last_snapshot_id
                               FROM hog_catalog
                              WHERE catalog_id = :catalogId
                             """,
                             mapOf(
                                 "catalogId" to catalogId,
-                                "kind" to ChangeKind.VIEW_DROPPED.wire,
-                                "viewId" to existing.viewId,
+                                "viewUuid" to d.bindUuid(newUuid),
+                                "nsId" to ns.namespaceId,
+                                "name" to name,
+                                "dialect" to dialect,
+                                "sql" to sql,
                             ),
                         )
-                        affectOne(
-                            """
-                            UPDATE hog_view
-                               SET end_snapshot = (
-                                   SELECT last_snapshot_id FROM hog_catalog WHERE catalog_id = :catalogId
-                               )
-                             WHERE catalog_id = :catalogId
-                               AND view_id = :viewId
-                               AND end_snapshot IS NULL
-                            """,
-                            mapOf("catalogId" to catalogId, "viewId" to existing.viewId),
-                        ) {
-                            HoglakeException.CommitConflict(
-                                "view '$namespace.$name' changed concurrently during replace",
+
+                        allocIdx =
+                            query(
+                                """
+                                SELECT last_snapshot_id, next_view_id - 1 AS view_id
+                                  FROM hog_catalog
+                                 WHERE catalog_id = :catalogId
+                                """,
+                                mapOf("catalogId" to catalogId),
                             )
-                        }
                     }
 
-                    execute(
-                        """
-                        INSERT INTO hog_snapshot_change (catalog_id, snapshot_id, kind, object_id)
-                        SELECT catalog_id, last_snapshot_id, :kind, next_view_id - 1
-                          FROM hog_catalog
-                         WHERE catalog_id = :catalogId
-                        """,
-                        mapOf("catalogId" to catalogId, "kind" to ChangeKind.VIEW_CREATED.wire),
-                    )
-
-                    execute(
-                        """
-                        INSERT INTO hog_view
-                            (catalog_id, view_id, view_uuid, namespace_id, name, dialect, sql, begin_snapshot)
-                        SELECT catalog_id, next_view_id - 1, :viewUuid, :nsId, :name, :dialect, :sql, last_snapshot_id
-                          FROM hog_catalog
-                         WHERE catalog_id = :catalogId
-                        """,
-                        mapOf(
-                            "catalogId" to catalogId,
-                            "viewUuid" to d.bindUuid(newUuid),
-                            "nsId" to ns.namespaceId,
-                            "name" to name,
-                            "dialect" to dialect,
-                            "sql" to sql,
-                        ),
-                    )
-
-                    allocIdx =
-                        query(
-                            """
-                            SELECT last_snapshot_id, next_view_id - 1 AS view_id
-                              FROM hog_catalog
-                             WHERE catalog_id = :catalogId
-                            """,
-                            mapOf("catalogId" to catalogId),
-                        )
-                }
-
-            val allocRow = results[allocIdx].singleRow()
-            ViewInfo(
-                viewId = allocRow.long("view_id"),
-                viewUuid = newUuid,
-                namespace = ns.name,
-                name = name,
-                dialect = dialect,
-                sql = sql,
-            ).withCreatedSnapshotId(allocRow.long("last_snapshot_id"))
+                val allocRow = results[allocIdx].singleRow()
+                ViewInfo(
+                    viewId = allocRow.long("view_id"),
+                    viewUuid = newUuid,
+                    namespace = ns.name,
+                    name = name,
+                    dialect = dialect,
+                    sql = sql,
+                ).withCreatedSnapshotId(allocRow.long("last_snapshot_id"))
+            }
         }
 
     override fun get(
@@ -654,132 +642,119 @@ class MetadataDbViewBackend(
     ): CommitResult =
         ViewProtocol.auditedDrop(catalog, namespace, name, author, message) {
             requireOperationMetadata(author, message)
-            val catalogId = db.resolveCatalogId(catalog)
-            val d = db.dialect
-            val ns = resolveLiveNamespace(catalog, catalogId, namespace)
-            namespaceFence?.check(ns)
-            val candidates =
-                db.query(
-                    catalog,
-                    """
-                    SELECT view_id, view_uuid, name, dialect
-                      FROM hog_view
-                     WHERE catalog_id = :catalogId
-                       AND namespace_id = :nsId
-                       AND ${d.foldedEquals("name", "name")}
-                       AND end_snapshot IS NULL
-                     ${d.exactFirstOrderBy("name", "name", NameResolution.CANDIDATE_LIMIT)}
-                    """,
-                    mapOf("catalogId" to catalogId, "nsId" to ns.namespaceId, "name" to name),
-                ).rows.map(::mapViewHeader)
-            val view =
-                NameResolution.resolve("view", name, candidates, NameResolution.inNamespace(ns.name)) { it.name }
-                    ?: throw HoglakeException.NotFound("view '$namespace.$name' in catalog '$catalog'")
-            ViewProtocol.checkDropExpectedUuid(namespace, name, view.viewUuid, expectedViewUuid)
+            db.inLockedWrite(catalog, commitLock = CommitLockPath.DROP) {
+                val catalogId = db.resolveCatalogId(catalog)
+                val d = db.dialect
+                val ns = resolveLiveNamespace(catalog, catalogId, namespace)
+                namespaceFence?.check(ns)
+                val candidates =
+                    db.query(
+                        catalog,
+                        """
+                        SELECT view_id, view_uuid, name, dialect
+                          FROM hog_view
+                         WHERE catalog_id = :catalogId
+                           AND namespace_id = :nsId
+                           AND ${d.foldedEquals("name", "name")}
+                           AND end_snapshot IS NULL
+                         ${d.exactFirstOrderBy("name", "name", NameResolution.CANDIDATE_LIMIT)}
+                        """,
+                        mapOf("catalogId" to catalogId, "nsId" to ns.namespaceId, "name" to name),
+                    ).rows.map(::mapViewHeader)
+                val view =
+                    NameResolution.resolve("view", name, candidates, NameResolution.inNamespace(ns.name)) { it.name }
+                        ?: throw HoglakeException.NotFound("view '$namespace.$name' in catalog '$catalog'")
+                ViewProtocol.checkDropExpectedUuid(namespace, name, view.viewUuid, expectedViewUuid)
 
-            var allocIdx = -1
-            val results =
-                db.writeBatch(
-                    catalog,
-                    "view-drop",
-                    replay = WriteReplay.DDL,
-                    commitLock = CommitLockPath.DROP,
-                ) {
-                    if (d.forUpdate().isNotEmpty()) {
-                        query(
+                var allocIdx = -1
+                val results =
+                    db.writeBatch(
+                        catalog,
+                        "view-drop",
+                        replay = WriteReplay.DDL,
+                        commitLock = CommitLockPath.DROP,
+                    ) {
+                        expectOne(
+                            "SELECT COUNT(*) FROM hog_catalog WHERE catalog_id = :catalogId AND name = :catalog",
+                            mapOf("catalogId" to catalogId, "catalog" to catalog),
+                        ) { HoglakeException.NotFound("catalog '$catalog'") }
+                        if (namespaceFence != null) {
+                            MetadataDbFences.addNamespaceFence(this, d, catalogId, namespaceFence)
+                        }
+                        if (expectedViewUuid != null) {
+                            expectOne(
+                                """
+                                SELECT COUNT(*) FROM hog_view
+                                 WHERE catalog_id = :catalogId
+                                   AND view_id = :viewId
+                                   AND end_snapshot IS NULL
+                                   AND view_uuid = :expectedUuid
+                                """,
+                                mapOf(
+                                    "catalogId" to catalogId,
+                                    "viewId" to view.viewId,
+                                    "expectedUuid" to d.bindUuid(expectedViewUuid),
+                                ),
+                            ) { HoglakeException.CommitConflict("view '$namespace.$name' expected_view_uuid mismatch") }
+                        }
+                        affectOne(
                             """
-                            SELECT catalog_id FROM hog_catalog
-                             WHERE catalog_id = :catalogId AND name = :catalog${d.forUpdate()}
+                            UPDATE hog_catalog
+                               SET last_snapshot_id = last_snapshot_id + 1,
+                                   schema_version = schema_version + 1
+                             WHERE catalog_id = :catalogId AND name = :catalog
                             """,
                             mapOf("catalogId" to catalogId, "catalog" to catalog),
-                        )
-                    }
-                    expectOne(
-                        "SELECT COUNT(*) FROM hog_catalog WHERE catalog_id = :catalogId AND name = :catalog",
-                        mapOf("catalogId" to catalogId, "catalog" to catalog),
-                    ) { HoglakeException.NotFound("catalog '$catalog'") }
-                    if (namespaceFence != null) {
-                        MetadataDbFences.addNamespaceFence(this, d, catalogId, namespaceFence)
-                    }
-                    if (expectedViewUuid != null) {
-                        expectOne(
-                            """
-                            SELECT COUNT(*) FROM hog_view
-                             WHERE catalog_id = :catalogId
-                               AND view_id = :viewId
-                               AND end_snapshot IS NULL
-                               AND view_uuid = :expectedUuid
-                            """,
+                        ) { HoglakeException.NotFound("catalog '$catalog'") }
+                        execute(
+                            monotonicSnapshotInsertSql(d.clockNowSql()),
                             mapOf(
                                 "catalogId" to catalogId,
-                                "viewId" to view.viewId,
-                                "expectedUuid" to d.bindUuid(expectedViewUuid),
+                                "author" to (author ?: TypedNull.VARCHAR),
+                                "message" to (message ?: TypedNull.VARCHAR),
                             ),
-                        ) { HoglakeException.CommitConflict("view '$namespace.$name' expected_view_uuid mismatch") }
-                    }
-                    affectOne(
-                        """
-                        UPDATE hog_catalog
-                           SET last_snapshot_id = last_snapshot_id + 1,
-                               schema_version = schema_version + 1
-                         WHERE catalog_id = :catalogId AND name = :catalog
-                        """,
-                        mapOf("catalogId" to catalogId, "catalog" to catalog),
-                    ) { HoglakeException.NotFound("catalog '$catalog'") }
-                    execute(
-                        """
-                        INSERT INTO hog_snapshot
-                            (catalog_id, snapshot_id, snapshot_time, schema_version, author, commit_message)
-                        SELECT catalog_id, last_snapshot_id, ${d.nowSql()}, schema_version, :author, :message
-                          FROM hog_catalog
-                         WHERE catalog_id = :catalogId
-                        """,
-                        mapOf(
-                            "catalogId" to catalogId,
-                            "author" to (author ?: TypedNull.VARCHAR),
-                            "message" to (message ?: TypedNull.VARCHAR),
-                        ),
-                    )
-                    execute(
-                        """
-                        INSERT INTO hog_snapshot_change (catalog_id, snapshot_id, kind, object_id)
-                        SELECT catalog_id, last_snapshot_id, :kind, :viewId
-                          FROM hog_catalog
-                         WHERE catalog_id = :catalogId
-                        """,
-                        mapOf(
-                            "catalogId" to catalogId,
-                            "kind" to ChangeKind.VIEW_DROPPED.wire,
-                            "viewId" to view.viewId,
-                        ),
-                    )
-                    affectOne(
-                        """
-                        UPDATE hog_view
-                           SET end_snapshot = (
-                               SELECT last_snapshot_id FROM hog_catalog WHERE catalog_id = :catalogId
-                           )
-                         WHERE catalog_id = :catalogId
-                           AND view_id = :viewId
-                           AND end_snapshot IS NULL
-                        """,
-                        mapOf("catalogId" to catalogId, "viewId" to view.viewId),
-                    ) { HoglakeException.NotFound("view '$namespace.$name' in catalog '$catalog'") }
-                    allocIdx =
-                        query(
+                        )
+                        execute(
                             """
-                            SELECT last_snapshot_id, schema_version
+                            INSERT INTO hog_snapshot_change (catalog_id, snapshot_id, kind, object_id)
+                            SELECT catalog_id, last_snapshot_id, :kind, :viewId
                               FROM hog_catalog
                              WHERE catalog_id = :catalogId
                             """,
-                            mapOf("catalogId" to catalogId),
+                            mapOf(
+                                "catalogId" to catalogId,
+                                "kind" to ChangeKind.VIEW_DROPPED.wire,
+                                "viewId" to view.viewId,
+                            ),
                         )
-                }
-            val row = results[allocIdx].singleRow()
-            CommitResult(
-                snapshotId = row.long("last_snapshot_id"),
-                schemaVersion = row.long("schema_version"),
-            ).withDroppedObjectUuid(view.viewUuid)
+                        affectOne(
+                            """
+                            UPDATE hog_view
+                               SET end_snapshot = (
+                                   SELECT last_snapshot_id FROM hog_catalog WHERE catalog_id = :catalogId
+                               )
+                             WHERE catalog_id = :catalogId
+                               AND view_id = :viewId
+                               AND end_snapshot IS NULL
+                            """,
+                            mapOf("catalogId" to catalogId, "viewId" to view.viewId),
+                        ) { HoglakeException.NotFound("view '$namespace.$name' in catalog '$catalog'") }
+                        allocIdx =
+                            query(
+                                """
+                                SELECT last_snapshot_id, schema_version
+                                  FROM hog_catalog
+                                 WHERE catalog_id = :catalogId
+                                """,
+                                mapOf("catalogId" to catalogId),
+                            )
+                    }
+                val row = results[allocIdx].singleRow()
+                CommitResult(
+                    snapshotId = row.long("last_snapshot_id"),
+                    schemaVersion = row.long("schema_version"),
+                ).withDroppedObjectUuid(view.viewUuid)
+            }
         }
 
     override fun rename(
@@ -794,163 +769,139 @@ class MetadataDbViewBackend(
     ): ViewInfo =
         ViewProtocol.auditedRename(catalog, namespace, name, newName, author, message) {
             Identifiers.validate("view", newName)
-            val catalogId = db.resolveCatalogId(catalog)
-            val d = db.dialect
-            val ns = resolveLiveNamespace(catalog, catalogId, namespace)
-            namespaceFence?.check(ns)
+            db.inLockedWrite(catalog, commitLock = CommitLockPath.DDL) {
+                val catalogId = db.resolveCatalogId(catalog)
+                val d = db.dialect
+                val ns = resolveLiveNamespace(catalog, catalogId, namespace)
+                namespaceFence?.check(ns)
 
-            val sqlCol =
-                if (maxResponseBytes != null) {
-                    val nameBytes = d.byteLength(":newName")
-                    val dialectBytes = d.byteLength("dialect")
-                    val sqlBytes = d.byteLength("sql")
-                    "CASE WHEN $nameBytes + $dialectBytes + $sqlBytes > :budget THEN NULL ELSE sql END AS sql"
-                } else {
-                    "sql"
-                }
-            val findParams =
-                buildMap<String, Any?> {
-                    put("catalogId", catalogId)
-                    put("nsId", ns.namespaceId)
-                    put("name", name)
+                val sqlCol =
                     if (maxResponseBytes != null) {
-                        put("newName", newName)
-                        put(
-                            "budget",
-                            (maxResponseBytes.toLong() - ViewResponseBudget.MIN_VIEW_JSON_OVERHEAD).coerceAtLeast(1L),
-                        )
-                    }
-                }
-            val findResults =
-                db.readBatch(catalog) {
-                    if (namespaceFence != null) {
-                        query(
-                            """
-                            SELECT namespace_id, name, contained_field, contained_value, contained_org
-                              FROM hog_namespace
-                             WHERE catalog_id = :catalogId
-                               AND namespace_id = :nsId
-                               AND dropped = ${d.boolLit(false)}
-                            """,
-                            mapOf("catalogId" to catalogId, "nsId" to ns.namespaceId),
-                        )
-                    }
-                    query(
-                        """
-                        SELECT view_id, view_uuid, name, dialect, $sqlCol
-                          FROM hog_view
-                         WHERE catalog_id = :catalogId
-                           AND namespace_id = :nsId
-                           AND ${d.foldedEquals("name", "name")}
-                           AND end_snapshot IS NULL
-                         ${d.exactFirstOrderBy("name", "name", NameResolution.CANDIDATE_LIMIT)}
-                        """,
-                        findParams,
-                    )
-                }
-            val viewRows =
-                if (namespaceFence != null) {
-                    val rechecked =
-                        findResults[0].firstRow()?.let(MetadataDbFences::mapNamespace)
-                            ?: throw HoglakeException.Forbidden("access denied")
-                    namespaceFence.check(rechecked)
-                    findResults[1].rows
-                } else {
-                    findResults[0].rows
-                }
-            val matched =
-                NameResolution.resolve("view", name, viewRows, NameResolution.inNamespace(ns.name)) {
-                    it.string("name")
-                } ?: throw HoglakeException.NotFound("view '$namespace.$name' in catalog '$catalog'")
-            val sqlText =
-                matched.stringOrNull("sql")
-                    ?: throw HoglakeException.BackendResultTooLarge(
-                        "view metadata exceeds the dedicated read budget ($maxResponseBytes bytes)",
-                    )
-            val view =
-                ViewInfo(
-                    viewId = matched.long("view_id"),
-                    viewUuid = matched.uuid("view_uuid"),
-                    namespace = ns.name,
-                    name = matched.string("name"),
-                    dialect = matched.string("dialect"),
-                    sql = sqlText,
-                )
-            if (maxResponseBytes != null) {
-                ViewResponseBudget.checkRenamed(maxResponseBytes, view, newName)
-            }
-            if (view.name == newName) {
-                return@auditedRename view
-            }
-
-            val (targetViews, targetTables) = loadRelationCandidates(catalog, catalogId, ns.namespaceId, newName)
-            checkViewNameFree(
-                catalog = catalog,
-                ns = ns,
-                name = newName,
-                viewCandidates = targetViews,
-                tableCandidates = targetTables,
-                selfViewId = view.viewId,
-            )
-
-            val newUuid = UUID.randomUUID()
-            var allocIdx = -1
-            val results =
-                db.writeBatch(
-                    catalog,
-                    "view-rename",
-                    replay = WriteReplay.DDL,
-                    commitLock = CommitLockPath.DDL,
-                ) {
-                    if (d.forUpdate().isNotEmpty()) {
-                        query(
-                            """
-                            SELECT catalog_id FROM hog_catalog
-                             WHERE catalog_id = :catalogId AND name = :catalog${d.forUpdate()}
-                            """,
-                            mapOf("catalogId" to catalogId, "catalog" to catalog),
-                        )
-                    }
-                    expectOne(
-                        "SELECT COUNT(*) FROM hog_catalog WHERE catalog_id = :catalogId AND name = :catalog",
-                        mapOf("catalogId" to catalogId, "catalog" to catalog),
-                    ) { HoglakeException.NotFound("catalog '$catalog'") }
-                    if (namespaceFence != null) {
-                        MetadataDbFences.addNamespaceFence(this, d, catalogId, namespaceFence)
+                        val nameBytes = d.byteLength(":newName")
+                        val dialectBytes = d.byteLength("dialect")
+                        val sqlBytes = d.byteLength("sql")
+                        "CASE WHEN $nameBytes + $dialectBytes + $sqlBytes > :budget THEN NULL ELSE sql END AS sql"
                     } else {
-                        expectOne(
+                        "sql"
+                    }
+                val findParams =
+                    buildMap<String, Any?> {
+                        put("catalogId", catalogId)
+                        put("nsId", ns.namespaceId)
+                        put("name", name)
+                        if (maxResponseBytes != null) {
+                            put("newName", newName)
+                            put(
+                                "budget",
+                                (maxResponseBytes.toLong() - ViewResponseBudget.MIN_VIEW_JSON_OVERHEAD)
+                                    .coerceAtLeast(1L),
+                            )
+                        }
+                    }
+                val findResults =
+                    db.readBatch(catalog) {
+                        if (namespaceFence != null) {
+                            query(
+                                """
+                                SELECT namespace_id, name, contained_field, contained_value, contained_org
+                                  FROM hog_namespace
+                                 WHERE catalog_id = :catalogId
+                                   AND namespace_id = :nsId
+                                   AND dropped = ${d.boolLit(false)}
+                                """,
+                                mapOf("catalogId" to catalogId, "nsId" to ns.namespaceId),
+                            )
+                        }
+                        query(
                             """
-                            SELECT COUNT(*) FROM hog_namespace
+                            SELECT view_id, view_uuid, name, dialect, $sqlCol
+                              FROM hog_view
                              WHERE catalog_id = :catalogId
                                AND namespace_id = :nsId
-                               AND dropped = ${d.boolLit(false)}
+                               AND ${d.foldedEquals("name", "name")}
+                               AND end_snapshot IS NULL
+                             ${d.exactFirstOrderBy("name", "name", NameResolution.CANDIDATE_LIMIT)}
                             """,
-                            mapOf("catalogId" to catalogId, "nsId" to ns.namespaceId),
-                        ) { HoglakeException.NotFound("namespace '$namespace' in catalog '$catalog'") }
+                            findParams,
+                        )
                     }
-                    expectZero(
-                        """
-                        SELECT COUNT(*) FROM hog_view
-                         WHERE catalog_id = :catalogId
-                           AND namespace_id = :nsId
-                           AND name = :newName
-                           AND end_snapshot IS NULL
-                           AND view_id <> :selfViewId
-                        """,
-                        mapOf(
-                            "catalogId" to catalogId,
-                            "nsId" to ns.namespaceId,
-                            "newName" to newName,
-                            "selfViewId" to view.viewId,
-                        ),
-                    ) { CollidingNames.viewExists(newName, ns.name) }
-                    if (collidingNames.refuse) {
+                val viewRows =
+                    if (namespaceFence != null) {
+                        val rechecked =
+                            findResults[0].firstRow()?.let(MetadataDbFences::mapNamespace)
+                                ?: throw HoglakeException.Forbidden("access denied")
+                        namespaceFence.check(rechecked)
+                        findResults[1].rows
+                    } else {
+                        findResults[0].rows
+                    }
+                val matched =
+                    NameResolution.resolve("view", name, viewRows, NameResolution.inNamespace(ns.name)) {
+                        it.string("name")
+                    } ?: throw HoglakeException.NotFound("view '$namespace.$name' in catalog '$catalog'")
+                val sqlText =
+                    matched.stringOrNull("sql")
+                        ?: throw HoglakeException.BackendResultTooLarge(
+                            "view metadata exceeds the dedicated read budget ($maxResponseBytes bytes)",
+                        )
+                val view =
+                    ViewInfo(
+                        viewId = matched.long("view_id"),
+                        viewUuid = matched.uuid("view_uuid"),
+                        namespace = ns.name,
+                        name = matched.string("name"),
+                        dialect = matched.string("dialect"),
+                        sql = sqlText,
+                    )
+                if (maxResponseBytes != null) {
+                    ViewResponseBudget.checkRenamed(maxResponseBytes, view, newName)
+                }
+                if (view.name == newName) {
+                    return@inLockedWrite view
+                }
+
+                val (targetViews, targetTables) = loadRelationCandidates(catalog, catalogId, ns.namespaceId, newName)
+                checkViewNameFree(
+                    catalog = catalog,
+                    ns = ns,
+                    name = newName,
+                    viewCandidates = targetViews,
+                    tableCandidates = targetTables,
+                    selfViewId = view.viewId,
+                )
+
+                val newUuid = UUID.randomUUID()
+                var allocIdx = -1
+                val results =
+                    db.writeBatch(
+                        catalog,
+                        "view-rename",
+                        replay = WriteReplay.DDL,
+                        commitLock = CommitLockPath.DDL,
+                    ) {
+                        expectOne(
+                            "SELECT COUNT(*) FROM hog_catalog WHERE catalog_id = :catalogId AND name = :catalog",
+                            mapOf("catalogId" to catalogId, "catalog" to catalog),
+                        ) { HoglakeException.NotFound("catalog '$catalog'") }
+                        if (namespaceFence != null) {
+                            MetadataDbFences.addNamespaceFence(this, d, catalogId, namespaceFence)
+                        } else {
+                            expectOne(
+                                """
+                                SELECT COUNT(*) FROM hog_namespace
+                                 WHERE catalog_id = :catalogId
+                                   AND namespace_id = :nsId
+                                   AND dropped = ${d.boolLit(false)}
+                                """,
+                                mapOf("catalogId" to catalogId, "nsId" to ns.namespaceId),
+                            ) { HoglakeException.NotFound("namespace '$namespace' in catalog '$catalog'") }
+                        }
                         expectZero(
                             """
                             SELECT COUNT(*) FROM hog_view
                              WHERE catalog_id = :catalogId
                                AND namespace_id = :nsId
-                               AND ${d.foldedEquals("name", "newName")}
+                               AND name = :newName
                                AND end_snapshot IS NULL
                                AND view_id <> :selfViewId
                             """,
@@ -961,111 +912,123 @@ class MetadataDbViewBackend(
                                 "selfViewId" to view.viewId,
                             ),
                         ) { CollidingNames.viewExists(newName, ns.name) }
-                        expectZero(
+                        if (collidingNames.refuse) {
+                            expectZero(
+                                """
+                                SELECT COUNT(*) FROM hog_view
+                                 WHERE catalog_id = :catalogId
+                                   AND namespace_id = :nsId
+                                   AND ${d.foldedEquals("name", "newName")}
+                                   AND end_snapshot IS NULL
+                                   AND view_id <> :selfViewId
+                                """,
+                                mapOf(
+                                    "catalogId" to catalogId,
+                                    "nsId" to ns.namespaceId,
+                                    "newName" to newName,
+                                    "selfViewId" to view.viewId,
+                                ),
+                            ) { CollidingNames.viewExists(newName, ns.name) }
+                            expectZero(
+                                """
+                                SELECT COUNT(*) FROM hog_table_version
+                                 WHERE catalog_id = :catalogId
+                                   AND namespace_id = :nsId
+                                   AND ${d.foldedEquals("name", "newName")}
+                                   AND end_snapshot IS NULL
+                                """,
+                                mapOf(
+                                    "catalogId" to catalogId,
+                                    "nsId" to ns.namespaceId,
+                                    "newName" to newName,
+                                ),
+                            ) { CollidingNames.tableExists(newName, ns.name) }
+                        }
+                        affectOne(
                             """
-                            SELECT COUNT(*) FROM hog_table_version
+                            UPDATE hog_catalog
+                               SET last_snapshot_id = last_snapshot_id + 1,
+                                   schema_version = schema_version + 1,
+                                   next_view_id = next_view_id + 1
+                             WHERE catalog_id = :catalogId AND name = :catalog
+                            """,
+                            mapOf("catalogId" to catalogId, "catalog" to catalog),
+                        ) { HoglakeException.NotFound("catalog '$catalog'") }
+                        execute(
+                            monotonicSnapshotInsertSql(d.clockNowSql()),
+                            mapOf(
+                                "catalogId" to catalogId,
+                                "author" to (author ?: TypedNull.VARCHAR),
+                                "message" to (message ?: TypedNull.VARCHAR),
+                            ),
+                        )
+                        execute(
+                            """
+                            INSERT INTO hog_snapshot_change (catalog_id, snapshot_id, kind, object_id)
+                            SELECT catalog_id, last_snapshot_id, :kind, :viewId
+                              FROM hog_catalog
                              WHERE catalog_id = :catalogId
-                               AND namespace_id = :nsId
-                               AND ${d.foldedEquals("name", "newName")}
-                               AND end_snapshot IS NULL
                             """,
                             mapOf(
                                 "catalogId" to catalogId,
+                                "kind" to ChangeKind.VIEW_DROPPED.wire,
+                                "viewId" to view.viewId,
+                            ),
+                        )
+                        affectOne(
+                            """
+                            UPDATE hog_view
+                               SET end_snapshot = (
+                                   SELECT last_snapshot_id FROM hog_catalog WHERE catalog_id = :catalogId
+                               )
+                             WHERE catalog_id = :catalogId
+                               AND view_id = :viewId
+                               AND end_snapshot IS NULL
+                            """,
+                            mapOf("catalogId" to catalogId, "viewId" to view.viewId),
+                        ) { HoglakeException.NotFound("view '$namespace.$name' in catalog '$catalog'") }
+                        execute(
+                            """
+                            INSERT INTO hog_snapshot_change (catalog_id, snapshot_id, kind, object_id)
+                            SELECT catalog_id, last_snapshot_id, :kind, next_view_id - 1
+                              FROM hog_catalog
+                             WHERE catalog_id = :catalogId
+                            """,
+                            mapOf("catalogId" to catalogId, "kind" to ChangeKind.VIEW_CREATED.wire),
+                        )
+                        execute(
+                            """
+                            INSERT INTO hog_view
+                                (catalog_id, view_id, view_uuid, namespace_id, name, dialect, sql, begin_snapshot)
+                            SELECT catalog_id, next_view_id - 1, :viewUuid, :nsId,
+                                   :newName, :dialect, :sql, last_snapshot_id
+                              FROM hog_catalog
+                             WHERE catalog_id = :catalogId
+                            """,
+                            mapOf(
+                                "catalogId" to catalogId,
+                                "viewUuid" to d.bindUuid(newUuid),
                                 "nsId" to ns.namespaceId,
                                 "newName" to newName,
+                                "dialect" to view.dialect,
+                                "sql" to view.sql,
                             ),
-                        ) { CollidingNames.tableExists(newName, ns.name) }
-                    }
-                    affectOne(
-                        """
-                        UPDATE hog_catalog
-                           SET last_snapshot_id = last_snapshot_id + 1,
-                               schema_version = schema_version + 1,
-                               next_view_id = next_view_id + 1
-                         WHERE catalog_id = :catalogId AND name = :catalog
-                        """,
-                        mapOf("catalogId" to catalogId, "catalog" to catalog),
-                    ) { HoglakeException.NotFound("catalog '$catalog'") }
-                    execute(
-                        """
-                        INSERT INTO hog_snapshot
-                            (catalog_id, snapshot_id, snapshot_time, schema_version, author, commit_message)
-                        SELECT catalog_id, last_snapshot_id, ${d.nowSql()}, schema_version, :author, :message
-                          FROM hog_catalog
-                         WHERE catalog_id = :catalogId
-                        """,
-                        mapOf(
-                            "catalogId" to catalogId,
-                            "author" to (author ?: TypedNull.VARCHAR),
-                            "message" to (message ?: TypedNull.VARCHAR),
-                        ),
-                    )
-                    execute(
-                        """
-                        INSERT INTO hog_snapshot_change (catalog_id, snapshot_id, kind, object_id)
-                        SELECT catalog_id, last_snapshot_id, :kind, :viewId
-                          FROM hog_catalog
-                         WHERE catalog_id = :catalogId
-                        """,
-                        mapOf(
-                            "catalogId" to catalogId,
-                            "kind" to ChangeKind.VIEW_DROPPED.wire,
-                            "viewId" to view.viewId,
-                        ),
-                    )
-                    affectOne(
-                        """
-                        UPDATE hog_view
-                           SET end_snapshot = (
-                               SELECT last_snapshot_id FROM hog_catalog WHERE catalog_id = :catalogId
-                           )
-                         WHERE catalog_id = :catalogId
-                           AND view_id = :viewId
-                           AND end_snapshot IS NULL
-                        """,
-                        mapOf("catalogId" to catalogId, "viewId" to view.viewId),
-                    ) { HoglakeException.NotFound("view '$namespace.$name' in catalog '$catalog'") }
-                    execute(
-                        """
-                        INSERT INTO hog_snapshot_change (catalog_id, snapshot_id, kind, object_id)
-                        SELECT catalog_id, last_snapshot_id, :kind, next_view_id - 1
-                          FROM hog_catalog
-                         WHERE catalog_id = :catalogId
-                        """,
-                        mapOf("catalogId" to catalogId, "kind" to ChangeKind.VIEW_CREATED.wire),
-                    )
-                    execute(
-                        """
-                        INSERT INTO hog_view
-                            (catalog_id, view_id, view_uuid, namespace_id, name, dialect, sql, begin_snapshot)
-                        SELECT catalog_id, next_view_id - 1, :viewUuid, :nsId,
-                               :newName, :dialect, :sql, last_snapshot_id
-                          FROM hog_catalog
-                         WHERE catalog_id = :catalogId
-                        """,
-                        mapOf(
-                            "catalogId" to catalogId,
-                            "viewUuid" to d.bindUuid(newUuid),
-                            "nsId" to ns.namespaceId,
-                            "newName" to newName,
-                            "dialect" to view.dialect,
-                            "sql" to view.sql,
-                        ),
-                    )
-                    allocIdx =
-                        query(
-                            "SELECT next_view_id - 1 AS view_id FROM hog_catalog WHERE catalog_id = :catalogId",
-                            mapOf("catalogId" to catalogId),
                         )
-                }
-            ViewInfo(
-                viewId = results[allocIdx].singleRow().long("view_id"),
-                viewUuid = newUuid,
-                namespace = ns.name,
-                name = newName,
-                dialect = view.dialect,
-                sql = view.sql,
-            )
+                        allocIdx =
+                            query(
+                                "SELECT next_view_id - 1 AS view_id FROM hog_catalog WHERE catalog_id = :catalogId",
+                                mapOf("catalogId" to catalogId),
+                            )
+                    }
+                ViewInfo(
+                    viewId = results[allocIdx].singleRow().long("view_id"),
+                    viewUuid = newUuid,
+                    namespace = ns.name,
+                    name = newName,
+                    dialect = view.dialect,
+                    sql = view.sql,
+                )
+            }
         }
 
     private fun resolveLiveNamespace(
@@ -1178,6 +1141,34 @@ class MetadataDbViewBackend(
             name = row.string("name"),
             dialect = row.string("dialect"),
         )
+
+    private fun monotonicSnapshotInsertSql(clockSql: String): String =
+        """
+        INSERT INTO hog_snapshot
+            (catalog_id, snapshot_id, snapshot_time, schema_version, author, commit_message)
+        VALUES (
+            :catalogId,
+            (SELECT last_snapshot_id FROM hog_catalog WHERE catalog_id = :catalogId),
+            CASE
+                WHEN (SELECT snapshot_time FROM hog_snapshot
+                       WHERE catalog_id = :catalogId
+                         AND snapshot_id = (
+                             SELECT last_snapshot_id - 1 FROM hog_catalog
+                              WHERE catalog_id = :catalogId
+                         )) > $clockSql
+                THEN (SELECT snapshot_time FROM hog_snapshot
+                       WHERE catalog_id = :catalogId
+                         AND snapshot_id = (
+                             SELECT last_snapshot_id - 1 FROM hog_catalog
+                              WHERE catalog_id = :catalogId
+                         ))
+                ELSE $clockSql
+            END,
+            (SELECT schema_version FROM hog_catalog WHERE catalog_id = :catalogId),
+            :author,
+            :message
+        )
+        """
 
     private data class ViewHeader(
         val viewId: Long,
