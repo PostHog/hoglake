@@ -25,6 +25,12 @@ data class UploadClaim(
  * to [MetadataDbUploadBackend] over [PostgresMetadataDb], and retains the in-transaction
  * [register] helper used by [com.posthog.hoglake.commit.CommitService] /
  * [com.posthog.hoglake.commit.CommitTail].
+ *
+ * None of the claim transitions take the per-catalog commit lock (see
+ * [MetadataDbUploadBackend]'s KDoc for the full lock-ordering rationale):
+ * [register] runs inside the commit transaction and takes the claim rows
+ * `FOR UPDATE` in `upload_id` order, while `renew` and `abandon` lock in the
+ * same `upload_id` order with `FOR NO KEY UPDATE` and re-check `state`.
  */
 class UploadService(
     jdbi: Jdbi,
@@ -103,7 +109,14 @@ class UploadService(
                 )
             }
 
-        /** Called in the same transaction/lock as file registration and durable publication receipts. */
+        /**
+         * Called in the same transaction/lock as file registration and durable
+         * publication receipts. Locks the claim rows `FOR UPDATE` in `upload_id`
+         * order ([REGISTER_CLAIMS_SQL]) so concurrent `renew`/`abandon`/sweep
+         * transitions waiting on the row lock re-evaluate their predicate
+         * against the committed `'registered'` row and never clobber a settled
+         * claim.
+         */
         internal fun register(
             h: Handle,
             catalogId: Long,

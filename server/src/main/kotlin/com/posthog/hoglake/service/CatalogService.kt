@@ -396,7 +396,7 @@ class CatalogService(
      *    sampler runs REPEATABLE READ, so a tick whose snapshot predates
      *    the drop and then touches the deleted rows takes a serialization
      *    failure — one skipped tick, retried on the next.
-     *  - `UploadService.fenceAndQueue` UPDATEs a `hog_upload` row and then
+     *  - `MetadataDbUploadBackend.fenceAndQueuePg` UPDATEs a `hog_upload` row and then
      *    INSERTs its removal row. Not ordered here — that would mean
      *    locking every unregistered claim of the catalog first — so a
      *    fence that runs exactly into a drop is a 40P01 after

@@ -262,7 +262,7 @@ class CatalogDropConcurrencyIntegrationTest {
         // Upload claims take no commit lock: the claim resolves the catalog,
         // then its INSERT queues on the drop's row lock and fails its
         // foreign key once the drop commits. MUTATION: removing the
-        // Pg.isCatalogForeignKeyViolation mapping in UploadService.inCatalog
+        // Pg.isCatalogForeignKeyViolation mapping in PostgresMetadataDb.inTransaction
         // makes this an UnableToExecuteStatementException (a 500).
         catalogs.createCatalog("race-claim", "s3://bucket/race-claim")
         val claim =

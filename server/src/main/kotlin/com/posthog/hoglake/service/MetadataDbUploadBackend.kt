@@ -1,8 +1,10 @@
 package com.posthog.hoglake.service
 
+import com.posthog.hoglake.db.DbEngine
 import com.posthog.hoglake.db.MetadataDb
 import com.posthog.hoglake.db.MetadataRow
 import com.posthog.hoglake.db.PostgresMetadataDb
+import com.posthog.hoglake.db.PostgresSqlDialect
 import com.posthog.hoglake.db.SqlDialect
 import com.posthog.hoglake.model.HoglakeException
 import com.posthog.hoglake.model.NamespaceContainment
@@ -22,11 +24,27 @@ import java.util.UUID
  * [resolveDataPath] and [verifyClaimPath] hooks let embedded single-tenant
  * backends enforce placement `data_path` without duplicating the state machine.
  *
- * On PostgreSQL, claim/renew/abandon run in a single JDBI transaction without
- * taking the per-catalog commit lock, using two-statement `upload_id`-ordered
- * row locking (`PG_LOCK_OWNER_CLAIMS_SQL` / `PG_LOCK_OWNER_PATHS_SQL` followed
- * by `PG_RENEW_SQL` / `PG_ABANDON_SQL`) so concurrent renewals do not deadlock
- * or re-check rewritten rows quadratically.
+ * ## PostgreSQL locking contract
+ * None of the claim transitions take the per-catalog commit lock, and they
+ * must not: a writer claims one upload per OUTPUT FILE, so taking the commit
+ * lock here would serialize the catalog's commit tail once per file with no
+ * backpressure. Claim paths are server-generated random UUIDs, the claim
+ * INSERT is `ON CONFLICT DO NOTHING`, and the one transition that must not
+ * race — [UploadService.register], settling a claim as part of a publication —
+ * runs inside the commit transaction and takes the claim rows `FOR UPDATE`.
+ *
+ * What replaces the commit lock is row-level semantics: every transition
+ * re-checks `state` in the statement that takes the claim's row lock, so under
+ * READ COMMITTED one that waited on [UploadService.register]'s row lock
+ * re-evaluates the predicate against the committed row and declines to clobber
+ * a settled claim.
+ *
+ * With no commit lock above them, every PostgreSQL statement that locks more
+ * than one claim row ([renew], [abandon], [UploadService.register]) takes them
+ * in `upload_id` order (`PG_LOCK_OWNER_CLAIMS_SQL` / `PG_LOCK_OWNER_PATHS_SQL`
+ * followed by `PG_RENEW_SQL` / `PG_ABANDON_SQL`). A plain multi-row UPDATE
+ * locks rows in plan order, which is unstable across row moves and causes
+ * concurrent renewals of one owner to deadlock (40P01).
  */
 class MetadataDbUploadBackend(
     private val db: MetadataDb,
@@ -53,6 +71,7 @@ class MetadataDbUploadBackend(
             if (db is PostgresMetadataDb) {
                 return@audited claimPg(db, catalog, id, owner, prefix, kind, namespaceFence)
             }
+            UploadProtocol.validateKind(kind)
             val catalogId = db.resolveCatalogId(catalog)
             val d = db.dialect
             val catRes =
@@ -62,7 +81,6 @@ class MetadataDbUploadBackend(
                     mapOf("catalogId" to catalogId, "catalog" to catalog),
                 )
             val catRow = catRes.firstRow() ?: throw HoglakeException.NotFound("catalog '$catalog'")
-            UploadProtocol.validateKind(kind)
             val rowPath = catRow.string("data_path")
             val dataPath =
                 resolveServedDataPath?.invoke(catalog, rowPath, catRes.servedDataPath)
@@ -159,7 +177,9 @@ class MetadataDbUploadBackend(
                         .orElseThrow { HoglakeException.Forbidden("access denied") }
                 namespaceFence.check(fencedNs)
             }
-            val dataPath = resolveDataPath(catalog, cat.dataPath)
+            val dataPath =
+                resolveServedDataPath?.invoke(catalog, cat.dataPath, null)
+                    ?: resolveDataPath(catalog, cat.dataPath)
             val (normalized, path) = UploadProtocol.buildUploadTarget(prefix, kind, dataPath)
             h.createUpdate(
                 """
@@ -210,8 +230,11 @@ class MetadataDbUploadBackend(
                     renewClaimsPg(h, catalogId, owner)
                 }
             }
-            val catalogId = db.resolveCatalogId(catalog)
             val d = db.dialect
+            require(d.engine != DbEngine.POSTGRES) {
+                "PostgreSQL upload renew requires PostgresMetadataDb for upload_id-ordered row locking"
+            }
+            val catalogId = db.resolveCatalogId(catalog)
             val boundOwner = d.bindUuid(owner)
             var updateIdx = -1
             val results =
@@ -258,6 +281,10 @@ class MetadataDbUploadBackend(
                     updateLockedPg(h, catalogId, PG_ABANDON_SQL, ids)
                 }
             }
+            val d = db.dialect
+            require(d.engine != DbEngine.POSTGRES) {
+                "PostgreSQL upload abandon requires PostgresMetadataDb for upload_id-ordered row locking"
+            }
             val catalogId = db.resolveCatalogId(catalog)
             UploadProtocol.validateAbandonPaths(paths)
             if (paths.isEmpty()) {
@@ -268,7 +295,6 @@ class MetadataDbUploadBackend(
                 ).firstRow() ?: throw HoglakeException.NotFound("catalog '$catalog'")
                 return@audited 0
             }
-            val d = db.dialect
             val boundOwner = d.bindUuid(owner)
             val distinctPaths = paths.distinct()
             val updateIndices = mutableListOf<Int>()
@@ -352,11 +378,12 @@ class MetadataDbUploadBackend(
         catalogId: Long,
         id: UUID,
     ): Int {
+        val predicate = candidatePredicate(PostgresSqlDialect)
         val fenced =
             h.createQuery(
                 """
                 UPDATE hog_upload SET state = 'abandoned', last_scheduled_at = now()
-                WHERE catalog_id = :catalog AND upload_id = :id AND $PG_CANDIDATE_PREDICATE
+                WHERE catalog_id = :catalog AND upload_id = :id AND $predicate
                 RETURNING path, file_kind
                 """,
             ).bind("catalog", catalogId).bind("id", id).bind("retention", ledgerRetentionSeconds)
@@ -376,7 +403,6 @@ class MetadataDbUploadBackend(
         val d = db.dialect
         val predicate = candidatePredicate(d)
         val boundId = d.bindUuid(id)
-        val notQualified = HoglakeException.CommitConflict("upload candidate no longer qualifies")
         return try {
             db.writeBatch(catalog, "upload-sweep") {
                 affectOne(
@@ -392,7 +418,7 @@ class MetadataDbUploadBackend(
                         "uploadId" to boundId,
                         "retention" to ledgerRetentionSeconds,
                     ),
-                ) { notQualified }
+                ) { CandidateNotQualified() }
                 execute(
                     """
                     INSERT INTO hog_file_removal (catalog_id, path, file_kind, reason, scheduled_at)
@@ -424,10 +450,13 @@ class MetadataDbUploadBackend(
                 )
             }
             1
-        } catch (e: HoglakeException.CommitConflict) {
-            if (e === notQualified) 0 else throw e
+        } catch (_: CandidateNotQualified) {
+            0
         }
     }
+
+    private class CandidateNotQualified :
+        HoglakeException.CommitConflict("upload candidate no longer qualifies")
 
     private fun mapClaim(row: MetadataRow): UploadClaim =
         UploadClaim(
@@ -444,18 +473,14 @@ class MetadataDbUploadBackend(
         private const val CLAIM_TTL_SECONDS: Long = 24L * 60L * 60L
         private const val PATH_IN_CHUNK_SIZE: Int = 200
 
-        private const val PG_CANDIDATE_PREDICATE =
-            """
-            ((state = 'active' AND expires_at <= now())
-             OR (state = 'abandoned'
-                 AND (last_scheduled_at IS NULL
-                      OR last_scheduled_at <= now() - make_interval(secs => :retention))))
-            """
-
         /**
          * Locks the active claims of `:owner` in `upload_id` order and returns
-         * their ids (`FOR NO KEY UPDATE`). EXPLAINed directly by
-         * `UploadLockPlanIntegrationTest`.
+         * their ids (`FOR NO KEY UPDATE`, the lock the UPDATE that follows
+         * takes).
+         *
+         * Binds `:catalog` and `:owner`. `internal`, like the other statements
+         * here, so `UploadLockPlanIntegrationTest` can EXPLAIN what production
+         * runs.
          */
         internal const val PG_LOCK_OWNER_CLAIMS_SQL: String =
             """
@@ -467,8 +492,9 @@ class MetadataDbUploadBackend(
 
         /**
          * Locks the active claims of `:owner` among `:paths` in `upload_id`
-         * order (`FOR NO KEY UPDATE`). EXPLAINed by
-         * `UploadLockPlanIntegrationTest`.
+         * order, like [PG_LOCK_OWNER_CLAIMS_SQL].
+         *
+         * Binds `:catalog`, `:owner`, and `:paths`.
          */
         internal const val PG_LOCK_OWNER_PATHS_SQL: String =
             """
@@ -479,10 +505,19 @@ class MetadataDbUploadBackend(
             """
 
         /**
-         * Pushes out the expiry of the locked claims `:ids` via the primary
-         * key. Kept as a separate statement after [PG_LOCK_OWNER_CLAIMS_SQL] so
+         * Pushes out the expiry of the locked claims `:ids`. No `state`
+         * predicate: the lock step re-checked it, and the rows cannot change
+         * while this transaction holds them. A `state` predicate here would
+         * also make the partial indexes eligible, and with statistics taken
+         * while no claim was active, the planner then drives the UPDATE from
+         * `hog_upload_owner` on `catalog_id` alone and filters every active
+         * claim of the catalog against the ids. Without one, the primary key is
+         * the only index on both columns.
+         *
+         * Kept as a separate statement after [PG_LOCK_OWNER_CLAIMS_SQL] so
          * concurrent renewals of one owner do not re-check rewritten rows
-         * quadratically. EXPLAINed by `UploadLockPlanIntegrationTest`.
+         * quadratically. Binds `:catalog` and `:ids`. EXPLAINed by
+         * `UploadLockPlanIntegrationTest`.
          */
         internal const val PG_RENEW_SQL: String =
             """
@@ -492,7 +527,10 @@ class MetadataDbUploadBackend(
 
         /**
          * Fences the locked claims `:ids` via the primary key, like
-         * [PG_RENEW_SQL]. EXPLAINed by `UploadLockPlanIntegrationTest`.
+         * [PG_RENEW_SQL] (no `state` predicate for the same plan reason).
+         *
+         * Binds `:catalog` and `:ids`. EXPLAINed by
+         * `UploadLockPlanIntegrationTest`.
          */
         internal const val PG_ABANDON_SQL: String =
             """
@@ -501,8 +539,20 @@ class MetadataDbUploadBackend(
             """
 
         /**
-         * Reclaim insert for a fenced upload claim on PostgreSQL. EXPLAINed by
-         * `V16FileRemovalPathIndexMigrationIntegrationTest`.
+         * The reclaim insert for a fenced upload claim (formerly
+         * `UploadService.QUEUE_ABANDONED_UPLOAD_SQL`, referenced under that
+         * name in V16/V17/V21 migration comments): queue the abandoned object's
+         * path, unless the queue already owns it or a file row still claims it.
+         * `internal` so `V16FileRemovalPathIndexMigrationIntegrationTest` can
+         * EXPLAIN what production runs rather than a restatement of it.
+         *
+         * The first `NOT EXISTS` is indexed by V16 (`hog_file_removal_undrained_path`
+         * on `(catalog_id, path) WHERE drained_at IS NULL`); it is a guard and
+         * not a uniqueness constraint, so two concurrent sweeps can both pass
+         * it under READ COMMITTED. The other two probe `hog_data_file` /
+         * `hog_delete_file` via V17's `hog_data_file_path` / `hog_delete_file_path`.
+         *
+         * Binds `:catalog`, `:path`, `:kind`. No interpolated values.
          */
         internal const val PG_QUEUE_ABANDONED_UPLOAD_SQL: String =
             """
@@ -550,6 +600,14 @@ class MetadataDbUploadBackend(
             return h.createUpdate(sql).bind("catalog", catalogId).bindArray("ids", UUID::class.java, ids).execute()
         }
 
+        /**
+         * Single definition of the sweep candidate predicate, shared between
+         * candidate selection in [scheduleExpired] and the per-row fence in
+         * [fenceAndQueuePg] / [fenceAndQueue]. Keeping both derived from this
+         * one function prevents the fence from ever checking a weaker condition
+         * than the select (which would silently abandon a claim renewed in the
+         * gap between select and fence).
+         */
         private fun candidatePredicate(d: SqlDialect): String =
             """
             ((state = 'active' AND expires_at <= ${d.nowSql()})
