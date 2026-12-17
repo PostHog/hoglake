@@ -228,63 +228,63 @@ class MountHostClient(
             val head = read(body, prebufferBytes, mounts, deadline)
             if (head.size > maxResponseBytes) throw tooLarge(mounts)
             // Gzip is forwarded as-is, so the same cap applies to the size it inflates to.
-            val inflated = if (isGzip) GzipInflated(maxResponseBytes) else null
-            inflated?.feed(head)
-            if (inflated != null && inflated.over) throw tooLarge(mounts).also { inflated.close() }
-            if (isGzip) {
-                call.response.headers.append(HttpHeaders.ContentEncoding, "gzip")
-                call.response.headers.append(HttpHeaders.Vary, HttpHeaders.AcceptEncoding)
-            }
-            if (head.size <= prebufferBytes) {
-                // The whole body is in hand: answered complete, or not at all.
-                val whole = if (rewrite == null) head else withContext(io) { rewrite.feed(head) + rewrite.end() }
-                inflated?.close()
-                call.respondBytes(whole, ContentType.Application.Json, HttpStatusCode.OK)
-            } else {
-                // Refused in the head, a rewrite still gets its status.
-                val first = if (rewrite == null) head else withContext(io) { rewrite.feed(head) }
-                call.respondBytesWriter(ContentType.Application.Json, HttpStatusCode.OK) {
-                    val out = this
-                    try {
-                        withContext(io) {
-                            // Flushed as it goes, so the caller gets each
-                            // piece when the host sends it and the caller's
-                            // pace is this loop's pace.
-                            out.writeFully(first)
-                            out.flush()
-                            var total = head.size.toLong()
-                            val buffer = ByteArray(COPY_BUFFER_BYTES)
-                            while (true) {
-                                val n =
-                                    try {
-                                        body.read(buffer)
-                                    } catch (e: IOException) {
-                                        throw broken(mounts, deadline, e)
-                                    }
-                                if (n < 0) break
-                                total += n
-                                if (total > maxResponseBytes) throw tooLarge(mounts)
-                                inflated?.feed(buffer.copyOf(n))
-                                if (inflated?.over == true) throw tooLarge(mounts)
-                                val chunk = rewrite?.feed(buffer, 0, n)
-                                if (chunk == null) out.writeFully(buffer, 0, n) else out.writeFully(chunk)
+            val inflated =
+                if (isGzip) GzipInflated(maxResponseBytes, { tooLarge(mounts) }, { invalid(mounts, it) }) else null
+            try {
+                if (inflated != null) withContext(io) { inflated.feed(head) }
+                if (isGzip) {
+                    call.response.headers.append(HttpHeaders.ContentEncoding, "gzip")
+                    call.response.headers.append(HttpHeaders.Vary, HttpHeaders.AcceptEncoding)
+                }
+                if (head.size <= prebufferBytes) {
+                    // The whole body is in hand: answered complete, or not at all.
+                    val whole = if (rewrite == null) head else withContext(io) { rewrite.feed(head) + rewrite.end() }
+                    call.respondBytes(whole, ContentType.Application.Json, HttpStatusCode.OK)
+                } else {
+                    // Refused in the head, a rewrite still gets its status.
+                    val first = if (rewrite == null) head else withContext(io) { rewrite.feed(head) }
+                    call.respondBytesWriter(ContentType.Application.Json, HttpStatusCode.OK) {
+                        val out = this
+                        try {
+                            withContext(io) {
+                                // Flushed as it goes, so the caller gets each
+                                // piece when the host sends it and the caller's
+                                // pace is this loop's pace.
+                                out.writeFully(first)
                                 out.flush()
+                                var total = head.size.toLong()
+                                val buffer = ByteArray(COPY_BUFFER_BYTES)
+                                while (true) {
+                                    val n =
+                                        try {
+                                            body.read(buffer)
+                                        } catch (e: IOException) {
+                                            throw broken(mounts, deadline, e)
+                                        }
+                                    if (n < 0) break
+                                    total += n
+                                    if (total > maxResponseBytes) throw tooLarge(mounts)
+                                    inflated?.feed(buffer, 0, n)
+                                    val chunk = rewrite?.feed(buffer, 0, n)
+                                    if (chunk == null) out.writeFully(buffer, 0, n) else out.writeFully(chunk)
+                                    out.flush()
+                                }
+                                rewrite?.let { out.writeFully(it.end()) }
                             }
-                            rewrite?.let { out.writeFully(it.end()) }
+                        } catch (cause: Throwable) {
+                            // The response is already under way, so no status
+                            // can say it failed. Drop the caller's connection
+                            // before the engine can end the body: the reader
+                            // then sees a broken transfer, never a partial
+                            // array closed as a complete one (#291 §9).
+                            dropConnection(call)
+                            out.cancel(cause)
+                            throw cause
                         }
-                    } catch (cause: Throwable) {
-                        // The response is already under way, so no status
-                        // can say it failed. Drop the caller's connection
-                        // before the engine can end the body: the reader
-                        // then sees a broken transfer, never a partial
-                        // array closed as a complete one (#291 §9).
-                        dropConnection(call)
-                        out.cancel(cause)
-                        throw cause
-                    } finally {
-                        inflated?.close()
                     }
                 }
+            } finally {
+                inflated?.close()
             }
         }
     }
@@ -570,48 +570,68 @@ class MountHostClient(
         }
     }
 
-    /** Inflated gzip size, one byte past [cap]. The header is read from the first chunk only. */
-    private class GzipInflated(private val cap: Long) : AutoCloseable {
+    /**
+     * Counts what a gzip body inflates to, and throws once that is over [cap]
+     * or once the body cannot be measured: the header must be valid and whole
+     * in the first chunk, the deflate stream must inflate, and nothing may
+     * follow the first member's trailer.
+     */
+    internal class GzipInflated(
+        private val cap: Long,
+        private val tooLarge: () -> Throwable,
+        private val invalid: (String) -> Throwable,
+    ) : AutoCloseable {
         private val inflater = Inflater(true)
         private val discard = ByteArray(8 * 1024)
         private var total = 0L
-        private var header = -1
+        private var started = false
+        private var trailer = 0L
 
-        val over: Boolean get() = total > cap
-
-        fun feed(chunk: ByteArray) {
-            // The Host produces a single member.
-            if (over || header == SKIP || inflater.finished()) return
-            var from = 0
+        fun feed(
+            chunk: ByteArray,
+            offset: Int = 0,
+            length: Int = chunk.size,
+        ) {
+            var from = offset
+            if (!started) {
+                // Only ever the head, which starts at offset 0.
+                from = deflateAt(chunk)
+                if (from < 0) throw invalid("a gzip header that is missing, invalid, or incomplete")
+                started = true
+            }
+            val end = offset + length
+            if (inflater.finished()) return afterMember(end - from)
+            inflater.setInput(chunk, from, end - from)
             try {
-                if (header < 0) {
-                    header = deflateAt(chunk)
-                    if (header < 0) return
-                    from = header
-                }
-                if (from >= chunk.size) return
-                inflater.setInput(chunk, from, chunk.size - from)
-                while (!inflater.finished() && total <= cap) {
+                while (!inflater.finished()) {
                     val room = if (cap - total >= discard.size) discard.size else (cap - total + 1).toInt()
                     val got = inflater.inflate(discard, 0, room)
-                    if (got == 0) {
-                        if (!inflater.needsInput() && !inflater.finished()) header = SKIP
-                        return
+                    if (got == 0 && !inflater.finished()) {
+                        if (inflater.needsInput()) return
+                        throw invalid("a gzip body that cannot be inflated")
                     }
                     total += got
+                    if (total > cap) throw tooLarge()
                 }
             } catch (_: DataFormatException) {
-                header = SKIP
+                throw invalid("a gzip body that cannot be inflated")
             }
+            afterMember(inflater.remaining)
+        }
+
+        private fun afterMember(bytes: Int) {
+            trailer += bytes
+            if (trailer > TRAILER_BYTES) throw invalid("bytes after the gzip member")
         }
 
         override fun close() = inflater.close()
 
-        private companion object {
-            const val SKIP = -2
+        internal companion object {
+            private const val SKIP = -2
+            private const val TRAILER_BYTES = 8
 
             /** Where deflate starts, or [SKIP] if the header is missing, invalid, or does not fit in [b]. */
-            fun deflateAt(b: ByteArray): Int {
+            internal fun deflateAt(b: ByteArray): Int {
                 fun skipNul(from: Int): Int {
                     var i = from
                     while (i < b.size && b[i] != 0.toByte()) i++

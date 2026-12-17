@@ -989,6 +989,79 @@ class MountHostClientTest {
         }
     }
 
+    /** A gzip the relay cannot measure to the end is refused: what it cannot count, the cap cannot bound. */
+    @Test
+    fun `a gzip body the relay cannot measure is refused`() {
+        val small = gzipBytes("[1]".toByteArray())
+        val corrupt = small.copyOf().also { it[10] = 0x07 }
+        val bodies =
+            mapOf(
+                "unparseable header" to "[1]".toByteArray(),
+                "header cut short" to small.copyOf(6),
+                "corrupt deflate" to corrupt,
+                "two members, over the cap together" to
+                    small + gzipBytes(("[" + "1,".repeat(2_000) + "1]").toByteArray()),
+                "bytes after the trailer" to small + byteArrayOf(0),
+            )
+        for ((name, gz) in bodies) {
+            assertThat(gz.size).describedAs(name).isLessThanOrEqualTo(1_000)
+            StubHost().use { host ->
+                val registry = SimpleMeterRegistry().also { Metrics.bind(it) }
+                host.answer = { exchange ->
+                    exchange.responseHeaders.add("Content-Type", "application/json")
+                    exchange.responseHeaders.add("Content-Encoding", "gzip")
+                    exchange.sendResponseHeaders(200, gz.size.toLong())
+                    exchange.responseBody.use { it.write(gz) }
+                }
+                client(host, client = hostClient(host.origin, maxResponseBytes = 1_000)) {
+                    val response =
+                        client.get(scan) {
+                            header(HttpHeaders.Authorization, "Bearer ${scoped()}")
+                            header(HttpHeaders.AcceptEncoding, "gzip")
+                        }
+                    assertThat(response.status).describedAs(name).isEqualTo(HttpStatusCode.BadGateway)
+                    val raw = response.bodyAsBytes()
+                    val text =
+                        if (response.headers[HttpHeaders.ContentEncoding] == "gzip") {
+                            gunzipBytes(raw).toString(Charsets.UTF_8)
+                        } else {
+                            raw.toString(Charsets.UTF_8)
+                        }
+                    assertThat(error(text)).describedAs(name).isEqualTo("mount_host_invalid_response")
+                }
+                val errors = registry.find("hoglake_mount_proxy_upstream_errors_total").counters()
+                assertThat(errors.map { it.id.getTag("reason") }).describedAs(name).containsExactly("invalid_response")
+                Metrics.clear()
+            }
+        }
+    }
+
+    @Test
+    fun `the gzip header's optional fields are skipped`() {
+        fun header(
+            flags: Int,
+            vararg fields: ByteArray,
+        ): ByteArray =
+            fields.fold(byteArrayOf(0x1f, 0x8b.toByte(), 8, flags.toByte(), 0, 0, 0, 0, 0, 0), ByteArray::plus)
+        val extra = byteArrayOf(3, 0, 1, 2, 3)
+        val name = "plan.json".toByteArray() + 0
+        val comment = "scan".toByteArray() + 0
+        val crc = byteArrayOf(9, 9)
+        val headers =
+            listOf(
+                header(0),
+                header(4, extra),
+                header(8, name),
+                header(16, comment),
+                header(2, crc),
+                header(30, extra, name, comment, crc),
+            )
+        for (bytes in headers) {
+            assertThat(MountHostClient.GzipInflated.deflateAt(bytes + 42)).isEqualTo(bytes.size)
+            assertThat(MountHostClient.GzipInflated.deflateAt(bytes.copyOf(bytes.size - 1))).isNegative()
+        }
+    }
+
     /** Bytes [gzip] yields before it runs out, for a prefix that is not a whole member. */
     private fun inflatedPrefix(
         gzip: ByteArray,
