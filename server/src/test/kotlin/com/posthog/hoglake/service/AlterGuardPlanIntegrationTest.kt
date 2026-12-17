@@ -30,7 +30,7 @@ import org.junit.jupiter.api.TestInstance
  * (a Seq Scan, or the live index with a filter), which would pass every
  * behavioural test in the suite and tax the commit lock by the size of
  * the table. The statement comes from
- * `AlterService.REQUIRE_FIELD_IDS_SQL`, the constant production issues.
+ * `MetadataDbAlterBackend.PG_REQUIRE_FIELD_IDS_SQL`, the constant production issues.
  */
 @Tag("integration")
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
@@ -116,7 +116,7 @@ class AlterGuardPlanIntegrationTest {
                 h.execute("SET LOCAL max_parallel_workers_per_gather = 0")
                 h.createQuery(
                     "EXPLAIN (ANALYZE, BUFFERS, TIMING false, COSTS false, SUMMARY false) " +
-                        AlterService.REQUIRE_FIELD_IDS_SQL,
+                        MetadataDbAlterBackend.PG_REQUIRE_FIELD_IDS_SQL,
                 ).bind("catalogId", catalogId).bind("tableId", 1L)
                     .mapTo(String::class.java).list().joinToString("\n")
             }
@@ -155,7 +155,7 @@ class AlterGuardPlanIntegrationTest {
     fun `the count is right and bounded by the flagged live files of the table`() {
         val count =
             db.jdbi.inTransactionUnchecked { h ->
-                h.createQuery(AlterService.REQUIRE_FIELD_IDS_SQL)
+                h.createQuery(MetadataDbAlterBackend.PG_REQUIRE_FIELD_IDS_SQL)
                     .bind("catalogId", catalogId).bind("tableId", 1L)
                     .mapTo(Long::class.java).one()
             }
@@ -171,7 +171,7 @@ class AlterGuardPlanIntegrationTest {
 
     /**
      * `set_object_prefix_field`'s emptiness probe
-     * ([AlterService.TABLE_HAS_LIVE_FILES_SQL]), also under the commit
+     * ([MetadataDbAlterBackend.PG_TABLE_HAS_LIVE_FILES_SQL]), also under the commit
      * lock: one descent of `hog_data_file_live` whether the table holds
      * 220k live files (table 1) or none (table 3) — measured 2-4 buffers
      * on this fixture, against the ~4k pages of the manifest. As a bare
@@ -188,11 +188,11 @@ class AlterGuardPlanIntegrationTest {
                     val explained =
                         h.createQuery(
                             "EXPLAIN (ANALYZE, BUFFERS, TIMING false, COSTS false, SUMMARY false) " +
-                                AlterService.TABLE_HAS_LIVE_FILES_SQL,
+                                MetadataDbAlterBackend.PG_TABLE_HAS_LIVE_FILES_SQL,
                         ).bind("catalogId", catalogId).bind("tableId", table)
                             .mapTo(String::class.java).list().joinToString("\n")
                     val nonEmpty =
-                        h.createQuery(AlterService.TABLE_HAS_LIVE_FILES_SQL)
+                        h.createQuery(MetadataDbAlterBackend.PG_TABLE_HAS_LIVE_FILES_SQL)
                             .bind("catalogId", catalogId).bind("tableId", table)
                             .mapTo(Boolean::class.java).one()
                     explained to nonEmpty
@@ -267,11 +267,11 @@ class AlterGuardPlanIntegrationTest {
                 val explained =
                     h.createQuery(
                         "EXPLAIN (ANALYZE, BUFFERS, TIMING false, COSTS false, SUMMARY false) " +
-                            AlterService.TABLE_HAS_LIVE_FILES_SQL,
+                            MetadataDbAlterBackend.PG_TABLE_HAS_LIVE_FILES_SQL,
                     ).bind("catalogId", catalogId).bind("tableId", table)
                         .mapTo(String::class.java).list().joinToString("\n")
                 val nonEmpty =
-                    h.createQuery(AlterService.TABLE_HAS_LIVE_FILES_SQL)
+                    h.createQuery(MetadataDbAlterBackend.PG_TABLE_HAS_LIVE_FILES_SQL)
                         .bind("catalogId", catalogId).bind("tableId", table)
                         .mapTo(Boolean::class.java).one()
                 explained to nonEmpty
@@ -297,7 +297,7 @@ class AlterGuardPlanIntegrationTest {
                     table,
                 )
                 val nonEmpty =
-                    h.createQuery(AlterService.TABLE_HAS_LIVE_FILES_SQL)
+                    h.createQuery(MetadataDbAlterBackend.PG_TABLE_HAS_LIVE_FILES_SQL)
                         .bind("catalogId", catalogId).bind("tableId", table)
                         .mapTo(Boolean::class.java).one()
                 h.rollback()

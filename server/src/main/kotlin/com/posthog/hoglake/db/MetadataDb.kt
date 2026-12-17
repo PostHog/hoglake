@@ -666,6 +666,16 @@ class PostgresMetadataDb(
     }
 
     /**
+     * Run [block] on the active [inLockedWrite] transaction handle if present,
+     * otherwise on a fresh JDBI handle.
+     */
+    internal fun <T> withHandle(block: (Handle) -> T): T {
+        val active = boundTx.get()
+        if (active != null) return block(active.handle)
+        return jdbi.withHandleUnchecked(block)
+    }
+
+    /**
      * Run [block] inside a single PostgreSQL transaction on [jdbi] with the
      * active query deadline, optional commit lock / promote stats fence, and
      * catalog foreign-key violation mapping to [HoglakeException.NotFound].

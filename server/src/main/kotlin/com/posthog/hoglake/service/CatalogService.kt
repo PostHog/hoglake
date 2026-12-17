@@ -1292,8 +1292,8 @@ class CatalogService(
         val cols = initialColumns(columns)
         // Publication catches definition validation and records a rejected receipt.
         // All such refusals must precede snapshot allocation or table mutation.
-        AlterService(jdbi, collidingNames).validatePartitionFields(cols, partitionFields)
-        AlterService(jdbi, collidingNames).validateSortFields(cols, sortFields)
+        AlterService.validatePartitionFields(cols, partitionFields)
+        AlterService.validateSortFields(cols, sortFields)
         val cat = requireCatalog(h, catalog)
         Locks.acquireCatalogCommitLock(h, cat.catalogId, cat.name, CommitLockPath.DDL)
         val ns = requireNamespace(h, cat, namespace)
@@ -1380,10 +1380,7 @@ class CatalogService(
         TableRepo.insertColumns(h, cat.catalogId, tableId, alloc.snapshotId, cols)
         TableRepo.insertStatsRow(h, cat.catalogId, tableId)
         val partitionSpec =
-            AlterService(
-                jdbi,
-                collidingNames,
-            ).installPartitionSpec(h, cat.catalogId, tableId, alloc.snapshotId, cols, partitionFields)
+            AlterService.installPartitionSpec(h, cat.catalogId, tableId, alloc.snapshotId, cols, partitionFields)
         return TableInfo(
             tableId = tableId,
             tableUuid = createdUuid,
@@ -1398,10 +1395,7 @@ class CatalogService(
             readSnapshotId = alloc.snapshotId,
             partitionSpec = partitionSpec,
             sortSpec =
-                AlterService(
-                    jdbi,
-                    collidingNames,
-                ).installSortSpec(h, cat.catalogId, tableId, alloc.snapshotId, cols, sortFields),
+                AlterService.installSortSpec(h, cat.catalogId, tableId, alloc.snapshotId, cols, sortFields),
             // EXACT, not sampled, and not null: a table created in this
             // transaction has no files, so zero is a fact rather than a
             // default. The freshness fields therefore stay null — the

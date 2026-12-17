@@ -150,7 +150,7 @@ class App private constructor(
     }
 
     private val alterService by lazy {
-        AlterService(jdbi, collidingNames)
+        AlterService(jdbi, collidingNames, cfg.commitLockTimeoutMs)
     }
 
     private val scanService by lazy {

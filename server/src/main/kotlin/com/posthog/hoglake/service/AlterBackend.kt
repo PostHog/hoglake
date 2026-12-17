@@ -61,10 +61,8 @@ internal object TableResponseBudget {
 }
 
 /**
- * The ALTER seam. The Postgres implementation is [AlterService]; the
- * hoglite backend's is [com.posthog.hoglake.hoglite.HogliteAlters]. The
- * op semantics — including the guarded variant's
- * `DdlSinceReadSnapshot` — are documented on [AlterService].
+ * The ALTER seam. Both PostgreSQL ([AlterService]) and converged SQLite
+ * backends delegate to [MetadataDbAlterBackend].
  */
 interface AlterBackend {
     fun alterTable(
