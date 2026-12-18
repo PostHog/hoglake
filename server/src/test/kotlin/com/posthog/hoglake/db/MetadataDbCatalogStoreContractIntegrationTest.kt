@@ -273,6 +273,8 @@ abstract class MetadataDbCatalogStoreContractIntegrationTest {
                 toSnapshot = truncRes.snapshotId,
             )
         }.isInstanceOf(HoglakeException.ReconciliationRequired::class.java)
+            .extracting { (it as HoglakeException.ReconciliationRequired).barrierSnapshot }
+            .isEqualTo(truncRes.snapshotId)
 
         // Non-empty namespace drop refused; dropTable succeeds and frees namespace.
         assertThatThrownBy {
@@ -415,5 +417,7 @@ abstract class MetadataDbCatalogStoreContractIntegrationTest {
                 toSnapshot = replaced.readSnapshotId,
             )
         }.isInstanceOf(HoglakeException.ReconciliationRequired::class.java)
+            .extracting { (it as HoglakeException.ReconciliationRequired).barrierSnapshot }
+            .isEqualTo(replaced.readSnapshotId)
     }
 }

@@ -25,6 +25,7 @@ from pyhoglake import (
     NotFoundError,
     ObjectPrefixViolationError,
     OffsetRegressionError,
+    ReconciliationRequiredError,
     S3Config,
     ValidationError,
     ops,
@@ -554,6 +555,49 @@ def test_changes_correctness(catalog, ns):
     ordered = sorted(files, key=lambda f: f.row_id_start)
     assert ordered[1].row_id_start == ordered[0].row_id_start + 10
     assert first == 0
+
+
+def test_changes_barrier_snapshot_and_split(catalog, ns):
+    table = ns.create_table("changes_barrier_t", _events_schema())
+    s0 = catalog.refresh().head_snapshot_id
+    s1 = table.append(_events_data(5)).snapshot_id
+    pre_paths = {f.path for f in table.files(snapshot=s1)}
+
+    # Whole-table file_ends drop (zero appends) raises a table_replaced barrier at B.
+    replacement = catalog._client._request(
+        "POST",
+        catalog._path("/commit/replacements/prepared"),
+        json={
+            "idempotency_key": str(uuid.uuid4()),
+            "read_snapshot": s1,
+            "author": "test",
+            "message": "drop all files",
+            "appends": [],
+            "file_ends": [
+                {
+                    "namespace": ns.name,
+                    "table": table.name,
+                    "expected_table_uuid": table.table_uuid,
+                    "all_files": True,
+                }
+            ],
+        },
+    )
+    assert replacement["ended_files"] == 1
+    barrier = replacement["snapshot_id"]
+
+    s_after = table.append(_events_data(5, start=10)).snapshot_id
+    post_paths = {f.path for f in table.files(snapshot=s_after)}
+
+    with pytest.raises(ReconciliationRequiredError) as failure:
+        table.changes(s0, s_after)
+    assert failure.value.barrier_snapshot == barrier
+
+    # Splitting around B: (s0, B - 1] and (B, s_after] both succeed cleanly.
+    before_plan = table.changes(s0, barrier - 1)
+    assert {f.path for f in before_plan.files} == pre_paths
+    after_plan = table.changes(barrier, s_after)
+    assert {f.path for f in after_plan.files} == post_paths
 
 
 def test_scan_pages_reassemble_the_scan_plan(catalog, ns):

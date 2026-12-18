@@ -9,6 +9,7 @@ import com.posthog.hoglake.service.CatalogService
 import com.posthog.hoglake.service.ScanService
 import com.posthog.hoglake.store.PostgresCatalogStore
 import com.posthog.hoglake.testing.PgTestSupport
+import com.posthog.hoglake.wireObjectMapper
 import io.ktor.client.request.delete
 import io.ktor.client.request.get
 import io.ktor.client.request.post
@@ -30,6 +31,8 @@ import java.util.UUID
 
 @Tag("integration")
 class TableLifecycleRoutesIntegrationTest {
+    private val json = wireObjectMapper()
+
     @Test
     fun `schema guards fence reused names and stale column plans`() =
         testApplication {
@@ -142,12 +145,13 @@ class TableLifecycleRoutesIntegrationTest {
                     ).status,
                 )
                     .isEqualTo(HttpStatusCode.BadRequest)
-                assertThat(
+                val staleTruncate =
                     client.post("$path/truncate$stale") {
                         contentType(ContentType.Application.Json)
                         setBody("""{"author":"integration-test","message":"truncate table fixture"}""")
-                    }.status,
-                ).isEqualTo(HttpStatusCode.Conflict)
+                    }
+                assertThat(staleTruncate.status).isEqualTo(HttpStatusCode.Conflict)
+                assertThat(json.readTree(staleTruncate.bodyAsText()).has("barrier_snapshot")).isFalse()
                 assertThat(
                     client.delete("$path$stale&author=integration-test&message=drop-fixture").status,
                 ).isEqualTo(HttpStatusCode.Conflict)
@@ -159,15 +163,19 @@ class TableLifecycleRoutesIntegrationTest {
                     }.status,
                 ).isEqualTo(HttpStatusCode.Conflict)
                 val before = catalogs.getCatalog("wire-lifecycle").headSnapshotId
-                assertThat(
+                val truncated =
                     client.post("$path/truncate$expected") {
                         contentType(ContentType.Application.Json)
                         setBody("""{"author":"integration-test","message":"truncate table fixture"}""")
-                    }.status,
-                ).isEqualTo(HttpStatusCode.OK)
+                    }
+                assertThat(truncated.status).isEqualTo(HttpStatusCode.OK)
+                val truncSnapshot = json.readTree(truncated.bodyAsText())["snapshot_id"].asLong()
                 val changes = client.get("$path/changes?from_snapshot=$before")
                 assertThat(changes.status).isEqualTo(HttpStatusCode.Conflict)
-                assertThat(changes.bodyAsText()).contains("reconciliation_required", "Reconcile")
+                val changesBody = json.readTree(changes.bodyAsText())
+                assertThat(changesBody["error"].asText()).isEqualTo("reconciliation_required")
+                assertThat(changesBody["detail"].asText()).contains("Reconcile")
+                assertThat(changesBody["barrier_snapshot"].asLong()).isEqualTo(truncSnapshot)
                 assertThat(
                     client.post("$path/alter$expected") {
                         contentType(ContentType.Application.Json)

@@ -2274,6 +2274,7 @@ class MetadataDbCatalogStore internal constructor(
                     "table '${ns.name}.${t.name}' was truncated or replaced at snapshot $truncSnap; " +
                         "changefeed window ($fromSnapshot, $to] cannot represent this deletion. " +
                         "Reconcile the destination from a full snapshot before advancing its checkpoint.",
+                    barrierSnapshot = truncSnap,
                 )
             }
             val fileRows = batch[2].rows

@@ -2102,11 +2102,68 @@ def test_changes_truncate_requires_reconciliation(client, httpx_mock):
         method="GET",
         url=f"{BASE}/v1/catalogs/cat/namespaces/ns1/tables/events/changes?from_snapshot=3",
         status_code=409,
-        json={"error": "reconciliation_required", "detail": "Reconcile after truncate"},
+        json={
+            "error": "reconciliation_required",
+            "detail": "table 'ns1.events' was truncated or replaced at snapshot 7; Reconcile",
+        },
     )
     with pytest.raises(ReconciliationRequiredError, match="Reconcile") as failure:
         table.changes(3)
     assert failure.value.retryable is False
+    # Absent barrier_snapshot (older server or withheld rows): never parsed from detail prose.
+    assert failure.value.barrier_snapshot is None
+
+
+@pytest.mark.parametrize(
+    ("wire_value", "expected"),
+    [
+        (7, 7),
+        (0, 0),
+        (9_007_199_254_740_993, 9_007_199_254_740_993),
+        ("42", 42),
+        ("0", 0),
+        ("9007199254740993", 9_007_199_254_740_993),
+        (None, None),
+        (True, None),
+        (False, None),
+        (-1, None),
+        (12.5, None),
+        ("", None),
+        ("not-a-snapshot", None),
+        ("1_000", None),
+        ("-5", None),
+        ("²", None),
+        ({"snapshot": 7}, None),
+    ],
+)
+def test_changes_reconciliation_required_parses_barrier_snapshot(
+    client, httpx_mock, wire_value, expected
+):
+    table = _table(client, httpx_mock)
+    httpx_mock.add_response(
+        method="GET",
+        url=f"{BASE}/v1/catalogs/cat/namespaces/ns1/tables/events/changes?from_snapshot=3",
+        status_code=409,
+        json={
+            "error": "reconciliation_required",
+            "detail": "table 'ns1.events' was truncated or replaced at snapshot 999; Reconcile",
+            "barrier_snapshot": wire_value,
+        },
+    )
+    with pytest.raises(ReconciliationRequiredError) as failure:
+        table.changes(3)
+    assert failure.value.status_code == 409
+    assert failure.value.retryable is False
+    assert failure.value.barrier_snapshot == expected
+
+
+def test_reconciliation_required_error_constructor_defaults_barrier_snapshot():
+    err = ReconciliationRequiredError("reconciliation_required", status_code=409)
+    assert err.barrier_snapshot is None
+    with_barrier = ReconciliationRequiredError(
+        "reconciliation_required", status_code=409, barrier_snapshot=15
+    )
+    assert with_barrier.barrier_snapshot == 15
 
 
 _IDLESS_DETAIL = (

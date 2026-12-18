@@ -223,7 +223,30 @@ class ReplacementMaintenanceIntegrationTest {
         // and must still be told the feed cannot carry the deletion.
         assertThatThrownBy { catalogs.changes(cat, "ns", "ev", before) }
             .isExactlyInstanceOf(HoglakeException.ReconciliationRequired::class.java)
+            .extracting { (it as HoglakeException.ReconciliationRequired).barrierSnapshot }
+            .isEqualTo(replaced.snapshotId)
         assertThat(catalogs.changes(cat, "ns", "ev", replaced.snapshotId).files).isEmpty()
+    }
+
+    @Test
+    fun `changefeed reports partition-drop barrier_snapshot and succeeds when split around it`() {
+        val cat = fixture()
+        val start = head(cat)
+        seed(cat, file(cat, "pre1", "20401"), file(cat, "pre2", "20402"))
+        val barrier = replace(cat, days(cat, "20401"), emptyList()).snapshotId
+        seed(cat, file(cat, "post1", "20402"))
+        val end = head(cat)
+
+        assertThatThrownBy { catalogs.changes(cat, "ns", "ev", start, end) }
+            .isExactlyInstanceOf(HoglakeException.ReconciliationRequired::class.java)
+            .extracting { (it as HoglakeException.ReconciliationRequired).barrierSnapshot }
+            .isEqualTo(barrier)
+
+        val before = catalogs.changes(cat, "ns", "ev", start, barrier - 1)
+        assertThat(before.files.map { it.path.substringAfterLast('/') }).containsExactly("pre1", "pre2")
+
+        val after = catalogs.changes(cat, "ns", "ev", barrier, end)
+        assertThat(after.files.map { it.path.substringAfterLast('/') }).containsExactly("post1")
     }
 
     @Test

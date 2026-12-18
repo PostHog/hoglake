@@ -2178,14 +2178,18 @@ paths:
         "404": { $ref: "#/components/responses/NotFound" }
         "409":
           description: >
-            reconciliation_required — the window crosses a TRUNCATE that this
-            append-oriented feed cannot represent, or (Hoglite) it holds a
-            file or deletion vector row whose path lies outside the
-            catalog's trusted `data_path`, which the feed withholds rather
-            than serve the window as complete. Reconcile the destination
-            from a full snapshot before advancing its checkpoint. Do not retry
-            or skip the window automatically. The lower bound is exclusive:
-            windows starting at the reconciled truncate snapshot are allowed.
+            reconciliation_required — the window crosses a TRUNCATE or
+            replacement (`table_replaced`) that this append-oriented feed
+            cannot represent, or (Hoglite) it holds a file or deletion vector
+            row whose path lies outside the catalog's trusted `data_path`,
+            which the feed withholds rather than serve the window as complete.
+            When caused by a truncate or replacement barrier, the error body
+            carries `barrier_snapshot` set to the earliest barrier snapshot in
+            the window. Reconcile the destination from a full snapshot before
+            advancing its checkpoint (or split around `barrier_snapshot` when
+            only checking non-barrier commits). Do not retry or skip the
+            window automatically. The lower bound is exclusive: windows
+            starting at the reconciled barrier snapshot are allowed.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/ApiError" }
@@ -5031,6 +5035,16 @@ components:
             read_snapshot the refused request carried. (Not on
             table_recreated: a recreate is outside the conflict window
             altogether, so no snapshot is at fault.)
+        barrier_snapshot:
+          type: integer
+          format: int64
+          description: >
+            Present only on 409 reconciliation_required: the earliest
+            snapshot in the requested changefeed window at which the table
+            was truncated or replaced, so a caller can split or reconcile
+            around it without parsing `detail`. Omitted when reconciliation
+            is required without a single barrier snapshot (for example,
+            withheld rows outside the catalog's trusted `data_path`).
         retry:
           type: string
           enum: [re-prepare]

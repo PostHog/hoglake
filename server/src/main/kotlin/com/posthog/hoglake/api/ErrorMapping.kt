@@ -37,6 +37,10 @@ private val log = KotlinLogging.logger("com.posthog.hoglake.api.ErrorMapping")
  * - MountHostInvalidResponse -> 502 `mount_host_invalid_response` (the Host broke its contract)
  * - MountHostRefused    -> the Host's own status and code, on a mount Client
  * - AlreadyExists       -> 409
+ * - ReconciliationRequired -> 409 `reconciliation_required`, carrying
+ *                          `barrier_snapshot` when caused by a truncate or
+ *                          replacement barrier so a caller can act on a
+ *                          structured snapshot id instead of parsing prose
  * - CommitConflict      -> 409
  * - OffsetRegression    -> 409
  * - IdlessFilesPresent  -> 409
@@ -151,7 +155,10 @@ internal fun errorBody(cause: HoglakeException): Pair<HttpStatusCode, ApiErrorDt
         is HoglakeException.AmbiguousName ->
             HttpStatusCode.UnprocessableEntity to apiError("ambiguous_name", cause)
         is HoglakeException.ReconciliationRequired ->
-            HttpStatusCode.Conflict to apiError("reconciliation_required", cause)
+            HttpStatusCode.Conflict to
+                apiError("reconciliation_required", cause).copy(
+                    barrierSnapshot = cause.barrierSnapshot,
+                )
         is HoglakeException.OffsetRegression -> HttpStatusCode.Conflict to apiError("offset_regression", cause)
         is HoglakeException.IdlessFilesPresent ->
             HttpStatusCode.Conflict to apiError("idless_files_present", cause)
