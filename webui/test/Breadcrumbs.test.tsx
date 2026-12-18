@@ -6,6 +6,7 @@ import {
   snapshotsPage1,
   tableFixture,
   tablesFixture,
+  trinoViewFixture,
 } from "./fixtures";
 import { jsonResponse, mockFetch, renderApp } from "./helpers";
 
@@ -57,6 +58,24 @@ describe("breadcrumbs", () => {
     // The leaf is plain text inside the nav, not a link — you're already here.
     expect(within(nav).queryByRole("link", { name: "pageviews" })).toBeNull();
     expect(within(nav).getByText("pageviews")).toBeInTheDocument();
+    expect(within(nav).getByRole("img", { name: "Table" })).toBeInTheDocument();
+  });
+
+  it("shows a view as the current segment, marked as a view", async () => {
+    mockFetch((url) =>
+      url === `${nsBase}/views/daily_pageviews` ? jsonResponse(trinoViewFixture) : catalogHandler(url),
+    );
+    renderApp("/catalogs/analytics/namespaces/events/views/daily_pageviews");
+
+    const nav = await screen.findByRole("navigation", { name: "Breadcrumb" });
+    expect(within(nav).queryByRole("link", { name: "daily_pageviews" })).toBeNull();
+    expect(within(nav).getByText("daily_pageviews")).toBeInTheDocument();
+    expect(within(nav).getByRole("img", { name: "View" })).toBeInTheDocument();
+    expect(within(nav).queryByRole("img", { name: "Table" })).toBeNull();
+    expect(within(nav).getByRole("link", { name: "events" })).toHaveAttribute(
+      "href",
+      "/catalogs/analytics/namespaces/events",
+    );
   });
 
   it("renders no breadcrumb on non-catalog pages", async () => {

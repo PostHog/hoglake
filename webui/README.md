@@ -1,7 +1,8 @@
 # hoglake webui
 
 Management console for the hoglake control plane: catalogs, namespaces,
-tables (schema / files / scan / partitions, with time travel), the snapshot timeline
+tables (schema / files / scan / partitions, with time travel), views
+(definition, read-only), the snapshot timeline
 (newest-first, paged down from head via the `before` cursor), consumer
 offsets, a per-catalog compaction-debt view, maintenance views (a
 central catalog × task matrix + per-catalog task pages), and a server
@@ -9,7 +10,7 @@ metrics page.
 Read-heavy by design — v1 exposes create forms for catalogs,
 namespaces, and tables, and deliberately no drop/delete actions.
 
-A namespace's table listing is NAME, RECORD_COUNT, FILE_COUNT,
+A namespace's listing is KIND, NAME, RECORD_COUNT, FILE_COUNT,
 FILE_SIZE, SNAPSHOTS, EARLIEST_SNAPSHOT, COMMENT — one `TableSummary`
 row per table, every field resolved at the catalog head (the endpoint
 takes `snapshot`/`at_timestamp`; the console requests head). SNAPSHOTS and EARLIEST_SNAPSHOT are
@@ -23,6 +24,31 @@ its copy button rather than as a column, because seven columns of
 which one is a UUID reads as a UUID table. The listing is not paged;
 see the endpoint's OpenAPI description for the measured cost on a
 54k-table namespace.
+
+The same list holds the namespace's views (`GET .../views`), in name
+order with the tables, the way an engine's `SHOW TABLES` answers. A
+leading KIND column marks each row, a grid for a table and a pair of
+glasses for a view, and the same mark follows each to its breadcrumb
+and page heading. A view row has an em dash in the five storage
+columns and, for a Trino view, its definition's comment. Sorting by a
+storage column orders the tables and leaves the views after them in
+both directions. The two requests are separate: whichever half arrives
+is shown, a half that fails is named in one line above the other's
+rows, and the list says it is empty only when both have answered. A
+remote schema's views are not requested.
+
+The view page
+(`/catalogs/:catalog/namespaces/:namespace/views/:view`, `GET
+.../views/{view}`) shows the name, `view_uuid` and dialect, then the
+definition. The server stores a view's `sql` verbatim, and the Trino
+connector stores a JSON document there, not SQL: for a `trino` view
+whose text has that document's shape (`src/lib/views.ts`), the page
+shows the original SQL, the default catalog and schema, the comment and
+the output columns. Anything else, including a `trino` view whose text
+does not decode or is over 1 Mi characters, is shown as the stored text.
+A definition longer than 200,000 characters is clipped on screen until
+asked for; its copy button always takes the whole text. Views are
+read-only in the console: no create, replace, rename or drop.
 
 Notable surfaces beyond the catalog browser:
 
@@ -339,7 +365,7 @@ typed as strings — see `int64.ts`) and `client.ts` is the one typed
 fetch client, which parses from raw response text through the int64
 reviver and unwraps the `ApiError {error, detail}` body into a typed
 exception every page renders inline. `src/pages/` has one component per
-route (catalogs → catalog → namespace → table, plus per-catalog
+route (catalogs → catalog → namespace → table or view, plus per-catalog
 consumers, partitions/compaction-debt and maintenance, and the top-level
 metrics, database-health and central maintenance pages), `src/components/` the shared chrome (topbar with `/healthz`
 polling + readiness tooltip and the instance-name badge, breadcrumbs,
