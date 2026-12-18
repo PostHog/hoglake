@@ -18,6 +18,7 @@ import com.posthog.hoglake.service.MetadataDbAlterBackend
 import com.posthog.hoglake.service.MetadataDbScanService
 import com.posthog.hoglake.service.MetadataDbTableCreationBackend
 import com.posthog.hoglake.service.MetadataDbUploadBackend
+import com.posthog.hoglake.service.ScanPaging
 import com.posthog.hoglake.service.ScanService
 import com.posthog.hoglake.service.TableCreationDefinition
 import org.assertj.core.api.Assertions.assertThat
@@ -25,6 +26,7 @@ import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.junit.jupiter.api.Test
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.time.Instant
 import java.util.UUID
 
 /**
@@ -626,5 +628,225 @@ abstract class MetadataDbCommitContractIntegrationTest {
                 ),
             )
         }.isInstanceOf(HoglakeException.DdlSinceReadSnapshot::class.java)
+    }
+
+    @Test
+    fun `delete file purge_by carries forward as minimum across replacements on both engines`() {
+        val (catalog, dataPath) = freshCatalog("commit-purge-by")
+        seedNamespace(catalog, "analytics")
+        val creations = MetadataDbTableCreationBackend(db)
+        val commits = MetadataDbCommitService(db)
+        val scan = MetadataDbScanService(db)
+
+        val createOp = UUID.randomUUID()
+        val created =
+            creations.prepare(
+                catalog,
+                createOp,
+                TableCreationDefinition(
+                    namespace = "analytics",
+                    name = "records",
+                    columns = listOf(ColumnDef("id", ColType.LONG, nullable = false)),
+                ),
+            )
+        creations.publish(catalog, createOp, emptyList())
+        val tableUuid = created.tableUuid
+
+        val t1 = Instant.parse("2027-01-10T00:00:00Z")
+        val t2 = Instant.parse("2027-01-20T00:00:00Z")
+        val t3 = Instant.parse("2027-01-30T00:00:00Z")
+
+        // Seed 5 data files to test each replacement combination independently.
+        val appendRes =
+            commits.commit(
+                catalog,
+                CommitRequest(
+                    idempotencyKey = UUID.randomUUID(),
+                    appends =
+                        listOf(
+                            TableAppend(
+                                namespace = "analytics",
+                                table = "records",
+                                expectedTableUuid = tableUuid,
+                                files =
+                                    (1..5).map { i ->
+                                        FileRegistration(
+                                            path = "$dataPath/data/analytics/records/f$i.parquet",
+                                            recordCount = 100,
+                                            fileSizeBytes = 1024,
+                                        )
+                                    },
+                            ),
+                        ),
+                ),
+            )
+        val baseFiles = scan.planScan(catalog, "analytics", "records", appendRes.snapshotId)
+        val byName = baseFiles.associateBy { it.dataFile.path.substringAfterLast('/') }
+        val f1 = byName.getValue("f1.parquet").dataFile.dataFileId // null -> null -> T2
+        val f2 = byName.getValue("f2.parquet").dataFile.dataFileId // T2 -> T1 (T1 < T2) -> T1
+        val f3 = byName.getValue("f3.parquet").dataFile.dataFileId // T1 -> T2 (T2 > T1) -> T1
+        val f4 = byName.getValue("f4.parquet").dataFile.dataFileId // T1 -> null -> T1
+        val f5 = byName.getValue("f5.parquet").dataFile.dataFileId // 3-step: T2 -> T1 -> T3 -> null -> T1
+
+        fun commitDvs(
+            readSnap: Long,
+            vararg entries: Triple<Long, Long, Instant?>,
+            tag: String,
+        ): Long =
+            commits.commit(
+                catalog,
+                CommitRequest(
+                    readSnapshot = readSnap,
+                    idempotencyKey = UUID.randomUUID(),
+                    deletes =
+                        listOf(
+                            TableDeletes(
+                                namespace = "analytics",
+                                table = "records",
+                                expectedTableUuid = tableUuid,
+                                files =
+                                    entries.map { (fid, count, purgeBy) ->
+                                        DeleteFileRegistration(
+                                            dataFileId = fid,
+                                            path = "$dataPath/data/analytics/records/dv-$tag-$fid.puffin",
+                                            deleteCount = count,
+                                            fileSizeBytes = 64,
+                                            purgeBy = purgeBy,
+                                        )
+                                    },
+                            ),
+                        ),
+                ),
+            ).snapshotId
+
+        // Step 1: initial DVs on all 5 files.
+        val s1 =
+            commitDvs(
+                appendRes.snapshotId,
+                Triple(f1, 1L, null),
+                Triple(f2, 1L, t2),
+                Triple(f3, 1L, t1),
+                Triple(f4, 1L, t1),
+                Triple(f5, 1L, t2),
+                tag = "s1",
+            )
+        val plan1 = scan.planScan(catalog, "analytics", "records", s1).associateBy { it.dataFile.dataFileId }
+        assertThat(plan1.getValue(f1).deleteFile?.purgeBy).isNull()
+        assertThat(plan1.getValue(f2).deleteFile?.purgeBy).isEqualTo(t2)
+        assertThat(plan1.getValue(f3).deleteFile?.purgeBy).isEqualTo(t1)
+        assertThat(plan1.getValue(f4).deleteFile?.purgeBy).isEqualTo(t1)
+        assertThat(plan1.getValue(f5).deleteFile?.purgeBy).isEqualTo(t2)
+
+        // Step 2: supersede every DV (null->null, T2->T1, T1->T2, T1->null, chain T2->T1).
+        val s2 =
+            commitDvs(
+                s1,
+                Triple(f1, 2L, null),
+                Triple(f2, 2L, t1),
+                Triple(f3, 2L, t2),
+                Triple(f4, 2L, null),
+                Triple(f5, 2L, t1),
+                tag = "s2",
+            )
+        val plan2 = scan.planScan(catalog, "analytics", "records", s2).associateBy { it.dataFile.dataFileId }
+        assertThat(plan2.getValue(f1).deleteFile?.purgeBy).isNull()
+        assertThat(plan2.getValue(f2).deleteFile?.purgeBy).isEqualTo(t1)
+        assertThat(plan2.getValue(f3).deleteFile?.purgeBy).isEqualTo(t1)
+        assertThat(plan2.getValue(f4).deleteFile?.purgeBy).isEqualTo(t1)
+        assertThat(plan2.getValue(f5).deleteFile?.purgeBy).isEqualTo(t1)
+
+        // Step 3: null -> T2 on f1, and chain step 3: T1 -> T3 on f5.
+        val s3 =
+            commitDvs(
+                s2,
+                Triple(f1, 3L, t2),
+                Triple(f5, 3L, t3),
+                tag = "s3",
+            )
+        val plan3 = scan.planScan(catalog, "analytics", "records", s3).associateBy { it.dataFile.dataFileId }
+        assertThat(plan3.getValue(f1).deleteFile?.purgeBy).isEqualTo(t2)
+        assertThat(plan3.getValue(f5).deleteFile?.purgeBy).isEqualTo(t1)
+
+        // Step 4: chain step 4: T1 -> null on f5 must still retain T1.
+        val s4 = commitDvs(s3, Triple(f5, 4L, null), tag = "s4")
+
+        // Verify paged scan AND historical time-travel scan match.
+        val paged =
+            scan.planScanPage(
+                catalog = catalog,
+                namespace = "analytics",
+                table = "records",
+                snapshot = s4,
+                atTimestamp = null,
+                columnStats = null,
+                splitOffsets = false,
+                paging = ScanPaging(pageSize = 100, token = null),
+            )
+        val pagedById = paged.files.associateBy { it.dataFile.dataFileId }
+        assertThat(pagedById.getValue(f1).deleteFile?.purgeBy).isEqualTo(t2)
+        assertThat(pagedById.getValue(f2).deleteFile?.purgeBy).isEqualTo(t1)
+        assertThat(pagedById.getValue(f3).deleteFile?.purgeBy).isEqualTo(t1)
+        assertThat(pagedById.getValue(f4).deleteFile?.purgeBy).isEqualTo(t1)
+        assertThat(pagedById.getValue(f5).deleteFile?.purgeBy).isEqualTo(t1)
+
+        val historicalS1 = scan.planScan(catalog, "analytics", "records", s1).associateBy { it.dataFile.dataFileId }
+        assertThat(historicalS1.getValue(f2).deleteFile?.purgeBy).isEqualTo(t2)
+        assertThat(historicalS1.getValue(f1).deleteFile?.purgeBy).isNull()
+
+        // Step 5: staged delete in same transaction carries purge_by and later supersession preserves min.
+        val stagedPath = "$dataPath/data/analytics/records/f-staged.parquet"
+        val s5 =
+            commits.commit(
+                catalog,
+                CommitRequest(
+                    readSnapshot = s4,
+                    idempotencyKey = UUID.randomUUID(),
+                    requireUnchangedTables = true,
+                    allowPendingDeletes = true,
+                    appends =
+                        listOf(
+                            TableAppend(
+                                namespace = "analytics",
+                                table = "records",
+                                expectedTableUuid = tableUuid,
+                                files = listOf(FileRegistration(stagedPath, recordCount = 50, fileSizeBytes = 512)),
+                            ),
+                        ),
+                    deletes =
+                        listOf(
+                            TableDeletes(
+                                namespace = "analytics",
+                                table = "records",
+                                expectedTableUuid = tableUuid,
+                                files =
+                                    listOf(
+                                        DeleteFileRegistration(
+                                            dataFileId = 0L,
+                                            dataFilePath = stagedPath,
+                                            path = "$dataPath/data/analytics/records/dv-staged-1.puffin",
+                                            deleteCount = 2L,
+                                            fileSizeBytes = 64,
+                                            purgeBy = t2,
+                                        ),
+                                    ),
+                            ),
+                        ),
+                ),
+            ).snapshotId
+        val stagedFile =
+            scan.planScan(catalog, "analytics", "records", s5)
+                .single { it.dataFile.path == stagedPath }
+        assertThat(stagedFile.deleteFile?.purgeBy).isEqualTo(t2)
+        val s6 = commitDvs(s5, Triple(stagedFile.dataFile.dataFileId, 3L, t3), tag = "staged-later")
+        val afterLater =
+            scan.planScan(catalog, "analytics", "records", s6)
+                .single { it.dataFile.dataFileId == stagedFile.dataFile.dataFileId }
+        assertThat(afterLater.deleteFile?.purgeBy).isEqualTo(t2)
+
+        // Out-of-range purge_by is refused with 422 Validation.
+        assertThatThrownBy {
+            commitDvs(s6, Triple(f1, 4L, Instant.parse("+10000-01-01T00:00:00Z")), tag = "bad-year")
+        }.isInstanceOf(HoglakeException.Validation::class.java)
+            .hasMessageContaining("purge_by")
     }
 }

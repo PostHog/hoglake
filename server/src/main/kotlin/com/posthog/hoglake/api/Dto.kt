@@ -523,6 +523,7 @@ data class DeleteFileRegistrationDto(
     val deleteCount: Long,
     val fileSizeBytes: Long,
     val dataFilePath: String? = null,
+    val purgeBy: Instant? = null,
 ) {
     fun toModel() =
         DeleteFileRegistration(
@@ -531,6 +532,7 @@ data class DeleteFileRegistrationDto(
             deleteCount = deleteCount,
             fileSizeBytes = fileSizeBytes,
             dataFilePath = dataFilePath,
+            purgeBy = purgeBy,
         )
 }
 
@@ -881,6 +883,7 @@ data class DeleteFileDto(
     val deleteCount: Long,
     val fileSizeBytes: Long,
     val beginSnapshot: Long,
+    val purgeBy: Instant? = null,
 )
 
 fun DeleteFile.toDto() =
@@ -892,6 +895,7 @@ fun DeleteFile.toDto() =
         deleteCount = deleteCount,
         fileSizeBytes = fileSizeBytes,
         beginSnapshot = beginSnapshot,
+        purgeBy = purgeBy,
     )
 
 data class ScanFileDto(

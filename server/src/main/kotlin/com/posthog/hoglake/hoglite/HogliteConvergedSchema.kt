@@ -403,6 +403,7 @@ internal object HogliteConvergedSchema {
                 file_format TEXT NOT NULL DEFAULT 'puffin-dv' CHECK (file_format IN ('puffin-dv')),
                 delete_count INTEGER NOT NULL CHECK (delete_count > 0),
                 file_size_bytes INTEGER NOT NULL CHECK (file_size_bytes >= 0),
+                purge_by TEXT,
                 PRIMARY KEY (catalog_id, delete_file_id),
                 FOREIGN KEY (catalog_id, table_id)
                     REFERENCES hog_table(catalog_id, table_id) ON DELETE CASCADE,

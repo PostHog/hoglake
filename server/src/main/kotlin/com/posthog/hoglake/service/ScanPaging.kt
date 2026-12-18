@@ -196,7 +196,10 @@ class ScanPageBudget(
             val df = file.dataFile
             var bytes = FILE_OVERHEAD + jsonString(df.path)
             df.partitionValues?.forEach { bytes += 1 + (it?.let(::jsonString) ?: 4L) }
-            file.deleteFile?.let { bytes += DELETE_FILE_OVERHEAD + jsonString(it.path) }
+            file.deleteFile?.let { dv ->
+                bytes += DELETE_FILE_OVERHEAD + jsonString(dv.path) +
+                    (dv.purgeBy?.let { PURGE_BY_KEY + jsonString(it.toString()) } ?: 0L)
+            }
             df.splitOffsets?.let { bytes += 20L * it.size }
             df.columnStats?.forEach { entry ->
                 val stats = entry.stats
@@ -228,6 +231,9 @@ class ScanPageBudget(
 
         /** `DeleteFileDto` keys, six int64s and the format. */
         private const val DELETE_FILE_OVERHEAD = 320L
+
+        /** `,"purge_by":`, present only when a deletion vector carries a purge deadline. */
+        private const val PURGE_BY_KEY = 12L
 
         /**
          * `ScanColumnStatsDto`'s braces, keys and the separating comma:

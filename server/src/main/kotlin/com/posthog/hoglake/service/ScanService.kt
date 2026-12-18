@@ -23,6 +23,7 @@ import org.jdbi.v3.core.kotlin.withHandleUnchecked
 import org.jdbi.v3.core.transaction.TransactionIsolationLevel
 import java.sql.ResultSet
 import java.time.Instant
+import java.time.OffsetDateTime
 import java.util.UUID
 
 /**
@@ -168,7 +169,8 @@ class ScanService(
                    dv.delete_file_id AS dv_id, dv.path AS dv_path,
                    dv.file_format AS dv_format, dv.delete_count AS dv_delete_count,
                    dv.file_size_bytes AS dv_file_size_bytes,
-                   dv.begin_snapshot AS dv_begin_snapshot
+                   dv.begin_snapshot AS dv_begin_snapshot,
+                   dv.purge_by AS dv_purge_by
               FROM ranked r
               LEFT JOIN LATERAL (
                     SELECT df.table_id, df.path, df.file_format, df.record_count, df.file_size_bytes,
@@ -184,7 +186,7 @@ class ScanService(
               LEFT JOIN LATERAL (
                     SELECT d.* FROM (
                         SELECT d.delete_file_id, d.path, d.file_format, d.delete_count,
-                               d.file_size_bytes, d.begin_snapshot, d.end_snapshot
+                               d.file_size_bytes, d.begin_snapshot, d.end_snapshot, d.purge_by
                           FROM hog_delete_file d
                          WHERE r.visible AND r.visible_rank <= :limit AND d.catalog_id = :catalogId
                            AND d.data_file_id = r.data_file_id AND d.begin_snapshot <= :snapshot
@@ -299,7 +301,8 @@ class ScanService(
                    dv.delete_file_id AS dv_id, dv.path AS dv_path,
                    dv.file_format AS dv_format, dv.delete_count AS dv_delete_count,
                    dv.file_size_bytes AS dv_file_size_bytes,
-                   dv.begin_snapshot AS dv_begin_snapshot
+                   dv.begin_snapshot AS dv_begin_snapshot,
+                   dv.purge_by AS dv_purge_by
               FROM hog_data_file df
               LEFT JOIN hog_delete_file dv
                 ON dv.catalog_id = df.catalog_id
@@ -842,6 +845,7 @@ class ScanService(
                     deleteCount = rs.getLong("dv_delete_count"),
                     fileSizeBytes = rs.getLong("dv_file_size_bytes"),
                     beginSnapshot = rs.getLong("dv_begin_snapshot"),
+                    purgeBy = rs.getObject("dv_purge_by", OffsetDateTime::class.java)?.toInstant(),
                 )
             }
         return ScanFile(dataFile, deleteFile)

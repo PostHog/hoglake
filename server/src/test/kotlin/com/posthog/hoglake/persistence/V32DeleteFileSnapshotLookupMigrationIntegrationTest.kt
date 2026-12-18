@@ -19,13 +19,15 @@ import java.util.concurrent.TimeUnit
 @Tag("integration")
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 class V32DeleteFileSnapshotLookupMigrationIntegrationTest {
-    // The fixtures below read namespaces, which needs V33's containment
-    // columns, so its file is applied out of order (idempotent; the
-    // migrate in seedThenMigrate re-applies it).
+    // The fixtures below read namespaces and commit via CommitTail, which
+    // needs V33/V37's containment columns and V40's `hog_delete_file.purge_by`,
+    // so those files are applied out of order (idempotent; the migrate in
+    // seedThenMigrate re-applies them).
     private val db =
         PgTestSupport.freshDatabaseAt("31", productionSession = true).also {
             PgTestSupport.applyMigrationFile(it, "V33__namespace_containment.sql")
             PgTestSupport.applyMigrationFile(it, "V37__namespace_containment_org.sql")
+            PgTestSupport.applyMigrationFile(it, "V40__delete_file_purge_by.sql")
         }
     private val f = PartitionLookupFixture(db)
     private val neighbour = PartitionLookupFixture(db)

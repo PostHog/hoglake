@@ -1205,6 +1205,8 @@ data class DeleteFile(
     val deleteCount: Long,
     val fileSizeBytes: Long,
     val beginSnapshot: Long,
+    /** Optional wall-clock purge deadline carried forward as the minimum on replacement. */
+    val purgeBy: Instant? = null,
 ) {
     companion object {
         /**
@@ -1346,6 +1348,13 @@ data class DeleteFileRegistration(
     /** Transaction-only reference to an append in this same commit; dataFileId must be zero. */
     @get:com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
     val dataFilePath: String? = null,
+    /**
+     * Optional wall-clock purge deadline; carried forward as the minimum on
+     * supersession. Declared LAST and NON_NULL so requests without it produce
+     * the exact same commit-receipt fingerprint (`COMMIT_FINGERPRINT_VERSION`).
+     */
+    @get:JsonInclude(JsonInclude.Include.NON_NULL)
+    val purgeBy: Instant? = null,
 )
 
 data class TableDeletes(

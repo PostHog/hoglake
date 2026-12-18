@@ -446,7 +446,8 @@ class MetadataDbScanService(
                        dv.delete_file_id AS dv_id, dv.path AS dv_path,
                        dv.file_format AS dv_format, dv.delete_count AS dv_delete_count,
                        dv.file_size_bytes AS dv_file_size_bytes,
-                       dv.begin_snapshot AS dv_begin_snapshot
+                       dv.begin_snapshot AS dv_begin_snapshot,
+                       dv.purge_by AS dv_purge_by
                   FROM hog_data_file df
                   LEFT JOIN hog_delete_file dv
                     ON dv.catalog_id = df.catalog_id
@@ -516,7 +517,8 @@ class MetadataDbScanService(
                            dv.delete_file_id AS dv_id, dv.path AS dv_path,
                            dv.file_format AS dv_format, dv.delete_count AS dv_delete_count,
                            dv.file_size_bytes AS dv_file_size_bytes,
-                           dv.begin_snapshot AS dv_begin_snapshot
+                           dv.begin_snapshot AS dv_begin_snapshot,
+                           dv.purge_by AS dv_purge_by
                       FROM hog_data_file df
                       LEFT JOIN hog_delete_file dv
                         ON dv.catalog_id = df.catalog_id
@@ -596,6 +598,7 @@ class MetadataDbScanService(
                         deleteCount = r.long("dv_delete_count"),
                         fileSizeBytes = r.long("dv_file_size_bytes"),
                         beginSnapshot = r.long("dv_begin_snapshot"),
+                        purgeBy = r.instantOrNull("dv_purge_by"),
                     )
                 }
             ScanFile(dataFile, deleteFile)

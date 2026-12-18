@@ -128,6 +128,9 @@ sealed interface SqlDialect {
     /** Parameter expression for a JSON column (`CAST(:<param> AS jsonb)` on PG, `:<param>` on SQLite). */
     fun jsonParam(param: String): String
 
+    /** Parameter expression for a timestamp column (`CAST(:<param> AS timestamptz)` on PG, `:<param>` on SQLite). */
+    fun timestampParam(param: String): String
+
     /** UTF-8 byte length expression (`octet_length(expr)` on PG, `length(CAST(expr AS BLOB))` on SQLite). */
     fun byteLength(expr: String): String
 
@@ -236,6 +239,8 @@ object PostgresSqlDialect : SqlDialect {
     override fun insertIgnoreSuffix(conflictTarget: String): String = "ON CONFLICT ($conflictTarget) DO NOTHING"
 
     override fun jsonParam(param: String): String = "CAST(:$param AS jsonb)"
+
+    override fun timestampParam(param: String): String = "CAST(:$param AS timestamptz)"
 
     override fun byteLength(expr: String): String = "octet_length($expr)"
 
@@ -352,6 +357,8 @@ object SqliteSqlDialect : SqlDialect {
     override fun insertIgnoreSuffix(conflictTarget: String): String = "ON CONFLICT ($conflictTarget) DO NOTHING"
 
     override fun jsonParam(param: String): String = ":$param"
+
+    override fun timestampParam(param: String): String = ":$param"
 
     override fun byteLength(expr: String): String = "length(CAST($expr AS BLOB))"
 

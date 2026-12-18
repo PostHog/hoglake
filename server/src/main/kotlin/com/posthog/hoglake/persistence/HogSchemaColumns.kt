@@ -162,11 +162,13 @@ object HogSchemaColumns {
             // AlterService.setObjectPrefixField (write).
             "hog_table_layout" to
                 setOf("catalog_id", "table_id", "begin_snapshot", "end_snapshot", "object_prefix_field_id"),
-            // DeleteFileReadRepo, CommitTail (DV targets, supersession, inserts).
+            // DeleteFileReadRepo, ScanService, MetadataDbScanService,
+            // MetadataDbCatalogStore, MountReadService, CommitTail,
+            // MetadataDbCommitService (DV targets, supersession, inserts, purge_by).
             "hog_delete_file" to
                 setOf(
                     "catalog_id", "delete_file_id", "table_id", "data_file_id", "begin_snapshot",
-                    "end_snapshot", "path", "file_format", "delete_count", "file_size_bytes",
+                    "end_snapshot", "path", "file_format", "delete_count", "file_size_bytes", "purge_by",
                 ),
             // ViewRepo.
             "hog_view" to
