@@ -125,12 +125,13 @@ class CommitLockCallSitesTest {
                                         ?: "<no path in: $call>"
                                 "$name.${enclosingFunction(lines, i)}[inLockedWrite]" to path
                             }
+                    val commitLockArg = Regex("""\bcommitLock\s*=""")
                     val batchSites =
                         lines.withIndex()
                             .filter { (_, l) -> isCode(l) && writeBatchCall in l }
                             .mapNotNull { (i, _) ->
                                 val call = callText(lines, i, writeBatchCall)
-                                if ("commitLock" !in call) return@mapNotNull null
+                                if (!commitLockArg.containsMatchIn(call)) return@mapNotNull null
                                 val path =
                                     Regex("""CommitLockPath\.(\w+)""").find(call)?.groupValues?.get(1)
                                         ?: "<no path in: $call>"
@@ -141,7 +142,7 @@ class CommitLockCallSitesTest {
                             .filter { (_, l) -> isCode(l) && inTransactionCall in l }
                             .mapNotNull { (i, _) ->
                                 val call = callText(lines, i, inTransactionCall)
-                                if ("commitLock" !in call) return@mapNotNull null
+                                if (!commitLockArg.containsMatchIn(call)) return@mapNotNull null
                                 val path =
                                     Regex("""CommitLockPath\.(\w+)""").find(call)?.groupValues?.get(1)
                                         ?: "<no path in: $call>"
@@ -203,7 +204,6 @@ class CommitLockCallSitesTest {
                 "CompactionService.commitGroup" to "COMPACTION",
                 "ExpiryService.advanceFloor" to "EXPIRY",
                 "RetirementService.batch" to "RETIREMENT",
-                "TableCreationService.publish" to "DDL",
                 "CatalogService.createNamespace" to "DDL",
                 "CatalogService.createTable" to "DDL",
                 "CatalogService.createOrReplaceTable" to "DDL",
@@ -242,6 +242,7 @@ class CommitLockCallSitesTest {
                 "MetadataDbHydratorBackend.hydrate[writeBatch]" to "COMMIT",
                 "MetadataDbRetirementBackend.retireBatch[writeBatch]" to "RETIREMENT",
                 "MetadataDbTableCreationBackend.publish[writeBatch]" to "DDL",
+                "MetadataDbTableCreationBackend.publishPg[inLockedWrite]" to "DDL",
                 "MetadataDbViewBackend.create[inLockedWrite]" to "DDL",
                 "MetadataDbViewBackend.create[writeBatch]" to "DDL",
                 "MetadataDbViewBackend.drop[inLockedWrite]" to "DROP",

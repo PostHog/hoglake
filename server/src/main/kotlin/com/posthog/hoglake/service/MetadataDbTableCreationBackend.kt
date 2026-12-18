@@ -1,13 +1,17 @@
 package com.posthog.hoglake.service
 
 import com.fasterxml.jackson.databind.ObjectMapper
+import com.fasterxml.jackson.databind.SerializationFeature
 import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
 import com.fasterxml.jackson.module.kotlin.readValue
 import com.posthog.hoglake.commit.ClaimSettlementRow
 import com.posthog.hoglake.commit.CommitProtocol
+import com.posthog.hoglake.commit.CommitService
 import com.posthog.hoglake.db.MetadataDb
 import com.posthog.hoglake.db.MetadataTxBuilder
+import com.posthog.hoglake.db.PostgresMetadataDb
 import com.posthog.hoglake.db.TypedNull
+import com.posthog.hoglake.model.CatalogInfo
 import com.posthog.hoglake.model.ChangeKind
 import com.posthog.hoglake.model.Column
 import com.posthog.hoglake.model.Containment
@@ -17,25 +21,63 @@ import com.posthog.hoglake.model.NamespaceContainment
 import com.posthog.hoglake.model.NamespaceInfo
 import com.posthog.hoglake.model.WriteReplay
 import com.posthog.hoglake.model.initialColumns
+import com.posthog.hoglake.model.pathStaysUnder
+import com.posthog.hoglake.observability.Metrics
+import com.posthog.hoglake.persistence.CatalogRepo
 import com.posthog.hoglake.persistence.CommitLockPath
+import com.posthog.hoglake.persistence.LayoutRepo
 import com.posthog.hoglake.persistence.MetadataDbCatalogReader
+import com.posthog.hoglake.persistence.NamespaceRepo
+import com.posthog.hoglake.persistence.TableRepo
 import com.posthog.hoglake.store.NamespaceFence
-import java.time.Instant
-import java.time.temporal.ChronoUnit
+import org.jdbi.v3.core.Handle
+import org.slf4j.LoggerFactory
+import java.time.OffsetDateTime
 import java.util.UUID
 
 /**
  * Shared atomic [TableCreationBackend] (prepare -> publish|abort with durable
  * receipts) over [MetadataDb] on the converged `hog_*` schema.
  *
- * Runs identical SQL on PostgreSQL and converged SQLite, reusing
- * [TableCreationProtocol], [TableCreationDefinitionCodec], [ColumnTrees],
- * [Containment], and [CommitProtocol].
+ * Reuses [TableCreationProtocol], [TableCreationDefinitionCodec], [ColumnTrees],
+ * [Containment], and [CommitProtocol] across PostgreSQL and converged SQLite.
+ *
+ * On PostgreSQL, `prepare`, `status`, and `abort` run in a single transaction
+ * with `lock_timeout` and `FOR UPDATE` row locking on `hog_table_creation`, and
+ * `publish` runs inside [MetadataDb.inLockedWrite] (`CommitLockPath.DDL`) so the
+ * receipt row lock, replacement checks, table creation, and array-bound file
+ * registration execute in one commit-locked transaction.
  */
-class MetadataDbTableCreationBackend(
+class MetadataDbTableCreationBackend internal constructor(
     private val db: MetadataDb,
     internal val collidingNames: CollidingNames = CollidingNames(),
+    private val commitLockTimeoutMs: Long = CommitService.DEFAULT_COMMIT_LOCK_TIMEOUT_MS,
+    private val pgPublishExec: PgPublishExec? = null,
 ) : TableCreationBackend {
+    constructor(
+        db: MetadataDb,
+        collidingNames: CollidingNames = CollidingNames(),
+        commitLockTimeoutMs: Long = CommitService.DEFAULT_COMMIT_LOCK_TIMEOUT_MS,
+    ) : this(db, collidingNames, commitLockTimeoutMs, null)
+
+    internal sealed interface PgPublishResult {
+        data class Committed(val snapshotId: Long, val schemaVersion: Long) : PgPublishResult
+
+        data class Rejected(val reason: String) : PgPublishResult
+    }
+
+    internal fun interface PgPublishExec {
+        fun execute(
+            h: Handle,
+            catalog: String,
+            cat: CatalogInfo,
+            operation: TableCreation,
+            definition: TableCreationDefinition,
+            targetId: Long?,
+            files: List<FileRegistration>,
+        ): PgPublishResult
+    }
+
     private val reader = MetadataDbCatalogReader(db)
 
     override fun prepare(
@@ -52,6 +94,9 @@ class MetadataDbTableCreationBackend(
             { if (replay) "replayed" else it.state },
             { definition },
         ) {
+            if (db is PostgresMetadataDb) {
+                return@observed preparePg(db, catalog, operationId, definition, namespaceFence) { replay = true }
+            }
             db.inOperation(catalog, "table creation prepare") {
                 val cat = reader.requireCatalog(catalog)
                 val cid = cat.catalogId
@@ -96,7 +141,6 @@ class MetadataDbTableCreationBackend(
 
                 val tableUuid = UUID.randomUUID()
                 val writePath = TableCreationProtocol.writePath(cat.dataPath, ns, tableUuid)
-                val expiresAt = Instant.now().plus(24, ChronoUnit.HOURS)
                 val d = db.dialect
 
                 db.writeBatch(catalog, "prepare", replay = WriteReplay.DDL) {
@@ -106,7 +150,8 @@ class MetadataDbTableCreationBackend(
                         ${d.insertIgnorePrefix()} hog_table_creation
                             (catalog_id, operation_id, namespace_id, definition, table_uuid,
                              write_path, state, expires_at)
-                        VALUES (:cid, :opId, :nsId, ${d.jsonParam("def")}, :uuid, :wp, 'prepared', :exp)
+                        VALUES (:cid, :opId, :nsId, ${d.jsonParam("def")}, :uuid, :wp, 'prepared',
+                                ${d.nowPlusSecondsSql("ttl")})
                         ${d.insertIgnoreSuffix("catalog_id, operation_id")}
                         """,
                         mapOf(
@@ -116,7 +161,7 @@ class MetadataDbTableCreationBackend(
                             "def" to encoded,
                             "uuid" to d.bindUuid(tableUuid),
                             "wp" to writePath,
-                            "exp" to expiresAt,
+                            "ttl" to CREATION_TTL_SECONDS,
                         ),
                     )
                 }
@@ -134,9 +179,16 @@ class MetadataDbTableCreationBackend(
         catalog: String,
         operationId: UUID,
     ): TableCreation =
-        db.inOperation(catalog, "table creation status") {
-            val cat = reader.requireCatalog(catalog)
-            loadOrThrow(catalog, cat.catalogId, operationId, persistExpiry = false)
+        if (db is PostgresMetadataDb) {
+            db.inTransaction(catalog, lockTimeoutMs = commitLockTimeoutMs) { h ->
+                val cat = CatalogRepo.require(h, catalog)
+                loadPg(h, cat.catalogId, operationId)
+            }
+        } else {
+            db.inOperation(catalog, "table creation status") {
+                val cat = reader.requireCatalog(catalog)
+                loadOrThrow(catalog, cat.catalogId, operationId, persistExpiry = false)
+            }
         }
 
     override fun abort(
@@ -152,6 +204,18 @@ class MetadataDbTableCreationBackend(
             { if (replay) "replayed" else it.state },
             { attempted },
         ) {
+            if (db is PostgresMetadataDb) {
+                return@observed db.inTransaction(catalog, lockTimeoutMs = commitLockTimeoutMs) { h ->
+                    val cat = CatalogRepo.require(h, catalog)
+                    val operation = loadPg(h, cat.catalogId, operationId)
+                    attempted = operation.definition
+                    replay = operation.state != "prepared"
+                    if (operation.state == "prepared") {
+                        transitionPg(h, cat.catalogId, operationId, "aborted", "client_abort")
+                    }
+                    loadPg(h, cat.catalogId, operationId)
+                }
+            }
             db.inOperation(catalog, "table creation abort") {
                 val cat = reader.requireCatalog(catalog)
                 val cid = cat.catalogId
@@ -196,6 +260,18 @@ class MetadataDbTableCreationBackend(
             { if (replay) "replayed" else it.state },
             { attempted },
         ) {
+            if (db is PostgresMetadataDb && pgPublishExec != null) {
+                return@observed publishPg(
+                    db = db,
+                    pgPublishExec = pgPublishExec,
+                    catalog = catalog,
+                    operationId = operationId,
+                    files = files,
+                    namespaceFence = namespaceFence,
+                    onAttempted = { attempted = it },
+                    onReplay = { replay = it },
+                )
+            }
             db.inOperation(catalog, "table creation publish") {
                 val cat = reader.requireCatalog(catalog)
                 val cid = cat.catalogId
@@ -210,7 +286,10 @@ class MetadataDbTableCreationBackend(
                     return@inOperation operation
                 }
                 if (operation.state == "aborted") return@inOperation operation
-                TableCreationProtocol.validatePublishFiles(files, operation.writePath)
+                // Check startsWith here and re-check normalized pathStaysUnder below after
+                // receipt-state and definition checks so stale/changed/invalid targets still
+                // record a durable `rejected` receipt while live publishes refuse `..` traversal.
+                TableCreationProtocol.validatePublishFiles(files, operation.writePath, checkPathStaysUnder = false)
 
                 val definition = operation.definition
                 var nsAmbiguous = false
@@ -265,21 +344,24 @@ class MetadataDbTableCreationBackend(
 
                 val targetId = target?.long("table_id")
                 val targetUuid = target?.uuid("table_uuid")
+                val targetName = target?.string("name")
                 val targetModified =
                     replacement != null && targetId != null &&
                         db.query(
                             catalog,
                             """
-                            SELECT COUNT(*) AS n
-                              FROM hog_snapshot_change
-                             WHERE catalog_id = :cid
-                               AND object_id = :tid
-                               AND snapshot_id > :snap
-                               AND kind LIKE 'table_%'
-                               AND kind <> 'table_compacted'
+                            SELECT CASE WHEN EXISTS (
+                                SELECT 1
+                                  FROM hog_snapshot_change
+                                 WHERE catalog_id = :cid
+                                   AND object_id = :tid
+                                   AND snapshot_id > :snap
+                                   AND kind LIKE 'table_%'
+                                   AND kind <> 'table_compacted'
+                            ) THEN 1 ELSE 0 END AS found
                             """,
                             mapOf("cid" to cid, "tid" to targetId, "snap" to replacement.readSnapshot),
-                        ).firstRow()!!.long("n") > 0L
+                        ).firstRow()!!.long("found") > 0L
                 val targetChanged =
                     replacement != null && (
                         replacement.readSnapshot < cat.earliestSnapshotId ||
@@ -301,6 +383,9 @@ class MetadataDbTableCreationBackend(
 
                 val cols = initialColumns(definition.columns)
                 try {
+                    if (replacement != null) {
+                        requireOperationMetadata(definition.author, definition.message)
+                    }
                     TableCreationProtocol.validateDefinition(definition, assignedColumns = cols)
                     ColumnTrees.validate(
                         definition.columns,
@@ -312,9 +397,21 @@ class MetadataDbTableCreationBackend(
                                 "object-prefix layout, which a replacement would not carry over",
                         )
                     }
-                } catch (_: HoglakeException.Validation) {
+                } catch (e: HoglakeException.Validation) {
+                    LOG.warn(
+                        "table creation {} in {} was prepared with a definition this server refuses ({}); " +
+                            "rejecting the receipt rather than leaving it prepared forever",
+                        operationId,
+                        catalog,
+                        e.message,
+                    )
                     return@inOperation rejectDurably(catalog, cid, operationId, encodedFiles, "definition_invalid") {
                         replay = true
+                    }
+                }
+                for (file in files) {
+                    if (!pathStaysUnder(file.path, operation.writePath)) {
+                        throw HoglakeException.Validation("file path must stay under ${operation.writePath}")
                     }
                 }
 
@@ -340,13 +437,17 @@ class MetadataDbTableCreationBackend(
                 val specFieldCount = definition.partitionFields.size.takeIf { it > 0 }
                 val sanitizedFiles =
                     files.map { f ->
-                        f to
+                        val sanitized =
                             CommitProtocol.validateFile(
                                 f,
                                 "${definition.namespace}.${definition.name}",
                                 specFieldCount,
                                 liveColumnTypes,
                             )
+                        if (sanitized != null && f.columnStats != null && sanitized != f.columnStats) {
+                            Metrics.statsRepaired("commit")
+                        }
+                        f to sanitized
                     }
                 val claimPlan =
                     if (files.isNotEmpty()) {
@@ -368,6 +469,7 @@ class MetadataDbTableCreationBackend(
                         txidPrefix = "publish",
                         replay = WriteReplay.DDL,
                         commitLock = CommitLockPath.DDL,
+                        commitLockTimeoutMs = commitLockTimeoutMs,
                     ) {
                         namespaceFence?.let { MetadataDbFences.addNamespaceFence(this, d, cid, it) }
 
@@ -443,7 +545,7 @@ class MetadataDbTableCreationBackend(
                                AND $preparedAndLive
                             """,
                             mapOf("cid" to cid, "opId" to d.bindUuid(operationId), "files" to encodedFiles),
-                        ) { throw PublishRace(loadOrThrow(catalog, cid, operationId)) }
+                        ) { throw PublishGuardRace() }
 
                         expectOne(
                             """
@@ -509,33 +611,40 @@ class MetadataDbTableCreationBackend(
                                         "uuid" to d.bindUuid(expectedUuid),
                                     ),
                                 ) { targetChangedRace }
+                                // Only reject a fold-equal sibling as ambiguous when the
+                                // replacement did NOT resolve by exact spelling; an exact-name
+                                // replacement with a case twin is governed by CollidingNames.
+                                if (targetName != definition.name) {
+                                    expectZero(
+                                        """
+                                        SELECT COUNT(*) FROM hog_table t
+                                          JOIN hog_table_version tv
+                                            ON tv.catalog_id = t.catalog_id AND tv.table_id = t.table_id
+                                           AND tv.end_snapshot IS NULL
+                                         WHERE t.catalog_id = :cid
+                                           AND t.table_id <> :tid
+                                           AND tv.namespace_id = :nsId
+                                           AND t.dropped_snapshot IS NULL
+                                           AND ${d.foldedEquals("tv.name", "name")}
+                                        """,
+                                        mapOf(
+                                            "cid" to cid,
+                                            "tid" to tid,
+                                            "nsId" to originalNamespace,
+                                            "name" to definition.name,
+                                        ),
+                                    ) { targetChangedRace }
+                                }
                                 expectZero(
                                     """
-                                    SELECT COUNT(*) FROM hog_table t
-                                      JOIN hog_table_version tv
-                                        ON tv.catalog_id = t.catalog_id AND tv.table_id = t.table_id
-                                       AND tv.end_snapshot IS NULL
-                                     WHERE t.catalog_id = :cid
-                                       AND t.table_id <> :tid
-                                       AND tv.namespace_id = :nsId
-                                       AND t.dropped_snapshot IS NULL
-                                       AND ${d.foldedEquals("tv.name", "name")}
-                                    """,
-                                    mapOf(
-                                        "cid" to cid,
-                                        "tid" to tid,
-                                        "nsId" to originalNamespace,
-                                        "name" to definition.name,
-                                    ),
-                                ) { targetChangedRace }
-                                expectZero(
-                                    """
-                                    SELECT COUNT(*) FROM hog_snapshot_change
-                                     WHERE catalog_id = :cid
-                                       AND object_id = :tid
-                                       AND snapshot_id > :snap
-                                       AND kind LIKE 'table_%'
-                                       AND kind <> 'table_compacted'
+                                    SELECT CASE WHEN EXISTS (
+                                        SELECT 1 FROM hog_snapshot_change
+                                         WHERE catalog_id = :cid
+                                           AND object_id = :tid
+                                           AND snapshot_id > :snap
+                                           AND kind LIKE 'table_%'
+                                           AND kind <> 'table_compacted'
+                                    ) THEN 1 ELSE 0 END
                                     """,
                                     mapOf("cid" to cid, "tid" to tid, "snap" to replacement.readSnapshot),
                                 ) { targetChangedRace }
@@ -926,15 +1035,16 @@ class MetadataDbTableCreationBackend(
                                    schema_version = (SELECT schema_version FROM hog_catalog WHERE catalog_id = :cid)
                              WHERE catalog_id = :cid
                                AND operation_id = :opId
-                               AND $preparedAndLive
+                               AND state = 'prepared'
                             """,
                             mapOf("cid" to cid, "opId" to d.bindUuid(operationId)),
-                        ) { throw PublishRace(loadOrThrow(catalog, cid, operationId)) }
+                        ) { throw PublishGuardRace() }
                     }
-                } catch (race: PublishRace) {
+                } catch (_: PublishGuardRace) {
+                    val receipt = loadOrThrow(catalog, cid, operationId)
                     replay = true
-                    if (race.receipt.state != "aborted") requireSameFiles(catalog, cid, operationId, encodedFiles)
-                    return@inOperation race.receipt
+                    if (receipt.state != "aborted") requireSameFiles(catalog, cid, operationId, encodedFiles)
+                    return@inOperation receipt
                 } catch (e: HoglakeException) {
                     when (e) {
                         nsChangedRace ->
@@ -1037,7 +1147,11 @@ class MetadataDbTableCreationBackend(
                 }
                 return loadRowOrThrow(catalog, cid, operationId, persistExpiry = false)
             }
-            val definition = TableCreationDefinitionCodec.decode(row.string("def_json"))
+            val definition =
+                TableCreationDefinitionCodec.decode(
+                    row.string("def_json"),
+                    "table creation operation $operationId",
+                )
             return LoadedCreation(
                 creation =
                     TableCreation(
@@ -1055,7 +1169,11 @@ class MetadataDbTableCreationBackend(
                 namespaceId = row.long("namespace_id"),
             )
         }
-        val definition = TableCreationDefinitionCodec.decode(row.string("def_json"))
+        val definition =
+            TableCreationDefinitionCodec.decode(
+                row.string("def_json"),
+                "table creation operation $operationId",
+            )
         return LoadedCreation(
             creation =
                 TableCreation(
@@ -1102,12 +1220,13 @@ class MetadataDbTableCreationBackend(
                         "files" to encodedFiles,
                         "reason" to reason,
                     ),
-                ) { throw PublishRace(loadOrThrow(catalog, cid, operationId)) }
+                ) { throw PublishGuardRace() }
             }
-        } catch (race: PublishRace) {
+        } catch (_: PublishGuardRace) {
+            val receipt = loadOrThrow(catalog, cid, operationId)
             onReplay()
-            if (race.receipt.state != "aborted") requireSameFiles(catalog, cid, operationId, encodedFiles)
-            return race.receipt
+            if (receipt.state != "aborted") requireSameFiles(catalog, cid, operationId, encodedFiles)
+            return receipt
         }
         return loadOrThrow(catalog, cid, operationId)
     }
@@ -1475,13 +1594,349 @@ class MetadataDbTableCreationBackend(
         if (!same) throw HoglakeException.CommitConflict("operation id reused with a different files")
     }
 
-    private class PublishRace(val receipt: TableCreation) : RuntimeException("publish race")
+    // ---- PostgreSQL fast paths ------------------------------------------
+
+    private fun preparePg(
+        pg: PostgresMetadataDb,
+        catalog: String,
+        operationId: UUID,
+        definition: TableCreationDefinition,
+        namespaceFence: NamespaceFence?,
+        onReplay: () -> Unit,
+    ): TableCreation =
+        pg.inTransaction(catalog, lockTimeoutMs = commitLockTimeoutMs) { h ->
+            val cat = CatalogRepo.require(h, catalog)
+            val encoded = TableCreationDefinitionCodec.encode(definition)
+            if (existsPg(h, cat.catalogId, operationId)) {
+                onReplay()
+                requireSamePg(h, cat.catalogId, operationId, "definition", encoded)
+                return@inTransaction loadPg(h, cat.catalogId, operationId)
+            }
+            TableCreationProtocol.validateDefinition(definition)
+            val ns =
+                NamespaceRepo.findLiveByName(h, cat.catalogId, definition.namespace)
+                    ?: throw HoglakeException.NotFound("namespace '${definition.namespace}'")
+            namespaceFence?.check(ns)
+            ColumnTrees.validate(
+                definition.columns,
+                colliding = collidingNames.at(cat.name, ns.namespaceId),
+            )
+            definition.replacement?.let {
+                TableCreationProtocol.validateReplacementSnapshot(
+                    it,
+                    cat.earliestSnapshotId,
+                    cat.headSnapshotId,
+                    definition.author,
+                    definition.message,
+                )
+                val target = TableRepo.findAt(h, cat.catalogId, ns.namespaceId, definition.name, it.readSnapshot)
+                TableCreationProtocol.validateReplacementTarget(
+                    ns.name,
+                    target?.name ?: definition.name,
+                    it,
+                    target?.tableUuid,
+                ) {
+                    target != null && LayoutRepo.live(h, cat.catalogId, listOf(target.tableId)).isNotEmpty()
+                }
+            }
+            val uuid = UUID.randomUUID()
+            val inserted =
+                h.createUpdate(
+                    """
+                    INSERT INTO hog_table_creation
+                        (catalog_id, operation_id, namespace_id, definition, table_uuid, write_path)
+                    VALUES (:catalog, :operation, :namespace, CAST(:definition AS jsonb), :uuid, :path)
+                    ON CONFLICT (catalog_id, operation_id) DO NOTHING
+                    """,
+                ).bind("catalog", cat.catalogId)
+                    .bind("operation", operationId)
+                    .bind("namespace", ns.namespaceId)
+                    .bind("definition", encoded)
+                    .bind("uuid", uuid)
+                    .bind("path", TableCreationProtocol.writePath(cat.dataPath, ns, uuid))
+                    .execute()
+            if (inserted == 0) onReplay()
+            requireSamePg(h, cat.catalogId, operationId, "definition", encoded)
+            loadPg(h, cat.catalogId, operationId)
+        }
+
+    private fun publishPg(
+        db: PostgresMetadataDb,
+        pgPublishExec: PgPublishExec,
+        catalog: String,
+        operationId: UUID,
+        files: List<FileRegistration>,
+        namespaceFence: NamespaceFence?,
+        onAttempted: (TableCreationDefinition) -> Unit,
+        onReplay: (Boolean) -> Unit,
+    ): TableCreation =
+        db.inLockedWrite(
+            catalog = catalog,
+            commitLock = CommitLockPath.DDL,
+            commitLockTimeoutMs = commitLockTimeoutMs,
+        ) {
+            db.withHandle { h ->
+                val cat = CatalogRepo.require(h, catalog)
+                val operation = loadPg(h, cat.catalogId, operationId)
+                onAttempted(operation.definition)
+                onReplay(operation.state != "prepared")
+                val encoded = PG_JSON.writeValueAsString(files)
+                if (operation.state == "committed" || operation.state == "rejected") {
+                    requireSamePg(h, cat.catalogId, operationId, "files", encoded)
+                    return@withHandle operation
+                }
+                if (operation.state == "aborted") return@withHandle operation
+                // Check startsWith here and re-check normalized pathStaysUnder after receipt-state
+                // and definition checks so stale/changed/invalid targets still record a durable
+                // `rejected` receipt while live publishes refuse `..` traversal with 422.
+                TableCreationProtocol.validatePublishFiles(files, operation.writePath, checkPathStaysUnder = false)
+                h.createUpdate(
+                    """
+                    UPDATE hog_table_creation
+                       SET files = CAST(:files AS jsonb)
+                     WHERE catalog_id = :catalog AND operation_id = :operation
+                    """,
+                ).bind("files", encoded).bind("catalog", cat.catalogId).bind("operation", operationId).execute()
+
+                val definition = operation.definition
+                val ns =
+                    try {
+                        NamespaceRepo.findLiveByName(h, cat.catalogId, definition.namespace)
+                    } catch (_: HoglakeException.AmbiguousName) {
+                        transitionPg(h, cat.catalogId, operationId, "rejected", "namespace_changed")
+                        return@withHandle loadPg(h, cat.catalogId, operationId)
+                    }
+                if (ns != null) namespaceFence?.check(ns)
+                val originalNamespace =
+                    h.createQuery(
+                        """
+                        SELECT namespace_id FROM hog_table_creation
+                         WHERE catalog_id = :catalog AND operation_id = :operation
+                        """,
+                    ).bind("catalog", cat.catalogId).bind("operation", operationId).mapTo(Long::class.java).one()
+                val replacement = definition.replacement
+                var targetAmbiguous = false
+                val target =
+                    ns?.let {
+                        if (replacement != null) {
+                            try {
+                                TableRepo.findLive(h, cat.catalogId, it.namespaceId, definition.name)
+                            } catch (_: HoglakeException.AmbiguousName) {
+                                targetAmbiguous = true
+                                null
+                            }
+                        } else {
+                            TableRepo.liveFoldEqual(h, cat.catalogId, it.namespaceId, definition.name)
+                                .firstOrNull { t -> t.name == definition.name }
+                        }
+                    }
+                val targetModified =
+                    replacement != null && target != null &&
+                        h.createQuery(
+                            """
+                            SELECT EXISTS (
+                                SELECT 1 FROM hog_snapshot_change
+                                 WHERE catalog_id = :catalog
+                                   AND object_id = :table
+                                   AND snapshot_id > :snapshot
+                                   AND kind LIKE 'table_%'
+                                   AND kind <> 'table_compacted'
+                            )
+                            """,
+                        ).bind("catalog", cat.catalogId)
+                            .bind("table", target.tableId)
+                            .bind("snapshot", replacement.readSnapshot)
+                            .mapTo(Boolean::class.java)
+                            .one()
+                val targetChanged =
+                    replacement != null && (
+                        replacement.readSnapshot < cat.earliestSnapshotId ||
+                            target?.tableUuid != replacement.expectedTableUuid ||
+                            targetModified
+                    )
+                when {
+                    ns == null || ns.namespaceId != originalNamespace ->
+                        transitionPg(h, cat.catalogId, operationId, "rejected", "namespace_changed")
+                    targetAmbiguous || targetChanged ->
+                        transitionPg(h, cat.catalogId, operationId, "rejected", "target_changed")
+                    replacement == null && target != null ->
+                        transitionPg(h, cat.catalogId, operationId, "rejected", "target_exists")
+                    else -> {
+                        when (
+                            val outcome =
+                                pgPublishExec.execute(
+                                    h,
+                                    catalog,
+                                    cat,
+                                    operation,
+                                    definition,
+                                    target?.tableId,
+                                    files,
+                                )
+                        ) {
+                            is PgPublishResult.Rejected ->
+                                transitionPg(h, cat.catalogId, operationId, "rejected", outcome.reason)
+                            is PgPublishResult.Committed ->
+                                h.createUpdate(
+                                    """
+                                    UPDATE hog_table_creation
+                                       SET state = 'committed',
+                                           snapshot_id = :snapshot,
+                                           schema_version = :version
+                                     WHERE catalog_id = :catalog AND operation_id = :operation
+                                    """,
+                                ).bind("snapshot", outcome.snapshotId)
+                                    .bind("version", outcome.schemaVersion)
+                                    .bind("catalog", cat.catalogId)
+                                    .bind("operation", operationId)
+                                    .execute()
+                        }
+                    }
+                }
+                loadPg(h, cat.catalogId, operationId)
+            }
+        }
+
+    private fun existsPg(
+        h: Handle,
+        catalog: Long,
+        operation: UUID,
+    ): Boolean =
+        h.createQuery(
+            """
+            SELECT count(*) FROM hog_table_creation
+             WHERE catalog_id = :catalog AND operation_id = :operation
+            """,
+        ).bind("catalog", catalog).bind("operation", operation).mapTo(Int::class.java).one() == 1
+
+    private fun requireSamePg(
+        h: Handle,
+        catalog: Long,
+        operation: UUID,
+        column: String,
+        encoded: String,
+    ) {
+        check(column == "definition" || column == "files")
+        if (column == "definition") {
+            val stored =
+                h.createQuery(
+                    """
+                    SELECT definition::text FROM hog_table_creation
+                     WHERE catalog_id = :catalog AND operation_id = :operation
+                    """,
+                ).bind("catalog", catalog).bind("operation", operation).mapTo(String::class.java).one()
+            val normalized =
+                TableCreationDefinitionCodec.encode(
+                    TableCreationDefinitionCodec.decode(stored, "table creation operation $operation"),
+                )
+            val same =
+                h.createQuery("SELECT CAST(:stored AS jsonb) = CAST(:requested AS jsonb)")
+                    .bind("stored", normalized)
+                    .bind("requested", encoded)
+                    .mapTo(Boolean::class.java)
+                    .one()
+            if (!same) {
+                throw HoglakeException.CommitConflict("operation id reused with a different definition")
+            }
+            return
+        }
+        val same =
+            h.createQuery(
+                """
+                SELECT $column = CAST(:encoded AS jsonb)
+                  FROM hog_table_creation
+                 WHERE catalog_id = :catalog AND operation_id = :operation
+                """,
+            ).bind("encoded", encoded)
+                .bind("catalog", catalog)
+                .bind("operation", operation)
+                .mapTo(Boolean::class.java)
+                .one()
+        if (!same) throw HoglakeException.CommitConflict("operation id reused with a different $column")
+    }
+
+    private fun transitionPg(
+        h: Handle,
+        catalog: Long,
+        operation: UUID,
+        state: String,
+        reason: String,
+    ) {
+        h.createUpdate(
+            """
+            UPDATE hog_table_creation
+               SET state = :state, reason = :reason
+             WHERE catalog_id = :catalog AND operation_id = :operation AND state = 'prepared'
+            """,
+        ).bind("state", state)
+            .bind("reason", reason)
+            .bind("catalog", catalog)
+            .bind("operation", operation)
+            .execute()
+    }
+
+    private fun loadPg(
+        h: Handle,
+        catalog: Long,
+        operation: UUID,
+    ): TableCreation {
+        // Lock before inspecting state. Publish acquires catalog -> operation;
+        // other endpoints never acquire the catalog lock while holding this row.
+        h.createQuery(
+            """
+            SELECT operation_id FROM hog_table_creation
+             WHERE catalog_id = :catalog AND operation_id = :operation
+               FOR UPDATE
+            """,
+        ).bind("catalog", catalog).bind("operation", operation).mapTo(UUID::class.java)
+            .findOne().orElseThrow { HoglakeException.NotFound("table creation operation '$operation'") }
+        h.createUpdate(
+            """
+            UPDATE hog_table_creation
+               SET state = 'aborted', reason = 'expired'
+             WHERE catalog_id = :catalog
+               AND operation_id = :operation
+               AND state = 'prepared'
+               AND expires_at <= clock_timestamp()
+            """,
+        ).bind("catalog", catalog).bind("operation", operation).execute()
+        return h.createQuery(
+            "SELECT * FROM hog_table_creation WHERE catalog_id = :catalog AND operation_id = :operation",
+        ).bind("catalog", catalog).bind("operation", operation)
+            .map { rs, _ ->
+                val definition =
+                    TableCreationDefinitionCodec.decode(
+                        rs.getString("definition"),
+                        "table creation operation $operation",
+                    )
+                TableCreation(
+                    operationId = operation,
+                    tableUuid = rs.getObject("table_uuid", UUID::class.java),
+                    definition = definition,
+                    columns = initialColumns(definition.columns),
+                    writePath = rs.getString("write_path"),
+                    state = rs.getString("state"),
+                    expiresAt = rs.getObject("expires_at", OffsetDateTime::class.java).toInstant(),
+                    snapshotId = rs.getObject("snapshot_id")?.let { (it as Number).toLong() },
+                    schemaVersion = rs.getObject("schema_version")?.let { (it as Number).toLong() },
+                    reason = rs.getString("reason"),
+                )
+            }.findOne().orElseThrow { HoglakeException.NotFound("table creation operation '$operation'") }
+    }
+
+    private class PublishGuardRace : RuntimeException("publish guard race")
 
     private companion object {
+        private val LOG = LoggerFactory.getLogger(MetadataDbTableCreationBackend::class.java)
+        private const val CREATION_TTL_SECONDS: Long = 24L * 60L * 60L
         private const val BULK_INSERT_FILES_CHUNK = 100
         private const val BULK_INSERT_CHILDREN_CHUNK = 250
         private const val BULK_INSERT_STATS_CHUNK = 100
         private val JSON: ObjectMapper = jacksonObjectMapper()
+        private val PG_JSON: ObjectMapper =
+            jacksonObjectMapper().findAndRegisterModules().enable(
+                SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS,
+            )
         private val nsChangedRace = HoglakeException.NotFound("namespace changed during publication")
         private val targetChangedRace = HoglakeException.CommitConflict("replacement target changed during publication")
         private val targetExistsRace = HoglakeException.AlreadyExists("table appeared during publication")
