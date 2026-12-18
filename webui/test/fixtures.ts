@@ -22,6 +22,7 @@ import type {
   SnapshotPage,
   Table,
   TableSummary,
+  View,
 } from "../src/api/types";
 
 export const catalogsFixture: Catalog[] = [
@@ -611,6 +612,43 @@ export const partitionStatsFixture: PartitionStatsResponse = {
   truncated: false,
   small_file_threshold_bytes: "536870912",
 };
+
+// ---- views -----------------------------------------------------------------
+
+/** What the Trino connector stores in `sql`: a JSON document, not SQL. */
+export const trinoDefinitionFixture = {
+  originalSql:
+    "SELECT date_trunc('day', ts) AS day, count(*) AS views\nFROM pageviews\nGROUP BY 1",
+  catalog: "analytics",
+  schema: "events",
+  columns: [
+    { name: "day", type: "timestamp(6) with time zone", comment: "UTC day" },
+    { name: "views", type: "bigint", comment: null },
+  ],
+  comment: "pageviews per day\nrebuilt from the raw table",
+  owner: "reporting",
+  runAsInvoker: false,
+  path: [],
+};
+
+export const trinoViewFixture: View = {
+  name: "daily_pageviews",
+  namespace: "events",
+  view_uuid: "9c1f6f0e-3d54-4b7a-8f1e-2a6b0c9d4e10",
+  dialect: "trino",
+  sql: JSON.stringify(trinoDefinitionFixture),
+};
+
+/** Another writer: plain SQL, in a dialect the console knows nothing about. */
+export const plainViewFixture: View = {
+  name: "recent_clicks",
+  namespace: "events",
+  view_uuid: "4e0b7a55-91c2-4d3f-b6a8-7f5e1d2c3b40",
+  dialect: "duckdb",
+  sql: "SELECT * FROM clicks WHERE ts > now() - INTERVAL 1 DAY",
+};
+
+export const viewsFixture: View[] = [trinoViewFixture, plainViewFixture];
 
 export const notFoundError: ApiErrorBody = {
   error: "not_found",

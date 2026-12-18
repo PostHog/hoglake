@@ -6,6 +6,7 @@ import { CentralMaintenancePage } from "./pages/CentralMaintenancePage";
 import { DatabasePage } from "./pages/DatabasePage";
 import { NamespacePage } from "./pages/NamespacePage";
 import { TablePage } from "./pages/TablePage";
+import { ViewPage } from "./pages/ViewPage";
 import { ConsumersPage } from "./pages/ConsumersPage";
 import { MaintenancePage } from "./pages/MaintenancePage";
 import { MetricsPage } from "./pages/MetricsPage";
@@ -36,6 +37,10 @@ export function App() {
         <Route
           path="/catalogs/:catalog/namespaces/:namespace/tables/:table"
           element={<TablePage />}
+        />
+        <Route
+          path="/catalogs/:catalog/namespaces/:namespace/views/:view"
+          element={<ViewPage />}
         />
         <Route path="*" element={<p className="empty">Not found.</p>} />
       </Route>

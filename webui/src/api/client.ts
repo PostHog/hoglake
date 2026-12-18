@@ -32,6 +32,7 @@ import type {
   SnapshotPage,
   Table,
   TableSummary,
+  View,
 } from "./types";
 import { parseInt64Json } from "./int64";
 import { challengeError, currentToken, unauthorized } from "../lib/auth";
@@ -376,6 +377,27 @@ export function planScan(
     buildUrl(
       `/catalogs/${seg(catalog)}/namespaces/${seg(namespace)}/tables/${seg(table)}/scan`,
       { snapshot },
+    ),
+  );
+}
+
+// -- views ------------------------------------------------------------------
+
+/** The namespace's views live at head. Not paged; each carries its whole definition. */
+export function listViews(catalog: string, namespace: string): Promise<View[]> {
+  return request(
+    buildUrl(`/catalogs/${seg(catalog)}/namespaces/${seg(namespace)}/views`),
+  );
+}
+
+export function getView(
+  catalog: string,
+  namespace: string,
+  view: string,
+): Promise<View> {
+  return request(
+    buildUrl(
+      `/catalogs/${seg(catalog)}/namespaces/${seg(namespace)}/views/${seg(view)}`,
     ),
   );
 }

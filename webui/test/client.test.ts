@@ -4,9 +4,11 @@ import {
   buildUrl,
   createCatalog,
   getTable,
+  getView,
   listConsumerOffsets,
   listFiles,
   listSnapshots,
+  listViews,
   lookupPartition,
   planScan,
 } from "../src/api/client";
@@ -18,6 +20,8 @@ import {
   scanFixture,
   snapshotsPage1,
   tableFixture,
+  trinoViewFixture,
+  viewsFixture,
 } from "./fixtures";
 import { jsonResponse, mockFetch } from "./helpers";
 
@@ -34,6 +38,35 @@ describe("buildUrl", () => {
 });
 
 describe("api client", () => {
+  it("lists a namespace's views and returns the stored definitions untouched", async () => {
+    const fetchMock = mockFetch(() => jsonResponse(viewsFixture));
+    const views = await listViews("c", "ns");
+    expect(fetchMock).toHaveBeenCalledWith("/v1/catalogs/c/namespaces/ns/views", expect.anything());
+    // `sql` is a string holding JSON: it must come back as that string,
+    // not parsed, and not rewritten by the int64 reviver.
+    expect(views).toEqual(viewsFixture);
+    expect(views[0].sql).toBe(trinoViewFixture.sql);
+  });
+
+  it("percent-encodes every path segment of the view routes", async () => {
+    const fetchMock = mockFetch(() => jsonResponse(trinoViewFixture));
+    await listViews("c/1", "n s?");
+    await getView("c/1", "n s?", "v/../#x%");
+    expect(fetchMock.mock.calls.map((c) => c[0])).toEqual([
+      "/v1/catalogs/c%2F1/namespaces/n%20s%3F/views",
+      "/v1/catalogs/c%2F1/namespaces/n%20s%3F/views/v%2F..%2F%23x%25",
+    ]);
+  });
+
+  it("raises a typed 404 for a view that does not exist", async () => {
+    mockFetch(() => jsonResponse(notFoundError, 404));
+    await expect(getView("c", "ns", "gone")).rejects.toMatchObject({
+      name: "ApiError",
+      status: 404,
+      error: "not_found",
+    });
+  });
+
   it("requests bounded table metadata without historical totals", async () => {
     const fetchMock = mockFetch(() => jsonResponse(tableFixture));
     await getTable("c", "ns", "t", "9007199254740993", { totals: false });

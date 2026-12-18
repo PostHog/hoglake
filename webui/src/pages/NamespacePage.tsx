@@ -1,11 +1,17 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { createTable, listTables } from "../api/client";
-import { SCALAR_COLUMN_TYPES, type ColumnType, type TableSummary } from "../api/types";
+import { createTable, listTables, listViews } from "../api/client";
+import {
+  SCALAR_COLUMN_TYPES,
+  type ColumnType,
+  type TableSummary,
+  type View,
+} from "../api/types";
 import { useProxySession } from "../components/Auth";
 import { ClampedText } from "../components/ClampedText";
 import { ErrorBox } from "../components/ErrorBox";
+import { KindIcon } from "../components/KindIcon";
 import { SkeletonRows } from "../components/Skeleton";
 import { SnapshotId } from "../components/SnapshotId";
 import { RemoteBadge, RemoteLine } from "../components/badges";
@@ -14,6 +20,7 @@ import { columnNameError, identifierError } from "../lib/names";
 import { useSchemaKind } from "../lib/remote";
 import { applySort, int64Column, nextSort, textColumn } from "../lib/sort";
 import type { ColumnSort, SortState } from "../lib/sort";
+import { textOf, trinoDefinition } from "../lib/views";
 import { SortableTh } from "../components/SortableTh";
 
 type SortKey =
@@ -208,6 +215,127 @@ function CreateTableForm({
   );
 }
 
+/** A view and the one thing the listing reads out of its definition. */
+interface ViewRow {
+  /**
+   * React key: the uuid plus the row's place in the answer. The uuid is
+   * wire data, and a missing or repeated one must not merge two rows;
+   * the place is the server's, so the key survives a re-sort.
+   */
+  key: string;
+  view: View;
+  /** The definition's own comment; only a decodable Trino view has one. */
+  comment?: string;
+}
+
+type ViewSortKey = "name" | "dialect" | "comment";
+
+const VIEW_COMPARATORS: Record<ViewSortKey, ColumnSort<ViewRow>> = {
+  name: textColumn((r) => r.view.name),
+  dialect: textColumn((r) => r.view.dialect),
+  comment: textColumn((r) => r.comment),
+};
+
+/**
+ * The namespace's views, under the tables and in the same table shape.
+ *
+ * Its own request and its own loading, empty and error states: views and
+ * tables are separate routes, and a refusal of one says nothing about
+ * the other. Requested only once the namespace is known to be local,
+ * because a remote schema's host is not asked for views
+ * (src/lib/remote.ts).
+ */
+function ViewList({
+  catalog,
+  namespace,
+  kind,
+}: {
+  catalog: string;
+  namespace: string;
+  kind: ReturnType<typeof useSchemaKind>;
+}) {
+  const { data, isPending, isError, error } = useQuery({
+    queryKey: ["views", catalog, namespace],
+    queryFn: () => listViews(catalog, namespace),
+    enabled: kind.local,
+  });
+  // The definition is parsed once per answer, not once per render: a
+  // sort click re-renders the list and a definition can be large.
+  const decoded = useMemo<ViewRow[]>(
+    () =>
+      (data ?? []).map((view, i) => ({
+        key: `${view.view_uuid}:${i}`,
+        view,
+        comment: trinoDefinition(view)?.comment,
+      })),
+    [data],
+  );
+  // null = the server's order (name).
+  const [sort, setSort] = useState<SortState<ViewSortKey> | null>(null);
+  const onSort = (key: ViewSortKey) => setSort((prev) => nextSort(prev, key));
+  const rows = applySort(decoded, sort, VIEW_COMPARATORS);
+
+  if (kind.remote) {
+    return <p className="empty">Views: not available for a remote schema.</p>;
+  }
+  if (!kind.local && kind.error) {
+    // The page already shows why; this only says what that cost here.
+    return <p className="empty">Views: not loaded, the namespace could not be read.</p>;
+  }
+  if (isError) return <ErrorBox error={error} />;
+
+  return (
+    <table className="data-table">
+      <thead>
+        <tr>
+          <SortableTh label="name" sortKey="name" sort={sort} onSort={onSort} />
+          <SortableTh label="dialect" sortKey="dialect" sort={sort} onSort={onSort} />
+          <SortableTh label="comment" sortKey="comment" sort={sort} onSort={onSort} />
+        </tr>
+      </thead>
+      {isPending ? (
+        <SkeletonRows rows={2} cols={3} />
+      ) : (
+        <tbody>
+          {rows.length === 0 && (
+            <tr>
+              <td colSpan={3} className="empty">
+                No views in this namespace.
+              </td>
+            </tr>
+          )}
+          {rows.map(({ key, view, comment }) => {
+            const name = textOf(view.name);
+            return (
+              <tr key={key}>
+                <td>
+                  <span className="kind-name">
+                    <KindIcon kind="view" />
+                    {name === undefined ? (
+                      "—"
+                    ) : (
+                      <Link
+                        to={`/catalogs/${encodeURIComponent(catalog)}/namespaces/${encodeURIComponent(namespace)}/views/${encodeURIComponent(name)}`}
+                      >
+                        {name}
+                      </Link>
+                    )}
+                  </span>
+                </td>
+                <td className="mono">{textOf(view.dialect) ?? "—"}</td>
+                {/* Text content only, clamped like a table's comment. */}
+                <td className="table-comment-cell">
+                  {comment ? <ClampedText text={comment} maxChars={COMMENT_CLAMP} /> : "—"}
+                </td>
+              </tr>
+            );
+          })}
+        </tbody>
+      )}
+    </table>
+  );
+}
+
 export function NamespacePage() {
   const { catalog, namespace } = useParams();
   const { canWrite } = useProxySession();
@@ -232,6 +360,7 @@ export function NamespacePage() {
       </h2>
       {kind.remote && <RemoteLine />}
       {kind.error && !kind.remote && !isError && <ErrorBox error={kind.error} />}
+      <h3>Tables</h3>
       {isError ? (
         <ErrorBox error={error} />
       ) : (
@@ -294,11 +423,14 @@ export function NamespacePage() {
               {rows.map((t) => (
                 <tr key={t.table_uuid}>
                   <td>
-                    <Link
-                      to={`/catalogs/${encodeURIComponent(catalog)}/namespaces/${encodeURIComponent(namespace)}/tables/${encodeURIComponent(t.name)}`}
-                    >
-                      {t.name}
-                    </Link>
+                    <span className="kind-name">
+                      <KindIcon kind="table" />
+                      <Link
+                        to={`/catalogs/${encodeURIComponent(catalog)}/namespaces/${encodeURIComponent(namespace)}/tables/${encodeURIComponent(t.name)}`}
+                      >
+                        {t.name}
+                      </Link>
+                    </span>
                   </td>
                   <CountCell value={t.record_count} />
                   <CountCell value={t.file_count} />
@@ -342,6 +474,8 @@ export function NamespacePage() {
           )}
         </table>
       )}
+      <h3>Views</h3>
+      <ViewList catalog={catalog} namespace={namespace} kind={kind} />
       {canWrite && kind.local && <CreateTableForm catalog={catalog} namespace={namespace} />}
     </section>
   );

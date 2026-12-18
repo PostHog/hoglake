@@ -109,6 +109,7 @@ describe("remote schemas on the namespace page", () => {
     expect(asked().sort()).toEqual([
       `GET ${cat}/namespaces/team_7`,
       `GET ${cat}/namespaces/team_7/tables`,
+      `GET ${cat}/namespaces/team_7/views`,
     ]);
   });
 
@@ -121,6 +122,8 @@ describe("remote schemas on the namespace page", () => {
     expect(await screen.findByText(LINE)).toBeInTheDocument();
     await screen.findByText("pageviews");
     expect(screen.queryByRole("heading", { name: "Create table" })).not.toBeInTheDocument();
+    // Views are not among the relayed routes: said, and never requested.
+    expect(screen.getByText("Views: not available for a remote schema.")).toBeInTheDocument();
     expect(asked().sort()).toEqual([`GET ${remoteNs}`, `GET ${remoteNs}/tables`]);
   });
 });

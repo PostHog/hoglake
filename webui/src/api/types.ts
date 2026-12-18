@@ -251,6 +251,23 @@ export interface TableSummary {
   earliest_snapshot_id?: Int64;
 }
 
+/**
+ * A view (the spec's `View`), as the list and get routes answer it.
+ *
+ * `sql` is stored verbatim and is whatever the writer sent: plain SQL in
+ * any dialect, or, for a view written by the Trino connector, a JSON
+ * document that wraps the SQL (src/lib/views.ts decodes it). It is user
+ * data of unbounded size, so it is only ever rendered as text.
+ */
+export interface View {
+  name: string;
+  namespace: string;
+  view_uuid: string;
+  /** Free text chosen by the writer; the server defaults it to `trino`. */
+  dialect: string;
+  sql: string;
+}
+
 export type PartitionTransform =
   | "identity"
   | "bucket"
