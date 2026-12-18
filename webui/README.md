@@ -10,7 +10,7 @@ metrics page.
 Read-heavy by design — v1 exposes create forms for catalogs,
 namespaces, and tables, and deliberately no drop/delete actions.
 
-A namespace's table listing is NAME, RECORD_COUNT, FILE_COUNT,
+A namespace's listing is KIND, NAME, RECORD_COUNT, FILE_COUNT,
 FILE_SIZE, SNAPSHOTS, EARLIEST_SNAPSHOT, COMMENT — one `TableSummary`
 row per table, every field resolved at the catalog head (the endpoint
 takes `snapshot`/`at_timestamp`; the console requests head). SNAPSHOTS and EARLIEST_SNAPSHOT are
@@ -25,12 +25,19 @@ which one is a UUID reads as a UUID table. The listing is not paged;
 see the endpoint's OpenAPI description for the measured cost on a
 54k-table namespace.
 
-Under the tables, the namespace page lists its views (`GET
-.../views`): NAME, DIALECT, COMMENT. The two lists are separate
-requests with separate loading, empty and error states, so a refusal of
-one leaves the other on screen. A grid mark precedes a table's name and
-a pair of glasses a view's, in the listing, the breadcrumb and the page
-heading. A remote schema's views are not requested. The view page
+The same list holds the namespace's views (`GET .../views`), in name
+order with the tables, the way an engine's `SHOW TABLES` answers. A
+leading KIND column marks each row, a grid for a table and a pair of
+glasses for a view, and the same mark follows each to its breadcrumb
+and page heading. A view row has an em dash in the five storage
+columns and, for a Trino view, its definition's comment. Sorting by a
+storage column orders the tables and leaves the views after them in
+both directions. The two requests are separate: whichever half arrives
+is shown, a half that fails is named in one line above the other's
+rows, and the list says it is empty only when both have answered. A
+remote schema's views are not requested.
+
+The view page
 (`/catalogs/:catalog/namespaces/:namespace/views/:view`, `GET
 .../views/{view}`) shows the name, `view_uuid` and dialect, then the
 definition. The server stores a view's `sql` verbatim, and the Trino

@@ -1,7 +1,7 @@
 import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it } from "vitest";
-import type { View } from "../src/api/types";
+import type { TableSummary, View } from "../src/api/types";
 import {
   notFoundError,
   plainViewFixture,
@@ -19,129 +19,318 @@ const page = "/catalogs/analytics/namespaces/events";
 
 const unavailable = { error: "backend_unavailable", detail: "catalog database is not reachable" };
 
-function serve(tables: Response | (() => Response), views: Response | (() => Response)) {
-  const answer = (r: Response | (() => Response)) => (typeof r === "function" ? r() : r);
+function serve(tables: unknown, views: unknown, status: { tables?: number; views?: number } = {}) {
   return mockFetch((url) => {
-    if (url === tablesUrl) return answer(tables);
-    if (url === viewsUrl) return answer(views);
+    if (url === tablesUrl) return jsonResponse(tables, status.tables ?? 200);
+    if (url === viewsUrl) return jsonResponse(views, status.views ?? 200);
     return undefined;
   });
 }
 
 const rowOf = (name: string) => screen.getByRole("link", { name }).closest("tr")!;
-const viewNames = () =>
-  screen
-    .getAllByRole("link")
-    .filter((a) => a.getAttribute("href")?.includes("/views/"))
-    .map((a) => a.textContent);
+const cellsOf = (row: HTMLElement) => Array.from(row.querySelectorAll("td"));
+const textOfCells = (row: HTMLElement) => cellsOf(row).map((td) => td.textContent);
 
-describe("NamespacePage views", () => {
-  it("lists tables and views, each under its own heading and mark", async () => {
-    serve(jsonResponse(tablesFixture), jsonResponse(viewsFixture));
+/** Every body row as "Kind name", in display order. */
+function listed(): string[] {
+  return screen
+    .getAllByRole("row")
+    .filter((row) => row.querySelector("td .kind-icon"))
+    .map((row) => {
+      const cells = cellsOf(row);
+      return `${within(cells[0]).getByRole("img").getAttribute("aria-label")} ${cells[1].textContent}`;
+    });
+}
+
+const header = (name: RegExp) => screen.getByRole("columnheader", { name });
+const sortBy = (user: ReturnType<typeof userEvent.setup>, name: RegExp) =>
+  user.click(within(header(name)).getByRole("button"));
+
+/** Tables whose names interleave with the view fixtures' and whose counts differ. */
+const mixedTables: TableSummary[] = [
+  { ...tablesFixture[0], name: "zebra", record_count: "5", comment: "b comment" },
+  { ...tablesFixture[1], name: "alpha", record_count: "900", comment: undefined },
+  // From a server older than the rollup fields: a table with no counts.
+  { name: "mango", table_uuid: "0d1c2b3a-4f5e-4a6b-8c7d-9e0f1a2b3c4d" },
+];
+
+describe("NamespacePage tables and views", () => {
+  it("lists tables and views together, by name, each marked with its kind", async () => {
+    serve(tablesFixture, viewsFixture);
     renderApp(page);
 
     const view = await screen.findByRole("link", { name: "daily_pageviews" });
     expect(view).toHaveAttribute("href", `${page}/views/daily_pageviews`);
-    expect(screen.getByRole("link", { name: "pageviews" })).toHaveAttribute(
+    expect(await screen.findByRole("link", { name: "pageviews" })).toHaveAttribute(
       "href",
       `${page}/tables/pageviews`,
     );
-    expect(screen.getByRole("heading", { level: 3, name: "Tables" })).toBeInTheDocument();
-    expect(screen.getByRole("heading", { level: 3, name: "Views" })).toBeInTheDocument();
+    // One list under one heading, in name order across both kinds.
+    expect(screen.getByRole("heading", { level: 3, name: "Tables and views" })).toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "Tables" })).toBeNull();
+    expect(screen.queryByRole("heading", { name: "Views" })).toBeNull();
+    expect(screen.getAllByRole("table")).toHaveLength(1);
+    expect(listed()).toEqual([
+      "Table clicks",
+      "View daily_pageviews",
+      "Table pageviews",
+      "View recent_clicks",
+    ]);
 
-    // The mark is beside the name, not inside the link: the link's name
+    // The mark has its own column and its own name; the link's name
     // stays the object's name.
     for (const name of ["pageviews", "clicks"]) {
-      expect(within(rowOf(name)).getByRole("img", { name: "Table" })).toHaveAttribute("title", "Table");
-      expect(within(rowOf(name)).queryByRole("img", { name: "View" })).toBeNull();
+      const mark = within(cellsOf(rowOf(name))[0]).getByRole("img", { name: "Table" });
+      expect(mark).toHaveAttribute("title", "Table");
     }
     for (const name of ["daily_pageviews", "recent_clicks"]) {
-      expect(within(rowOf(name)).getByRole("img", { name: "View" })).toHaveAttribute("title", "View");
-      expect(within(rowOf(name)).queryByRole("img", { name: "Table" })).toBeNull();
+      const mark = within(cellsOf(rowOf(name))[0]).getByRole("img", { name: "View" });
+      expect(mark).toHaveAttribute("title", "View");
     }
     // Every drawn icon is hidden; only its wrapper is announced.
     expect(document.querySelector('svg:not([aria-hidden="true"])')).toBeNull();
 
-    // A Trino view's comment comes out of its definition, clamped to its
-    // first line like a table's; another dialect has none to show.
-    const trino = within(rowOf("daily_pageviews"));
-    expect(trino.getByText("trino")).toBeInTheDocument();
-    expect(trino.getByText("pageviews per day")).toBeInTheDocument();
-    expect(trino.queryByText(/rebuilt from the raw table/)).toBeNull();
-    const plain = Array.from(rowOf("recent_clicks").querySelectorAll("td"));
-    expect(plain.map((td) => td.textContent)).toEqual(["recent_clicks", "duckdb", "—"]);
-    // The definition itself belongs to the view's page, not the listing.
+    // A view has nothing in the five storage columns. A Trino view's
+    // comment comes out of its definition, clamped like a table's.
+    const trino = rowOf("daily_pageviews");
+    expect(textOfCells(trino).slice(2, 7)).toEqual(["—", "—", "—", "—", "—"]);
+    expect(within(trino).getByText("pageviews per day")).toBeInTheDocument();
+    expect(within(trino).queryByText(/rebuilt from the raw table/)).toBeNull();
+    // Another dialect is listed and linked all the same, with no comment.
+    expect(textOfCells(rowOf("recent_clicks"))).toEqual([
+      "",
+      "recent_clicks",
+      "—",
+      "—",
+      "—",
+      "—",
+      "—",
+      "—",
+    ]);
+    expect(rowOf("recent_clicks").querySelector("a")).toHaveAttribute(
+      "href",
+      `${page}/views/recent_clicks`,
+    );
+    // The table rows are what they were.
+    expect(textOfCells(rowOf("pageviews")).slice(1, 6)).toEqual([
+      "pageviews",
+      "1,234,567",
+      "12",
+      "942 MiB",
+      "41",
+    ]);
+    // Dialect and definition belong to the view's page, not the listing.
+    expect(screen.queryByRole("columnheader", { name: /dialect/ })).toBeNull();
+    expect(screen.queryByText("trino")).toBeNull();
+    expect(screen.queryByText("duckdb")).toBeNull();
     expect(screen.queryByText(/SELECT/)).toBeNull();
   });
 
-  it("keeps the tables when the views request fails", async () => {
-    serve(jsonResponse(tablesFixture), jsonResponse(unavailable, 503));
+  it("mixes both kinds when sorting by name", async () => {
+    serve(mixedTables, viewsFixture);
+    renderApp(page);
+    const user = userEvent.setup();
+
+    await screen.findByRole("link", { name: "daily_pageviews" });
+    await screen.findByRole("link", { name: "zebra" });
+    const byName = [
+      "Table alpha",
+      "View daily_pageviews",
+      "Table mango",
+      "View recent_clicks",
+      "Table zebra",
+    ];
+    expect(listed()).toEqual(byName);
+    expect(header(/name/)).toHaveAttribute("aria-sort", "none");
+
+    // First click is descending, as on every table in the console.
+    await sortBy(user, /name/);
+    expect(header(/name/)).toHaveAttribute("aria-sort", "descending");
+    expect(listed()).toEqual([...byName].reverse());
+    await sortBy(user, /name/);
+    expect(header(/name/)).toHaveAttribute("aria-sort", "ascending");
+    expect(listed()).toEqual(byName);
+  });
+
+  it("keeps views after tables on a storage column, in both directions", async () => {
+    serve(mixedTables, viewsFixture);
+    renderApp(page);
+    const user = userEvent.setup();
+
+    await screen.findByRole("link", { name: "daily_pageviews" });
+    await screen.findByRole("link", { name: "zebra" });
+    // Views last, by name; before them the table with no count, which
+    // is not a zero either.
+    const tail = ["Table mango", "View daily_pageviews", "View recent_clicks"];
+
+    await sortBy(user, /record_count/);
+    expect(header(/record_count/)).toHaveAttribute("aria-sort", "descending");
+    expect(listed()).toEqual(["Table alpha", "Table zebra", ...tail]);
+    await sortBy(user, /record_count/);
+    expect(header(/record_count/)).toHaveAttribute("aria-sort", "ascending");
+    expect(listed()).toEqual(["Table zebra", "Table alpha", ...tail]);
+
+    // The same holds for a snapshot column.
+    await sortBy(user, /earliest_snapshot/);
+    expect(listed().slice(-2)).toEqual(["View daily_pageviews", "View recent_clicks"]);
+    await sortBy(user, /earliest_snapshot/);
+    expect(listed().slice(-2)).toEqual(["View daily_pageviews", "View recent_clicks"]);
+  });
+
+  it("groups by kind, by name within each", async () => {
+    serve(mixedTables, viewsFixture);
+    renderApp(page);
+    const user = userEvent.setup();
+
+    await screen.findByRole("link", { name: "daily_pageviews" });
+    await screen.findByRole("link", { name: "zebra" });
+    const tables = ["Table alpha", "Table mango", "Table zebra"];
+    const views = ["View daily_pageviews", "View recent_clicks"];
+
+    await sortBy(user, /kind/);
+    expect(header(/kind/)).toHaveAttribute("aria-sort", "descending");
+    expect(listed()).toEqual([...views, ...tables]);
+    await sortBy(user, /kind/);
+    expect(header(/kind/)).toHaveAttribute("aria-sort", "ascending");
+    expect(listed()).toEqual([...tables, ...views]);
+  });
+
+  it("mixes both kinds when sorting by comment, ties in name order", async () => {
+    serve(mixedTables, viewsFixture);
+    renderApp(page);
+    const user = userEvent.setup();
+
+    await screen.findByRole("link", { name: "daily_pageviews" });
+    await screen.findByRole("link", { name: "zebra" });
+    await sortBy(user, /comment/);
+    // "pageviews per day…" (a view) sorts above "b comment" (a table);
+    // the three without a comment tie and stay in name order.
+    expect(listed()).toEqual([
+      "View daily_pageviews",
+      "Table zebra",
+      "Table alpha",
+      "Table mango",
+      "View recent_clicks",
+    ]);
+  });
+
+  it("shows the tables and a notice when the views request fails", async () => {
+    serve(tablesFixture, unavailable, { views: 503 });
     renderApp(page);
 
     expect(await screen.findByRole("link", { name: "pageviews" })).toBeInTheDocument();
     const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("Views could not be loaded");
     expect(alert).toHaveTextContent("503");
     expect(alert).toHaveTextContent("backend_unavailable");
+    expect(alert).toHaveTextContent("catalog database is not reachable");
+    // Above the list, not in place of it.
+    const table = screen.getByRole("table");
+    expect(alert.compareDocumentPosition(table) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(listed()).toEqual(["Table clicks", "Table pageviews"]);
     expect(screen.getByText("1,234,567")).toBeInTheDocument();
-    expect(screen.queryByText("No views in this namespace.")).toBeNull();
   });
 
-  it("keeps the views when the tables request fails", async () => {
-    serve(jsonResponse(unavailable, 503), jsonResponse(viewsFixture));
+  it("shows the views and a notice when the tables request fails", async () => {
+    serve(unavailable, viewsFixture, { tables: 503 });
     renderApp(page);
 
     expect(await screen.findByRole("link", { name: "daily_pageviews" })).toBeInTheDocument();
-    expect(await screen.findByRole("alert")).toHaveTextContent("backend_unavailable");
-    expect(screen.queryByText("No tables in this namespace.")).toBeNull();
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("Tables could not be loaded");
+    expect(alert).toHaveTextContent("backend_unavailable");
+    expect(screen.getAllByRole("alert")).toHaveLength(1);
+    expect(listed()).toEqual(["View daily_pageviews", "View recent_clicks"]);
   });
 
-  it("reports each list's failure on its own", async () => {
-    serve(jsonResponse(notFoundError, 404), jsonResponse(unavailable, 503));
-    renderApp(page);
-
-    await waitFor(() =>
-      expect(screen.getAllByRole("alert").map((a) => a.textContent)).toEqual([
-        expect.stringContaining("not_found"),
-        expect.stringContaining("backend_unavailable"),
-      ]),
-    );
-  });
-
-  it("says so when the namespace has no views", async () => {
-    serve(jsonResponse(tablesFixture), jsonResponse([]));
+  it("says which half is empty when the other could not be loaded", async () => {
+    serve(unavailable, [], { tables: 503 });
     renderApp(page);
 
     expect(await screen.findByText("No views in this namespace.")).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: "pageviews" })).toBeInTheDocument();
-    expect(screen.queryByText("No tables in this namespace.")).toBeNull();
-    expect(screen.queryByRole("img", { name: "View" })).toBeNull();
+    expect(screen.getByRole("alert")).toHaveTextContent("Tables could not be loaded");
   });
 
-  it("says so when the namespace has views and no tables", async () => {
-    serve(jsonResponse([]), jsonResponse(viewsFixture));
+  it("shows one error when both requests fail the same way", async () => {
+    serve(notFoundError, notFoundError, { tables: 404, views: 404 });
     renderApp(page);
 
-    expect(await screen.findByText("No tables in this namespace.")).toBeInTheDocument();
-    expect(await screen.findByRole("link", { name: "recent_clicks" })).toBeInTheDocument();
-    expect(screen.queryByText("No views in this namespace.")).toBeNull();
+    await waitFor(() =>
+      expect(screen.getByRole("alert")).toHaveTextContent("Tables and views could not be loaded"),
+    );
+    const alert = screen.getByRole("alert");
+    expect(alert).toHaveTextContent("404");
+    expect(alert).toHaveTextContent("not_found");
+    expect(alert.textContent!.match(/not_found/g)).toHaveLength(1);
+    expect(screen.getAllByRole("alert")).toHaveLength(1);
+    expect(screen.queryByRole("table")).toBeNull();
   });
 
-  it("loads the two lists independently", async () => {
+  it("keeps both errors' text in the one box when they differ", async () => {
+    serve(notFoundError, unavailable, { tables: 404, views: 503 });
+    renderApp(page);
+
+    await waitFor(() =>
+      expect(screen.getByRole("alert")).toHaveTextContent("Tables and views could not be loaded"),
+    );
+    const alert = screen.getByRole("alert");
+    expect(alert).toHaveTextContent("not_found");
+    expect(alert).toHaveTextContent("views: 503 backend_unavailable: catalog database is not reachable");
+    expect(screen.getAllByRole("alert")).toHaveLength(1);
+    expect(screen.queryByRole("table")).toBeNull();
+  });
+
+  it("says the namespace is empty only when both lists are", async () => {
+    serve([], []);
+    renderApp(page);
+
+    expect(await screen.findByText("No tables or views in this namespace.")).toBeInTheDocument();
+    expect(screen.queryByRole("img", { name: /Table|View/ })).toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("shows whichever half arrives and no empty state while the other is out", async () => {
+    const gates: Record<string, (r: Response) => void> = {};
+    const held = (url: string) => new Promise<Response>((resolve) => (gates[url] = resolve));
+    const fetchMock = mockFetch(() => undefined);
+    const fallback = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation((input, init) =>
+      input === tablesUrl || input === viewsUrl ? held(String(input)) : fallback(input, init),
+    );
+    renderApp(page);
+
+    // Nothing has arrived: the skeleton, never "empty".
+    await waitFor(() => expect(Object.keys(gates)).toHaveLength(2));
+    expect(screen.getByTestId("skeleton")).toBeInTheDocument();
+
+    // Tables arrive empty while views are still out: still not "empty".
+    gates[tablesUrl](jsonResponse([]));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalled());
+    await new Promise((r) => setTimeout(r, 20));
+    expect(screen.getByTestId("skeleton")).toBeInTheDocument();
+    expect(screen.queryByText(/No tables/)).toBeNull();
+
+    gates[viewsUrl](jsonResponse(viewsFixture));
+    expect(await screen.findByRole("link", { name: "daily_pageviews" })).toBeInTheDocument();
+    expect(screen.queryByTestId("skeleton")).toBeNull();
+    expect(screen.queryByText(/No tables/)).toBeNull();
+  });
+
+  it("shows the tables at once while the views request is still out", async () => {
     let release!: (r: Response) => void;
     const held = new Promise<Response>((resolve) => (release = resolve));
-    const fetchMock = serve(jsonResponse(tablesFixture), jsonResponse(viewsFixture));
+    const fetchMock = serve(tablesFixture, viewsFixture);
     const answer = fetchMock.getMockImplementation()!;
     fetchMock.mockImplementation((input, init) => (input === viewsUrl ? held : answer(input, init)));
     renderApp(page);
 
-    // Tables are on screen while the views request is still out.
     expect(await screen.findByRole("link", { name: "pageviews" })).toBeInTheDocument();
-    expect(screen.getAllByTestId("skeleton")).toHaveLength(1);
-    expect(screen.queryByRole("link", { name: "daily_pageviews" })).toBeNull();
+    expect(screen.queryByTestId("skeleton")).toBeNull();
+    expect(listed()).toEqual(["Table clicks", "Table pageviews"]);
 
     release(jsonResponse(viewsFixture));
     expect(await screen.findByRole("link", { name: "daily_pageviews" })).toBeInTheDocument();
-    expect(screen.queryByTestId("skeleton")).toBeNull();
+    expect(listed()).toHaveLength(4);
   });
 
   it("does not ask for views when the namespace itself cannot be read", async () => {
@@ -152,27 +341,38 @@ describe("NamespacePage views", () => {
     });
     renderApp(page);
 
-    expect(
-      await screen.findByText("Views: not loaded, the namespace could not be read."),
-    ).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: "pageviews" })).toBeInTheDocument();
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("Views could not be loaded");
+    expect(alert).toHaveTextContent("backend_unavailable");
+    expect(await screen.findByRole("link", { name: "pageviews" })).toBeInTheDocument();
     expect(fetchMock.mock.calls.some((c) => c[0] === viewsUrl)).toBe(false);
   });
 
-  it("shows a table and a view of one name as two objects", async () => {
+  it("shows a table and a view of one name as two rows", async () => {
     // One name scope on the server, so this should not happen; the page
     // must still not merge them if it does.
-    serve(jsonResponse(tablesFixture), jsonResponse([{ ...trinoViewFixture, name: "pageviews" }]));
+    serve(tablesFixture, [{ ...trinoViewFixture, name: "pageviews" }]);
     renderApp(page);
 
     await screen.findByRole("img", { name: "View" });
-    const links = screen.getAllByRole("link", { name: "pageviews" });
+    const links = await screen.findAllByRole("link", { name: "pageviews" });
+    // Same name: the table first.
     expect(links.map((a) => a.getAttribute("href"))).toEqual([
       `${page}/tables/pageviews`,
       `${page}/views/pageviews`,
     ]);
-    expect(within(links[0].closest("tr")!).getByRole("img", { name: "Table" })).toBeInTheDocument();
-    expect(within(links[1].closest("tr")!).getByRole("img", { name: "View" })).toBeInTheDocument();
+    expect(listed()).toEqual(["Table clicks", "Table pageviews", "View pageviews"]);
+    expect(textOfCells(links[0].closest("tr")!)[2]).toBe("1,234,567");
+    expect(textOfCells(links[1].closest("tr")!)[2]).toBe("—");
+  });
+
+  it("keeps rows apart when one answer repeats a name", async () => {
+    serve([], [plainViewFixture, plainViewFixture, { ...plainViewFixture, name: undefined }, {}]);
+    renderApp(page);
+
+    expect(await screen.findAllByRole("link", { name: "recent_clicks" })).toHaveLength(2);
+    // The nameless ones are listed, marked, and not linked anywhere.
+    expect(listed()).toEqual(["View —", "View —", "View recent_clicks", "View recent_clicks"]);
   });
 
   it("percent-encodes the names in a view's link and request", async () => {
@@ -208,57 +408,20 @@ describe("NamespacePage views", () => {
       { ...plainViewFixture, name: null, dialect: null, view_uuid: null, sql: null },
       { ...trinoViewFixture, name: "broken", sql: '{"originalSql":' },
     ] as unknown as View[];
-    serve(jsonResponse(tablesFixture), jsonResponse(rows));
+    serve(tablesFixture, rows);
     renderApp(page);
 
     expect(await screen.findByRole("link", { name: markup })).toBeInTheDocument();
-    expect(screen.getByText("<script>alert(2)</script>")).toBeInTheDocument();
     expect(screen.getByText("<svg/onload=alert(3)>")).toBeInTheDocument();
     expect(document.querySelector("img, script")).toBeNull();
     expect(document.querySelector('svg:not([aria-hidden="true"])')).toBeNull();
 
-    expect(Array.from(rowOf("bare").querySelectorAll("td")).map((td) => td.textContent)).toEqual([
-      "bare",
-      "—",
-      "—",
-    ]);
-    expect(Array.from(rowOf("broken").querySelectorAll("td")).map((td) => td.textContent)).toEqual([
-      "broken",
-      "trino",
-      "—",
-    ]);
-    // The nameless row is listed, marked, and not linked anywhere.
+    for (const name of ["bare", "broken"]) {
+      expect(textOfCells(rowOf(name)).slice(1)).toEqual([name, "—", "—", "—", "—", "—", "—"]);
+    }
     expect(screen.getAllByRole("img", { name: "View" })).toHaveLength(5);
-    expect(viewNames()).toEqual([markup, "commented", "bare", "broken"]);
     // The tables are untouched by any of it.
-    expect(screen.getByRole("link", { name: "pageviews" })).toBeInTheDocument();
-  });
-
-  it("sorts the views without reordering the tables", async () => {
-    serve(jsonResponse(tablesFixture), jsonResponse(viewsFixture));
-    renderApp(page);
-    const user = userEvent.setup();
-
-    await screen.findByRole("link", { name: "daily_pageviews" });
-    expect(viewNames()).toEqual(["daily_pageviews", "recent_clicks"]);
-    const table = rowOf("daily_pageviews").closest("table")!;
-    const header = within(table).getByRole("columnheader", { name: /name/ });
-    expect(header).toHaveAttribute("aria-sort", "none");
-
-    // First click is descending, as on the tables list.
-    await user.click(within(header).getByRole("button"));
-    expect(header).toHaveAttribute("aria-sort", "descending");
-    expect(viewNames()).toEqual(["recent_clicks", "daily_pageviews"]);
-    await user.click(within(header).getByRole("button"));
-    expect(viewNames()).toEqual(["daily_pageviews", "recent_clicks"]);
-
-    await user.click(within(table).getByRole("button", { name: /dialect/ }));
-    expect(viewNames()).toEqual(["daily_pageviews", "recent_clicks"]);
-
-    const tableNames = screen
-      .getAllByRole("link")
-      .filter((a) => a.getAttribute("href")?.includes("/tables/"))
-      .map((a) => a.textContent);
-    expect(tableNames).toEqual(["pageviews", "clicks"]);
+    expect(await screen.findByRole("link", { name: "pageviews" })).toBeInTheDocument();
+    expect(screen.getAllByRole("img", { name: "Table" })).toHaveLength(2);
   });
 });

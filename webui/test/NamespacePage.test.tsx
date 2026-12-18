@@ -39,7 +39,7 @@ describe("NamespacePage", () => {
     mockFetch((url) => (url === tablesUrl ? jsonResponse([]) : undefined));
     renderApp("/catalogs/analytics/namespaces/events");
 
-    await screen.findByText("No tables in this namespace.");
+    await screen.findByText("No tables or views in this namespace.");
     const options = Array.from(
       screen.getByLabelText("column 1 type").querySelectorAll("option"),
     ).map((o) => o.value);
@@ -70,7 +70,7 @@ describe("NamespacePage", () => {
     renderApp("/catalogs/analytics/namespaces/events");
     const user = userEvent.setup();
 
-    await screen.findByText("No tables in this namespace.");
+    await screen.findByText("No tables or views in this namespace.");
     await user.click(screen.getByRole("button", { name: "+ Add column" }));
     expect(screen.getByLabelText("column 2 name")).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "remove column 2" }));
@@ -106,7 +106,7 @@ describe("NamespacePage", () => {
     renderApp("/catalogs/analytics/namespaces/events");
     const user = userEvent.setup();
 
-    await screen.findByText("No tables in this namespace.");
+    await screen.findByText("No tables or views in this namespace.");
     await user.type(screen.getByLabelText("name"), "pageviews");
     await user.type(screen.getByLabelText("column 1 name"), "ts");
     await user.selectOptions(screen.getByLabelText("column 1 type"), "timestamptz");
@@ -134,7 +134,7 @@ describe("NamespacePage", () => {
     renderApp("/catalogs/analytics/namespaces/events");
     const user = userEvent.setup();
 
-    await screen.findByText("No tables in this namespace.");
+    await screen.findByText("No tables or views in this namespace.");
     await user.type(screen.getByLabelText("name"), "bad");
     await user.type(screen.getByLabelText("column 1 name"), "x");
     await user.click(screen.getByRole("button", { name: "Create table" }));
@@ -151,7 +151,7 @@ describe("NamespacePage", () => {
     renderApp("/catalogs/analytics/namespaces/events");
     const user = userEvent.setup();
 
-    await screen.findByText("No tables in this namespace.");
+    await screen.findByText("No tables or views in this namespace.");
     await user.type(screen.getByLabelText("name"), "9bad-table");
     await user.type(screen.getByLabelText("column 1 name"), "col.dotted");
     expect(await screen.findByText(/table name:/)).toBeInTheDocument();
@@ -182,7 +182,7 @@ describe("NamespacePage", () => {
     renderApp("/catalogs/analytics/namespaces/events");
     const user = userEvent.setup();
 
-    await screen.findByText("No tables in this namespace.");
+    await screen.findByText("No tables or views in this namespace.");
     // A _hog-prefixed TABLE name is fine — the reservation is columns-only.
     await user.type(screen.getByLabelText("name"), "_hog_shadow");
     expect(screen.queryByText(/table name:/)).not.toBeInTheDocument();
@@ -235,14 +235,14 @@ describe("NamespacePage", () => {
 
     const clicks = (await screen.findByText("clicks")).closest("tr")!;
     const cells = Array.from(clicks.querySelectorAll("td"));
-    // NAME, RECORD_COUNT, FILE_COUNT, FILE_SIZE, SNAPSHOTS,
+    // KIND, NAME, RECORD_COUNT, FILE_COUNT, FILE_SIZE, SNAPSHOTS,
     // EARLIEST_SNAPSHOT, COMMENT — the comment column is last.
-    expect(cells).toHaveLength(7);
-    expect(cells[6]).toHaveTextContent("—");
+    expect(cells).toHaveLength(8);
+    expect(cells[7]).toHaveTextContent("—");
     // `clicks` also has no retained earliest snapshot: absent, not zero.
-    expect(cells[5]).toHaveTextContent("—");
+    expect(cells[6]).toHaveTextContent("—");
     // ...and no expand control, because there is nothing to expand.
-    expect(cells[6].querySelector("button")).toBeNull();
+    expect(cells[7].querySelector("button")).toBeNull();
   });
 
   it("keeps a comment as text, never as markup", async () => {

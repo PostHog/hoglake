@@ -944,19 +944,6 @@ button.ghost:hover:not(:disabled) {
   vertical-align: -2px;
 }
 
-/* A list row's mark and name as one unit: in a narrow column the name
-   wraps beside the mark instead of dropping under it. */
-.kind-name {
-  display: inline-flex;
-  align-items: flex-start;
-}
-/* Flex items ignore vertical-align, so the mark is set against the first
-   line of the name by hand. */
-.kind-name .kind-icon {
-  flex: none;
-  margin-top: 3px;
-}
-
 .view-definition {
   margin-top: 20px;
 }
