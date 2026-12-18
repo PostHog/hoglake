@@ -597,6 +597,94 @@ def test_scan_pages_reassemble_the_scan_plan(catalog, ns):
     assert list(table.scan_files(snapshot=dv, page_size=2)) == paged
 
 
+def test_scan_pages_filters_partition_and_min_begin_snapshot_with_dvs(catalog, ns):
+    table = ns.create_table(
+        "paged_filtered",
+        pa.schema(
+            [
+                pa.field("day", pa.string(), nullable=False),
+                pa.field("grp", pa.string(), nullable=False),
+                pa.field("id", pa.int64(), nullable=False),
+            ]
+        ),
+        partition_fields=[
+            ops.NamedPartitionField("day"),
+            ops.NamedPartitionField("grp"),
+        ],
+    )
+    s1 = table.append(
+        pa.table({"day": ["d1", "d1"], "grp": ["g1", "g2"], "id": [1, 2]})
+    ).snapshot_id
+    s2 = table.append(
+        pa.table({"day": ["d2", "d2"], "grp": ["g1", "g2"], "id": [3, 4]})
+    ).snapshot_id
+    s3 = table.append(pa.table({"day": ["d2"], "grp": ["g2"], "id": [5]})).snapshot_id
+
+    all_files = table.files(snapshot=s3)
+    target = next(
+        f
+        for f in all_files
+        if f.partition_values == ("d2", "g2") and f.begin_snapshot == s2
+    )
+    dv_snap = catalog._commit(
+        {
+            "read_snapshot": s3,
+            "deletes": [
+                {
+                    "namespace": "ns1",
+                    "table": "paged_filtered",
+                    "files": [
+                        {
+                            "data_file_id": target.data_file_id,
+                            "path": f"s3://{BUCKET}/{RUN_ID}/fab/paged-filtered-dv.puffin",
+                            "delete_count": 1,
+                            "file_size_bytes": 16,
+                        }
+                    ],
+                }
+            ],
+        }
+    ).snapshot_id
+
+    # Partition filter returns only matching files with live DVs across pages.
+    part_files = list(
+        table.scan_files(
+            snapshot=dv_snap,
+            page_size=1,
+            partition_filter={0: "d2", 1: "g2"},
+        )
+    )
+    assert len(part_files) == 2
+    assert {f.data_file.begin_snapshot for f in part_files} == {s2, s3}
+    by_snap = {f.data_file.begin_snapshot: f for f in part_files}
+    assert by_snap[s2].delete_file is not None
+    assert by_snap[s2].delete_file.delete_count == 1
+    assert by_snap[s3].delete_file is None
+
+    # min_begin_snapshot inclusive boundary (== s2 included, s1 excluded) with live DVs.
+    min_files = list(
+        table.scan_files(snapshot=dv_snap, page_size=1, min_begin_snapshot=s2)
+    )
+    assert len(min_files) == 3
+    assert all(f.data_file.begin_snapshot >= s2 for f in min_files)
+    assert any(
+        f.data_file.data_file_id == target.data_file_id and f.delete_file is not None
+        for f in min_files
+    )
+
+    # Combined partition_filter + min_begin_snapshot == s3 returns only the s3 file.
+    combined = list(
+        table.scan_files(
+            snapshot=dv_snap,
+            page_size=1,
+            partition_filter={0: "d2", 1: "g2"},
+            min_begin_snapshot=s3,
+        )
+    )
+    assert [f.data_file.begin_snapshot for f in combined] == [s3]
+    assert s1 < s2 < s3
+
+
 def test_variant_declarations_round_trip_through_the_server(ns):
     """What pyhoglake declares, the server stores and returns: a declared
     and an undeclared variant through create_table, a declaration through

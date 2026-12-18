@@ -4,7 +4,14 @@ import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.databind.ObjectMapper
 import com.posthog.hoglake.App
 import com.posthog.hoglake.Config
+import com.posthog.hoglake.commit.CommitService
+import com.posthog.hoglake.hoglite.HogliteScanPagesFilterParityIntegrationTest
 import com.posthog.hoglake.observability.Metrics
+import com.posthog.hoglake.service.AlterService
+import com.posthog.hoglake.service.CatalogService
+import com.posthog.hoglake.service.ScanPageLimits
+import com.posthog.hoglake.service.ScanService
+import com.posthog.hoglake.store.PostgresCatalogStore
 import com.posthog.hoglake.testing.PgTestSupport
 import io.ktor.client.HttpClient
 import io.ktor.client.request.get
@@ -290,6 +297,31 @@ class ScanPagesApiTest {
                 .contains("GET .../scan/pages")
             val pages = client.pages("small", "page_size=50")
             assertThat(pages.single()["files"].size()).isEqualTo(5)
+        }
+    }
+
+    @Test
+    fun `partition and min_begin_snapshot filters work end to end on PostgreSQL`() {
+        val suite = HogliteScanPagesFilterParityIntegrationTest()
+        PgTestSupport.freshDatabase().use { fresh ->
+            val store =
+                PostgresCatalogStore(
+                    CatalogService(fresh.jdbi),
+                    CommitService(fresh.jdbi),
+                    ScanService(fresh.jdbi),
+                )
+            suite.runFilterSuite(store, AlterService(fresh.jdbi))
+        }
+        val tinyLimits = ScanPageLimits(skipAllowance = 2, readBackChunk = 2)
+        PgTestSupport.freshDatabase().use { fresh ->
+            val store =
+                PostgresCatalogStore(
+                    CatalogService(fresh.jdbi),
+                    CommitService(fresh.jdbi),
+                    ScanService(fresh.jdbi, pageLimits = tinyLimits),
+                )
+            assertThat(suite.runSiblingSkipTest(store, AlterService(fresh.jdbi)))
+                .containsExactly("target-1.parquet", "target-2.parquet")
         }
     }
 

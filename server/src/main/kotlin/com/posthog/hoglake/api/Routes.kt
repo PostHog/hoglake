@@ -1209,6 +1209,8 @@ fun Application.installScanRoutes(selector: CatalogStoreSelector) {
             val request = parseScanRequest(joined("include"), joined("stats_fields"))
             val snapshot = call.longQuery("snapshot")
             val atTimestamp = call.instantQuery("at_timestamp")
+            val partitionFilter = parseScanPartitionFilter(call.request.queryParameters.getAll("partition"))
+            val minBeginSnapshot = parseMinBeginSnapshot(call.request.queryParameters.getAll("min_begin_snapshot"))
             var token: ScanPageToken? = null
             val page =
                 try {
@@ -1229,7 +1231,16 @@ fun Application.installScanRoutes(selector: CatalogStoreSelector) {
                             "snapshot $snapshot is not the snapshot of page_token; plan again from the first page",
                         )
                     }
-                    planPage(call, selector, token?.snapshot ?: snapshot, atTimestamp, request, paging)
+                    planPage(
+                        call,
+                        selector,
+                        token?.snapshot ?: snapshot,
+                        atTimestamp,
+                        request,
+                        paging,
+                        partitionFilter,
+                        minBeginSnapshot,
+                    )
                 } catch (e: HoglakeException.ScanPageTokenInvalid) {
                     Metrics.scanPageTokenRefused(e.reason)
                     throw e
@@ -1252,6 +1263,8 @@ private fun planPage(
     atTimestamp: Instant?,
     request: ScanRequest,
     paging: ScanPaging,
+    partitionFilter: Map<Int, String>,
+    minBeginSnapshot: Long?,
 ) = when (val binding = selector.resolve(call, call.catalog())) {
     is CatalogBinding.RemoteSchema ->
         error("a remote binding is relayed before the scan is parsed")
@@ -1265,6 +1278,8 @@ private fun planPage(
             columnStats = request.columnStats,
             splitOffsets = request.splitOffsets,
             paging = paging,
+            partitionFilter = partitionFilter,
+            minBeginSnapshot = minBeginSnapshot,
         )
     is CatalogBinding.Served ->
         binding.reader.scanPage(
@@ -1274,7 +1289,47 @@ private fun planPage(
             columnStats = request.columnStats,
             splitOffsets = request.splitOffsets,
             paging = paging,
+            partitionFilter = partitionFilter,
+            minBeginSnapshot = minBeginSnapshot,
         )
+}
+
+/**
+ * Repeatable `partition=key_index:value` for GET .../scan/pages. Each
+ * `key_index` is a non-negative ASCII integer and may appear at most once;
+ * values are plain stored partition strings (may be empty or contain colons).
+ */
+internal fun parseScanPartitionFilter(params: List<String>?): Map<Int, String> {
+    if (params.isNullOrEmpty()) return emptyMap()
+    val out = LinkedHashMap<Int, String>(params.size)
+    for (param in params) {
+        val parts = param.split(":", limit = 2)
+        if (parts.size != 2) {
+            throw BadRequestException("query parameter 'partition' must be key_index:value, got '$param'")
+        }
+        val rawKey = parts[0]
+        val keyIndex =
+            rawKey.takeIf { it.isNotEmpty() && it.all { c -> c in '0'..'9' } }?.toIntOrNull()
+                ?: throw BadRequestException(
+                    "partition key_index must be a non-negative integer, got '$rawKey'",
+                )
+        if (out.put(keyIndex, parts[1]) != null) {
+            throw BadRequestException("duplicate partition key_index $keyIndex")
+        }
+    }
+    return out
+}
+
+/**
+ * `min_begin_snapshot` for GET .../scan/pages: sent at most once, canonical
+ * non-negative ASCII decimal int64 (`0..Long.MAX_VALUE`).
+ */
+internal fun parseMinBeginSnapshot(values: List<String>?): Long? {
+    if (values.isNullOrEmpty()) return null
+    if (values.size > 1) throw BadRequestException("min_begin_snapshot may be sent at most once")
+    val raw = values.single()
+    return raw.takeIf { it.isNotEmpty() && it.all { c -> c in '0'..'9' } }?.toLongOrNull()
+        ?: throw BadRequestException("query parameter 'min_begin_snapshot' must be a non-negative integer")
 }
 
 /**

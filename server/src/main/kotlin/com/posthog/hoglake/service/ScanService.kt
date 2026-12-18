@@ -11,6 +11,7 @@ import com.posthog.hoglake.model.StatsState
 import com.posthog.hoglake.persistence.CatalogRepo
 import com.posthog.hoglake.persistence.FileRepo
 import com.posthog.hoglake.persistence.NamespaceRepo
+import com.posthog.hoglake.persistence.SpecRepo
 import com.posthog.hoglake.persistence.TableRepo
 import com.posthog.hoglake.persistence.TableRow
 import com.posthog.hoglake.persistence.TimeTravelRepo
@@ -203,6 +204,223 @@ class ScanService(
                    ) pv ON true
              ORDER BY r.row_id_start, r.data_file_id
             """
+
+        /**
+         * [planScanPage]'s statement when `min_begin_snapshot` is set without
+         * a `partition` filter. Ranges `hog_data_file_changefeed
+         * (catalog_id, table_id, begin_snapshot)` from `:startSnapshot` to
+         * `:snapshot` and orders by `(begin_snapshot, data_file_id)`, so old
+         * snapshots below `min_begin_snapshot` are never touched.
+         */
+        internal fun beginSnapshotPageSql(): String =
+            """
+            WITH win AS MATERIALIZED (
+                SELECT df.begin_snapshot AS cursor_key, df.data_file_id,
+                       (${FileRepo.visibleAt("df")}) AS visible
+                  FROM hog_data_file df
+                 WHERE df.catalog_id = :catalogId AND df.table_id = :tableId
+                   AND df.begin_snapshot >= :startSnapshot
+                   AND df.begin_snapshot <= :snapshot
+                   AND (df.begin_snapshot > :afterSnap
+                        OR (df.begin_snapshot = :afterSnap AND df.data_file_id > :afterId))
+                 ORDER BY df.begin_snapshot, df.data_file_id
+                 LIMIT :examine
+            ), ranked AS (
+                SELECT w.*, count(*) FILTER (WHERE w.visible)
+                           OVER (ORDER BY w.cursor_key, w.data_file_id ROWS UNBOUNDED PRECEDING) AS visible_rank
+                  FROM win w
+            )
+            SELECT r.cursor_key, r.data_file_id, r.visible, f.*, pv.partition_values,
+                   dv.delete_file_id AS dv_id, dv.path AS dv_path,
+                   dv.file_format AS dv_format, dv.delete_count AS dv_delete_count,
+                   dv.file_size_bytes AS dv_file_size_bytes,
+                   dv.begin_snapshot AS dv_begin_snapshot
+              FROM ranked r
+              LEFT JOIN LATERAL (
+                    SELECT df.row_id_start, df.table_id, df.path, df.file_format, df.record_count, df.file_size_bytes,
+                           df.footer_size, df.stats_state, df.begin_snapshot, df.spec_id, df.explicit_row_ids,
+                           CASE WHEN :splitOffsets THEN cardinality(df.split_offsets) END AS split_offset_count,
+                           CASE WHEN :splitOffsets AND cardinality(df.split_offsets) <= :inlineOffsets
+                                THEN df.split_offsets END AS split_offsets
+                      FROM hog_data_file df
+                     WHERE r.visible AND r.visible_rank <= :limit
+                       AND df.catalog_id = :catalogId AND df.data_file_id = r.data_file_id
+                    OFFSET 0
+                   ) f ON true
+              LEFT JOIN LATERAL (
+                    SELECT d.* FROM (
+                        SELECT d.delete_file_id, d.path, d.file_format, d.delete_count,
+                               d.file_size_bytes, d.begin_snapshot, d.end_snapshot
+                          FROM hog_delete_file d
+                         WHERE r.visible AND r.visible_rank <= :limit AND d.catalog_id = :catalogId
+                           AND d.data_file_id = r.data_file_id AND d.begin_snapshot <= :snapshot
+                         ORDER BY d.begin_snapshot DESC, d.delete_file_id DESC
+                         LIMIT 1
+                    ) d
+                     WHERE d.end_snapshot IS NULL OR :snapshot < d.end_snapshot
+                   ) dv ON true
+              LEFT JOIN LATERAL (
+                    SELECT array_agg(v.value ORDER BY v.key_index) AS partition_values
+                      FROM hog_file_partition_value v
+                     WHERE r.visible AND r.visible_rank <= :limit AND v.catalog_id = :catalogId
+                       AND v.data_file_id = r.data_file_id
+                   ) pv ON true
+             ORDER BY r.cursor_key, r.data_file_id
+            """
+
+        /**
+         * [planScanPage]'s statement when a `partition` filter is present (with
+         * or without `min_begin_snapshot`). Each filter key probes at most
+         * `:probeLimit` (`:examine + 1`) entries from
+         * `hog_file_partition_value_lookup (catalog_id, key_index, value,
+         * data_file_id)` past `:afterId`; the pivot with the fewest candidates
+         * (widest `data_file_id` tiebreak) drives a bounded window of at most
+         * `:examine` primary-key lookups on `hog_data_file`, avoiding both a
+         * full-table walk and an unbounded bucket array.
+         */
+        internal fun partitionPageSql(
+            keyCount: Int,
+            hasMinBeginSnapshot: Boolean,
+        ): String {
+            require(keyCount >= 1) { "partitionPageSql requires at least one key" }
+            val minBeginClause =
+                if (hasMinBeginSnapshot) {
+                    "\n                   AND df.begin_snapshot >= :minBeginSnapshot"
+                } else {
+                    ""
+                }
+            val windowCtes =
+                if (keyCount == 1) {
+                    """
+                    WITH probe AS MATERIALIZED (
+                        SELECT data_file_id
+                          FROM hog_file_partition_value
+                         WHERE catalog_id = :catalogId AND key_index = :pk0
+                           AND value = :pv0
+                           AND data_file_id > :afterId
+                         ORDER BY value, data_file_id
+                         LIMIT :probeLimit
+                    ), scan_window AS MATERIALIZED (
+                        SELECT data_file_id
+                          FROM probe
+                         ORDER BY data_file_id
+                         LIMIT :examine
+                    ), win AS MATERIALIZED (
+                        SELECT w.data_file_id,
+                               (df.data_file_id IS NOT NULL) AS visible,
+                               ((SELECT count(*) FROM probe) > :examine) AS has_more
+                          FROM scan_window w
+                          LEFT JOIN LATERAL (
+                                SELECT df.data_file_id
+                                  FROM hog_data_file df
+                                 WHERE df.catalog_id = :catalogId AND df.data_file_id = w.data_file_id
+                                   AND df.table_id = :tableId
+                                   AND ${FileRepo.visibleAt("df")}$minBeginClause
+                                OFFSET 0
+                               ) df ON true
+                    )
+                    """.trimIndent()
+                } else {
+                    val probes =
+                        (0 until keyCount).joinToString(
+                            "\n                        UNION ALL\n                        ",
+                        ) { i ->
+                            """SELECT $i AS p_idx, data_file_id FROM (
+                                SELECT data_file_id
+                                  FROM hog_file_partition_value
+                                 WHERE catalog_id = :catalogId AND key_index = :pk$i
+                                   AND value = :pv$i
+                                   AND data_file_id > :afterId
+                                 ORDER BY value, data_file_id
+                                 LIMIT :probeLimit
+                            ) key_$i"""
+                        }
+                    val keyRows = (0 until keyCount).joinToString(", ") { "($it)" }
+                    val partitionExists =
+                        (0 until keyCount).joinToString("\n") { i ->
+                            """                   AND EXISTS (SELECT 1 FROM hog_file_partition_value pf$i
+                                WHERE pf$i.catalog_id = df.catalog_id AND pf$i.data_file_id = df.data_file_id
+                                  AND pf$i.key_index = :pk$i AND pf$i.value = :pv$i)"""
+                        }
+                    """
+                    WITH probes AS MATERIALIZED (
+                        $probes
+                    ), pivot AS MATERIALIZED (
+                        SELECT keys.p_idx, coalesce(counts.candidate_count, 0) AS candidate_count
+                          FROM (VALUES $keyRows) keys(p_idx)
+                          LEFT JOIN (
+                              SELECT p_idx, count(*) AS candidate_count, max(data_file_id) AS covered_through
+                                FROM probes GROUP BY p_idx
+                          ) counts USING (p_idx)
+                         ORDER BY coalesce(counts.candidate_count, 0), counts.covered_through DESC, keys.p_idx
+                         LIMIT 1
+                    ), scan_window AS MATERIALIZED (
+                        SELECT data_file_id
+                          FROM probes
+                         WHERE p_idx = (SELECT p_idx FROM pivot)
+                         ORDER BY data_file_id
+                         LIMIT :examine
+                    ), win AS MATERIALIZED (
+                        SELECT w.data_file_id,
+                               (df.data_file_id IS NOT NULL) AS visible,
+                               ((SELECT candidate_count FROM pivot) > :examine) AS has_more
+                          FROM scan_window w
+                          LEFT JOIN LATERAL (
+                                SELECT df.data_file_id
+                                  FROM hog_data_file df
+                                 WHERE df.catalog_id = :catalogId AND df.data_file_id = w.data_file_id
+                                   AND df.table_id = :tableId
+                                   AND ${FileRepo.visibleAt("df")}$minBeginClause
+                    $partitionExists
+                                OFFSET 0
+                               ) df ON true
+                    )
+                    """.trimIndent()
+                }
+            return """
+            $windowCtes, ranked AS (
+                SELECT w.*, count(*) FILTER (WHERE w.visible)
+                           OVER (ORDER BY w.data_file_id ROWS UNBOUNDED PRECEDING) AS visible_rank
+                  FROM win w
+            )
+            SELECT -1::bigint AS cursor_key, r.data_file_id, r.visible, r.has_more, f.*, pv.partition_values,
+                   dv.delete_file_id AS dv_id, dv.path AS dv_path,
+                   dv.file_format AS dv_format, dv.delete_count AS dv_delete_count,
+                   dv.file_size_bytes AS dv_file_size_bytes,
+                   dv.begin_snapshot AS dv_begin_snapshot
+              FROM ranked r
+              LEFT JOIN LATERAL (
+                    SELECT df.row_id_start, df.table_id, df.path, df.file_format, df.record_count, df.file_size_bytes,
+                           df.footer_size, df.stats_state, df.begin_snapshot, df.spec_id, df.explicit_row_ids,
+                           CASE WHEN :splitOffsets THEN cardinality(df.split_offsets) END AS split_offset_count,
+                           CASE WHEN :splitOffsets AND cardinality(df.split_offsets) <= :inlineOffsets
+                                THEN df.split_offsets END AS split_offsets
+                      FROM hog_data_file df
+                     WHERE r.visible AND r.visible_rank <= :limit
+                       AND df.catalog_id = :catalogId AND df.data_file_id = r.data_file_id
+                    OFFSET 0
+                   ) f ON true
+              LEFT JOIN LATERAL (
+                    SELECT d.* FROM (
+                        SELECT d.delete_file_id, d.path, d.file_format, d.delete_count,
+                               d.file_size_bytes, d.begin_snapshot, d.end_snapshot
+                          FROM hog_delete_file d
+                         WHERE r.visible AND r.visible_rank <= :limit AND d.catalog_id = :catalogId
+                           AND d.data_file_id = r.data_file_id AND d.begin_snapshot <= :snapshot
+                         ORDER BY d.begin_snapshot DESC, d.delete_file_id DESC
+                         LIMIT 1
+                    ) d
+                     WHERE d.end_snapshot IS NULL OR :snapshot < d.end_snapshot
+                   ) dv ON true
+              LEFT JOIN LATERAL (
+                    SELECT array_agg(v.value ORDER BY v.key_index) AS partition_values
+                      FROM hog_file_partition_value v
+                     WHERE r.visible AND r.visible_rank <= :limit AND v.catalog_id = :catalogId
+                       AND v.data_file_id = r.data_file_id
+                   ) pv ON true
+             ORDER BY r.data_file_id
+            """
+        }
     }
 
     /**
@@ -418,6 +636,8 @@ class ScanService(
         columnStats: ColumnStatsRequest?,
         splitOffsets: Boolean,
         paging: ScanPaging,
+        partitionFilter: Map<Int, String> = emptyMap(),
+        minBeginSnapshot: Long? = null,
         namespaceFence: NamespaceFence? = null,
     ): ScanPage {
         fun run(h: Handle): ScanPage {
@@ -427,7 +647,18 @@ class ScanService(
             // purged), and that is the 410, not a 404.
             try {
                 val t = resolveTable(h, catalog, cat, namespace, table, at, snapshot, atTimestamp, namespaceFence)
-                return page(h, cat, at, t, columnStats, splitOffsets, paging)
+                return page(
+                    h,
+                    cat,
+                    namespace,
+                    at,
+                    t,
+                    columnStats,
+                    splitOffsets,
+                    paging,
+                    partitionFilter,
+                    minBeginSnapshot,
+                )
             } finally {
                 val floor = TimeTravelRepo.expiryFloor(h, cat.catalogId)
                 if (at < floor.earliestSnapshotId) {
@@ -450,13 +681,17 @@ class ScanService(
     private fun page(
         h: Handle,
         cat: CatalogInfo,
+        namespace: String,
         at: Long,
         t: TableRow,
         columnStats: ColumnStatsRequest?,
         splitOffsets: Boolean,
         paging: ScanPaging,
+        partitionFilter: Map<Int, String>,
+        minBeginSnapshot: Long?,
     ): ScanPage {
         val pageSize = paging.requestedPageSize(pageLimits)
+        val order = ScanPageToken.orderFor(partitionFilter, minBeginSnapshot)
         val scope =
             ScanPageToken.scopeOf(
                 cat.catalogId,
@@ -466,8 +701,21 @@ class ScanService(
                 pageSize,
                 columnStats,
                 splitOffsets,
+                partitionFilter,
+                minBeginSnapshot,
+                order,
             )
-        paging.requireScope(scope)
+        paging.requireScope(scope, order)
+        if (partitionFilter.isNotEmpty()) {
+            val arity = SpecRepo.specAt(h, cat.catalogId, t.tableId, at)?.fields?.size ?: 0
+            val bad = partitionFilter.keys.firstOrNull { it < 0 || it >= arity }
+            if (bad != null) {
+                throw HoglakeException.Validation(
+                    "partition key_index $bad is out of range for table " +
+                        "'$namespace.${t.name}' ($arity partition keys)",
+                )
+            }
+        }
         val byFieldId = columnStats?.let { columnsByFieldId(TableRepo.columnsAt(h, cat.catalogId, t.tableId, at)) }
         val leafIds = byFieldId?.filterValues { (_, column) -> column.children.isEmpty() }?.keys.orEmpty()
         val limit = pageLimits.effectivePageSize(pageSize, columnStats, leafIds)
@@ -479,7 +727,8 @@ class ScanService(
         var last: PageRow? = null
         var skipLeft = pageLimits.skipAllowance.toLong()
         var chunk = minOf(limit, pageLimits.readBackChunk)
-        // False only when a statement's window ended with the table.
+        val sortedPartition = partitionFilter.entries.sortedBy { it.key }
+        // False only when a statement's window ended with the table (or filter pivot).
         var more = true
         walk@ while (true) {
             val chunkLimit = minOf(chunk, limit - accepted.size)
@@ -492,27 +741,94 @@ class ScanService(
             val inlineOffsets =
                 minOf(pageLimits.inlineSplitOffsets.toLong(), pageLimits.pageTargetBytes / (8L * chunkLimit))
             val rows =
-                h.createQuery(pageSql())
-                    .bind("catalogId", cat.catalogId)
-                    .bind("tableId", t.tableId)
-                    .bind("snapshot", at)
-                    .bind("splitOffsets", splitOffsets)
-                    .bind("inlineOffsets", inlineOffsets)
-                    .bind("afterRow", last?.rowIdStart ?: paging.token?.afterRow ?: -1L)
-                    .bind("afterId", last?.dataFileId ?: paging.token?.afterId ?: -1L)
-                    .bind("examine", examine)
-                    .bind("limit", chunkLimit)
-                    .map { rs, _ ->
-                        PageRow(
-                            rowIdStart = rs.getLong("row_id_start"),
-                            dataFileId = rs.getLong("data_file_id"),
-                            visible = rs.getBoolean("visible"),
-                            // `path` is NOT NULL: null here is a row the statement did not read back.
-                            file = if (rs.getString("path") == null) null else scanFile(rs),
-                            splitOffsetCount = rs.getLong("split_offset_count").let { if (rs.wasNull()) 0L else it },
-                        )
+                when (order) {
+                    ScanPageToken.Order.ROW_ID ->
+                        h.createQuery(pageSql())
+                            .bind("catalogId", cat.catalogId)
+                            .bind("tableId", t.tableId)
+                            .bind("snapshot", at)
+                            .bind("splitOffsets", splitOffsets)
+                            .bind("inlineOffsets", inlineOffsets)
+                            .bind("afterRow", last?.cursorKey ?: paging.token?.afterRow ?: -1L)
+                            .bind("afterId", last?.dataFileId ?: paging.token?.afterId ?: -1L)
+                            .bind("examine", examine)
+                            .bind("limit", chunkLimit)
+                            .map { rs, _ ->
+                                PageRow(
+                                    cursorKey = rs.getLong("row_id_start"),
+                                    dataFileId = rs.getLong("data_file_id"),
+                                    visible = rs.getBoolean("visible"),
+                                    // `path` is NOT NULL: null here is a row the statement did not read back.
+                                    file = if (rs.getString("path") == null) null else scanFile(rs),
+                                    splitOffsetCount =
+                                        rs.getLong("split_offset_count").let { if (rs.wasNull()) 0L else it },
+                                    hasMore = true,
+                                )
+                            }
+                            .list()
+                    ScanPageToken.Order.BEGIN_SNAPSHOT -> {
+                        val minSnap = checkNotNull(minBeginSnapshot)
+                        val afterSnap = last?.cursorKey ?: paging.token?.afterRow ?: (minSnap - 1L)
+                        val afterId = last?.dataFileId ?: paging.token?.afterId ?: -1L
+                        h.createQuery(beginSnapshotPageSql())
+                            .bind("catalogId", cat.catalogId)
+                            .bind("tableId", t.tableId)
+                            .bind("snapshot", at)
+                            .bind("startSnapshot", maxOf(minSnap, afterSnap))
+                            .bind("afterSnap", afterSnap)
+                            .bind("afterId", afterId)
+                            .bind("splitOffsets", splitOffsets)
+                            .bind("inlineOffsets", inlineOffsets)
+                            .bind("examine", examine)
+                            .bind("limit", chunkLimit)
+                            .map { rs, _ ->
+                                PageRow(
+                                    cursorKey = rs.getLong("cursor_key"),
+                                    dataFileId = rs.getLong("data_file_id"),
+                                    visible = rs.getBoolean("visible"),
+                                    file = if (rs.getString("path") == null) null else scanFile(rs),
+                                    splitOffsetCount =
+                                        rs.getLong("split_offset_count").let { if (rs.wasNull()) 0L else it },
+                                    hasMore = true,
+                                )
+                            }
+                            .list()
                     }
-                    .list()
+                    ScanPageToken.Order.FILE_ID -> {
+                        val afterId = last?.dataFileId ?: paging.token?.afterId ?: -1L
+                        val query =
+                            h.createQuery(partitionPageSql(sortedPartition.size, minBeginSnapshot != null))
+                                .bind("catalogId", cat.catalogId)
+                                .bind("tableId", t.tableId)
+                                .bind("snapshot", at)
+                                .bind("afterId", afterId)
+                                .bind("probeLimit", examine + 1)
+                                .bind("examine", examine)
+                                .bind("limit", chunkLimit)
+                                .bind("splitOffsets", splitOffsets)
+                                .bind("inlineOffsets", inlineOffsets)
+                        if (minBeginSnapshot != null) {
+                            query.bind("minBeginSnapshot", minBeginSnapshot)
+                        }
+                        sortedPartition.forEachIndexed { i, (keyIndex, value) ->
+                            query.bind("pk$i", keyIndex)
+                            query.bind("pv$i", value)
+                        }
+                        query
+                            .map { rs, _ ->
+                                PageRow(
+                                    cursorKey = rs.getLong("cursor_key"),
+                                    dataFileId = rs.getLong("data_file_id"),
+                                    visible = rs.getBoolean("visible"),
+                                    file = if (rs.getString("path") == null) null else scanFile(rs),
+                                    splitOffsetCount =
+                                        rs.getLong("split_offset_count").let { if (rs.wasNull()) 0L else it },
+                                    hasMore = rs.getBoolean("has_more"),
+                                )
+                            }
+                            .list()
+                    }
+                }
 
             // An array past the inline length is read below; its 20 bytes per
             // entry are charged from its length.
@@ -545,7 +861,13 @@ class ScanService(
                 }
                 last = row
             }
-            if (!readOn && rows.size < examine) {
+            val windowExhausted =
+                if (order == ScanPageToken.Order.FILE_ID) {
+                    rows.isEmpty() || !rows[0].hasMore
+                } else {
+                    rows.size < examine
+                }
+            if (!readOn && windowExhausted) {
                 more = false
                 break
             }
@@ -568,7 +890,14 @@ class ScanService(
                 null
             } else {
                 val key = checkNotNull(last) { "a page that is not the last consumed no row" }
-                ScanPageToken(at, key.rowIdStart, key.dataFileId, pageSize, scope).encode()
+                ScanPageToken(
+                    snapshot = at,
+                    afterRow = if (order == ScanPageToken.Order.FILE_ID) -1L else key.cursorKey,
+                    afterId = key.dataFileId,
+                    pageSize = pageSize,
+                    scope = scope,
+                    order = order,
+                ).encode()
             }
         return ScanPage(at, t.tableUuid, files, next)
     }
@@ -650,15 +979,18 @@ class ScanService(
     }
 
     /**
-     * One row of [pageSql]: its key, whether the snapshot sees it, and the
-     * file when it is one of the window's first `limit` visible rows.
+     * One row of [pageSql] / [beginSnapshotPageSql] / [partitionPageSql]: its
+     * cursor key (`row_id_start`, `begin_snapshot`, or `-1`), whether it
+     * matches the snapshot and active filters, and the file when it is one of
+     * the window's first `limit` visible rows.
      */
     private class PageRow(
-        val rowIdStart: Long,
+        val cursorKey: Long,
         val dataFileId: Long,
         val visible: Boolean,
         val file: ScanFile?,
         val splitOffsetCount: Long,
+        val hasMore: Boolean,
     )
 
     /**

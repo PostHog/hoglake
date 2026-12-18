@@ -23,9 +23,11 @@ import com.posthog.hoglake.api.StorageUsageDto
 import com.posthog.hoglake.api.UploadOwnerDto
 import com.posthog.hoglake.api.parseExpectedTableUuid
 import com.posthog.hoglake.api.parseLongQuery
+import com.posthog.hoglake.api.parseMinBeginSnapshot
 import com.posthog.hoglake.api.parsePartitionFilter
 import com.posthog.hoglake.api.parsePartitionLookupValues
 import com.posthog.hoglake.api.parseScanPaging
+import com.posthog.hoglake.api.parseScanPartitionFilter
 import com.posthog.hoglake.api.parseScanRequest
 import com.posthog.hoglake.api.parseScanStatsRequest
 import com.posthog.hoglake.commit.commitFingerprint
@@ -192,6 +194,33 @@ class WireDtoParseFuzzTest {
             check(parseScanPaging(null, listOf(rawParam)).token == ScanPageToken.parse(rawParam))
         } catch (e: Exception) {
             check(e is HoglakeException.ScanPageTokenInvalid) { "page_token escaped: $e" }
+        }
+
+        // `min_begin_snapshot`: canonical non-negative ASCII int64, else 400.
+        val expectedMinSnap =
+            rawParam.takeIf { it.isNotEmpty() && it.all { c -> c in '0'..'9' } }?.toLongOrNull()
+        try {
+            val got = parseMinBeginSnapshot(listOf(rawParam))
+            check(got == expectedMinSnap && got != null && got >= 0L) {
+                "min_begin_snapshot $rawParam read as $got"
+            }
+        } catch (e: Exception) {
+            check(e is BadRequestException && expectedMinSnap == null) {
+                "min_begin_snapshot $rawParam escaped or was refused: $e"
+            }
+        }
+
+        // `partition=key_index:value` on GET .../scan/pages: non-negative ASCII int key_index + colon + value.
+        try {
+            val got = parseScanPartitionFilter(listOf(rawParam))
+            val colon = rawParam.indexOf(':')
+            check(colon > 0)
+            val head = rawParam.substring(0, colon)
+            check(head.all { it in '0'..'9' })
+            val keyIndex = head.toInt()
+            check(got == mapOf(keyIndex to rawParam.substring(colon + 1)))
+        } catch (e: Exception) {
+            check(e is BadRequestException) { "scan partition filter $rawParam escaped: $e" }
         }
 
         try {
@@ -498,15 +527,17 @@ class WireDtoParseFuzzTest {
         if (java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(payload) != raw) return null
         if (payload.any { it < 0 }) return null
         val match = scanTokenPayload.matchEntire(payload.toString(Charsets.US_ASCII)) ?: return null
-        val (snapshot, afterRow, afterId, pageSize, scope) = match.destructured
+        val (orderWire, snapshot, afterRow, afterId, pageSize, scope) = match.destructured
+        val order = ScanPageToken.Order.fromWire(orderWire) ?: return null
         val numbers = listOf(snapshot, afterRow, afterId).map { it.toLongOrNull() ?: return null }
+        if (order == ScanPageToken.Order.FILE_ID && numbers[1] != -1L) return null
         val size = pageSize.toIntOrNull()?.takeIf { it in 1..50_000 } ?: return null
-        return ScanPageToken(numbers[0], numbers[1], numbers[2], size, scope)
+        return ScanPageToken(numbers[0], numbers[1], numbers[2], size, scope, order)
     }
 
     private val scanTokenAlphabet = ('A'..'Z') + ('a'..'z') + ('0'..'9') + '-' + '_'
     private val scanTokenPayload =
-        Regex("""1\|r\|(0|[1-9][0-9]*)\|(-1|0|[1-9][0-9]*)\|(-1|0|[1-9][0-9]*)\|([1-9][0-9]*)\|([0-9a-f]{64})""")
+        Regex("""1\|([rfb])\|(0|[1-9][0-9]*)\|(-1|0|[1-9][0-9]*)\|(-1|0|[1-9][0-9]*)\|([1-9][0-9]*)\|([0-9a-f]{64})""")
 
     /** ContentNegotiation turns every parse failure into a 400; not a finding. */
     private fun <T> parseOrNull(parse: () -> T): T? =

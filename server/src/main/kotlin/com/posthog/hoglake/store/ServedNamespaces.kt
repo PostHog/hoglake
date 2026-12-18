@@ -265,6 +265,8 @@ class ServedNamespaceReader(
         columnStats: ScanService.ColumnStatsRequest?,
         splitOffsets: Boolean,
         paging: ScanPaging,
+        partitionFilter: Map<Int, String> = emptyMap(),
+        minBeginSnapshot: Long? = null,
     ): ScanPage {
         val streamed = streamFor(table)
         // Resolved here first, so a token past head is refused as the store refuses it.
@@ -281,6 +283,8 @@ class ServedNamespaceReader(
                         columnStats,
                         splitOffsets,
                         paging,
+                        partitionFilter,
+                        minBeginSnapshot,
                     )
             if (paging.token != null) {
                 throw HoglakeException.ScanPageTokenInvalid(
@@ -288,7 +292,16 @@ class ServedNamespaceReader(
                     "page_token does not belong to this table's scan; plan again from the first page",
                 )
             }
-            half.service.streamScanPage(half, published, snapshot, atTimestamp, columnStats, splitOffsets)
+            half.service.streamScanPage(
+                half,
+                published,
+                snapshot,
+                atTimestamp,
+                columnStats,
+                splitOffsets,
+                partitionFilter = partitionFilter,
+                minBeginSnapshot = minBeginSnapshot,
+            )
         }
     }
 
@@ -331,6 +344,11 @@ class ServedNamespaceReader(
             throw e
         } catch (e: HoglakeException.Validation) {
             val detail = e.message.orEmpty()
+            if ("partition key_index" in detail) {
+                val keyPart = detail.substringBefore(" for table ")
+                val aritySuffix = detail.substringAfter(" (", "").let { if (it.isEmpty()) "" else " ($it" }
+                throw HoglakeException.Validation("$keyPart$aritySuffix")
+            }
             val names = listOfNotNull(sourceCatalog, stream?.stream?.catalog, stream?.stream?.namespace)
             if (names.any { it in detail } || "out of range" in detail) {
                 throw HoglakeException.Validation("the requested snapshot is out of range for catalog '$pathCatalog'")

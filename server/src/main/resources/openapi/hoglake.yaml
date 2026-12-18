@@ -1211,10 +1211,17 @@ paths:
         The first page resolves `snapshot` / `at_timestamp` (or the head)
         as planScan does and returns it as `snapshot_id`. Each later page
         sends the previous page's `next_page_token` and repeats the first
-        page's `include` and `stats_fields`; `page_size` may be omitted,
+        page's `include`, `stats_fields`, `partition`, and
+        `min_begin_snapshot`; `page_size` may be omitted,
         as the token carries it, or repeated with the same value. The
         token pins the snapshot, so `at_timestamp` is refused with it and
         a `snapshot`, if sent, must equal the token's.
+
+        Unfiltered scans return files in `(row_id_start, data_file_id)`
+        order. Filtered scans use an index-driven keyset order so pages
+        never scan unrelated files: `data_file_id` ascending when
+        `partition` is sent, and `(begin_snapshot, data_file_id)`
+        ascending when `min_begin_snapshot` is sent alone.
 
         Only `next_page_token = null` ends the plan. A page may hold fewer
         than `page_size` files, or none, and still have a next page: by
@@ -1222,7 +1229,7 @@ paths:
         `column_stats` entries (so with statistics it holds at most
         250000 / requested visible leaf columns files, and at least one),
         and after passing 10000 rows of the table that are not visible at
-        the snapshot. A server serves at most its
+        the snapshot (or do not match the active filters). A server serves at most its
         configured maximum files per page whatever `page_size` asks. A
         file, its deletion vector, statistics, split offsets and partition
         values are always in the same page, and a file is in exactly one
@@ -1237,7 +1244,9 @@ paths:
         detects inconsistent parameters, not deliberate forgery.
 
         A served namespace's stream table answers its whole plan as one
-        page with `next_page_token = null`. A read session plans with
+        page with `next_page_token = null`; any `partition` or
+        `min_begin_snapshot` filter intersects with the caller's scoped
+        read predicate and never widens it. A read session plans with
         planScan only. On a remote schema the request is relayed to the
         serving host, which pages the scan.
       parameters:
@@ -1264,6 +1273,30 @@ paths:
           schema:
             type: array
             items: { type: integer, format: int64 }
+        - name: partition
+          in: query
+          required: false
+          explode: true
+          description: >
+            Restrict to files in one partition, as `key_index:value` where
+            key_index is the field's position in the table's partition spec
+            (0-based) and value is the STORED, transformed string exactly as
+            GET .../partitions/values returns it (a day ordinal, a bucket
+            index, an identity value). Repeatable for distinct `key_index`
+            values; multiple params AND together; duplicate `key_index` is
+            refused with 400. Repeat unchanged on every page. Live deletion
+            vectors at `snapshot_id` are still returned on every matching
+            file.
+          schema: { type: array, items: { type: string } }
+        - name: min_begin_snapshot
+          in: query
+          required: false
+          description: >
+            Restrict to data files whose `begin_snapshot >= min_begin_snapshot`
+            (inclusive). Non-negative int64; send at most once and repeat
+            unchanged on every page. Live deletion vectors at `snapshot_id`
+            are still returned on every matching file.
+          schema: { type: integer, format: int64, minimum: 0 }
         - name: page_size
           in: query
           required: false
@@ -1285,11 +1318,13 @@ paths:
               schema: { $ref: "#/components/schemas/ScanPage" }
         "400":
           description: >
-            As planScan's 400; a `page_size` that is not an integer in
-            1..50000; a repeated `page_size` or `page_token`;
-            `at_timestamp` with `page_token`; or a `page_token` that is
-            malformed or belongs to another request (other `include`,
-            `stats_fields`, `page_size` or `snapshot`, or another
+            As planScan's 400; a malformed or duplicate-key `partition`
+            filter; a negative, non-integer or repeated `min_begin_snapshot`;
+            a `page_size` that is not an integer in 1..50000; a repeated
+            `page_size` or `page_token`; `at_timestamp` with `page_token`;
+            or a `page_token` that is malformed or belongs to another
+            request (other `include`, `stats_fields`, `partition`,
+            `min_begin_snapshot`, `page_size` or `snapshot`, or another
             incarnation of the table), error `bad_request`.
           content:
             application/json:
@@ -1306,11 +1341,12 @@ paths:
               schema: { $ref: "#/components/schemas/ApiError" }
         "422":
           description: >
-            Both snapshot and at_timestamp; a snapshot past the head; an
-            unknown include value; or stats_fields without
-            include=column_stats; or, for a served namespace's stream
-            table, which answers its whole plan as one page, a
-            column_stats request past planScan's 1000000-entry cap
+            Both snapshot and at_timestamp; a snapshot past the head; a
+            `partition` `key_index` out of range for the table's partition
+            spec at the read snapshot; an unknown include value; or
+            stats_fields without include=column_stats; or, for a served
+            namespace's stream table, which answers its whole plan as one
+            page, a column_stats request past planScan's 1000000-entry cap
             (`column_stats_cap_exceeded`). A
             page_token whose snapshot is past the head is a 400, as any
             token this catalog did not issue.

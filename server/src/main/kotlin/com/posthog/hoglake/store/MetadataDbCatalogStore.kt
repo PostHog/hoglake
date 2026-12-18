@@ -2509,6 +2509,8 @@ class MetadataDbCatalogStore internal constructor(
         columnStats: ScanService.ColumnStatsRequest?,
         splitOffsets: Boolean,
         paging: ScanPaging,
+        partitionFilter: Map<Int, String>,
+        minBeginSnapshot: Long?,
         namespaceFence: NamespaceFence?,
     ): ScanPage =
         db.inOperation(catalog, "plan scan page") {
@@ -2524,6 +2526,8 @@ class MetadataDbCatalogStore internal constructor(
                     columnStats = columnStats,
                     splitOffsets = splitOffsets,
                     paging = paging,
+                    partitionFilter = partitionFilter,
+                    minBeginSnapshot = minBeginSnapshot,
                     namespaceFence = namespaceFence,
                 )
             if (trustedPrefix == null) {

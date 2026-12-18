@@ -57,6 +57,7 @@ class ScanPagePlanIntegrationTest {
     private val explain = "EXPLAIN (ANALYZE, BUFFERS, VERBOSE, FORMAT JSON) "
     private var catalogId = 0L
     private var tableId = 0L
+    private var beginSnapTableId = 0L
     private var snapshot = 0L
 
     @AfterAll
@@ -67,7 +68,9 @@ class ScanPagePlanIntegrationTest {
         val catalogs = CatalogService(db.jdbi)
         catalogs.createCatalog("plan", "s3://plan")
         catalogs.createNamespace("plan", "ns")
-        for (name in listOf("t", "u")) catalogs.createTable("plan", "ns", name, listOf(ColumnDef("id", ColType.LONG)))
+        for (name in listOf("t", "u", "b")) {
+            catalogs.createTable("plan", "ns", name, listOf(ColumnDef("id", ColType.LONG)))
+        }
         db.jdbi.useHandleUnchecked { h ->
             catalogId =
                 h.createQuery("SELECT catalog_id FROM hog_catalog WHERE name = 'plan'").mapTo(Long::class.java).one()
@@ -78,6 +81,7 @@ class ScanPagePlanIntegrationTest {
                     .list()
                     .toMap()
             tableId = tables.getValue("t")
+            beginSnapTableId = tables.getValue("b")
             snapshot = db.head("plan")
             assertThat(snapshot).isGreaterThanOrEqualTo(1L)
             // Half the subject's rows ended at the snapshot (not visible), interleaved;
@@ -122,6 +126,16 @@ class ScanPagePlanIntegrationTest {
                 """,
                 catalogId,
             )
+            h.createUpdate(
+                """
+                INSERT INTO hog_data_file (catalog_id, data_file_id, table_id, begin_snapshot, end_snapshot,
+                    path, record_count, file_size_bytes, row_id_start)
+                SELECT :c, :offset + g, :b, ((g - 1) / 100) + 1,
+                    CASE WHEN g % 4 = 0 AND g <= 99900 THEN 1000 END,
+                    's3://plan/b/' || md5(g::text), 10, 100, g * 10
+                FROM generate_series(1, 100000) g
+                """,
+            ).bind("c", catalogId).bind("offset", FILES.toLong()).bind("b", beginSnapTableId).execute()
             for (relation in listOf("hog_data_file", "hog_delete_file", "hog_file_partition_value")) {
                 h.execute("VACUUM (ANALYZE) $relation")
             }
@@ -293,4 +307,128 @@ class ScanPagePlanIntegrationTest {
             }
         }
     }
+
+    @Test
+    fun `beginSnapshotPageSql uses hog_data_file_changefeed with bounded buffers in custom and generic plans`() {
+        for (generic in listOf(false, true)) {
+            val label = "beginSnapshotPageSql generic=$generic"
+            val root =
+                explainSql(
+                    sql = ScanService.beginSnapshotPageSql(),
+                    generic = generic,
+                    params =
+                        linkedMapOf(
+                            "catalogId" to ("bigint" to "$catalogId"),
+                            "tableId" to ("bigint" to "$beginSnapTableId"),
+                            "snapshot" to ("bigint" to "1000"),
+                            "startSnapshot" to ("bigint" to "950"),
+                            "afterSnap" to ("bigint" to "949"),
+                            "afterId" to ("bigint" to "-1"),
+                            "splitOffsets" to ("boolean" to "true"),
+                            "inlineOffsets" to ("bigint" to "4096"),
+                            "examine" to ("bigint" to "$EXAMINE"),
+                            "limit" to ("integer" to "100"),
+                        ),
+                )
+            val all = nodes(root)
+            val manifest = all.filter { it["Relation Name"]?.asText() == "hog_data_file" }
+            assertThat(manifest.none { it["Node Type"].asText().contains("Seq Scan") }).describedAs(label).isTrue()
+            val changefeed = manifest.filter { it["Index Name"]?.asText() == "hog_data_file_changefeed" }
+            assertThat(changefeed).describedAs(label).hasSize(1)
+            val scan = changefeed.single()
+            val examined = scan["Actual Rows"].asLong() * scan["Actual Loops"].asLong()
+            // Bounded by EXAMINE plus at most one snapshot group (100 files) for incremental sort.
+            assertThat(examined).describedAs(label).isLessThanOrEqualTo(EXAMINE.toLong() + 100L)
+            val readBack = manifest.filter { it["Index Name"]?.asText() == "hog_data_file_pkey" }
+            assertThat(readBack).describedAs(label).hasSize(1)
+            assertThat(readBack.single()["Actual Loops"].asLong()).describedAs(label).isEqualTo(100L)
+            val buffers = root["Shared Hit Blocks"].asLong() + root["Shared Read Blocks"].asLong()
+            assertThat(buffers).describedAs(label).isLessThanOrEqualTo(5_000L)
+        }
+    }
+
+    @Test
+    fun `partitionPageSql uses hog_file_partition_value_lookup in custom and generic plans`() {
+        for (keyCount in listOf(1, 2)) {
+            for (generic in listOf(false, true)) {
+                val label = "partitionPageSql keys=$keyCount generic=$generic"
+                val params =
+                    linkedMapOf(
+                        "catalogId" to ("bigint" to "$catalogId"),
+                        "tableId" to ("bigint" to "$tableId"),
+                        "snapshot" to ("bigint" to "$snapshot"),
+                        "afterId" to ("bigint" to "-1"),
+                        "probeLimit" to ("bigint" to "${EXAMINE + 1}"),
+                        "examine" to ("bigint" to "$EXAMINE"),
+                        "limit" to ("integer" to "100"),
+                        "splitOffsets" to ("boolean" to "true"),
+                        "inlineOffsets" to ("bigint" to "4096"),
+                        "minBeginSnapshot" to ("bigint" to "0"),
+                        "pk0" to ("integer" to "0"),
+                        "pv0" to ("text" to "'day-42'"),
+                    )
+                if (keyCount == 2) {
+                    params["pk1"] = "integer" to "1"
+                    params["pv1"] = "text" to "'day-42'"
+                }
+                val root =
+                    explainSql(
+                        sql = ScanService.partitionPageSql(keyCount, hasMinBeginSnapshot = true),
+                        generic = generic,
+                        params = params,
+                    )
+                val all = nodes(root)
+                val manifest = all.filter { it["Relation Name"]?.asText() == "hog_data_file" }
+                assertThat(manifest.none { it["Node Type"].asText().contains("Seq Scan") }).describedAs(label).isTrue()
+                assertThat(manifest.all { it["Index Name"]?.asText() == "hog_data_file_pkey" })
+                    .describedAs(label)
+                    .isTrue()
+                val lookupNodes = all.filter { it["Index Name"]?.asText() == "hog_file_partition_value_lookup" }
+                val expectedLookups = if (keyCount == 1) 1 else keyCount * 2
+                assertThat(lookupNodes).describedAs(label).hasSize(expectedLookups)
+                assertThat(lookupNodes.all { it["Node Type"].asText() == "Index Only Scan" })
+                    .describedAs(label)
+                    .isTrue()
+                val buffers = root["Shared Hit Blocks"].asLong() + root["Shared Read Blocks"].asLong()
+                assertThat(buffers).describedAs(label).isLessThanOrEqualTo(2_000L)
+            }
+        }
+    }
+
+    private fun explainSql(
+        sql: String,
+        generic: Boolean,
+        params: LinkedHashMap<String, Pair<String, String>>,
+    ): JsonNode =
+        db.jdbi.withHandleUnchecked { h ->
+            h.begin()
+            try {
+                h.execute("SET LOCAL max_parallel_workers_per_gather = 0")
+                val positional =
+                    params.keys.foldIndexed(sql) { i, acc, name ->
+                        acc.replace(Regex(":$name\\b"), "\\$${i + 1}")
+                    }
+                val argTypes = params.values.joinToString(",") { it.first }
+                val argVals = params.values.joinToString(",") { it.second }
+                h.execute(
+                    if (generic) {
+                        "SET LOCAL plan_cache_mode = force_generic_plan"
+                    } else {
+                        "SET LOCAL plan_cache_mode = force_custom_plan"
+                    },
+                )
+                h.execute("PREPARE filter_page_plan($argTypes) AS $positional")
+                val text =
+                    try {
+                        h.createQuery("${explain}EXECUTE filter_page_plan($argVals)")
+                            .mapTo(String::class.java)
+                            .one()
+                    } finally {
+                        h.execute("DEALLOCATE filter_page_plan")
+                    }
+                json.readTree(text)[0]["Plan"]
+            } finally {
+                h.rollback()
+            }
+        }
 }
