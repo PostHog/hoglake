@@ -41,6 +41,7 @@ import sys
 import threading
 import time
 from collections import Counter
+from collections.abc import Sequence
 from contextlib import suppress
 from dataclasses import replace
 from functools import cache, lru_cache, partial
@@ -50,12 +51,13 @@ from typing import TYPE_CHECKING, Any, Literal
 import pyarrow as pa
 
 from . import _variant_codec as codec
+from . import _variant_scrub as _scrub
 from .errors import VariantEncodingError
 
 if TYPE_CHECKING:
     from .variant import VariantReport
 
-PROTOCOL = 3
+PROTOCOL = 4
 ENV = "PYHOGLAKE_VARIANT_CODEC"
 SHADOW_ENV = "PYHOGLAKE_VARIANT_SHADOW"
 Backend = Literal["auto", "native", "python"]
@@ -382,6 +384,91 @@ def structure_fault(array: pa.StructArray) -> str | None:
     if python != (parts and _detail(parts, array.type)):
         _decode_fall_back("mismatch", None, None)
     return python
+
+
+def scrub_blobs(
+    metadata: Sequence[bytes | None],
+    value: Sequence[bytes | None],
+    paths: Sequence[Sequence[str]],
+    *,
+    backend: Backend | None = None,
+) -> tuple[list[bytes | None], list[bytes | None], list[bool]]:
+    """Scrubs object key paths from VARIANT ``(metadata, value)`` pairs
+    through ``backend`` or the switch's."""
+    if len(metadata) != len(value):
+        raise ValueError("metadata and value must have the same length")
+    meta_list: list[bytes | None] = []
+    val_list: list[bytes | None] = []
+    for item in metadata:
+        if item is not None and not isinstance(item, bytes):
+            raise TypeError(
+                f"metadata elements must be bytes or None, not {type(item).__name__}"
+            )
+        meta_list.append(item)
+    for item in value:
+        if item is not None and not isinstance(item, bytes):
+            raise TypeError(
+                f"value elements must be bytes or None, not {type(item).__name__}"
+            )
+        val_list.append(item)
+
+    chosen = backend or MODE
+    module, why = native() if chosen != "python" else (None, "")
+    if module is not None:
+        try:
+            out_meta, out_val, changed, found = module.scrub_blobs(
+                meta_list, val_list, [list(p) for p in paths]
+            )
+        except module.PanicException:
+            _decode_fall_back("panic", None, None)
+            return _scrub.scrub_blobs(meta_list, val_list, paths)
+        if found is not None:
+            raise error(None, *decoded_fault(found, pa.null()))
+        return out_meta, out_val, changed
+    if chosen == "native":
+        raise RuntimeError(f"{ENV}=native, but {why}")
+    if chosen == "auto":
+        _count(ROUTED, ("scrub", "unavailable"))
+    return _scrub.scrub_blobs(meta_list, val_list, paths)
+
+
+def scrub_storage(
+    array: pa.Array | pa.ChunkedArray,
+    paths: Sequence[Sequence[str]],
+    plan: codec.Plan | None,
+    *,
+    column: str | None,
+    nullable: bool,
+    backend: Backend | None = None,
+) -> tuple[list[pa.StructArray], list[pa.BooleanArray], int]:
+    """Scrubs object key paths from shredded or unshredded VARIANT Arrow storage
+    through ``backend`` or the switch's."""
+    chosen = backend or MODE
+    module, why = native() if chosen != "python" else (None, "")
+    raw_chunks = codec.storage_chunks(array, plan, column)
+
+    if module is not None:
+        chunks = list(map(importable, raw_chunks))
+        try:
+            out_chunks, out_masks, changed_rows, found = module.scrub_storage(
+                chunks, [list(p) for p in paths], nullable=nullable
+            )
+        except TypeError as exc:  # a type pyo3-arrow does not import
+            why = f"it does not take this storage ({exc})"
+        except module.PanicException:
+            _decode_fall_back("panic", None, column)
+            return _scrub.scrub_storage(
+                raw_chunks, paths, column=column, nullable=nullable
+            )
+        else:
+            if found is not None:
+                raise error(column, *decoded_fault(found, chunks[0].type))
+            return out_chunks, out_masks, changed_rows
+    if chosen == "native":
+        raise RuntimeError(f"{ENV}=native, but {why}")
+    if chosen == "auto":
+        _count(ROUTED, ("scrub", "unavailable" if module is None else "storage"))
+    return _scrub.scrub_storage(raw_chunks, paths, column=column, nullable=nullable)
 
 
 #: Since import, under ``_COUNTING``, for millrace to export: encode and
