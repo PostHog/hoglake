@@ -9,7 +9,8 @@ import { ErrorBox } from "../components/ErrorBox";
 import { KindIcon } from "../components/KindIcon";
 import { SkeletonBlock } from "../components/Skeleton";
 import { formatCount } from "../lib/format";
-import { isTrinoDialect, textOf, trinoDefinition } from "../lib/views";
+import { useSchemaKind } from "../lib/remote";
+import { TRINO_DECODE_MAX_CHARS, isTrinoDialect, textOf, trinoDefinition } from "../lib/views";
 import type { TrinoViewDefinition } from "../lib/views";
 
 /** Same clamp as the table page's comment: one field in a description list. */
@@ -24,6 +25,17 @@ const COMMENT_CLAMP = 120;
 const DEFINITION_DISPLAY_MAX = 200_000;
 
 /**
+ * The first DEFINITION_DISPLAY_MAX characters of [text], one shorter when
+ * the cut would fall between the two halves of a surrogate pair: half a
+ * pair renders as a replacement character.
+ */
+function clipDefinition(text: string): string {
+  const last = text.charCodeAt(DEFINITION_DISPLAY_MAX - 1);
+  const splitsPair = last >= 0xd800 && last <= 0xdbff;
+  return text.slice(0, splitsPair ? DEFINITION_DISPLAY_MAX - 1 : DEFINITION_DISPLAY_MAX);
+}
+
+/**
  * A definition as text: monospace, wrapped, scrolling inside its own box
  * so a long one does not push the rest of the page away. Text content
  * only: it is user data, never HTML.
@@ -31,6 +43,7 @@ const DEFINITION_DISPLAY_MAX = 200_000;
 function DefinitionText({ title, text, copyLabel }: { title: string; text: string; copyLabel: string }) {
   const [all, setAll] = useState(false);
   const clipped = !all && text.length > DEFINITION_DISPLAY_MAX;
+  const shown = clipped ? clipDefinition(text) : text;
   return (
     <div className="view-definition">
       <h3>
@@ -43,12 +56,12 @@ function DefinitionText({ title, text, copyLabel }: { title: string; text: strin
         // A named, focusable region, so a keyboard can reach the box and
         // scroll it.
         <pre className="mono view-definition-text" role="region" tabIndex={0} aria-label={title}>
-          {clipped ? text.slice(0, DEFINITION_DISPLAY_MAX) : text}
+          {shown}
         </pre>
       )}
       {clipped && (
         <p className="subtle">
-          Showing the first {formatCount(DEFINITION_DISPLAY_MAX)} of {formatCount(text.length)}{" "}
+          Showing the first {formatCount(shown.length)} of {formatCount(text.length)}{" "}
           characters.{" "}
           <button type="button" className="ghost clamp-toggle" onClick={() => setAll(true)}>
             show all
@@ -153,7 +166,9 @@ function ViewDetail({ view }: { view: View }) {
         <>
           {isTrinoDialect(view.dialect) && stored !== "" && (
             <p className="subtle">
-              Not a Trino view definition document: showing the stored text.
+              {stored.length > TRINO_DECODE_MAX_CHARS
+                ? `Too large to decode (over ${formatCount(TRINO_DECODE_MAX_CHARS)} characters): showing the stored text.`
+                : "Not a Trino view definition document: showing the stored text."}
             </p>
           )}
           <DefinitionText title="Stored definition" text={stored} copyLabel="definition" />
@@ -165,10 +180,13 @@ function ViewDetail({ view }: { view: View }) {
 
 export function ViewPage() {
   const { catalog, namespace, view } = useParams();
+  // A remote schema's host does not serve views, so the view is requested
+  // only once the schema is known to be local (src/lib/remote.ts).
+  const kind = useSchemaKind(catalog, namespace);
   const { data, isPending, isError, error } = useQuery({
     queryKey: ["view", catalog, namespace, view],
     queryFn: () => getView(catalog!, namespace!, view!),
-    enabled: Boolean(catalog && namespace && view),
+    enabled: Boolean(catalog && namespace && view) && kind.local,
   });
   if (!catalog || !namespace || !view) return null;
 
@@ -178,7 +196,11 @@ export function ViewPage() {
         <KindIcon kind="view" decorative />
         {view} <span className="subtle">view</span>
       </h2>
-      {isError ? (
+      {kind.remote ? (
+        <p className="empty">Views are not available for a remote schema.</p>
+      ) : kind.error ? (
+        <ErrorBox error={kind.error} />
+      ) : isError ? (
         <ErrorBox error={error} />
       ) : isPending ? (
         <SkeletonBlock />

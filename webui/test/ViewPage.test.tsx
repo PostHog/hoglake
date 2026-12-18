@@ -237,5 +237,61 @@ describe("ViewPage", () => {
     await screen.findByRole("heading", { level: 3, name: /Stored definition/ });
     expect(definitionBox("Stored definition").textContent).toHaveLength(200_000);
     expect(screen.queryByText("default_catalog")).toBeNull();
+    // Too large is not the same as malformed, and the note says which.
+    expect(
+      screen.getByText(/Too large to decode \(over 1,048,576 characters\): showing the stored text\./),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/Not a Trino view definition document/)).toBeNull();
+  });
+
+  it("says a small undecodable trino definition is not a document", async () => {
+    serveView("daily_pageviews", { ...trinoViewFixture, sql: "SELECT 1" });
+    renderApp(`${viewsPage}/daily_pageviews`);
+
+    await screen.findByRole("heading", { level: 3, name: /Stored definition/ });
+    expect(
+      screen.getByText(/Not a Trino view definition document: showing the stored text\./),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/Too large to decode/)).toBeNull();
+  });
+
+  it("does not cut a surrogate pair when it clips a definition", async () => {
+    // The pair's high half sits on the last shown index, so the clip
+    // stops one short of it.
+    const sql = `${"x".repeat(199_999)}\u{1F600}${"y".repeat(100)}`;
+    serveView("recent_clicks", { ...plainViewFixture, sql });
+    renderApp(`${viewsPage}/recent_clicks`);
+
+    await screen.findByText("view_uuid");
+    const shown = definitionBox("Stored definition").textContent ?? "";
+    expect(shown).toHaveLength(199_999);
+    expect(shown.endsWith("x")).toBe(true);
+    expect(screen.getByText(/Showing the first 199,999 of 200,101 characters\./)).toBeInTheDocument();
+  });
+
+  it("requests no view under a remote schema and says views are unavailable", async () => {
+    const fetchMock = mockFetch((url) =>
+      url === "/v1/catalogs/analytics/namespaces/events"
+        ? jsonResponse({ name: "events", remote: true })
+        : undefined,
+    );
+    renderApp(`${viewsPage}/recent_clicks`);
+
+    expect(
+      await screen.findByText("Views are not available for a remote schema."),
+    ).toBeInTheDocument();
+    const urls = fetchMock.mock.calls.map(([input]) => String(input));
+    expect(urls.some((u) => u.includes("/views"))).toBe(false);
+  });
+
+  it("shows the namespace error when the schema cannot be classified", async () => {
+    const fetchMock = mockFetch((url) =>
+      url === "/v1/catalogs/analytics/namespaces/events" ? jsonResponse(notFoundError, 404) : undefined,
+    );
+    renderApp(`${viewsPage}/recent_clicks`);
+
+    expect(await screen.findByRole("alert")).toBeInTheDocument();
+    const urls = fetchMock.mock.calls.map(([input]) => String(input));
+    expect(urls.some((u) => u.includes("/views"))).toBe(false);
   });
 });
