@@ -2,6 +2,7 @@ package com.posthog.hoglake.service
 
 import com.posthog.hoglake.model.PartitionListing
 import com.posthog.hoglake.model.PartitionStatsReport
+import com.posthog.hoglake.store.NamespaceFence
 
 interface PartitionStatsBackend {
     fun partitionStats(
@@ -9,6 +10,7 @@ interface PartitionStatsBackend {
         namespace: String?,
         table: String?,
         limit: Int,
+        namespaceFence: NamespaceFence? = null,
     ): PartitionStatsReport
 }
 
@@ -23,5 +25,6 @@ interface PartitionListingBackend {
         offset: Int = 0,
         filters: List<PartitionListingService.Filter> = emptyList(),
         allowedTableUuids: Set<String>? = null,
+        namespaceFence: NamespaceFence? = null,
     ): PartitionListing
 }

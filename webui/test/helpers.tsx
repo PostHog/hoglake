@@ -42,6 +42,10 @@ export function mockFetch(handler: FetchHandler) {
     const ns = /^\/v1\/catalogs\/[^/?]+\/namespaces\/([^/?]+)$/.exec(url);
     if (ns && (init?.method ?? "GET") === "GET")
       return jsonResponse({ name: decodeURIComponent(ns[1]) });
+    // A namespace's views, which its page lists under its tables: none
+    // unless the handler answers otherwise.
+    if (/^\/v1\/catalogs\/[^/?]+\/namespaces\/[^/?]+\/views$/.test(url) && (init?.method ?? "GET") === "GET")
+      return jsonResponse([]);
     throw new Error(`Unhandled fetch: ${init?.method ?? "GET"} ${url}`);
   });
   vi.stubGlobal("fetch", fn);

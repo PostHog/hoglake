@@ -1414,7 +1414,14 @@ data class CommitResult(
     val schemaVersion: Long,
     /** Data files ended by a replacement; null on every other commit, and on a receipt written before it was stored. */
     val endedFiles: Long? = null,
-)
+) {
+    /** Identity of a dropped table or view when returned by a drop operation; excluded from wire JSON and equality. */
+    @get:com.fasterxml.jackson.annotation.JsonIgnore
+    var droppedObjectUuid: UUID? = null
+        internal set
+
+    internal fun withDroppedObjectUuid(uuid: UUID): CommitResult = apply { droppedObjectUuid = uuid }
+}
 
 data class ConsumerOffset(
     val consumerId: String,
@@ -1430,7 +1437,18 @@ data class ViewInfo(
     val name: String,
     val dialect: String,
     val sql: String,
-)
+) {
+    /**
+     * Snapshot that created or replaced this view (populated by [com.posthog.hoglake.service.ViewBackend.create]).
+     * Kept out of the primary constructor and ignored by Jackson so `/v1/...` wire payloads and `data class`
+     * equality stay unchanged while local-only view creation can surface `created_snapshot`.
+     */
+    @get:com.fasterxml.jackson.annotation.JsonIgnore
+    var createdSnapshotId: Long? = null
+        private set
+
+    internal fun withCreatedSnapshotId(snapshotId: Long): ViewInfo = apply { createdSnapshotId = snapshotId }
+}
 
 /** Catalog retention/behavior options (the options API surface). */
 data class CatalogOptions(
@@ -1718,14 +1736,15 @@ data class CompactionResult(
      * sampler's published generation, best compaction value first.
      *
      * SUMMED ACROSS THE SWEEP'S TABLES, so the pair is a ratio and not
-     * an equality: `considered` well below `available` means the
-     * candidate budget is the binding constraint and the remaining
-     * buckets wait for a later sweep, which is correct and is why the
-     * planner rotates the bucket it starts at
-     * (`CompactionService.bucketCursor`) rather than re-visiting the
-     * top of a fixed order. Equality would only mean "every table saw
-     * every bucket", which is a per-table statement this sum cannot
-     * make.
+     * an equality: `considered` well below `available` means a fetch
+     * budget (`candidateBudget`, `bucketLimit`, or the per-sweep
+     * free-group budget `candidateHeadroom * maxGroups`) is the binding
+     * constraint and the remaining buckets wait for a later sweep or a
+     * sibling pod, which is correct and is why the planner rotates the
+     * bucket it starts at (`CompactionService.bucketCursor`) rather than
+     * re-visiting the top of a fixed order. Equality would only mean
+     * "every table saw every bucket", which is a per-table statement
+     * this sum cannot make.
      */
     @get:JsonInclude(JsonInclude.Include.NON_DEFAULT)
     val bucketsConsidered: Long = 0,
@@ -1745,15 +1764,18 @@ data class CompactionResult(
     @get:JsonInclude(JsonInclude.Include.NON_DEFAULT)
     val bucketsAvailable: Long = 0,
     /**
-     * Table plans whose candidate fetch hit its own cap, so the table
-     * has compactable debt the plan could not see.
+     * Table plans whose candidate fetch stopped early at a fetch bound
+     * (`candidateBudget`, `bucketLimit`, the per-sweep free-group budget
+     * `candidateHeadroom * maxGroups`, or phase (a)'s in-transaction packing
+     * cap), so the table has additional compactable buckets the plan did not
+     * probe.
      *
-     * Never an error: the next sweep sees the next-smallest files,
-     * because the fetch is ordered by size and compaction consumes
-     * candidates in that order. A STANDING nonzero on a table that
-     * never drains is the signal to raise
-     * HOGLAKE_COMPACTION_MAX_GROUPS_PER_RUN (so the run can use more of
-     * what it reads) rather than the caps themselves.
+     * Never an error: on sampled tables the planner rotates its per-pod bucket
+     * cursor across value-ordered buckets so subsequent sweeps and sibling pods
+     * cover the remaining buckets, and on the no-sample fallback the fetch is
+     * size-ordered. A STANDING nonzero on a table that never drains is the
+     * signal to raise HOGLAKE_COMPACTION_MAX_GROUPS_PER_RUN (or scale replicas)
+     * rather than raising the candidate cap.
      */
     @get:JsonInclude(JsonInclude.Include.NON_DEFAULT)
     val candidatesTruncated: Long = 0,

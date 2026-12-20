@@ -26,6 +26,7 @@ import com.posthog.hoglake.service.PartitionListingService
 import com.posthog.hoglake.service.PartitionLookupBackend
 import com.posthog.hoglake.store.CatalogStore
 import com.posthog.hoglake.store.CatalogStoreSelector
+import com.posthog.hoglake.store.NamespaceFence
 import io.ktor.client.request.delete
 import io.ktor.client.request.get
 import io.ktor.client.request.header
@@ -239,7 +240,7 @@ class AppendTableTokenHttpTest {
                                         "table '${append.namespace}.${append.table}' was recreated; " +
                                             "expected ${append.expectedTableUuid} is no longer live",
                                         table = "${append.namespace}.${append.table}",
-                                        expectedTableUuid = append.expectedTableUuid,
+                                        expectedTableUuid = recreatedUuid,
                                         currentTableUuid = live.tableUuid,
                                     )
                                 }
@@ -299,6 +300,7 @@ class AppendTableTokenHttpTest {
                     offset: Int,
                     filters: List<PartitionListingService.Filter>,
                     allowedTableUuids: Set<String>?,
+                    namespaceFence: NamespaceFence?,
                 ): PartitionListing {
                     val info = tableInfo(namespace, table, null)
                     if (allowedTableUuids != null && info.tableUuid.toString() !in allowedTableUuids) {
@@ -332,6 +334,7 @@ class AppendTableTokenHttpTest {
                     limit: Int?,
                     cursor: String?,
                     allowedTableUuids: Set<String>?,
+                    namespaceFence: NamespaceFence?,
                 ): PartitionLookup {
                     val info = tableInfo(namespace, table, snapshot)
                     if (allowedTableUuids != null && info.tableUuid.toString() !in allowedTableUuids) {

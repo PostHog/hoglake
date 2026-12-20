@@ -352,38 +352,6 @@ class HogliteClientTest {
             .hasMessageContaining("1000ms retry budget")
             .hasMessageContaining("capped")
         assertThat(elapsedMs).isLessThan(2_500)
-        // The typed scoped reads are capped the same way: 1 s of their
-        // 5 s, so each gives up before the engine's 3 s answer.
-        //
-        // MUTATION: pass `readTimeoutMs` instead of the capped budget to
-        // `HogliteScopedNamespaceRead.read`, `readTable` or `readScan`
-        // (or bypass `scopedRead`) and that read reds at ~3 s.
-        for ((name, read) in scopedReads(c.forRequest("a.b.c"))) {
-            val scopedStarted = System.nanoTime()
-            val scoped = underRequest(budgetMs = 5_000, queuedMs = 4_000) { catchThrowable { read() } }
-            assertThat(scoped).describedAs(name).isInstanceOf(HoglakeException.BackendUnavailable::class.java)
-            assertThat((System.nanoTime() - scopedStarted) / 1_000_000).describedAs(name).isLessThan(2_500)
-        }
-        // A forwarded local-only list is capped as those reads are; a
-        // forwarded create or delete is not, for the write tx's reason
-        // (cut short after it was sent, its outcome is unknown), so it
-        // waits out the engine's 3 s and is answered.
-        //
-        // MUTATION: pass `capped = true` for every method in
-        // `forwardScopedMetadata` and POST and DELETE red on a throw
-        // after ~1 s; `capped = false` and GET reds at ~3 s.
-        for ((method, forward) in scopedForwards(c.forRequest("a.b.c"))) {
-            val forwardStarted = System.nanoTime()
-            val forwarded = underRequest(budgetMs = 5_000, queuedMs = 4_000) { catchThrowable { forward() } }
-            val forwardMs = (System.nanoTime() - forwardStarted) / 1_000_000
-            if (method == "GET") {
-                assertThat(forwarded).describedAs(method).isInstanceOf(HoglakeException.BackendUnavailable::class.java)
-                assertThat(forwardMs).describedAs(method).isLessThan(2_500)
-            } else {
-                assertThat(forwarded).describedAs(method).isNull()
-                assertThat(forwardMs).describedAs(method).isGreaterThanOrEqualTo(3_000)
-            }
-        }
         // Outside a request the configured budget is the budget, so the
         // same slow engine is waited for and answers.
         assertThat(c.query("t", "SELECT 1").rows.single().single()).isEqualTo(1)
@@ -478,66 +446,6 @@ class HogliteClientTest {
         assertThat(underRequest(budgetMs = 5_000, queuedMs = 0) { c.query("t", "SELECT 1") }.rows.single().single())
             .isEqualTo(1)
         assertThat(arrived.get()).isEqualTo(2)
-    }
-
-    /** Each typed scoped read on [c], by the name its bulkhead refusal gives it. */
-    private fun scopedReads(c: HogliteClient): List<Pair<String, () -> Any?>> =
-        listOf(
-            "namespace" to { c.readScopedNamespace("t", "lake", "reports") },
-            "table" to { c.readScopedTable("t", "lake", "reports", "metrics") },
-            "scan" to { c.readScopedScan("t", "lake", "reports", "metrics", 5L, UUID.randomUUID()) },
-        )
-
-    /** Each local-only metadata forward on [c], by its method. */
-    private fun scopedForwards(c: HogliteClient): List<Pair<String, () -> Any?>> =
-        listOf(
-            "GET" to { c.forwardScopedMetadata("GET", "t", "lake", "/namespaces", null, null) },
-            "POST" to {
-                c.forwardScopedMetadata(
-                    "POST",
-                    "t",
-                    "lake",
-                    "/namespaces",
-                    null,
-                    "{\"namespace\":[\"reports\"]}".toByteArray(),
-                )
-            },
-            "DELETE" to { c.forwardScopedMetadata("DELETE", "t", "lake", "/namespaces/reports", null, null) },
-        )
-
-    @Test
-    fun `a scoped read's permit wait is charged against its capped timeout`() {
-        // One permit, held by another request. A late read (1 s of its
-        // capped budget left) waits ~150 ms for it, then reads from an
-        // engine that answers in 3 s: the read is handed what is left of
-        // the 1 s, ~850 ms, so it gives up ~1 s after it started, not
-        // 1 s after the permit came.
-        //
-        // MUTATION: hand the read the pre-wait `budgetMs` in `scopedRead`
-        // and this reds at ~1150 ms.
-        val server = slowServer(3_000)
-        val root =
-            HogliteClient(standardUrl = url(server), retryBudgetMs = 10_000, maxConcurrentCalls = 1, sleeper = {})
-        val holder = RequestAdmission(System.nanoTime(), 30_000)
-        assertThat(root.takeRequestPermit(holder, System.nanoTime() + TimeUnit.SECONDS.toNanos(30), "holder"))
-            .isTrue()
-        val releaser =
-            Thread {
-                await(5_000) { root.permitQueueLength == 1 }
-                Thread.sleep(150)
-                root.releaseRequestPermit(holder)
-            }
-        releaser.start()
-        val started = System.nanoTime()
-        val thrown =
-            underRequest(budgetMs = 5_000, queuedMs = 4_000) {
-                catchThrowable { root.forRequest("a.b.c").readScopedNamespace("t", "lake", "reports") }
-            }
-        val elapsedMs = (System.nanoTime() - started) / 1_000_000
-        releaser.join(5_000)
-        assertThat(thrown).isInstanceOf(HoglakeException.BackendUnavailable::class.java)
-        assertThat(elapsedMs).describedAs("the wait and the read share the 1 s").isBetween(950L, 1_100L)
-        assertThat(root.callsInFlight).isEqualTo(0)
     }
 
     /** An engine that answers every call 200 after [delayMs]: a query's answer on `/query`, a write's on `/tx`. */
@@ -637,32 +545,6 @@ class HogliteClientTest {
             .hasMessageContaining("max_concurrent_calls")
         assertThat(waitedMs).isBetween(HogliteClient.BULKHEAD_WAIT_MS - 50, 2_000L)
         assertThat(arrived.get()).describedAs("a refused call sends nothing").isEqualTo(1)
-        // The typed scoped reads hold the request thread too, so each
-        // takes the same permit and is refused the same way.
-        //
-        // MUTATION: bypass `scopedRead` in `readScopedTable` or
-        // `readScopedScan` and that read reaches the parked engine.
-        for ((name, read) in scopedReads(root.forRequest("a.b.c"))) {
-            assertThat(underRequest(budgetMs = 30_000, queuedMs = 0) { catchThrowable { read() } })
-                .describedAs(name)
-                .isInstanceOf(HoglakeException.BackendUnavailable::class.java)
-                .hasMessageContaining("max_concurrent_calls")
-                .hasMessageContaining("GET scoped $name read")
-            assertThat(arrived.get()).describedAs(name).isEqualTo(1)
-        }
-        // So does every local-only metadata forward, a mutation included.
-        //
-        // MUTATION: call `HogliteScopedNamespaceRead.forwardMetadata`
-        // bare in `forwardScopedMetadata` and each forward reaches the
-        // parked engine.
-        for ((method, forward) in scopedForwards(root.forRequest("a.b.c"))) {
-            assertThat(underRequest(budgetMs = 30_000, queuedMs = 0) { catchThrowable { forward() } })
-                .describedAs(method)
-                .isInstanceOf(HoglakeException.BackendUnavailable::class.java)
-                .hasMessageContaining("max_concurrent_calls")
-                .hasMessageContaining("$method scoped metadata forward")
-            assertThat(arrived.get()).describedAs(method).isEqualTo(1)
-        }
 
         val background = Thread { txOne(root) }
         background.start()
@@ -895,266 +777,52 @@ class HogliteClientTest {
         assertThat(calls.get()).isEqualTo(1)
     }
 
-    // ---- the trusted data_path -------------------------------------------
-
-    private val dataPath = mapOf(HogliteClient.DATA_PATH_HEADER to "s3://b/cat")
+    // ---- dumb-DB tenant creation and static bearer auth -------------------
 
     @Test
-    fun `a tenant create sends the data_path and returns the one hoglite stored`() {
-        val (server, _) = serve(Step(200, "{\"tenant\":\"t\",\"owner\":\"o\",\"data_path\":\"s3://b/cat\"}", dataPath))
-        val answer = client("http://127.0.0.1:${server.address.port}").createTenant("t", "s3://b/cat")
-        assertThat(answer.dataPath).isEqualTo("s3://b/cat")
-        // One JSON object, the field always a string, nothing after it:
-        // hoglite refuses `"data_path": null` and trailing content.
-        assertThat(servedBodies.single()).isEqualTo("{\"data_path\":\"s3://b/cat\"}")
-    }
-
-    @Test
-    fun `a tenant create on an engine without the header returns null and an existing tenant its stored path`() {
-        val (old, _) = serve(Step(200, "{\"tenant\":\"t\",\"owner\":\"o\"}"))
-        val onOld = client("http://127.0.0.1:${old.address.port}").createTenant("t", "s3://b/cat")
-        assertThat(onOld.dataPath).isNull()
-        // `existing: true` or not, the answer carries the stored path and
-        // nothing else the client reads: it says nothing about who made it.
-        val (existing, _) = serve(Step(200, "{\"tenant\":\"t\",\"owner\":\"o\",\"existing\":true}", dataPath))
-        val found = client("http://127.0.0.1:${existing.address.port}").createTenant("t", "s3://b/cat")
-        assertThat(found.dataPath).isEqualTo("s3://b/cat")
-    }
-
-    @Test
-    fun `a data_path mismatch or overlap is a final 409 and any other 409 still means the tenant exists`() {
-        for (code in listOf("data_path_mismatch", "data_path_overlap")) {
-            val (refusing, calls) =
-                serve(Step(409, "{\"error\":\"tenant t2 holds s3://b/other\",\"code\":\"$code\"}"))
-            val thrown =
-                catchThrowable { client("http://127.0.0.1:${refusing.address.port}").createTenant("t", "s3://b/cat") }
-            assertThat(thrown).describedAs(code).isInstanceOf(HogliteRejected::class.java)
-            assertThat((thrown as HogliteRejected).status).isEqualTo(409)
-            assertThat(thrown.body).contains(code)
-            assertThat(calls.get()).describedAs("final: no retry").isEqualTo(1)
+    fun `createTenant sends an empty JSON body and treats 200, 409, and 422 as existing`() {
+        for (status in listOf(200, 409, 422)) {
+            val (server, _) = serve(Step(status, "{\"tenant\":\"t\",\"owner\":\"o\"}"))
+            val answer = client("http://127.0.0.1:${server.address.port}").createTenant("t")
+            assertThat(answer.dataPath).isNull()
+            assertThat(servedBodies.last()).isEqualTo("{}")
         }
+    }
 
-        val (racing, _) = serve(Step(409, "{\"error\":\"create raced\"}", dataPath))
-        val raced = client("http://127.0.0.1:${racing.address.port}").createTenant("t", "s3://b/cat")
-        assertThat(raced.dataPath).isEqualTo("s3://b/cat")
+    @Test
+    fun `fromConfig sends static bearer token in token mode and no Authorization header in none mode`() {
+        val seenAuth = java.util.concurrent.CopyOnWriteArrayList<String?>()
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/") { ex ->
+            ex.requestBody.readBytes()
+            seenAuth += ex.requestHeaders.getFirst("Authorization")
+            val bytes = queryAnswer.toByteArray()
+            ex.sendResponseHeaders(200, bytes.size.toLong())
+            ex.responseBody.use { it.write(bytes) }
+        }
+        server.start()
+        servers += server
+        val baseUrl = "http://127.0.0.1:${server.address.port}"
 
-        val (invalid, _) = serve(Step(400, "{\"error\":\"bad\",\"code\":\"invalid_data_path\"}"))
-        assertThatThrownBy { client("http://127.0.0.1:${invalid.address.port}").createTenant("t", "s3:///") }
-            .isInstanceOf(HogliteRejected::class.java)
-
-        // hoglite's overlap scan not finishing is a 503: retried like any
-        // other, and the retry's answer stands.
-        val (scanFailed, scanCalls) =
-            serve(
-                Step(503, "{\"error\":\"data_path overlap check did not finish: list failed; retry\"}"),
-                Step(200, "{\"tenant\":\"t\",\"owner\":\"o\"}", dataPath),
-            )
-        assertThat(client("http://127.0.0.1:${scanFailed.address.port}").createTenant("t", "s3://b/cat").dataPath)
-            .isEqualTo("s3://b/cat")
-        assertThat(scanCalls.get()).isEqualTo(2)
+        HogliteClient.fromConfig(HogliteBackend(UUID.randomUUID(), baseUrl, authMode = "none")).use { noneClient ->
+            noneClient.forRequest().query("t", "SELECT 1")
+        }
+        HogliteClient.fromConfig(
+            HogliteBackend(UUID.randomUUID(), baseUrl, authMode = "token", bearerToken = "db-secret-123"),
+        ).use { tokenClient ->
+            tokenClient.forRequest().query("t", "SELECT 1")
+        }
+        assertThat(seenAuth).containsExactly(null, "Bearer db-secret-123")
     }
 
     @Test
     fun `clients cloned for requests share one create lock per backend`() {
-        // Production builds a store per request on a per-request clone, so a
-        // lock owned by the store or the clone would serialize nothing.
         val root = client("http://127.0.0.1:9")
         val a = root.forRequest("token-a")
         val b = a.forRequest("token-b")
         assertThat(a.createLock).isSameAs(root.createLock)
         assertThat(b.createLock).isSameAs(root.createLock)
         assertThat(client("http://127.0.0.1:9").createLock).describedAs("another backend").isNotSameAs(root.createLock)
-    }
-
-    @Test
-    fun `every result carries the data_path hoglite served beside it`() {
-        val (txServer, _) =
-            serve(
-                Step(
-                    200,
-                    "{\"results\":[{\"cols\":null,\"rows\":null,\"affected\":1}," +
-                        "{\"cols\":[\"x\"],\"rows\":[[1]],\"affected\":0}]}",
-                    dataPath,
-                ),
-            )
-        val tx =
-            client("http://127.0.0.1:${txServer.address.port}").tx(
-                "t",
-                "tx-dp",
-                null,
-                listOf(HogliteStatement("UPDATE kv SET v=1"), HogliteStatement("SELECT 1")),
-            )
-        assertThat(tx.map { it.dataPath }).containsExactly("s3://b/cat", "s3://b/cat")
-
-        val (querySrv, _) = serve(Step(200, "{\"cols\":[\"x\"],\"rows\":[[1]],\"affected\":0}", dataPath))
-        assertThat(
-            client("http://127.0.0.1:${querySrv.address.port}").query("t", "SELECT 1").dataPath,
-        ).isEqualTo("s3://b/cat")
-
-        val (readSrv, _) =
-            serve(
-                Step(200, "{\"results\":[{\"cols\":[\"x\"],\"rows\":[[1]],\"affected\":0}]}", dataPath),
-            )
-        assertThat(
-            client(
-                "http://127.0.0.1:${readSrv.address.port}",
-            ).readTx("t", listOf(HogliteStatement("SELECT 1"))).single().dataPath,
-        ).isEqualTo("s3://b/cat")
-
-        // A legacy tenant: no header, no value, never an empty string.
-        val (legacy, _) = serve(Step(200, "{\"cols\":[\"x\"],\"rows\":[[1]],\"affected\":0}"))
-        assertThat(client("http://127.0.0.1:${legacy.address.port}").query("t", "SELECT 1").dataPath).isNull()
-    }
-
-    @Test
-    fun `a batch answer carries each item's own data_path and not the batch header`() {
-        val (server, _) =
-            serve(
-                Step(
-                    200,
-                    "{\"results\":[" +
-                        "{\"status\":200,\"body\":{\"cols\":[\"x\"],\"rows\":[[1]],\"affected\":0}," +
-                        "\"data_path\":\"s3://b/one\"}," +
-                        "{\"status\":200,\"body\":{\"cols\":[\"x\"],\"rows\":[[2]],\"affected\":0}}," +
-                        "{\"status\":404,\"body\":{\"error\":\"tenant does not exist\"}}]}",
-                    mapOf(HogliteClient.DATA_PATH_HEADER to "s3://b/wrong"),
-                ),
-            )
-        val answers =
-            client("http://127.0.0.1:${server.address.port}").queryBatch(
-                listOf("one", "two", "gone").map { HogliteClient.BatchRead(it, "SELECT 1") },
-            )!!
-        assertThat(answers.map { it.result?.dataPath }).containsExactly("s3://b/one", null, null)
-    }
-
-    @Test
-    fun `two differing data_path headers on one answer are refused, as unknown on an applied write`() {
-        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
-        server.createContext("/") { ex ->
-            ex.requestBody.readBytes()
-            ex.responseHeaders.add(HogliteClient.DATA_PATH_HEADER, "s3://b/one")
-            ex.responseHeaders.add(HogliteClient.DATA_PATH_HEADER, "s3://b/two")
-            val body =
-                if (ex.requestURI.path.endsWith("/tx")) {
-                    "{\"results\":[{\"cols\":null,\"rows\":null,\"affected\":1}]}"
-                } else {
-                    "{\"cols\":[\"x\"],\"rows\":[[1]],\"affected\":0}"
-                }.toByteArray()
-            ex.sendResponseHeaders(200, body.size.toLong())
-            ex.responseBody.use { it.write(body) }
-        }
-        server.start()
-        servers += server
-        val c = client("http://127.0.0.1:${server.address.port}")
-        // A read: retryable, the next answer settles it.
-        assertThatThrownBy { c.query("t", "SELECT 1") }
-            .isInstanceOf(HoglakeException.BackendUnavailable::class.java)
-            .hasMessageContaining("differing")
-        // A write that answered 200 APPLIED: never a 500 over a durable
-        // write, but the outcome the caller retries with its txid.
-        assertThatThrownBy { c.tx("t", "tx-two-headers", null, listOf(HogliteStatement("UPDATE kv SET v=1"))) }
-            .isInstanceOf(HoglakeException.CommitOutcomeUnknown::class.java)
-            .hasMessageContaining("differing")
-    }
-
-    @Test
-    fun `differing data_path headers never change a tenant DELETE's or a failed tx's outcome`() {
-        // Every answer carries two differing values; DELETE answers 200 and
-        // /tx answers 500 (which may follow an apply).
-        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
-        server.createContext("/") { ex ->
-            ex.requestBody.readBytes()
-            ex.responseHeaders.add(HogliteClient.DATA_PATH_HEADER, "s3://b/one")
-            ex.responseHeaders.add(HogliteClient.DATA_PATH_HEADER, "s3://b/two")
-            val (status, body) =
-                if (ex.requestMethod == "DELETE") {
-                    200 to "{\"ok\":true}"
-                } else {
-                    500 to "{\"error\":\"engine failed after the apply\"}"
-                }
-            val bytes = body.toByteArray()
-            ex.sendResponseHeaders(status, bytes.size.toLong())
-            ex.responseBody.use { it.write(bytes) }
-        }
-        server.start()
-        servers += server
-        val c = client("http://127.0.0.1:${server.address.port}")
-        // The deletion uses no data_path: its 200 is the tenant gone, not a
-        // retryable 503 that would invite a DELETE of a replacement.
-        c.deleteTenant("t")
-        // A tx's 500 stays the tx's unknown outcome (no Retry-After replay),
-        // whatever its headers say.
-        assertThatThrownBy { c.tx("t", "tx-500", null, listOf(HogliteStatement("UPDATE kv SET v=1"))) }
-            .isInstanceOf(HoglakeException.CommitOutcomeUnknown::class.java)
-            .hasMessageContaining("hoglite answered 500")
-    }
-
-    @Test
-    fun `a tenant that served a data_path is never read as legacy because one answer lacked it`() {
-        val query = "{\"cols\":[\"x\"],\"rows\":[[1]],\"affected\":0}"
-        // Served once, then absent: the absence is the anomaly, not a legacy
-        // tenant. (One scripted step per call, in call order.)
-        val (read, _) =
-            serve(
-                Step(200, query, dataPath),
-                Step(200, query),
-                Step(200, query),
-                Step(200, query),
-                Step(200, query, dataPath),
-            )
-        val c = client("http://127.0.0.1:${read.address.port}")
-        assertThat(c.query("t", "SELECT 1").dataPath).isEqualTo("s3://b/cat")
-        assertThatThrownBy { c.query("t", "SELECT 1") }
-            .isInstanceOf(HoglakeException.BackendUnavailable::class.java)
-            .hasMessageContaining("served as 's3://b/cat' before")
-        // The memory is per tenant, shared with the per-request clients,
-        // and does not block another tenant's legacy reading.
-        assertThatThrownBy { c.forRequest("tok").query("t", "SELECT 1") }
-            .isInstanceOf(HoglakeException.BackendUnavailable::class.java)
-        assertThat(c.query("other", "SELECT 1").dataPath).isNull()
-        // The next answer that carries it settles the tenant again.
-        assertThat(c.query("t", "SELECT 1").dataPath).isEqualTo("s3://b/cat")
-
-        // On a write tx the 200 applied: unknown, not a 500.
-        val tx = "{\"results\":[{\"cols\":null,\"rows\":null,\"affected\":1}]}"
-        val (write, _) = serve(Step(200, tx, dataPath), Step(200, tx))
-        val w = client("http://127.0.0.1:${write.address.port}")
-        w.tx("t", "tx-1", null, listOf(HogliteStatement("UPDATE kv SET v=1")))
-        assertThatThrownBy { w.tx("t", "tx-2", null, listOf(HogliteStatement("UPDATE kv SET v=2"))) }
-            .isInstanceOf(HoglakeException.CommitOutcomeUnknown::class.java)
-            .hasMessageContaining("without ${HogliteClient.DATA_PATH_HEADER}")
-
-        // A 404 forgets the tenant (its id may be created again), and a
-        // different value replaces the remembered one (dropped and
-        // created again under another prefix): neither is an anomaly.
-        val (recreated, _) =
-            serve(
-                Step(200, query, dataPath),
-                Step(404, "{\"error\":\"tenant does not exist\"}"),
-                Step(200, query),
-                Step(200, query, mapOf(HogliteClient.DATA_PATH_HEADER to "s3://b/moved")),
-            )
-        val r = client("http://127.0.0.1:${recreated.address.port}")
-        assertThat(r.query("t", "SELECT 1").dataPath).isEqualTo("s3://b/cat")
-        assertThatThrownBy { r.query("t", "SELECT 1") }.isInstanceOf(HogliteRejected::class.java)
-        assertThat(r.query("t", "SELECT 1").dataPath).isNull()
-        assertThat(r.query("t", "SELECT 1").dataPath).isEqualTo("s3://b/moved")
-    }
-
-    @Test
-    fun `a batch item without a data_path for a tenant that served one fails the batch`() {
-        val item = "{\"status\":200,\"body\":{\"cols\":[\"x\"],\"rows\":[[1]],\"affected\":0}"
-        val (server, _) =
-            serve(
-                Step(200, "{\"results\":[$item,\"data_path\":\"s3://b/one\"}]}"),
-                Step(200, "{\"results\":[$item}]}"),
-            )
-        val c = client("http://127.0.0.1:${server.address.port}")
-        val reads = listOf(HogliteClient.BatchRead("one", "SELECT 1"))
-        assertThat(c.queryBatch(reads)!!.single().result?.dataPath).isEqualTo("s3://b/one")
-        assertThatThrownBy { c.queryBatch(reads) }
-            .isInstanceOf(HoglakeException.BackendUnavailable::class.java)
-            .hasMessageContaining("'one'")
     }
 
     // ---- the outcome taxonomy: committed, not committed, unknown ----------

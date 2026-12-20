@@ -3,6 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import { Link, Outlet, useParams } from "react-router-dom";
 import { checkHealth, getInstanceInfo } from "../api/client";
 import { AuthStatus, ProxyAuthStatus, SignInPanel } from "./Auth";
+import { KindIcon } from "./KindIcon";
 import { proxyAuthEnabled } from "../lib/auth";
 import { formatBytes, formatCompactCount, formatCount } from "../lib/format";
 import {
@@ -223,7 +224,9 @@ function HealthIndicator() {
 }
 
 function Breadcrumbs() {
-  const { catalog, namespace, table } = useParams();
+  const { catalog, namespace, table, view } = useParams();
+  // The leaf is a table or a view, never both: each has its own route.
+  const leaf = table ?? view;
   // Only meaningful inside a catalog: on /, /metrics, /database and the
   // maintenance pages there is no catalog to navigate back to, so the
   // trail renders nothing rather than a bare "catalogs" stub.
@@ -243,10 +246,13 @@ function Breadcrumbs() {
           </Link>
         </>
       )}
-      {namespace && table && (
+      {namespace && leaf && (
         <>
           <span className="crumb-sep">/</span>
-          <span className="crumb-current">{table}</span>
+          <span className="crumb-current">
+            <KindIcon kind={table ? "table" : "view"} />
+            {leaf}
+          </span>
         </>
       )}
     </nav>

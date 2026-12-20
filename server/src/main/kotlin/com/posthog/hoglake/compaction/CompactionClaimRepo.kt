@@ -148,6 +148,48 @@ internal object CompactionClaimRepo {
             .set()
 
     /**
+     * Scoped overlap check for phase (a)'s free-group stop: returns only the
+     * subset of `:fileIds` currently held by a live claim on this table.
+     *
+     * Rides `hog_compaction_claim_pkey` on `(catalog_id, table_id)`, skips
+     * empty-array `bucket:*` markers via `cardinality(input_file_ids) > 0`,
+     * and joins the two unnested sets on `fid` so PostgreSQL can hash-join in
+     * O(N + M) instead of `arrayoverlap` (`&&`)'s O(N * M) nested loop on
+     * disjoint arrays, while returning only overlapping ids over JDBC.
+     */
+    internal const val LIVE_CLAIMED_FILE_IDS_IN_SQL: String =
+        """
+        SELECT DISTINCT probe.fid
+        FROM unnest(CAST(:fileIds AS bigint[])) AS probe(fid)
+        JOIN (
+            SELECT unnest(c.input_file_ids) AS fid
+            FROM hog_compaction_claim c
+            WHERE c.catalog_id = :catalogId AND c.table_id = :tableId
+              AND c.expires_at > now()
+              AND cardinality(c.input_file_ids) > 0
+        ) claimed ON claimed.fid = probe.fid
+        """
+
+    /**
+     * The subset of [fileIds] currently under a live claim on this table.
+     * Returns empty without issuing a statement when [fileIds] is empty.
+     */
+    fun liveClaimedFileIdsIn(
+        h: Handle,
+        catalogId: Long,
+        tableId: Long,
+        fileIds: List<Long>,
+    ): Set<Long> {
+        if (fileIds.isEmpty()) return emptySet()
+        return h.createQuery(LIVE_CLAIMED_FILE_IDS_IN_SQL)
+            .bind("catalogId", catalogId)
+            .bind("tableId", tableId)
+            .bindBigintArrayOrNull("fileIds", fileIds)
+            .mapTo(Long::class.java)
+            .set()
+    }
+
+    /**
      * The planner's read, as a named constant so the migration test can
      * EXPLAIN the statement this code ISSUES rather than a hand-written
      * lookalike. V14's first index was on the wrong column and its test
@@ -169,11 +211,13 @@ internal object CompactionClaimRepo {
      * Every file id under a LIVE claim for this table — the planner's
      * skip set.
      *
-     * Read twice by an execution plan: after packing, unlocked (phase
-     * (c), an early drop), and again inside the claim transaction under
-     * the catalog planning lock, where it is exact because every sibling
-     * commits its claims before releasing that lock. Metadata-only
-     * previews read it once and take no lock and no claim.
+     * On execution sweeps, phase (a) checks only the probed candidate ids via
+     * [liveClaimedFileIdsIn] when deciding whether the free-group budget is
+     * full. This method then runs after packing, unlocked (phase (c), an early
+     * drop), and again inside the claim transaction under the catalog planning
+     * lock, where it is exact because every sibling commits its claims before
+     * releasing that lock. Metadata-only previews skip the phase (a) file-id
+     * check, read here once, and take no lock and no claim.
      */
     fun liveClaimedFileIds(
         h: Handle,

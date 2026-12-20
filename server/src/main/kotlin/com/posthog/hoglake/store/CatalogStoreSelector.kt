@@ -3,6 +3,7 @@ package com.posthog.hoglake.store
 import com.fasterxml.jackson.core.JsonFactory
 import com.fasterxml.jackson.core.StreamReadFeature
 import com.fasterxml.jackson.databind.DeserializationFeature
+import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.databind.ObjectMapper
 import com.fasterxml.jackson.databind.node.ArrayNode
 import com.fasterxml.jackson.databind.node.ObjectNode
@@ -11,6 +12,7 @@ import com.posthog.hoglake.api.NamespaceDto
 import com.posthog.hoglake.api.ScanFileDto
 import com.posthog.hoglake.api.TableDto
 import com.posthog.hoglake.auth.AuthPolicy
+import com.posthog.hoglake.auth.AuthState
 import com.posthog.hoglake.auth.Caller
 import com.posthog.hoglake.auth.Jwt
 import com.posthog.hoglake.auth.JwtViolation
@@ -22,6 +24,7 @@ import com.posthog.hoglake.auth.Routing
 import com.posthog.hoglake.auth.Scope
 import com.posthog.hoglake.auth.StoreGrant
 import com.posthog.hoglake.auth.VerifiedBackendAuthority
+import com.posthog.hoglake.auth.WarnRefusalKey
 import com.posthog.hoglake.auth.hoglakeAuth
 import com.posthog.hoglake.auth.refuseIgnoredRouting
 import com.posthog.hoglake.auth.refuseTokenAtStore
@@ -33,32 +36,47 @@ import com.posthog.hoglake.auth.requireServedNamespaceEntitlement
 import com.posthog.hoglake.auth.verifiedBackendAuthority
 import com.posthog.hoglake.auth.verifiedBackendToken
 import com.posthog.hoglake.compaction.CompactionConfig
+import com.posthog.hoglake.compaction.MetadataDbCompactionBackend
 import com.posthog.hoglake.compaction.ParquetRewriter
-import com.posthog.hoglake.hoglite.HogliteCatalogStore
-import com.posthog.hoglake.hoglite.HogliteCleanup
+import com.posthog.hoglake.db.HogliteMetadataDb
+import com.posthog.hoglake.hoglite.HogliteCatalogLifecycle
 import com.posthog.hoglake.hoglite.HogliteClient
-import com.posthog.hoglake.hoglite.HogliteCompaction
 import com.posthog.hoglake.hoglite.HogliteCompactionCursors
-import com.posthog.hoglake.hoglite.HogliteHydrator
-import com.posthog.hoglake.hoglite.HogliteMaintenanceStatus
-import com.posthog.hoglake.hoglite.HoglitePartitionLookupAdmission
-import com.posthog.hoglake.hoglite.HogliteRetirement
+import com.posthog.hoglake.hoglite.HogliteDataPath
 import com.posthog.hoglake.hoglite.HogliteRetirementCursors
 import com.posthog.hoglake.hoglite.HogliteTenantResolver
-import com.posthog.hoglake.hoglite.ScopedForwardResult
-import com.posthog.hoglake.hoglite.ScopedReadOutcome
+import com.posthog.hoglake.hydrator.MetadataDbHydratorBackend
 import com.posthog.hoglake.hydrator.ObjectStore
 import com.posthog.hoglake.model.CatalogInfo
 import com.posthog.hoglake.model.HoglakeException
+import com.posthog.hoglake.model.MAX_COLUMN_NESTING_DEPTH
+import com.posthog.hoglake.model.MaintenanceTask
+import com.posthog.hoglake.observability.Audit
+import com.posthog.hoglake.observability.Metrics
 import com.posthog.hoglake.service.AlterBackend
 import com.posthog.hoglake.service.CleanupBackend
+import com.posthog.hoglake.service.CollidingNames
 import com.posthog.hoglake.service.CompactionBackend
 import com.posthog.hoglake.service.ExpiryBackend
 import com.posthog.hoglake.service.HydratorMaintenanceBackend
-import com.posthog.hoglake.service.Identifiers
 import com.posthog.hoglake.service.MaintenanceStatusBackend
+import com.posthog.hoglake.service.MaintenanceStatusService
+import com.posthog.hoglake.service.MetadataDbAlterBackend
+import com.posthog.hoglake.service.MetadataDbCleanupBackend
+import com.posthog.hoglake.service.MetadataDbExpiryBackend
+import com.posthog.hoglake.service.MetadataDbMaintenanceStatusStorage
+import com.posthog.hoglake.service.MetadataDbOptionsStorage
+import com.posthog.hoglake.service.MetadataDbPartitionLookupBackend
+import com.posthog.hoglake.service.MetadataDbPartitionsBackend
+import com.posthog.hoglake.service.MetadataDbRetirementBackend
+import com.posthog.hoglake.service.MetadataDbScanService
+import com.posthog.hoglake.service.MetadataDbTableCreationBackend
+import com.posthog.hoglake.service.MetadataDbUploadBackend
+import com.posthog.hoglake.service.MetadataDbViewBackend
 import com.posthog.hoglake.service.OptionsBackend
+import com.posthog.hoglake.service.OptionsService
 import com.posthog.hoglake.service.PartitionListingBackend
+import com.posthog.hoglake.service.PartitionLookupAdmission
 import com.posthog.hoglake.service.PartitionLookupBackend
 import com.posthog.hoglake.service.PartitionStatsBackend
 import com.posthog.hoglake.service.RemovalStore
@@ -67,6 +85,7 @@ import com.posthog.hoglake.service.TableCreationBackend
 import com.posthog.hoglake.service.TeamNamespaces
 import com.posthog.hoglake.service.UploadBackend
 import com.posthog.hoglake.service.ViewBackend
+import com.posthog.hoglake.storage.StoragePrefix
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.ktor.http.HttpMethod
 import io.ktor.server.application.ApplicationCall
@@ -77,6 +96,7 @@ import org.jdbi.v3.core.ConnectionException
 import java.sql.SQLException
 import java.sql.SQLTransientConnectionException
 import java.util.UUID
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
 
 private val log = KotlinLogging.logger {}
@@ -171,7 +191,40 @@ class CatalogStoreSelector(
         return Triple(caller, routing, authority)
     }
 
-    /** Terminal typed table read. No outcome selects another store or credential. */
+    /** Optional test hook to supply an in-memory backend for unit tests without spawning hoglited. */
+    internal var readSessionBackendOverride: (
+        (ApplicationCall, Routing) -> Triple<CatalogStore, AlterBackend, ViewBackend>
+    )? =
+        null
+
+    /** Build a request-scoped store and backends for a verified read-session request (no caller JWT forwarded). */
+    private fun readSessionBackends(
+        call: ApplicationCall,
+        routing: Routing,
+    ): Triple<CatalogStore, AlterBackend, ViewBackend> {
+        readSessionBackendOverride?.let { return it(call, routing) }
+        val backend = cfg?.hogliteBackends?.get(routing.backendId)
+        if (backend?.authMode == "caller_jwt") {
+            throw HoglakeException.BackendUnavailable(
+                "dedicated read sessions require Hoglite backend '${routing.backendId}' to use auth='token' " +
+                    "or auth='none', not 'caller_jwt'",
+            )
+        }
+        call.attributes.getOrNull(WarnRefusalKey)?.let { refusal ->
+            enforceStaticBackendRefusal(call, routing.catalog, refusal)
+        }
+        val store =
+            call.attributes.computeIfAbsent(requestStore) {
+                hogliteStore(
+                    routing,
+                    client(routing.backendId).forRequest(),
+                    operatorAuthority = false,
+                )
+            }
+        return Triple(store, store.altersBackendDirect, store.viewsBackendDirect)
+    }
+
+    /** Terminal typed table read executed locally against the catalog store over generic SQL. */
     internal fun readScopedTable(
         call: ApplicationCall,
         target: ReadSessionTarget,
@@ -182,29 +235,17 @@ class CatalogStoreSelector(
         if (!allowsReadSessionRoute(target.catalog, namespace, table)) {
             throw HoglakeException.NotFound("table")
         }
-        val (caller, routing, authority) = resolveReadSessionRouting(call, target.catalog, "table")
-        val tenant = checkNotNull(routing.tenant)
-        val outcome =
-            client(routing.backendId).forRequest(authority.token)
-                .readScopedTable(tenant, target.catalog, namespace, table, includeTotals)
-        return when (outcome) {
-            ScopedReadOutcome.NotFound -> throw HoglakeException.NotFound("table")
-            ScopedReadOutcome.Forbidden -> throw HoglakeException.Forbidden("access denied")
-            is ScopedReadOutcome.Found -> {
-                val result = outcome.value
-                val fields = checkNotNull(cfg).authPredicateFields.split(',').map { it.trim() }.toSet()
-                val mark = result.containment
-                if (mark != null) {
-                    if (mark.org != null || mark.field !in fields || mark.value <= 0) {
-                        throw HoglakeException.BackendUnavailable("hoglite scoped table read unavailable")
-                    }
-                    if (!caller.mayUseContained(target.catalog, mark.field, mark.value, null, Scope.READ)) {
-                        throw HoglakeException.NotFound("table")
-                    }
-                }
-                result.table
-            }
-        }
+        val (caller, routing, _) = resolveReadSessionRouting(call, target.catalog, "table")
+        val (store, _, _) = readSessionBackends(call, routing)
+        return LocalOnlyMetadataService.readTable(
+            store = store,
+            catalog = target.catalog,
+            namespace = namespace,
+            table = table,
+            includeTotals = includeTotals,
+            caller = caller,
+            cfg = checkNotNull(cfg),
+        )
     }
 
     /** Terminal typed scan read. Every returned file path must stay inside the verified primary-catalog grant. */
@@ -219,32 +260,23 @@ class CatalogStoreSelector(
         if (!allowsReadSessionRoute(target.catalog, namespace, table)) {
             throw HoglakeException.NotFound("table")
         }
-        val (_, routing, authority) = resolveReadSessionRouting(call, target.catalog, "table")
-        val tenant = checkNotNull(routing.tenant)
+        val (caller, routing, authority) = resolveReadSessionRouting(call, target.catalog, "table")
         val grants = checkNotNull(authority.storageGrants)
-        val outcome =
-            client(routing.backendId).forRequest(authority.token)
-                .readScopedScan(tenant, target.catalog, namespace, table, snapshot, tableUuid)
-        return when (outcome) {
-            ScopedReadOutcome.NotFound -> throw HoglakeException.NotFound("table")
-            ScopedReadOutcome.Forbidden -> throw HoglakeException.Forbidden("access denied")
-            is ScopedReadOutcome.Found -> {
-                val files = outcome.value
-                for (file in files) {
-                    if (!grants.allowsPrimaryCatalogObject(target.catalog, file.dataFile.path)) {
-                        throw HoglakeException.Forbidden("access denied")
-                    }
-                    val dv = file.deleteFile
-                    if (dv != null && !grants.allowsPrimaryCatalogObject(target.catalog, dv.path)) {
-                        throw HoglakeException.Forbidden("access denied")
-                    }
-                }
-                files
-            }
-        }
+        val (store, _, _) = readSessionBackends(call, routing)
+        return LocalOnlyMetadataService.readScan(
+            store = store,
+            catalog = target.catalog,
+            namespace = namespace,
+            table = table,
+            snapshot = snapshot,
+            tableUuid = tableUuid,
+            caller = caller,
+            grants = grants,
+            cfg = checkNotNull(cfg),
+        )
     }
 
-    /** Terminal typed read. No outcome can select another store or credential. */
+    /** Terminal typed namespace read executed locally against the catalog store over generic SQL. */
     internal fun readScopedNamespace(
         call: ApplicationCall,
         target: ReadSessionTarget,
@@ -253,37 +285,29 @@ class CatalogStoreSelector(
         if (!allowsReadSessionRoute(target.catalog, namespace)) {
             throw HoglakeException.NotFound("namespace")
         }
-        val (_, routing, authority) = resolveReadSessionRouting(call, target.catalog, "namespace")
-        val tenant = checkNotNull(routing.tenant)
-        val result =
-            client(routing.backendId).forRequest(authority.token)
-                .readScopedNamespace(tenant, target.catalog, namespace) ?: return null
-        val held = result.containment
-        val fields = checkNotNull(cfg).authPredicateFields.split(',').map { it.trim() }.toSet()
-        // By fold, as the decoder: the owner resolves the name, and its stored spelling is the answer.
-        if (!Identifiers.foldEquals(result.name, namespace) || result.namespaceId?.let { it > 0 } != true ||
-            result.remote != null
-        ) {
-            throw HoglakeException.BackendUnavailable("scoped namespace unavailable")
-        }
-        if (held != null && (held.org != null || held.field !in fields || held.value <= 0)) {
-            throw HoglakeException.BackendUnavailable("scoped namespace unavailable")
-        }
-        return result
+        val (caller, routing, _) = resolveReadSessionRouting(call, target.catalog, "namespace")
+        val (store, _, _) = readSessionBackends(call, routing)
+        return LocalOnlyMetadataService.readNamespace(
+            store = store,
+            catalog = target.catalog,
+            namespace = namespace,
+            caller = caller,
+            cfg = checkNotNull(cfg),
+        )
     }
 
-    /** Forward one local-only typed metadata list or mutation to the Hoglite owner. */
+    /** Execute one local-only typed metadata list or mutation directly against the catalog store. */
     internal fun forwardLocalOnlyMetadata(
         call: ApplicationCall,
         method: String,
         target: ReadSessionTarget,
-        subpath: String,
+        @Suppress("UNUSED_PARAMETER") subpath: String,
         query: String?,
         requestBody: ByteArray?,
         isCommit: Boolean = false,
         isCreateNamespace: Boolean = false,
         pattern: String? = null,
-    ): ScopedForwardResult {
+    ): LocalOnlyResult {
         val currentCfg = cfg ?: throw HoglakeException.NotFound("namespace")
         val namespace = target.namespace
         if (MountNames.isReserved(target.catalog) ||
@@ -292,8 +316,7 @@ class CatalogStoreSelector(
         ) {
             throw HoglakeException.NotFound("namespace")
         }
-        val (_, routing, authority) = resolveReadSessionRouting(call, target.catalog, "namespace")
-        val tenant = checkNotNull(routing.tenant)
+        val (caller, routing, authority) = resolveReadSessionRouting(call, target.catalog, "namespace")
         val grants = checkNotNull(authority.storageGrants)
         val isMutation = method == "POST" || method == "DELETE"
         if (isMutation && !grants.writable) {
@@ -311,39 +334,26 @@ class CatalogStoreSelector(
                 method == "POST" -> validateAndCanonicalizeCreateTable(requestBody, target.catalog, grants)
                 else -> null
             }
-        val result =
-            client(routing.backendId).forRequest(authority.token)
-                .forwardScopedMetadata(method, tenant, target.catalog, subpath, query, validatedBody)
-        if (method == "GET" && subpath == "/namespaces" && result.statusCode == 200) {
-            return ScopedForwardResult(result.statusCode, filterReservedNamespaces(result.body, currentCfg))
-        }
-        return result
+        val (store, alter, views) = readSessionBackends(call, routing)
+        return LocalOnlyMetadataService.execute(
+            store = store,
+            alter = alter,
+            views = views,
+            method = method,
+            target = target,
+            pattern = pattern ?: "",
+            query = query,
+            validatedBody = validatedBody,
+            caller = caller,
+            grants = grants,
+            cfg = currentCfg,
+        )
     }
 
     private fun isReservedLocalNamespace(
         name: String,
         currentCfg: Config,
-    ): Boolean =
-        currentCfg.reservedNamespaces.isReserved(name) ||
-            TeamNamespaces.hasShape(name) ||
-            name.equals("information_schema", ignoreCase = true)
-
-    private fun filterReservedNamespaces(
-        body: String,
-        currentCfg: Config,
-    ): String {
-        val root = scopedJson.readTree(body) as? ObjectNode ?: return body
-        val arr = root.get("namespaces") as? ArrayNode ?: return body
-        val filtered = scopedJson.createArrayNode()
-        for (entry in arr) {
-            val name = entry.get("name")?.textValue() ?: continue
-            if (!isReservedLocalNamespace(name, currentCfg)) {
-                filtered.add(entry)
-            }
-        }
-        root.set<ArrayNode>("namespaces", filtered)
-        return scopedJson.writeValueAsString(root)
-    }
+    ): Boolean = LocalOnlyMetadataService.isReservedLocalNamespace(name, currentCfg)
 
     private fun parseStrictObject(
         bytes: ByteArray?,
@@ -363,7 +373,7 @@ class CatalogStoreSelector(
     private fun validateAndCanonicalizeCreateNamespace(
         requestBody: ByteArray?,
         currentCfg: Config,
-    ): ByteArray {
+    ): ObjectNode {
         val node = parseStrictObject(requestBody, setOf("name"), "invalid create namespace body")
         val name =
             node.get("name")?.textValue()?.takeIf { it.isNotBlank() }
@@ -371,14 +381,44 @@ class CatalogStoreSelector(
         if (isReservedLocalNamespace(name, currentCfg)) {
             throw HoglakeException.Forbidden("access denied")
         }
-        return scopedJson.writeValueAsBytes(node)
+        return node
+    }
+
+    private fun validateLocalColumn(
+        col: JsonNode,
+        errorMessage: String,
+        depth: Int,
+        nodes: IntArray,
+    ) {
+        if (depth > MAX_COLUMN_NESTING_DEPTH) {
+            throw HoglakeException.Validation(errorMessage)
+        }
+        nodes[0] += 1
+        if (nodes[0] > LOCAL_COLUMN_MAX_NODES) {
+            throw HoglakeException.Validation(errorMessage)
+        }
+        val colObj = col as? ObjectNode ?: throw HoglakeException.Validation(errorMessage)
+        if (colObj.fieldNames().asSequence().any { it !in LOCAL_COLUMN_KEYS }) {
+            throw HoglakeException.Validation(errorMessage)
+        }
+        val colName = colObj.get("name")?.textValue() ?: throw HoglakeException.Validation("invalid column name")
+        if (colName.lowercase(java.util.Locale.ROOT).startsWith("_hog")) {
+            throw HoglakeException.Validation("column name '$colName' uses reserved prefix '_hog'")
+        }
+        val childrenNode = colObj.get("children")
+        if (childrenNode != null && !childrenNode.isNull) {
+            val children = childrenNode as? ArrayNode ?: throw HoglakeException.Validation(errorMessage)
+            for (child in children) {
+                validateLocalColumn(child, errorMessage, depth + 1, nodes)
+            }
+        }
     }
 
     private fun validateAndCanonicalizeCreateTable(
         requestBody: ByteArray?,
         catalog: String,
         grants: com.posthog.hoglake.auth.ReadSessionStorageGrants,
-    ): ByteArray {
+    ): ObjectNode {
         val node =
             parseStrictObject(
                 requestBody,
@@ -388,16 +428,9 @@ class CatalogStoreSelector(
         val columns =
             node.get("columns") as? ArrayNode
                 ?: throw HoglakeException.Validation("invalid create table body")
-        val allowedColKeys = setOf("name", "type", "type_params", "nullable", "comment")
+        val nodes = intArrayOf(0)
         for (col in columns) {
-            val colObj = col as? ObjectNode ?: throw HoglakeException.Validation("invalid create table body")
-            if (colObj.fieldNames().asSequence().any { it !in allowedColKeys }) {
-                throw HoglakeException.Validation("invalid create table body")
-            }
-            val colName = colObj.get("name")?.textValue() ?: throw HoglakeException.Validation("invalid column name")
-            if (colName.lowercase(java.util.Locale.ROOT).startsWith("_hog")) {
-                throw HoglakeException.Validation("column name '$colName' uses reserved prefix '_hog'")
-            }
+            validateLocalColumn(col, "invalid create table body", depth = 1, nodes = nodes)
         }
         node.get("add_files")?.let { arr ->
             if (!arr.isArray) throw HoglakeException.Validation("invalid create table body")
@@ -413,10 +446,10 @@ class CatalogStoreSelector(
                 }
             }
         }
-        return scopedJson.writeValueAsBytes(node)
+        return node
     }
 
-    private fun validateAndCanonicalizeAlterTable(requestBody: ByteArray?): ByteArray {
+    private fun validateAndCanonicalizeAlterTable(requestBody: ByteArray?): ObjectNode {
         val node =
             parseStrictObject(
                 requestBody,
@@ -435,49 +468,34 @@ class CatalogStoreSelector(
                 "invalid alter table body",
             )
         node.get("column")?.let { col ->
-            val colObj = col as? ObjectNode ?: throw HoglakeException.Validation("invalid alter table body")
-            val allowedColKeys = setOf("name", "type", "type_params", "nullable", "comment")
-            if (colObj.fieldNames().asSequence().any { it !in allowedColKeys }) {
-                throw HoglakeException.Validation("invalid alter table body")
-            }
-            val colName = colObj.get("name")?.textValue() ?: throw HoglakeException.Validation("invalid column name")
-            if (colName.lowercase(java.util.Locale.ROOT).startsWith("_hog")) {
-                throw HoglakeException.Validation("column name '$colName' uses reserved prefix '_hog'")
-            }
+            validateLocalColumn(col, "invalid alter table body", depth = 1, nodes = intArrayOf(0))
         }
         node.get("to")?.textValue()?.let { toName ->
             if (toName.lowercase(java.util.Locale.ROOT).startsWith("_hog")) {
                 throw HoglakeException.Validation("column name '$toName' uses reserved prefix '_hog'")
             }
         }
-        return scopedJson.writeValueAsBytes(node)
+        return node
     }
 
-    private fun validateAndCanonicalizeTruncateTable(requestBody: ByteArray?): ByteArray {
-        val node = parseStrictObject(requestBody, setOf("table_uuid"), "invalid truncate table body")
-        return scopedJson.writeValueAsBytes(node)
-    }
+    private fun validateAndCanonicalizeTruncateTable(requestBody: ByteArray?): ObjectNode =
+        parseStrictObject(requestBody, setOf("table_uuid"), "invalid truncate table body")
 
-    private fun validateAndCanonicalizeCreateView(requestBody: ByteArray?): ByteArray {
-        val node =
-            parseStrictObject(
-                requestBody,
-                setOf("name", "dialect", "sql", "replace", "expected_view_uuid", "expected_dialect"),
-                "invalid create view body",
-            )
-        return scopedJson.writeValueAsBytes(node)
-    }
+    private fun validateAndCanonicalizeCreateView(requestBody: ByteArray?): ObjectNode =
+        parseStrictObject(
+            requestBody,
+            setOf("name", "dialect", "sql", "replace", "expected_view_uuid", "expected_dialect"),
+            "invalid create view body",
+        )
 
-    private fun validateAndCanonicalizeRenameView(requestBody: ByteArray?): ByteArray {
-        val node = parseStrictObject(requestBody, setOf("new_name"), "invalid rename view body")
-        return scopedJson.writeValueAsBytes(node)
-    }
+    private fun validateAndCanonicalizeRenameView(requestBody: ByteArray?): ObjectNode =
+        parseStrictObject(requestBody, setOf("new_name"), "invalid rename view body")
 
     private fun validateAndCanonicalizeCommit(
         requestBody: ByteArray?,
         catalog: String,
         grants: com.posthog.hoglake.auth.ReadSessionStorageGrants,
-    ): ByteArray {
+    ): ObjectNode {
         val node =
             parseStrictObject(
                 requestBody,
@@ -503,7 +521,7 @@ class CatalogStoreSelector(
                 }
             }
         }
-        return scopedJson.writeValueAsBytes(node)
+        return node
     }
 
     private val scopedJson =
@@ -513,10 +531,12 @@ class CatalogStoreSelector(
                 .build(),
         ).enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
 
-    private val lookupAdmissions = ConcurrentHashMap<UUID, HoglitePartitionLookupAdmission>()
+    private val migratedTenants = ConcurrentHashMap<UUID, MutableSet<String>>()
+    private val inFlightMigrations = ConcurrentHashMap<UUID, ConcurrentHashMap<String, CompletableFuture<Unit>>>()
+    private val lookupAdmissions = ConcurrentHashMap<UUID, PartitionLookupAdmission>()
     private val compactionCursors = ConcurrentHashMap<UUID, HogliteCompactionCursors>()
     private val retirementCursors = ConcurrentHashMap<UUID, HogliteRetirementCursors>()
-    private val requestStore = AttributeKey<HogliteCatalogStore>("HoglakeCatalogStore")
+    private val requestStore = AttributeKey<MetadataDbCatalogStore>("HoglakeCatalogStore")
 
     /**
      * The binding resolved for this request's `{catalog}`, cached so the
@@ -879,7 +899,7 @@ class CatalogStoreSelector(
         call: ApplicationCall,
         catalog: String,
         postgres: () -> UploadBackend,
-    ): UploadBackend = handOut(call, catalog, postgres, ::BoundUploads) { it.uploads }
+    ): UploadBackend = handOutSubBackend(call, catalog, postgres, ::BoundUploads) { it.uploadsBackend() }
 
     fun tableCreations(
         call: ApplicationCall,
@@ -891,7 +911,8 @@ class CatalogStoreSelector(
         call: ApplicationCall,
         catalog: String,
         postgres: () -> TableCreationBackend,
-    ): TableCreationBackend = handOut(call, catalog, postgres, ::BoundTableCreations) { it.tableCreations }
+    ): TableCreationBackend =
+        handOutSubBackend(call, catalog, postgres, ::BoundTableCreations) { it.tableCreationsBackend() }
 
     fun alters(
         call: ApplicationCall,
@@ -903,7 +924,7 @@ class CatalogStoreSelector(
         call: ApplicationCall,
         catalog: String,
         postgres: () -> AlterBackend,
-    ): AlterBackend = handOut(call, catalog, postgres, ::BoundAlters) { it.alters }
+    ): AlterBackend = handOutSubBackend(call, catalog, postgres, ::BoundAlters) { it.altersBackend() }
 
     fun views(
         call: ApplicationCall,
@@ -915,7 +936,7 @@ class CatalogStoreSelector(
         call: ApplicationCall,
         catalog: String,
         postgres: () -> ViewBackend,
-    ): ViewBackend = handOut(call, catalog, postgres, ::BoundViews) { it.views }
+    ): ViewBackend = handOutSubBackend(call, catalog, postgres, ::BoundViews) { it.viewsBackend() }
 
     fun partitionStats(
         call: ApplicationCall,
@@ -927,7 +948,8 @@ class CatalogStoreSelector(
         call: ApplicationCall,
         catalog: String,
         postgres: () -> PartitionStatsBackend,
-    ): PartitionStatsBackend = handOut(call, catalog, postgres, ::BoundPartitionStats) { it.partitions }
+    ): PartitionStatsBackend =
+        handOutSubBackend(call, catalog, postgres, ::BoundPartitionStats) { it.partitionStatsBackend() }
 
     fun partitionListing(
         call: ApplicationCall,
@@ -939,7 +961,8 @@ class CatalogStoreSelector(
         call: ApplicationCall,
         catalog: String,
         postgres: () -> PartitionListingBackend,
-    ): PartitionListingBackend = handOut(call, catalog, postgres, ::BoundPartitionListing) { it.partitions }
+    ): PartitionListingBackend =
+        handOutSubBackend(call, catalog, postgres, ::BoundPartitionListing) { it.partitionListingBackend() }
 
     fun partitionLookup(
         call: ApplicationCall,
@@ -951,7 +974,8 @@ class CatalogStoreSelector(
         call: ApplicationCall,
         catalog: String,
         postgres: () -> PartitionLookupBackend,
-    ): PartitionLookupBackend = handOut(call, catalog, postgres, ::BoundPartitionLookup) { it.partitionLookup }
+    ): PartitionLookupBackend =
+        handOutSubBackend(call, catalog, postgres, ::BoundPartitionLookup) { it.partitionLookupBackend() }
 
     /** Resolve options through the same request-scoped store as catalog operations. */
     fun options(
@@ -964,7 +988,7 @@ class CatalogStoreSelector(
         call: ApplicationCall,
         catalog: String,
         postgres: () -> OptionsBackend,
-    ): OptionsBackend = handOut(call, catalog, postgres, ::BoundOptions) { it.options }
+    ): OptionsBackend = handOutSubBackend(call, catalog, postgres, ::BoundOptions) { it.optionsBackend() }
 
     fun expiry(
         call: ApplicationCall,
@@ -976,7 +1000,7 @@ class CatalogStoreSelector(
         call: ApplicationCall,
         catalog: String,
         postgres: () -> ExpiryBackend,
-    ): ExpiryBackend = handOut(call, catalog, postgres, ::BoundExpiry) { it.expiry }
+    ): ExpiryBackend = handOutSubBackend(call, catalog, postgres, ::BoundExpiry) { it.expiryBackend() }
 
     fun cleanup(
         call: ApplicationCall,
@@ -990,7 +1014,16 @@ class CatalogStoreSelector(
         postgres: () -> CleanupBackend,
     ): CleanupBackend =
         handOut(call, catalog, postgres, ::BoundCleanup) {
-            HogliteCleanup(checkNotNull(cfg), it, removalStore())
+            val config = checkNotNull(cfg)
+            val template = config.hogliteDataPathTemplate.ifEmpty { null }
+            MetadataDbCleanupBackend(
+                cfg = config,
+                db = it.metadataDb,
+                removalStore = removalStore(),
+                resolveExpectedDataPath = { catName, catRow ->
+                    HogliteDataPath.resolveForSurface(catName, catRow, template, "cleanup")
+                },
+            )
         }
 
     fun compaction(
@@ -1005,14 +1038,37 @@ class CatalogStoreSelector(
         postgres: () -> CompactionBackend,
     ): CompactionBackend =
         handOut(call, catalog, postgres, ::BoundCompaction) {
-            HogliteCompaction(
-                it,
-                objectStore(),
-                hogliteCompactionConfig(),
+            val template = checkNotNull(cfg).hogliteDataPathTemplate.ifEmpty { null }
+            MetadataDbCompactionBackend(
+                db = it.metadataDb,
+                objectStore = objectStore(),
+                defaults = hogliteCompactionConfig(),
                 cursors =
                     compactionCursors.computeIfAbsent(checkNotNull(call.hoglakeAuth.callerOrNull?.routing).backendId) {
                         HogliteCompactionCursors()
                     },
+                resolveExpectedDataPath = { catName, catRow ->
+                    HogliteDataPath.resolveForSurface(catName, catRow, template, "compaction")
+                },
+                filterTrustedCandidate = { catName, trustedDataPath, cand ->
+                    val prefix = StoragePrefix.of(trustedDataPath)
+                    val paths = listOfNotNull(cand.path, cand.dv?.path)
+                    val outside = paths.firstOrNull { p -> !prefix.admits(p) }
+                    if (outside == null) {
+                        true
+                    } else {
+                        Metrics.pathOutsideDataPath(catName, "compaction")
+                        Audit.event(
+                            "path_outside_data_path",
+                            catName,
+                            outside,
+                            outcome = "invariant_violation",
+                            detail =
+                                "skipped from compaction planning: outside the catalog's data_path '$trustedDataPath'",
+                        )
+                        false
+                    }
+                },
             )
         }
 
@@ -1026,7 +1082,7 @@ class CatalogStoreSelector(
         call: ApplicationCall,
         catalog: String,
         postgres: () -> RetirementBackend,
-    ): RetirementBackend = handOut(call, catalog, postgres, ::BoundRetirement) { it.retirement }
+    ): RetirementBackend = handOutSubBackend(call, catalog, postgres, ::BoundRetirement) { it.retirementBackend() }
 
     fun hydratorMaintenance(
         call: ApplicationCall,
@@ -1042,12 +1098,20 @@ class CatalogStoreSelector(
         handOut(call, catalog, postgres, ::BoundHydratorMaintenance) {
             // Hoglite has no hydrator loop: the requeue then hydrates pending files (#675).
             val config = checkNotNull(cfg)
-            HogliteHydrator(
-                it,
-                objectStore,
+            val template = config.hogliteDataPathTemplate.ifEmpty { null }
+            MetadataDbHydratorBackend(
+                db = it.metadataDb,
+                objects = objectStore,
                 maxWholeObjectBytes = config.hydratorMaxWholeObjectBytes,
                 maxFooterBytes = config.hogliteMaxFooterBytes,
                 minFileBytes = config.hydratorMinFileBytes,
+                resolveExpectedDataPath = { catName, catRow, base ->
+                    if (template == null && !base.scoped) {
+                        null
+                    } else {
+                        HogliteDataPath.resolveForSurface(catName, catRow, template, "hydrator")
+                    }
+                },
             )
         }
 
@@ -1064,13 +1128,18 @@ class CatalogStoreSelector(
     ): MaintenanceStatusBackend =
         handOut(call, catalog, postgres, ::BoundMaintenanceStatus) {
             val config = checkNotNull(cfg)
-            HogliteMaintenanceStatus(
-                it,
-                config.expiryIntervalMs,
-                config.cleanupIntervalMs,
-                config.compactionIntervalMs,
-                config.retirementIntervalMs,
-                config.compactionTargetBytes,
+            MaintenanceStatusService.forStorage(
+                storage =
+                    MetadataDbMaintenanceStatusStorage(
+                        db = it.metadataDb,
+                        looplessTasks = setOf(MaintenanceTask.HYDRATOR),
+                        fractionalCleanupAge = true,
+                    ),
+                expiryIntervalMs = config.expiryIntervalMs,
+                cleanupIntervalMs = config.cleanupIntervalMs,
+                compactionIntervalMs = config.compactionIntervalMs,
+                retirementIntervalMs = config.retirementIntervalMs,
+                smallFileThresholdBytes = config.compactionTargetBytes,
             )
         }
 
@@ -1086,7 +1155,7 @@ class CatalogStoreSelector(
         call: ApplicationCall,
         catalog: String,
     ) {
-        if (local(call, catalog).store is HogliteCatalogStore) throw notOnHoglite()
+        if ((local(call, catalog).store as? CatalogSubBackends)?.supportsPostgresOnlyOps == false) throw notOnHoglite()
     }
 
     private fun notOnHoglite() = HoglakeException.NotSupported("this operation is not supported on a hoglite backend")
@@ -1104,7 +1173,7 @@ class CatalogStoreSelector(
         postgres: () -> TableCreationBackend,
     ): String {
         val local = local(call, catalog)
-        val backend = (local.store as? HogliteCatalogStore)?.tableCreations ?: postgres()
+        val backend = (local.store as? CatalogSubBackends)?.tableCreationsBackend() ?: postgres()
         return backend.status(catalog, operationId).definition.namespace.also { local.grant?.found(operationId, it) }
     }
 
@@ -1131,7 +1200,10 @@ class CatalogStoreSelector(
         binding: CatalogBinding,
     ): Handed {
         if (binding !is CatalogBinding.Local) return Handed(binding)
-        val grant = StoreGrant.of(call, catalog, binding.store) ?: return Handed(binding, binding.store)
+        val alwaysEnforce = (binding.store as? CatalogSubBackends)?.enforcesGrantAlways == true
+        val grant =
+            StoreGrant.of(call, catalog, binding.store, alwaysEnforce = alwaysEnforce)
+                ?: return Handed(binding, binding.store)
         return Handed(CatalogBinding.Local(BoundCatalogStore(grant, binding.store)), binding.store, grant)
     }
 
@@ -1146,19 +1218,38 @@ class CatalogStoreSelector(
     }
 
     /**
-     * The sub-backend of [catalog] for this request: the hoglite store's
-     * own ([hoglite]) or the PostgreSQL service, chosen from the store
-     * itself and handed out as the caller's view of it ([view]).
+     * The sub-backend of [catalog] for this request: the store's own
+     * [CatalogSubBackends] provider or the PostgreSQL service, wrapped in
+     * the caller's view ([view]).
+     */
+    private fun <T : Any> handOutSubBackend(
+        call: ApplicationCall,
+        catalog: String,
+        postgres: () -> T,
+        view: (StoreGrant, T) -> T,
+        subBackend: (CatalogSubBackends) -> T,
+    ): T {
+        val local = local(call, catalog)
+        val backend = (local.store as? CatalogSubBackends)?.let(subBackend) ?: postgres()
+        return local.grant?.let { view(it, backend) } ?: backend
+    }
+
+    /**
+     * Selector-owned maintenance backend of [catalog] for this request
+     * (`cleanup`, `compaction`, `hydratorMaintenance`, `maintenanceStatus`):
+     * constructed from the hoglite store plus selector-owned resources
+     * ([objectStore], [removalStore], cursor caches), or falling back to
+     * the PostgreSQL service, and wrapped in the caller's view ([view]).
      */
     private fun <T : Any> handOut(
         call: ApplicationCall,
         catalog: String,
         postgres: () -> T,
         view: (StoreGrant, T) -> T,
-        hoglite: (HogliteCatalogStore) -> T,
+        hoglite: (MetadataDbCatalogStore) -> T,
     ): T {
         val local = local(call, catalog)
-        val backend = (local.store as? HogliteCatalogStore)?.let(hoglite) ?: postgres()
+        val backend = (local.store as? MetadataDbCatalogStore)?.let(hoglite) ?: postgres()
         return local.grant?.let { view(it, backend) } ?: backend
     }
 
@@ -1166,7 +1257,13 @@ class CatalogStoreSelector(
     private fun listed(
         call: ApplicationCall,
         store: CatalogStore?,
-    ): CatalogStore? = store?.let { StoreGrant.of(call, null, it)?.let { grant -> BoundCatalogStore(grant, it) } ?: it }
+    ): CatalogStore? =
+        store?.let {
+            val alwaysEnforce = (it as? CatalogSubBackends)?.enforcesGrantAlways == true
+            StoreGrant.of(call, null, it, alwaysEnforce = alwaysEnforce)
+                ?.let { grant -> BoundCatalogStore(grant, it) }
+                ?: it
+        }
 
     /**
      * One bounded probe of a configured hoglite backend's standard pool,
@@ -1230,27 +1327,62 @@ class CatalogStoreSelector(
             BackendKind.POSTGRES -> postgres ?: throw HoglakeException.NotFound("catalog '${routing.catalog}'")
             BackendKind.HOGLITE ->
                 call.attributes.computeIfAbsent(requestStore) {
-                    // Before the store exists, so before any backend call.
-                    requireTokenLifetime(call, routing.catalog)
+                    val baseClient = client(routing.backendId)
+                    val requestClient =
+                        if (baseClient.usesStaticAuth) {
+                            // Database credentials do not forward the caller JWT, so enforce any
+                            // auth refusal that `warn` mode recorded before touching the backend.
+                            call.attributes.getOrNull(WarnRefusalKey)?.let { refusal ->
+                                enforceStaticBackendRefusal(call, routing.catalog, refusal)
+                            }
+                            if (call.hoglakeAuth !is AuthState.Off && call.hoglakeAuth.callerOrNull == null) {
+                                enforceStaticBackendRefusal(
+                                    call,
+                                    routing.catalog,
+                                    HoglakeException.Unauthenticated(
+                                        JwtViolation.NO_TOKEN,
+                                        "a bearer token is required",
+                                    ),
+                                )
+                            }
+                            baseClient.forRequest()
+                        } else {
+                            // Before the store exists, so before any backend call in caller_jwt mode.
+                            requireTokenLifetime(call, routing.catalog)
+                            baseClient.forRequest(
+                                token = call.verifiedBackendToken,
+                                staticAuth = false,
+                            )
+                        }
                     hogliteStore(
                         routing,
-                        client(routing.backendId).forRequest(call.verifiedBackendToken),
+                        requestClient,
                         operatorAuthority = call.hoglakeAuth.callerOrNull?.kind?.isOperator() != false,
                     )
                 }
         }
 
+    private fun enforceStaticBackendRefusal(
+        call: ApplicationCall,
+        catalog: String,
+        refusal: HoglakeException,
+    ): Nothing {
+        com.posthog.hoglake.observability.Audit.event(
+            action = "auth_refused",
+            catalog = catalog,
+            obj = null,
+            outcome = "refused",
+            actor = call.hoglakeAuth.callerOrNull?.subject,
+            detail = "${refusal.message} at=static_backend",
+        )
+        throw refusal
+    }
+
     /**
      * Refuse a hoglite request on a long-running route ([LONG_RUNNING_ROUTES])
-     * whose token has less than [Config.hogliteMinTokenLifetimeSeconds] left
-     * by hoglite's reckoning: `exp` plus hoglite's leeway, from when it
-     * verified here. hoglite verifies the token on every call, so one that
-     * lapses midway fails the request after some of its transactions applied
-     * (#680). Nothing has been sent yet, so this is the 401 `token_expired` a
-     * client re-mints its token and retries on; a request that fails midway
-     * anyway is `commit_outcome_unknown` (HogliteClient, "Request authority").
-     * Counted and audited, and let through under `warn`, as any refusal the
-     * store decides ([refuseTokenAtStore]).
+     * in `caller_jwt` mode whose token has less than
+     * [Config.hogliteMinTokenLifetimeSeconds] left by hoglite's reckoning:
+     * `exp` plus hoglite's leeway, from when it verified here.
      */
     private fun requireTokenLifetime(
         call: ApplicationCall,
@@ -1316,37 +1448,124 @@ class CatalogStoreSelector(
         placement: Routing,
         client: HogliteClient,
         operatorAuthority: Boolean,
-    ): HogliteCatalogStore =
-        HogliteCatalogStore(
-            client,
+    ): MetadataDbCatalogStore {
+        val config = checkNotNull(cfg)
+        val template = config.hogliteDataPathTemplate.ifEmpty { null }
+        val tenantId = checkNotNull(placement.tenant)
+        val tenantResolver =
             HogliteTenantResolver { catalog ->
                 if (catalog == placement.catalog) {
-                    checkNotNull(placement.tenant)
+                    tenantId
                 } else {
                     throw HoglakeException.NotFound("catalog '$catalog'")
                 }
-            },
-            peerCatalogs = ::postgresPeers,
-            refuseBlindPartitionedAppends = checkNotNull(cfg).refuseBlindPartitionedAppends,
-            collidingNames = com.posthog.hoglake.service.CollidingNames(cfg.refuseCollidingNames),
-            ledgerRetentionSeconds = cfg.removalLedgerRetentionSeconds,
-            smallFileThresholdBytes = cfg.compactionTargetBytes,
-            minInputFiles = cfg.compactionMinInputFiles,
-            maxInputFiles = cfg.compactionMaxInputFiles,
-            partitionLookupAdmission =
-                lookupAdmissions.computeIfAbsent(placement.backendId) {
-                    HoglitePartitionLookupAdmission()
+            }
+        val migrated =
+            migratedTenants.computeIfAbsent(placement.backendId) {
+                ConcurrentHashMap.newKeySet()
+            }
+        val inFlight = inFlightMigrations.computeIfAbsent(placement.backendId) { ConcurrentHashMap() }
+        val db = HogliteMetadataDb(client, tenantResolver, migrated, inFlight)
+        val lifecycle =
+            HogliteCatalogLifecycle(
+                db = db,
+                peerCatalogs = ::postgresPeers,
+                operatorAuthority = operatorAuthority,
+                dataPathTemplate = template,
+            )
+        val colliding = CollidingNames(config.refuseCollidingNames)
+        val readDataPath: (String, com.posthog.hoglake.persistence.MetadataDbCatalogReader.CatalogRow) -> String =
+            { catName, catRow -> HogliteDataPath.resolveForRead(catName, catRow) }
+        val retirement =
+            MetadataDbRetirementBackend(
+                db = db,
+                batchSize = minOf(config.retirementBatch, HogliteDataPath.DEFAULT_RETIREMENT_BATCH),
+                queueCeiling = config.retirementQueueCeiling,
+                cursors = retirementCursors.computeIfAbsent(placement.backendId) { HogliteRetirementCursors() },
+                cursorKey = { tenantId },
+            )
+        val expiry =
+            MetadataDbExpiryBackend(
+                db = db,
+                purgePage = config.expiryPurgePage,
+                purgeBudgetMs = config.expiryPurgeBudgetMs,
+                retirement = retirement,
+            )
+        val uploads =
+            MetadataDbUploadBackend(
+                db = db,
+                ledgerRetentionSeconds = config.removalLedgerRetentionSeconds,
+                resolveServedDataPath = { catName, rowPath, served ->
+                    val trusted = HogliteDataPath.trustedDataPath(catName, rowPath, served, template)
+                    HogliteDataPath.placedDataPath(catName, trusted, template, "upload_claim") { placed ->
+                        HoglakeException.DataPathUnverified(
+                            "upload claim refused for catalog '$catName': its data_path does not match this " +
+                                "server's placement '$placed' (HOGLAKE_HOGLITE_DATA_PATH_TEMPLATE)",
+                        )
+                    }
                 },
-            operatorAuthority = operatorAuthority,
-            expiryPurgePage = cfg.expiryPurgePage,
-            expiryPurgeBudgetMs = cfg.expiryPurgeBudgetMs,
-            // HOGLAKE_RETIREMENT_BATCH sizes PostgreSQL batches (8,000); a Hoglite batch is one transaction.
-            retirementBatch = minOf(cfg.retirementBatch, HogliteRetirement.DEFAULT_BATCH),
-            retirementQueueCeiling = cfg.retirementQueueCeiling,
-            retirementCursors = retirementCursors.computeIfAbsent(placement.backendId) { HogliteRetirementCursors() },
-            dataPathTemplate = cfg.hogliteDataPathTemplate.ifEmpty { null },
-            scanPageLimits = cfg.scanPageLimits,
+            )
+        val partitions =
+            MetadataDbPartitionsBackend(
+                db = db,
+                smallFileThresholdBytes = config.compactionTargetBytes,
+                minInputFiles = config.compactionMinInputFiles,
+                maxInputFiles = config.compactionMaxInputFiles,
+            )
+        val lookupAdmission =
+            lookupAdmissions.computeIfAbsent(placement.backendId) {
+                PartitionLookupAdmission(2)
+            }
+        val incarnation = HogliteDataPath.incarnationId(tenantId)
+        val partitionLookup =
+            MetadataDbPartitionLookupBackend(
+                db = db,
+                admissionKey = { tenantId },
+                scopeKey = { _, _ -> incarnation },
+                admission = lookupAdmission,
+            )
+        val scan =
+            MetadataDbScanService(
+                db = db,
+                pageLimits = config.scanPageLimits,
+                scopeKey = { _, _ -> incarnation },
+            )
+        return MetadataDbCatalogStore(
+            db = db,
+            lifecycle = lifecycle,
+            collidingNames = colliding,
+            refuseBlindPartitionedAppends = config.refuseBlindPartitionedAppends,
+            resolveExpectedDataPath = readDataPath,
+            resolveTrustedDataPath = { catName, catRow ->
+                if (catRow.servedDataPath != null || template != null) {
+                    HogliteDataPath.trustedDataPath(catName, catRow.dataPath, catRow.servedDataPath, template)
+                } else {
+                    null
+                }
+            },
+            enforcesGrantAlways = client.usesStaticAuth,
+            supportsPostgresOnlyOps = false,
+            useExactHeadTotals = true,
+            smallFileThresholdBytes = config.compactionTargetBytes,
+            uploads = uploads,
+            tableCreations = MetadataDbTableCreationBackend(db, colliding),
+            alters = MetadataDbAlterBackend(db, colliding),
+            views = MetadataDbViewBackend(db, colliding),
+            partitions = partitions,
+            partitionLookup = partitionLookup,
+            options = OptionsService(MetadataDbOptionsStorage(db)),
+            expiry = expiry,
+            retirement = retirement,
+            scan = scan,
+            commits =
+                com.posthog.hoglake.commit.MetadataDbCommitService(
+                    db = db,
+                    refuseBlindPartitionedAppends = config.refuseBlindPartitionedAppends,
+                    resolveExpectedDataPath = readDataPath,
+                ),
+            offsets = com.posthog.hoglake.persistence.MetadataDbOffsetStore(db),
         )
+    }
 
     private fun hogliteCompactionConfig(): CompactionConfig {
         val c = checkNotNull(cfg)
@@ -1397,6 +1616,9 @@ class CatalogStoreSelector(
          * takes milliseconds when PostgreSQL answers.
          */
         const val PEER_READ_TIMEOUT_MS = 5_000
+
+        private val LOCAL_COLUMN_KEYS = setOf("name", "type", "type_params", "nullable", "children", "comment")
+        private const val LOCAL_COLUMN_MAX_NODES = 1024
 
         /**
          * The routes selected for [requireTokenLifetime], by method and

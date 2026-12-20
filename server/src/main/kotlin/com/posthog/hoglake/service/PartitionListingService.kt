@@ -2,17 +2,14 @@ package com.posthog.hoglake.service
 
 import com.posthog.hoglake.compaction.CompactionGrouping
 import com.posthog.hoglake.model.HoglakeException
-import com.posthog.hoglake.model.PartitionGroup
 import com.posthog.hoglake.model.PartitionListing
-import com.posthog.hoglake.model.PartitionListingValue
-import com.posthog.hoglake.model.PartitionSpecField
 import com.posthog.hoglake.model.PartitionSpecSummary
-import com.posthog.hoglake.model.PartitionValueDecoding
 import com.posthog.hoglake.persistence.CatalogRepo
 import com.posthog.hoglake.persistence.NamespaceRepo
 import com.posthog.hoglake.persistence.SpecRepo
 import com.posthog.hoglake.persistence.TableRepo
 import com.posthog.hoglake.persistence.TierTotalsRepo
+import com.posthog.hoglake.store.NamespaceFence
 import org.jdbi.v3.core.Handle
 import org.jdbi.v3.core.Jdbi
 import org.jdbi.v3.core.kotlin.inTransactionUnchecked
@@ -117,10 +114,9 @@ class PartitionListingService(
         offset: Int,
         filters: List<Filter>,
         allowedTableUuids: Set<String>?,
+        namespaceFence: NamespaceFence?,
     ): PartitionListing {
-        if (limit <= 0) throw HoglakeException.Validation("limit must be positive (got $limit)")
-        if (offset < 0) throw HoglakeException.Validation("offset must be >= 0 (got $offset)")
-        val cappedLimit = limit.coerceAtMost(MAX_LIMIT)
+        val cappedLimit = PartitionListingCodec.validateListingParams(limit, offset)
         val descending = desc ?: sort.descendingByDefault
 
         // ONLY THE READ IS IN THE TRANSACTION. Decoding, filtering,
@@ -128,20 +124,29 @@ class PartitionListingService(
         // pool connection held across them is a connection no commit
         // can have — at the cap below that is tens of milliseconds of
         // pinned pool per request for work the database is not doing.
-        val read = jdbi.inTransactionUnchecked { h -> read(h, catalog, namespace, table, filters, allowedTableUuids) }
+        val read =
+            jdbi.inTransactionUnchecked { h ->
+                read(h, catalog, namespace, table, filters, allowedTableUuids, namespaceFence)
+            }
 
-        val groups = read.rows.map { it.decode(read.tableId, read.labels, read.measured) }
-        val matching = groups.filter { it.matches(filters) }
-        val ordered = matching.sortedWith(comparator(sort, descending))
-        return PartitionListing(
+        val fieldsBySpec =
+            read.labels.entries
+                .filter { (key, _) -> key.first == read.tableId }
+                .associate { (key, value) -> key.second to value }
+        return PartitionListingCodec.assembleListing(
+            rows = read.rows,
+            fieldsBySpec = fieldsBySpec,
+            measured = read.measured,
+            spec = read.spec,
             sampledAt = read.sampledAt,
             sampleStarted = read.sampleStarted,
             sampledSnapshotId = read.sampledSnapshotId,
-            spec = read.spec,
-            total = matching.size,
-            staleSpecGroups = matching.count { it.specId != read.spec?.specId },
-            partitions = ordered.drop(offset).take(cappedLimit).map { it.group },
             tableUuid = read.tableUuid,
+            filters = filters,
+            sort = sort,
+            descending = descending,
+            offset = offset,
+            cappedLimit = cappedLimit,
         )
     }
 
@@ -162,7 +167,7 @@ class PartitionListingService(
         val sampledSnapshotId: Long?,
         /** Whether the published generation's V22 measures can be reported. */
         val measured: Boolean,
-        val rows: List<Row>,
+        val rows: List<PartitionListingCodec.RawGroup>,
     )
 
     /**
@@ -176,6 +181,7 @@ class PartitionListingService(
         table: String,
         filters: List<Filter>,
         allowedTableUuids: Set<String>?,
+        namespaceFence: NamespaceFence?,
     ): Read {
         // First statement of the transaction: one consistent read-only
         // MVCC snapshot for every query below.
@@ -184,6 +190,7 @@ class PartitionListingService(
         val ns =
             NamespaceRepo.findLiveByName(h, cat.catalogId, namespace)
                 ?: throw HoglakeException.NotFound("namespace '$namespace' in catalog '$catalog'")
+        namespaceFence?.checkRead(ns) { HoglakeException.NotFound("namespace '$namespace' in catalog '$catalog'") }
         val t =
             TableRepo.findLive(h, cat.catalogId, ns.namespaceId, table)
                 ?: throw HoglakeException.NotFound("table '$namespace.$table' in catalog '$catalog'")
@@ -195,16 +202,7 @@ class PartitionListingService(
 
         val headSpec = SpecRepo.specAt(h, cat.catalogId, t.tableId, cat.headSnapshotId)
         val arity = headSpec?.fields?.size ?: 0
-        // Same rule as the files listing: a filter on a key the table
-        // does not partition by at head can only be a client bug, so
-        // refuse it rather than return an empty page the caller reads
-        // as "no such partitions".
-        filters.firstOrNull { it.keyIndex < 0 || it.keyIndex >= arity }?.let {
-            throw HoglakeException.Validation(
-                "partition key_index ${it.keyIndex} is out of range for table " +
-                    "'${ns.name}.${t.name}' ($arity partition keys)",
-            )
-        }
+        PartitionListingCodec.validateFilterKeys(filters, arity, "${ns.name}.${t.name}")
 
         val published =
             MaintenanceSummarySampler.read(h, listOf(cat.catalogId))[cat.catalogId]
@@ -216,7 +214,7 @@ class PartitionListingService(
                         it.sample.maxInputFiles == maxInputFiles
                 }
         val labels = PartitionFieldLabels.fields(h, cat.catalogId, listOf(t.tableId))
-        val spec = headSpec?.let { summarize(it, t.tableId, labels) }
+        val spec = headSpec?.let { PartitionListingCodec.summarizeSpec(it, labels[t.tableId to it.specId].orEmpty()) }
         if (published == null) {
             return Read(
                 tableId = t.tableId,
@@ -262,54 +260,6 @@ class PartitionListingService(
         )
     }
 
-    private fun summarize(
-        spec: com.posthog.hoglake.model.PartitionSpec,
-        tableId: Long,
-        labels: Map<Pair<Long, Long>, List<PartitionFieldLabels.Field>>,
-    ): PartitionSpecSummary {
-        val fields = labels[tableId to spec.specId].orEmpty()
-        return PartitionSpecSummary(
-            specId = spec.specId,
-            fields =
-                spec.fields.mapIndexed { i, f ->
-                    PartitionSpecField(
-                        field = fields.getOrNull(i)?.name ?: "key_$i",
-                        transform = f.transform.wire,
-                        transformParam = f.transformParam,
-                        sourceFieldId = f.sourceFieldId,
-                    )
-                },
-        )
-    }
-
-    /**
-     * Whether the PUBLISHED generation was measured by a sampler that
-     * knows about `record_count` / `newest_begin_snapshot`.
-     *
-     * `measures_generation` IS STAMPED BY THE PUBLISH, from a flag the
-     * scan carries in `scan_state` (`Scan.measures`, false by default
-     * so a checkpoint an older build wrote resumes unmeasured). It
-     * therefore names the last generation PUBLISHED with the measures,
-     * and the equality below is true from the moment such a generation
-     * publishes until a later one publishes without them.
-     *
-     * NOT STAMPED WHEN A GENERATION BEGINS, and that is the whole
-     * distinction: a marker naming the generation being SCANNED
-     * disagrees with `published_generation` from 60 s after a publish
-     * until the next one lands — a ~30-minute generation on a
-     * production catalog, so ~97% of wall-clock time with both
-     * measures blanked. That was this change's round-2 defect, and it
-     * lived in this comment before it lived in the code.
-     *
-     * Generation-scoped rather than row-scoped, also on purpose. A row
-     * test ("is newest null?") catches a bucket a pre-V22 sampler wrote
-     * and never revisited, and misses the one that matters: a
-     * generation begun before the deploy and finished after it leaves
-     * buckets whose accumulation restarted from the column defaults
-     * partway through, so they carry a non-null newest beside an
-     * UNDERCOUNTED record_count and look measured. See V22's header for
-     * the direction this does not cover.
-     */
     private fun measuresPublished(
         h: Handle,
         catalogId: Long,
@@ -322,179 +272,6 @@ class PartitionListingService(
         ).bind("catalogId", catalogId).mapTo(Boolean::class.javaObjectType).findOne().orElse(false)
 
     // ---- the one statement -------------------------------------------------
-
-    private data class Row(
-        val specId: Long?,
-        val values: List<String?>,
-        val fileCount: Long,
-        val smallFileCount: Long,
-        val totalBytes: Long,
-        val smallFileBytes: Long,
-        val dvCount: Long,
-        val debtScore: Long,
-        val recordCount: Long,
-        val newestBeginSnapshot: Long?,
-    ) {
-        /**
-         * Decode the stored tuple against the spec the group's files were
-         * WRITTEN under, not head's — which is the whole reason the
-         * transforms are fetched per spec id. A group whose spec has no
-         * field rows at all (never legal) falls back to identity
-         * labelling rather than dropping the value.
-         */
-        fun decode(
-            tableId: Long,
-            labels: Map<Pair<Long, Long>, List<PartitionFieldLabels.Field>>,
-            measured: Boolean,
-        ): Decoded {
-            val fields = specId?.let { labels[tableId to it] }.orEmpty()
-            val decoded =
-                values.mapIndexed { i, raw ->
-                    val f = fields.getOrNull(i)
-                    PartitionListingValue(
-                        field = f?.name ?: "key_$i",
-                        raw = raw,
-                        decoded =
-                            PartitionValueDecoding.decode(
-                                f?.transform ?: "identity",
-                                raw,
-                                f?.transformParam,
-                            ),
-                    )
-                }
-            return Decoded(
-                specId = specId,
-                group =
-                    PartitionGroup(
-                        specId = specId,
-                        values = decoded,
-                        fileCount = fileCount,
-                        smallFileCount = smallFileCount,
-                        totalBytes = totalBytes,
-                        smallFileBytes = smallFileBytes,
-                        avgFileBytes = if (fileCount > 0) totalBytes / fileCount else 0,
-                        dvCount = dvCount,
-                        debtScore = debtScore,
-                        // THE V22 MEASURES ARE GENERATION-SCOPED, not
-                        // row-scoped. A per-row test ("is newest null?")
-                        // blesses the straddling case — a generation
-                        // begun before the deploy and finished after it,
-                        // whose buckets restarted their accumulation
-                        // from the column defaults partway through and
-                        // so carry a non-null newest beside an
-                        // UNDERCOUNTED record_count. `measured` is
-                        // `measures_generation = published_generation`;
-                        // see measuresPublished and V22's header.
-                        recordCount = if (measured) recordCount else null,
-                        lastWrittenSnapshot = if (measured) newestBeginSnapshot else null,
-                    ),
-            )
-        }
-    }
-
-    /** A group with its decoded values, ready to filter, sort and page. */
-    private class Decoded(val specId: Long?, val group: PartitionGroup) {
-        /**
-         * The decoded tuple, nulls first, raw as the tiebreak.
-         *
-         * A `val`, not a function: the comparator reads it on both
-         * operands of every comparison, so computing it per call would
-         * allocate ~2·n·log n lists per request — ~120k for the
-         * 5,000-group fixture.
-         */
-        val sortKey: List<Pair<String?, String?>> = group.values.map { it.decoded to it.raw }
-
-        fun matches(filters: List<Filter>): Boolean =
-            filters.all { f ->
-                // A group that does not HAVE key f.keyIndex — a stale
-                // vintage of lower arity, or the unpartitioned group —
-                // matches nothing, including the empty filter. Absent
-                // is not null: `0:` asks for the partitions whose key 0
-                // IS null, and a tuple with no key 0 has no such value
-                // to be null.
-                val value = group.values.getOrNull(f.keyIndex) ?: return@all false
-                if (f.text.isEmpty()) {
-                    // `<key_index>:` addresses the NULL value. No prefix
-                    // can: "" is a prefix of every string, so an empty
-                    // filter that meant "match everything" would be a
-                    // clause the caller could never have wanted to send.
-                    value.decoded == null
-                } else {
-                    value.decoded != null && value.decoded.startsWith(f.text, ignoreCase = true)
-                }
-            }
-    }
-
-    /**
-     * Ordering over the materialised groups. Every column falls back to
-     * the decoded tuple so the page is STABLE: two partitions with the
-     * same file count must not swap places between requests, or paging
-     * shows one twice and another never.
-     */
-    private fun comparator(
-        sort: SortColumn,
-        desc: Boolean,
-    ): Comparator<Decoded> {
-        val tuple = Comparator<Decoded> { a, b -> compareTuples(a.sortKey, b.sortKey) }
-        if (sort == SortColumn.PARTITION) return if (desc) tuple.reversed() else tuple
-        // NULL IS ALL-OR-NOTHING HERE, so there is no nulls-last arm to
-        // write. The only nullable measures are `rows` and
-        // `last_written`, and the gate that nulls them is
-        // GENERATION-scoped: within one response either every group has
-        // them or none does. An all-null column compares equal
-        // throughout and falls through to the tuple, which is the
-        // stable order paging needs. (A per-row nullable measure would
-        // need nulls-last handling; adding one means adding it back,
-        // with a test that can red.)
-        val measure =
-            Comparator<Decoded> { a, b ->
-                val x = measureOf(sort, a) ?: 0L
-                val y = measureOf(sort, b) ?: 0L
-                if (desc) y.compareTo(x) else x.compareTo(y)
-            }
-        return measure.thenComparing(tuple)
-    }
-
-    private fun measureOf(
-        sort: SortColumn,
-        d: Decoded,
-    ): Long? =
-        when (sort) {
-            SortColumn.PARTITION -> null
-            SortColumn.FILES -> d.group.fileCount
-            SortColumn.SMALL_FILES -> d.group.smallFileCount
-            SortColumn.DEBT -> d.group.debtScore
-            SortColumn.TOTAL_SIZE -> d.group.totalBytes
-            SortColumn.AVG_SIZE -> d.group.avgFileBytes
-            SortColumn.DVS -> d.group.dvCount
-            SortColumn.ROWS -> d.group.recordCount
-            SortColumn.LAST_WRITTEN -> d.group.lastWrittenSnapshot
-        }
-
-    /** Element-wise, nulls first; the shorter tuple sorts first on a tie. */
-    private fun compareTuples(
-        a: List<Pair<String?, String?>>,
-        b: List<Pair<String?, String?>>,
-    ): Int {
-        for (i in 0 until minOf(a.size, b.size)) {
-            val c = compareValue(a[i].first, b[i].first)
-            if (c != 0) return c
-            val r = compareValue(a[i].second, b[i].second)
-            if (r != 0) return r
-        }
-        return a.size.compareTo(b.size)
-    }
-
-    private fun compareValue(
-        a: String?,
-        b: String?,
-    ): Int =
-        when {
-            a == null && b == null -> 0
-            a == null -> -1
-            b == null -> 1
-            else -> a.compareTo(b)
-        }
 
     /**
      * The published generation's buckets for ONE table, collapsed to one
@@ -510,12 +287,12 @@ class PartitionListingService(
         h: Handle,
         catalogId: Long,
         tableId: Long,
-    ): List<Row> =
+    ): List<PartitionListingCodec.RawGroup> =
         h.createQuery(GROUP_ROWS_SQL)
             .bind("catalogId", catalogId)
             .bind("tableId", tableId)
             .map { rs, _ ->
-                Row(
+                PartitionListingCodec.RawGroup(
                     specId = rs.getObject("spec_id")?.let { (it as Number).toLong() },
                     values =
                         (rs.getArray("partition_values")?.array as? Array<*>)

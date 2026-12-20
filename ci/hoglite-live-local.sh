@@ -3,8 +3,8 @@
 #
 # hoglite ships hoglited for Linux only (hoglited-linux-amd64/-arm64), so
 # on macOS the live classes always skip. This runs them the way CI and
-# production see the engine: the newest tested Linux build, under a
-# Linux JDK. The container shares the host's Docker daemon (the socket
+# production see the engine: the pinned tested Linux build
+# (ci/hoglite-version; override with HOGLITE_COMMIT), under a Linux JDK. The container shares the host's Docker daemon (the socket
 # is mounted), so Testcontainers inside it starts MinIO as a sibling
 # container, and runs on the host network because
 # HogliteConformanceEngine reaches MinIO at 127.0.0.1:<mapped port>.
@@ -30,8 +30,9 @@
 #                        project-cache/<checkout>/ (--project-cache-dir,
 #                        in place of server/.gradle, per worktree)
 #   HOGLITE_LIVE_ARCH    amd64 or arm64, default: the Docker daemon's
+#   HOGLITE_COMMIT       override the pinned commit SHA in ci/hoglite-version
 #   HOGLITE_LIVE_BINARY  a hoglited for HOGLITE_LIVE_ARCH to run instead
-#                        of fetching the newest build (a local hoglite
+#                        of fetching the pinned build (a local hoglite
 #                        checkout's, say); unverified
 #   HOGLITE_LIVE_IMAGE   the JDK image, default eclipse-temurin:25
 #   DOCKER_HOST          honoured; otherwise the active docker context's

@@ -2,13 +2,22 @@ package com.posthog.hoglake.service
 
 import com.posthog.hoglake.model.ChangeKind
 import com.posthog.hoglake.model.HoglakeException
+import com.posthog.hoglake.persistence.CatalogRepo
+import com.posthog.hoglake.persistence.CommitLockPath
+import com.posthog.hoglake.persistence.Locks
+import com.posthog.hoglake.persistence.NamespaceRepo
 import com.posthog.hoglake.testing.PgTestSupport
 import org.assertj.core.api.Assertions.assertThat
 import org.assertj.core.api.Assertions.assertThatThrownBy
+import org.jdbi.v3.core.kotlin.withHandleUnchecked
 import org.junit.jupiter.api.AfterAll
 import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.TestInstance
+import java.time.Instant
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 /**
  * View lifecycle: create/get/list/drop as DDL commits with typed
@@ -134,5 +143,147 @@ class ViewServiceIntegrationTest {
         assertThatThrownBy { views.create(cat, "bad", "v", "") }
             .isInstanceOf(HoglakeException.Validation::class.java)
         assertThat(catalogs.getCatalog(cat).headSnapshotId).isEqualTo(head)
+    }
+
+    @Test
+    fun `view DDL queued behind commit lock stamps monotonic clock_timestamp`() {
+        catalogs.createNamespace(cat, "clock")
+        val catId = catalogs.getCatalog(cat).catalogId
+        val executor = Executors.newSingleThreadExecutor()
+        try {
+            db.jdbi.open().use { holder ->
+                holder.begin()
+                Locks.acquireCatalogCommitLock(holder, catId, cat, CommitLockPath.COMMIT)
+                val queued =
+                    executor.submit<com.posthog.hoglake.model.ViewInfo> {
+                        views.create(cat, "clock", "queued_v", "SELECT 1")
+                    }
+                waitForQueuedAdvisoryLock()
+                // Stamp the previous snapshot an hour in the future so the clamp
+                // branch is exercised even when wall clock advances normally.
+                val alloc = CatalogRepo.allocateSnapshot(holder, catId)
+                holder.createUpdate(
+                    """
+                    INSERT INTO hog_snapshot
+                        (catalog_id, snapshot_id, snapshot_time, schema_version, author, commit_message)
+                    VALUES (:cid, :sid, now() + interval '1 hour', :sv, 'holder', 'future-clock')
+                    """,
+                ).bind("cid", catId).bind("sid", alloc.snapshotId).bind("sv", alloc.schemaVersion).execute()
+                holder.commit()
+
+                val created = queued.get(10, TimeUnit.SECONDS)
+                val viewSnap = checkNotNull(created.createdSnapshotId)
+                val times =
+                    db.jdbi.withHandleUnchecked { h ->
+                        h.createQuery(
+                            "SELECT snapshot_id, snapshot_time FROM hog_snapshot " +
+                                "WHERE catalog_id = :cid AND snapshot_id IN (:s1, :s2)",
+                        ).bind("cid", catId).bind("s1", alloc.snapshotId).bind("s2", viewSnap)
+                            .map { rs, _ -> rs.getLong("snapshot_id") to rs.getTimestamp("snapshot_time").toInstant() }
+                            .list().toMap()
+                    }
+                val holderTime: Instant = checkNotNull(times[alloc.snapshotId])
+                val viewTime: Instant = checkNotNull(times[viewSnap])
+                assertThat(viewSnap).isGreaterThan(alloc.snapshotId)
+                assertThat(viewTime).isEqualTo(holderTime)
+            }
+        } finally {
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun `view DDL queued behind catalog drop and recreate fails with 404`() {
+        val raceCat = "view-drop-recreate"
+        catalogs.createCatalog(raceCat, "s3://bucket/$raceCat")
+        catalogs.createNamespace(raceCat, "ns")
+        val oldCatId = catalogs.getCatalog(raceCat).catalogId
+        val executor = Executors.newSingleThreadExecutor()
+        try {
+            db.jdbi.open().use { holder ->
+                holder.begin()
+                Locks.acquireCatalogCommitLock(holder, oldCatId, raceCat, CommitLockPath.DROP)
+                val queued =
+                    executor.submit<com.posthog.hoglake.model.ViewInfo> {
+                        views.create(raceCat, "ns", "v", "SELECT 1")
+                    }
+                waitForQueuedAdvisoryLock()
+                // Drop the old catalog and recreate a new catalog under the same
+                // name + namespace BEFORE committing so the new catalog is
+                // already visible the instant the queued DDL wakes up on oldCatId.
+                holder.createUpdate("DELETE FROM hog_catalog WHERE catalog_id = :cid")
+                    .bind("cid", oldCatId).execute()
+                val newCat = CatalogRepo.insert(holder, raceCat, "s3://bucket/$raceCat-new")
+                NamespaceRepo.insert(holder, newCat.catalogId, 1L, "ns")
+                holder.commit()
+
+                assertThat(newCat.catalogId).isNotEqualTo(oldCatId)
+
+                assertThatThrownBy { queued.get(10, TimeUnit.SECONDS) }
+                    .hasCauseInstanceOf(HoglakeException.NotFound::class.java)
+                assertThat(views.list(raceCat, "ns")).isEmpty()
+            }
+        } finally {
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun `concurrent replace racing replace serializes cleanly`() {
+        catalogs.createNamespace(cat, "race")
+        val initial = views.create(cat, "race", "v", "SELECT 0")
+        val initialSnap = checkNotNull(initial.createdSnapshotId)
+        val threads = 6
+        val gate = CountDownLatch(1)
+        val pool = Executors.newFixedThreadPool(threads)
+        try {
+            val futures =
+                (1..threads).map { i ->
+                    pool.submit<com.posthog.hoglake.model.ViewInfo> {
+                        gate.await(5, TimeUnit.SECONDS)
+                        views.create(cat, "race", "v", "SELECT $i", replace = true)
+                    }
+                }
+            gate.countDown()
+            val results = futures.map { it.get(10, TimeUnit.SECONDS) }
+            val allSnaps = listOf(initialSnap) + results.map { checkNotNull(it.createdSnapshotId) }
+            assertThat(allSnaps.distinct()).hasSize(threads + 1)
+            assertThat(views.list(cat, "race")).hasSize(1)
+            assertThat(views.get(cat, "race", "v").sql).startsWith("SELECT ")
+
+            val catId = catalogs.getCatalog(cat).catalogId
+            val changes =
+                db.jdbi.withHandleUnchecked { h ->
+                    h.createQuery(
+                        "SELECT snapshot_id, kind FROM hog_snapshot_change " +
+                            "WHERE catalog_id = :cid AND snapshot_id = ANY(:sids) " +
+                            "ORDER BY snapshot_id, kind",
+                    ).bind("cid", catId).bindArray("sids", Long::class.javaObjectType, allSnaps)
+                        .map { rs, _ -> rs.getLong("snapshot_id") to rs.getString("kind") }
+                        .list()
+                }
+            val replaceSnaps = results.map { checkNotNull(it.createdSnapshotId) }.toSet()
+            for (snap in replaceSnaps) {
+                assertThat(changes.filter { it.first == snap }.map { it.second })
+                    .containsExactlyInAnyOrder("view_dropped", "view_created")
+            }
+        } finally {
+            pool.shutdownNow()
+        }
+    }
+
+    private fun waitForQueuedAdvisoryLock() {
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+        while (System.nanoTime() < deadline) {
+            val waiting =
+                db.jdbi.withHandleUnchecked { h ->
+                    h.createQuery(
+                        "SELECT COUNT(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted",
+                    ).mapTo(Int::class.java).one()
+                }
+            if (waiting > 0) return
+            Thread.sleep(10)
+        }
+        error("timed out waiting for queued advisory lock in pg_locks")
     }
 }

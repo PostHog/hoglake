@@ -2,6 +2,7 @@ package com.posthog.hoglake.observability
 
 import com.posthog.hoglake.App
 import com.posthog.hoglake.Config
+import com.posthog.hoglake.MaintenanceService
 import com.posthog.hoglake.commit.CommitService
 import com.posthog.hoglake.model.ColType
 import com.posthog.hoglake.model.ColumnDef
@@ -15,6 +16,7 @@ import io.ktor.client.request.get
 import io.ktor.client.statement.bodyAsText
 import io.ktor.server.testing.testApplication
 import org.assertj.core.api.Assertions.assertThat
+import org.awaitility.Awaitility.await
 import org.junit.jupiter.api.AfterAll
 import org.junit.jupiter.api.BeforeAll
 import org.junit.jupiter.api.Tag
@@ -23,8 +25,8 @@ import org.junit.jupiter.api.TestInstance
 
 /**
  * `App`'s wiring of the extended catalog-metrics groups: they run only
- * where `HOGLAKE_MAINTENANCE_SUMMARY_INTERVAL_MS > 0` (the maintenance
- * Deployment), so an API replica's `/metrics` carries the core gauges and
+ * on the metrics worker or a combined server producing summaries,
+ * so an API replica's `/metrics` carries the core gauges and
  * none of the instance-wide extended families that every replica would
  * otherwise publish again.
  */
@@ -89,6 +91,19 @@ class CatalogMetricsWiringIntegrationTest {
         assertThat(names).doesNotContain("hoglake_maintenance_last_run_duration_seconds")
         // The core group is there.
         assertThat(names).contains("hoglake_live_files", "hoglake_table_count", "hoglake_metrics_last_sample_epoch")
+    }
+
+    @Test
+    fun `the metrics worker publishes extended groups without running the summary loop`() {
+        App.build(Config(maintenanceService = MaintenanceService.METRICS), db.jdbi).use { app ->
+            assertThat(app.cfg.maintenanceSummaryIntervalMs).isZero()
+            app.startBackground().use {
+                await().untilAsserted {
+                    assertThat(families(app.meterRegistry.scrape()))
+                        .contains("hoglake_table_small_files", "hoglake_relation_bytes", "hoglake_live_files")
+                }
+            }
+        }
     }
 
     @Test

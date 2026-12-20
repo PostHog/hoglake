@@ -11,7 +11,7 @@ import com.posthog.hoglake.auth.ReadSessionProfile
 import com.posthog.hoglake.auth.ReadWriteOperator
 import com.posthog.hoglake.hoglite.HogliteBackend
 import com.posthog.hoglake.hoglite.HogliteClient
-import com.posthog.hoglake.hoglite.HogliteHydrator
+import com.posthog.hoglake.hoglite.HogliteDataPath
 import com.posthog.hoglake.hydrator.FooterFetch
 import com.posthog.hoglake.service.OperatorTeamNamespaces
 import com.posthog.hoglake.service.ReservedNamespaces
@@ -218,6 +218,11 @@ data class Config(
      */
     val servedNamespacesFile: String = env("HOGLAKE_SERVED_NAMESPACES_FILE", ""),
     val port: Int = env("HOGLAKE_PORT", "8080").toInt(),
+    /** Unset preserves the interval-driven multi-loop server. */
+    val maintenanceService: MaintenanceService? =
+        MaintenanceService.parse(
+            System.getenv("HOGLAKE_MAINTENANCE_SERVICE"),
+        ),
     /**
      * Whether to mount the HTTP catalog, mutation, maintenance, admin, and debug
      * API routes on [port]. Default `true` for backwards compatibility.
@@ -227,7 +232,7 @@ data class Config(
      * and readiness probes (`/livez`, `/healthz`) plus `/metrics` (on [port] when
      * [metricsPort] is 0, or on [metricsPort] when set).
      */
-    val apiEnabled: Boolean = boolEnv("HOGLAKE_API_ENABLED", true),
+    val apiEnabled: Boolean = boolEnv("HOGLAKE_API_ENABLED", maintenanceService == null),
     /**
      * The infra listener's port (docs/auth-tenancy.md §6.7): `GET /metrics`
      * and nothing else, with no auth plugin. 0 = no infra listener; the
@@ -567,7 +572,7 @@ data class Config(
      * rather than a reader's; since #445 nothing a client does waits on
      * it.
      */
-    val hydratorIntervalMs: Long = env("HOGLAKE_HYDRATOR_INTERVAL_MS", "900000").toLong(),
+    val hydratorIntervalMs: Long = MaintenanceService.HYDRATOR.configuredInterval(maintenanceService, 900000),
     /**
      * Cap on the hydrator's whole-object fallback fetch (used when a
      * registration has no usable footer_size): a larger file is marked
@@ -586,7 +591,7 @@ data class Config(
      * Default 64 MiB. The PostgreSQL hydrator has no footer cap.
      */
     val hogliteMaxFooterBytes: Long =
-        env("HOGLAKE_HOGLITE_MAX_FOOTER_BYTES", "${HogliteHydrator.DEFAULT_MAX_FOOTER_BYTES}").toLong(),
+        env("HOGLAKE_HOGLITE_MAX_FOOTER_BYTES", "${HogliteDataPath.DEFAULT_MAX_FOOTER_BYTES}").toLong(),
     /**
      * The operator's `data_path` for every Hoglite catalog, `{catalog}`
      * replaced by the catalog's name (`s3://warehouse/{catalog}`): the
@@ -653,7 +658,7 @@ data class Config(
      * becomes expirable on a minute's notice, and a sweep that finds
      * nothing is the only thing a faster cadence buys.
      */
-    val expiryIntervalMs: Long = env("HOGLAKE_EXPIRY_INTERVAL_MS", "3600000").toLong(),
+    val expiryIntervalMs: Long = MaintenanceService.EXPIRY.configuredInterval(maintenanceService, 3600000),
     /**
      * Max SNAPSHOTS expired per sweep per catalog (incremental expiry).
      *
@@ -753,7 +758,7 @@ data class Config(
      * themselves paced, and a queued object costs only storage until it
      * drains. Draining sooner buys nothing a reader can observe.
      */
-    val cleanupIntervalMs: Long = env("HOGLAKE_CLEANUP_INTERVAL_MS", "1800000").toLong(),
+    val cleanupIntervalMs: Long = MaintenanceService.CLEANUP.configuredInterval(maintenanceService, 1800000),
     /** Queue entries drained per cleanup run, per catalog. */
     val cleanupBatchSize: Int = env("HOGLAKE_CLEANUP_BATCH", "2000").toInt(),
     /**
@@ -1012,7 +1017,7 @@ data class Config(
      * population as an informational count rather than a violation;
      * nothing reports it since #261 removed verify.
      */
-    val retirementIntervalMs: Long = env("HOGLAKE_RETIREMENT_INTERVAL_MS", "0").toLong(),
+    val retirementIntervalMs: Long = MaintenanceService.RETIREMENT.configuredInterval(maintenanceService, 0),
     /**
      * Rows per retirement batch — one transaction, one hold of the
      * per-catalog commit lock.
@@ -1148,7 +1153,7 @@ data class Config(
      * with `REINDEX INDEX CONCURRENTLY` on its own connection — see
      * `ReindexService` for the guards and the bounds.
      */
-    val reindexIntervalMs: Long = env("HOGLAKE_REINDEX_INTERVAL_MS", "0").toLong(),
+    val reindexIntervalMs: Long = MaintenanceService.REINDEX.configuredInterval(maintenanceService, 0),
     /**
      * How many hourly windows the reindex task's `purge_pending` guard
      * waits on an expiry purge stuck at its cap before rebuilding anyway
@@ -1190,7 +1195,7 @@ data class Config(
      * because every `hoglake_*` gauge, `/v1/info`'s totals and the
      * catalogs listing's per-catalog totals are served from this sample.
      */
-    val metricsIntervalMs: Long = env("HOGLAKE_METRICS_INTERVAL_MS", "15000").toLong(),
+    val metricsIntervalMs: Long = MaintenanceService.METRICS.configuredInterval(maintenanceService, 15000),
     /**
      * Commit admission bound (B2): lock_timeout on the commit
      * transaction while it queues on the per-catalog advisory commit
@@ -1287,7 +1292,7 @@ data class Config(
      * per pod, so N pods' sweeps do not re-plan in lockstep; the mean
      * interval is unchanged (`BackgroundLoops.Jitter`).
      */
-    val compactionIntervalMs: Long = env("HOGLAKE_COMPACTION_INTERVAL_MS", "0").toLong(),
+    val compactionIntervalMs: Long = MaintenanceService.COMPACTION.configuredInterval(maintenanceService, 0),
     /** The size a compaction group packs to, in one rewrite. */
     val compactionTargetBytes: Long = env("HOGLAKE_COMPACTION_TARGET_BYTES", "${512L * 1024 * 1024}").toLong(),
     /**
@@ -1648,7 +1653,11 @@ data class Config(
     val compactionVariantCatalogs: Set<String> =
         nameList(env("HOGLAKE_COMPACTION_VARIANT_CATALOGS", "")),
     /** Dashboard sampling: one bounded metadata page per tick, persisted between ticks/restarts. */
-    val maintenanceSummaryIntervalMs: Long = env("HOGLAKE_MAINTENANCE_SUMMARY_INTERVAL_MS", "1000").toLong(),
+    val maintenanceSummaryIntervalMs: Long =
+        MaintenanceService.MAINTENANCE_SUMMARY.configuredInterval(
+            maintenanceService,
+            1000,
+        ),
     val maintenanceSummaryBatch: Int = env("HOGLAKE_MAINTENANCE_SUMMARY_BATCH", "10000").toInt(),
     val maintenanceSummaryRefreshSeconds: Long = env("HOGLAKE_MAINTENANCE_SUMMARY_REFRESH_SECONDS", "60").toLong(),
 ) {
@@ -1770,6 +1779,18 @@ data class Config(
         }
 
     init {
+        if (maintenanceService != null) {
+            require(!apiEnabled) { "HOGLAKE_MAINTENANCE_SERVICE requires HOGLAKE_API_ENABLED=false" }
+            require(
+                defaultBackend == "postgres",
+            ) { "HOGLAKE_MAINTENANCE_SERVICE requires HOGLAKE_DEFAULT_BACKEND=postgres" }
+            require(maintenanceService.interval(this) > 0) {
+                "HOGLAKE_${maintenanceService.name}_INTERVAL_MS must be positive for this service"
+            }
+            require(MaintenanceService.entries.none { it != maintenanceService && it.interval(this) > 0 }) {
+                "HOGLAKE_MAINTENANCE_SERVICE permits only the selected loop"
+            }
+        }
         val readOnlyAudience =
             ReadOnlyOperator.configuredAudience(authReadOnlyOperatorAudience, authAudience, storageBrokerAudience)
         ReadWriteOperator.configuredAudience(
@@ -1778,8 +1799,8 @@ data class Config(
             storageBrokerAudience,
             readOnlyAudience,
         )
-        require(hogliteDataPathTemplate.isEmpty() || HogliteHydrator.isDataPathTemplate(hogliteDataPathTemplate)) {
-            "HOGLAKE_HOGLITE_DATA_PATH_TEMPLATE must be an s3:// URI containing ${HogliteHydrator.CATALOG}"
+        require(hogliteDataPathTemplate.isEmpty() || HogliteDataPath.isDataPathTemplate(hogliteDataPathTemplate)) {
+            "HOGLAKE_HOGLITE_DATA_PATH_TEMPLATE must be an s3:// URI containing ${HogliteDataPath.CATALOG}"
         }
         if (hogliteBackends.isNotEmpty() && hogliteDataPathTemplate.isEmpty() &&
             effectiveStorageProvider != StorageProviderKind.BROKER
@@ -1816,6 +1837,13 @@ data class Config(
             val fields = authPredicateFields.split(',').map(String::trim).filter(String::isNotEmpty).toSet()
             require(fields == setOf("team_id")) {
                 "HOGLAKE_READ_SESSION_PROFILE requires only the team_id predicate field"
+            }
+            for ((backendId, backend) in hogliteBackends) {
+                require(backend.authMode != "caller_jwt") {
+                    "HOGLAKE_READ_SESSION_PROFILE cannot use Hoglite backend '$backendId' with auth='caller_jwt': " +
+                        "dedicated read sessions execute generic SQL and require auth='token' (static database " +
+                        "credential) or auth='none'"
+                }
             }
             // A local read needs a hoglite backend. A server that serves namespaces reads its
             // own store for a read session instead (docs/auth.md, "Read sessions on a remote schema").
@@ -2555,6 +2583,7 @@ private fun readBackends(
                 "id", "kind", "url", "whale_url", "owner_url_pattern", "whale_owner_url_pattern",
                 "connect_timeout_ms", "read_timeout_ms", "commit_timeout_ms", "retry_budget_ms",
                 "circuit_failure_threshold", "circuit_open_ms", "max_concurrent_calls",
+                "auth", "bearer_token_env", "bearer_token_file",
             )
         require(entry.properties().all { it.key in keys }) { "backend entry has unknown fields" }
 
@@ -2613,6 +2642,40 @@ private fun readBackends(
         require(threshold <= Int.MAX_VALUE) { "circuit_failure_threshold is too large" }
         val concurrentCalls = positive("max_concurrent_calls", defaultMaxConcurrentCalls.toLong())
         require(concurrentCalls <= Int.MAX_VALUE) { "max_concurrent_calls is too large" }
+        val authMode = text("auth", "none")
+        require(authMode in setOf("none", "token", "caller_jwt")) {
+            "backend auth must be 'none', 'token', or 'caller_jwt'"
+        }
+        val tokenEnv = text("bearer_token_env", "")
+        val tokenFile = text("bearer_token_file", "")
+        val bearerToken =
+            when (authMode) {
+                "none", "caller_jwt" -> {
+                    require(tokenEnv.isEmpty() && tokenFile.isEmpty()) {
+                        "backend bearer_token_env and bearer_token_file require auth='token'"
+                    }
+                    null
+                }
+                "token" -> {
+                    require((tokenEnv.isNotEmpty()) != (tokenFile.isNotEmpty())) {
+                        "backend auth='token' requires exactly one of bearer_token_env or bearer_token_file"
+                    }
+                    val raw =
+                        if (tokenEnv.isNotEmpty()) {
+                            System.getenv(tokenEnv)?.trim()
+                                ?: throw IllegalArgumentException(
+                                    "backend bearer_token_env '$tokenEnv' is not set",
+                                )
+                        } else {
+                            Files.readString(Path.of(tokenFile)).trim()
+                        }
+                    require(raw.isNotEmpty() && raw.none { it.isWhitespace() }) {
+                        "backend bearer token must be non-empty without whitespace"
+                    }
+                    raw
+                }
+                else -> error("unreachable")
+            }
         result[id] =
             HogliteBackend(
                 id = id,
@@ -2627,6 +2690,8 @@ private fun readBackends(
                 circuitFailureThreshold = threshold.toInt(),
                 circuitOpenMs = positive("circuit_open_ms", 5000),
                 maxConcurrentCalls = concurrentCalls.toInt(),
+                authMode = authMode,
+                bearerToken = bearerToken,
             )
     }
     return result

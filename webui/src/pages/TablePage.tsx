@@ -32,6 +32,7 @@ import { SkeletonBlock, SkeletonRows } from "../components/Skeleton";
 import { RemoteBadge, RemoteLine, StatsStateBadge } from "../components/badges";
 import { ClampedText } from "../components/ClampedText";
 import { CopyButton } from "../components/CopyButton";
+import { KindIcon } from "../components/KindIcon";
 import { PathCell } from "../components/PathCell";
 import { SnapshotId } from "../components/SnapshotId";
 import { decodePartition, decodeValue, type PartitionDecode } from "../lib/partitions";
@@ -1769,6 +1770,7 @@ export function TablePage() {
   return (
     <section>
       <h2>
+        <KindIcon kind="table" decorative />
         {table} <span className="subtle">table</span>
         {kind.remote && <> <RemoteBadge /></>}
         {snapshot !== undefined && (

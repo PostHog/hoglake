@@ -33,6 +33,9 @@ class CommitLockCallSitesTest {
 
     private val lockSql = "pg_advisory_" + "xact_lock"
     private val acquire = "acquireCatalog" + "CommitLock("
+    private val lockedWrite = "inLocked" + "Write("
+    private val writeBatchCall = "write" + "Batch("
+    private val inTransactionCall = "in" + "Transaction("
 
     private fun sources(): Sequence<Pair<String, List<String>>> =
         Files.walk(main).asSequence()
@@ -105,16 +108,64 @@ class CommitLockCallSitesTest {
         assertThat(sites).containsExactlyInAnyOrderElementsOf(EXPECTED.toList())
     }
 
+    @Test
+    fun `every MetadataDb commit-locked write passes the path written down for it`() {
+        val sites =
+            sources()
+                .filter { (file, _) -> !file.endsWith("db/MetadataDb.kt") }
+                .flatMap { (file, lines) ->
+                    val name = file.substringAfterLast('/').removeSuffix(".kt")
+                    val lockedSites =
+                        lines.withIndex()
+                            .filter { (_, l) -> isCode(l) && lockedWrite in l }
+                            .map { (i, _) ->
+                                val call = callText(lines, i, lockedWrite)
+                                val path =
+                                    Regex("""CommitLockPath\.(\w+)""").find(call)?.groupValues?.get(1)
+                                        ?: "<no path in: $call>"
+                                "$name.${enclosingFunction(lines, i)}[inLockedWrite]" to path
+                            }
+                    val commitLockArg = Regex("""\bcommitLock\s*=""")
+                    val batchSites =
+                        lines.withIndex()
+                            .filter { (_, l) -> isCode(l) && writeBatchCall in l }
+                            .mapNotNull { (i, _) ->
+                                val call = callText(lines, i, writeBatchCall)
+                                if (!commitLockArg.containsMatchIn(call)) return@mapNotNull null
+                                val path =
+                                    Regex("""CommitLockPath\.(\w+)""").find(call)?.groupValues?.get(1)
+                                        ?: "<no path in: $call>"
+                                "$name.${enclosingFunction(lines, i)}[writeBatch]" to path
+                            }
+                    val txSites =
+                        lines.withIndex()
+                            .filter { (_, l) -> isCode(l) && inTransactionCall in l }
+                            .mapNotNull { (i, _) ->
+                                val call = callText(lines, i, inTransactionCall)
+                                if (!commitLockArg.containsMatchIn(call)) return@mapNotNull null
+                                val path =
+                                    Regex("""CommitLockPath\.(\w+)""").find(call)?.groupValues?.get(1)
+                                        ?: "<no path in: $call>"
+                                "$name.${enclosingFunction(lines, i)}[inTransaction]" to path
+                            }
+                    (lockedSites + batchSites + txSites).asSequence()
+                }
+                .toList()
+                .sortedBy { it.first }
+        assertThat(sites).containsExactlyInAnyOrderElementsOf(EXPECTED_METADATA_DB.toList())
+    }
+
     /** The call starting on [line], to its closing parenthesis (it may wrap). */
     private fun callText(
         lines: List<String>,
         line: Int,
+        needle: String = acquire,
     ): String {
         val text = StringBuilder()
         var depth = 0
         var opened = false
         for (l in lines.drop(line)) {
-            val from = if (text.isEmpty()) l.indexOf(acquire) else 0
+            val from = if (text.isEmpty()) l.indexOf(needle) else 0
             for (c in l.substring(from)) {
                 text.append(c)
                 if (c == '(') {
@@ -153,18 +204,51 @@ class CommitLockCallSitesTest {
                 "CompactionService.commitGroup" to "COMPACTION",
                 "ExpiryService.advanceFloor" to "EXPIRY",
                 "RetirementService.batch" to "RETIREMENT",
-                "AlterService.alterTable" to "DDL",
-                "TableCreationService.publish" to "DDL",
                 "CatalogService.createNamespace" to "DDL",
                 "CatalogService.createTable" to "DDL",
+                "CatalogService.createOrReplaceTable" to "DDL",
                 "CatalogService.truncateTable" to "DDL",
                 "CatalogService.setNamespaceContainment" to "DDL",
                 "CatalogService.dropCatalog" to "DROP",
                 "CatalogService.dropNamespace" to "DROP",
                 "CatalogService.dropTable" to "DROP",
-                "ViewService.create" to "DDL",
-                "ViewService.drop" to "DROP",
-                "ViewService.rename" to "DDL",
+                "MetadataDb.acquireDdlCommitLock" to "DDL",
+                "MetadataDb.acquireDropCommitLock" to "DROP",
+                "MetadataDb.acquireCommitCommitLock" to "COMMIT",
+                "MetadataDb.acquireCompactionCommitLock" to "COMPACTION",
+                "MetadataDb.acquireExpiryCommitLock" to "EXPIRY",
+                "MetadataDb.acquireRetirementCommitLock" to "RETIREMENT",
+            )
+
+        /**
+         * `File.function[inLockedWrite|writeBatch]` -> the [CommitLockPath] it passes.
+         * Pins every commit-locked MetadataDb write site so removing or mislabelling
+         * `commitLock` on delegated services fails CI immediately.
+         */
+        val EXPECTED_METADATA_DB: List<Pair<String, String>> =
+            listOf(
+                "MetadataDbAlterBackend.alterTable[inLockedWrite]" to "DDL",
+                "MetadataDbAlterBackend.alterTable[writeBatch]" to "DDL",
+                "MetadataDbCatalogStore.createNamespace[writeBatch]" to "DDL",
+                "MetadataDbCatalogStore.createOrReplaceTable[writeBatch]" to "DDL",
+                "MetadataDbCatalogStore.dropCatalog[writeBatch]" to "DROP",
+                "MetadataDbCatalogStore.dropNamespace[writeBatch]" to "DROP",
+                "MetadataDbCatalogStore.dropTable[writeBatch]" to "DROP",
+                "MetadataDbCatalogStore.setNamespaceContainment[writeBatch]" to "DDL",
+                "MetadataDbCatalogStore.truncateTable[writeBatch]" to "DDL",
+                "MetadataDbCommitService.allocatedId[writeBatch]" to "COMMIT",
+                "MetadataDbCompactionBackend.guard[writeBatch]" to "COMPACTION",
+                "MetadataDbExpiryBackend.advanceFloor[writeBatch]" to "EXPIRY",
+                "MetadataDbHydratorBackend.hydrate[writeBatch]" to "COMMIT",
+                "MetadataDbRetirementBackend.retireBatch[writeBatch]" to "RETIREMENT",
+                "MetadataDbTableCreationBackend.publish[writeBatch]" to "DDL",
+                "MetadataDbTableCreationBackend.publishPg[inLockedWrite]" to "DDL",
+                "MetadataDbViewBackend.create[inLockedWrite]" to "DDL",
+                "MetadataDbViewBackend.create[writeBatch]" to "DDL",
+                "MetadataDbViewBackend.drop[inLockedWrite]" to "DROP",
+                "MetadataDbViewBackend.drop[writeBatch]" to "DROP",
+                "MetadataDbViewBackend.rename[inLockedWrite]" to "DDL",
+                "MetadataDbViewBackend.rename[writeBatch]" to "DDL",
             )
     }
 }

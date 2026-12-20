@@ -128,7 +128,8 @@ fun main(args: Array<String>) {
         if (cfg.apiEnabled) {
             "hoglake listening on :${cfg.port}"
         } else {
-            "hoglake worker-only listener on :${cfg.port} (API routes disabled)"
+            val service = cfg.maintenanceService?.loopName ?: "combined"
+            "hoglake worker-only listener on :${cfg.port} (API routes disabled, service=$service)"
         }
     }
     server.start(wait = true)

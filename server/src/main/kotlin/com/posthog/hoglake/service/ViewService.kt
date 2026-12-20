@@ -1,43 +1,33 @@
 package com.posthog.hoglake.service
 
-import com.posthog.hoglake.model.ChangeKind
+import com.posthog.hoglake.db.PostgresMetadataDb
 import com.posthog.hoglake.model.CommitResult
-import com.posthog.hoglake.model.HoglakeException
-import com.posthog.hoglake.model.NamespaceInfo
 import com.posthog.hoglake.model.ViewInfo
-import com.posthog.hoglake.observability.Audit
-import com.posthog.hoglake.persistence.CatalogRepo
-import com.posthog.hoglake.persistence.CommitLockPath
-import com.posthog.hoglake.persistence.Locks
-import com.posthog.hoglake.persistence.NamespaceRepo
-import com.posthog.hoglake.persistence.SnapshotRepo
-import com.posthog.hoglake.persistence.ViewRepo
-import org.jdbi.v3.core.Handle
+import com.posthog.hoglake.store.NamespaceFence
 import org.jdbi.v3.core.Jdbi
-import org.jdbi.v3.core.kotlin.inTransactionUnchecked
-import org.jdbi.v3.core.kotlin.withHandleUnchecked
 import java.util.UUID
 
 /**
- * View DDL + reads, following the CatalogService commit pattern: one
- * transaction that (1) takes the per-catalog commit lock, (2) allocates
- * the next snapshot off hog_catalog, (3) records the snapshot + typed
- * change row (view_created / view_dropped with object_id = view_id),
- * then (4) writes the hog_view row.
- *
- * The view SQL is stored VERBATIM: the server never parses, validates,
- * or rewrites it — it is an opaque string in the declared dialect,
- * interpreted only by the query engine that reads it back.
+ * PostgreSQL [ViewBackend] facade delegating view DDL and reads to
+ * [MetadataDbViewBackend] over [PostgresMetadataDb].
  */
 class ViewService(
-    private val jdbi: Jdbi,
+    jdbi: Jdbi,
     /**
      * HOGLAKE_REFUSE_COLLIDING_NAMES: where this service stages the
      * refusal of a name that collides with a live sibling after ASCII
      * case folding. See [CollidingNames].
      */
     internal val collidingNames: CollidingNames = CollidingNames(),
+    commitLockTimeoutMs: Long = 0,
 ) : ViewBackend {
+    private val delegate =
+        MetadataDbViewBackend(
+            db = PostgresMetadataDb(jdbi),
+            collidingNames = collidingNames,
+            commitLockTimeoutMs = commitLockTimeoutMs,
+        )
+
     override fun create(
         catalog: String,
         namespace: String,
@@ -49,125 +39,45 @@ class ViewService(
         replace: Boolean,
         expectedViewUuid: UUID?,
         expectedDialect: String?,
+        namespaceFence: NamespaceFence?,
     ): ViewInfo =
-        Audit.audited(
-            if (replace) "view_replace" else "view_create",
-            catalog,
-            "$namespace.$name",
-            detail = { "dialect=$dialect" },
-            actor = { author },
-            message = { message },
-        ) {
-            Identifiers.validate("view", name)
-            if (sql.isBlank()) throw HoglakeException.Validation("view sql must not be blank")
-            if (dialect.isBlank()) throw HoglakeException.Validation("view dialect must not be blank")
-            if (expectedViewUuid != null && !replace) {
-                throw HoglakeException.Validation("expected_view_uuid requires replace=true")
-            }
-            if (expectedDialect != null) {
-                if (!replace) throw HoglakeException.Validation("expected_dialect requires replace=true")
-                if (expectedDialect.isBlank()) throw HoglakeException.Validation("expected_dialect must not be blank")
-            }
-            jdbi.inTransactionUnchecked { h ->
-                val cat = requireCatalog(h, catalog)
-                Locks.acquireCatalogCommitLock(h, cat.catalogId, cat.name, CommitLockPath.DDL)
-                val ns = requireNamespace(h, cat.catalogId, catalog, namespace)
-                val existing =
-                    if (replace) {
-                        ViewRepo.findLiveByName(h, cat.catalogId, ns.namespaceId, ns.name, name)
-                    } else {
-                        null
-                    }
-                if (expectedViewUuid != null && existing?.viewUuid != expectedViewUuid) {
-                    throw HoglakeException.CommitConflict(
-                        "view '$namespace.$name' expected_view_uuid mismatch",
-                    )
-                }
-                if (expectedDialect != null &&
-                    existing != null &&
-                    !existing.dialect.equals(expectedDialect, ignoreCase = true)
-                ) {
-                    throw HoglakeException.CommitConflict(
-                        "view '$namespace.$name' has dialect '${existing.dialect}', not '$expectedDialect'",
-                    )
-                }
-                // Check against live views AND live tables (excluding only the view being replaced).
-                RelationNames.requireFree(
-                    h,
-                    cat.catalogId,
-                    cat.name,
-                    ns,
-                    name,
-                    CollidingNames.Kind.VIEW,
-                    collidingNames,
-                    selfViewId = existing?.viewId,
-                )
-                val alloc = CatalogRepo.allocateSnapshot(h, cat.catalogId)
-                SnapshotRepo.insert(h, cat.catalogId, alloc.snapshotId, alloc.schemaVersion, author, message)
-                if (existing != null) {
-                    SnapshotRepo.insertChange(
-                        h,
-                        cat.catalogId,
-                        alloc.snapshotId,
-                        ChangeKind.VIEW_DROPPED,
-                        existing.viewId,
-                    )
-                    ViewRepo.endLive(h, cat.catalogId, existing.viewId, alloc.snapshotId)
-                }
-                val viewId = ViewRepo.allocateViewId(h, cat.catalogId)
-                SnapshotRepo.insertChange(
-                    h,
-                    cat.catalogId,
-                    alloc.snapshotId,
-                    ChangeKind.VIEW_CREATED,
-                    viewId,
-                )
-                val viewUuid =
-                    ViewRepo.insert(
-                        h,
-                        cat.catalogId,
-                        viewId,
-                        ns.namespaceId,
-                        name,
-                        dialect,
-                        sql,
-                        alloc.snapshotId,
-                    )
-                ViewInfo(
-                    viewId = viewId,
-                    viewUuid = viewUuid,
-                    namespace = ns.name,
-                    name = name,
-                    dialect = dialect,
-                    sql = sql,
-                )
-            }
-        }
+        delegate.create(
+            catalog = catalog,
+            namespace = namespace,
+            name = name,
+            sql = sql,
+            dialect = dialect,
+            author = author,
+            message = message,
+            replace = replace,
+            expectedViewUuid = expectedViewUuid,
+            expectedDialect = expectedDialect,
+            namespaceFence = namespaceFence,
+        )
 
     override fun get(
         catalog: String,
         namespace: String,
         name: String,
-    ): ViewInfo =
-        jdbi.withHandleUnchecked { h ->
-            val cat = requireCatalog(h, catalog)
-            val ns = requireNamespace(h, cat.catalogId, catalog, namespace)
-            ViewRepo.findLiveByName(h, cat.catalogId, ns.namespaceId, ns.name, name)
-                ?: throw HoglakeException.NotFound(
-                    "view '$namespace.$name' in catalog '$catalog'",
-                )
-        }
+        namespaceFence: NamespaceFence?,
+        maxResponseBytes: Int?,
+    ): ViewInfo = delegate.get(catalog, namespace, name, namespaceFence, maxResponseBytes)
 
     /** Live views in the namespace, ordered by name. */
     override fun list(
         catalog: String,
         namespace: String,
-    ): List<ViewInfo> =
-        jdbi.withHandleUnchecked { h ->
-            val cat = requireCatalog(h, catalog)
-            val ns = requireNamespace(h, cat.catalogId, catalog, namespace)
-            ViewRepo.listLive(h, cat.catalogId, ns.namespaceId, ns.name)
-        }
+        namespaceFence: NamespaceFence?,
+    ): List<ViewInfo> = delegate.list(catalog, namespace, namespaceFence)
+
+    override fun listPage(
+        catalog: String,
+        namespace: String,
+        after: String?,
+        limit: Int,
+        namespaceFence: NamespaceFence?,
+        maxResponseBytes: Int?,
+    ): ViewPage = delegate.listPage(catalog, namespace, after, limit, namespaceFence, maxResponseBytes)
 
     override fun drop(
         catalog: String,
@@ -175,38 +85,9 @@ class ViewService(
         name: String,
         author: String?,
         message: String?,
-    ): CommitResult =
-        Audit.audited(
-            "view_drop",
-            catalog,
-            "$namespace.$name",
-            detail = { "snapshot=${it.snapshotId}" },
-            actor = { author },
-            message = { message },
-        ) {
-            requireOperationMetadata(author, message)
-            jdbi.inTransactionUnchecked { h ->
-                val cat = requireCatalog(h, catalog)
-                Locks.acquireCatalogCommitLock(h, cat.catalogId, cat.name, CommitLockPath.DROP)
-                val ns = requireNamespace(h, cat.catalogId, catalog, namespace)
-                val view =
-                    ViewRepo.findLiveByName(h, cat.catalogId, ns.namespaceId, ns.name, name)
-                        ?: throw HoglakeException.NotFound(
-                            "view '$namespace.$name' in catalog '$catalog'",
-                        )
-                val alloc = CatalogRepo.allocateSnapshot(h, cat.catalogId)
-                SnapshotRepo.insert(h, cat.catalogId, alloc.snapshotId, alloc.schemaVersion, author, message)
-                SnapshotRepo.insertChange(
-                    h,
-                    cat.catalogId,
-                    alloc.snapshotId,
-                    ChangeKind.VIEW_DROPPED,
-                    view.viewId,
-                )
-                ViewRepo.endLive(h, cat.catalogId, view.viewId, alloc.snapshotId)
-                CommitResult(snapshotId = alloc.snapshotId, schemaVersion = alloc.schemaVersion)
-            }
-        }
+        expectedViewUuid: UUID?,
+        namespaceFence: NamespaceFence?,
+    ): CommitResult = delegate.drop(catalog, namespace, name, author, message, expectedViewUuid, namespaceFence)
 
     override fun rename(
         catalog: String,
@@ -215,90 +96,7 @@ class ViewService(
         newName: String,
         author: String?,
         message: String?,
-    ): ViewInfo =
-        Audit.audited(
-            "view_rename",
-            catalog,
-            "$namespace.$name",
-            detail = { "new_name=$newName" },
-            actor = { author },
-            message = { message },
-        ) {
-            Identifiers.validate("view", newName)
-            jdbi.inTransactionUnchecked { h ->
-                val cat = requireCatalog(h, catalog)
-                Locks.acquireCatalogCommitLock(h, cat.catalogId, cat.name, CommitLockPath.DDL)
-                val ns = requireNamespace(h, cat.catalogId, catalog, namespace)
-                val view =
-                    ViewRepo.findLiveByName(h, cat.catalogId, ns.namespaceId, ns.name, name)
-                        ?: throw HoglakeException.NotFound(
-                            "view '$namespace.$name' in catalog '$catalog'",
-                        )
-                if (view.name == newName) {
-                    return@inTransactionUnchecked view
-                }
-                RelationNames.requireFree(
-                    h,
-                    cat.catalogId,
-                    cat.name,
-                    ns,
-                    newName,
-                    CollidingNames.Kind.VIEW,
-                    collidingNames,
-                    selfViewId = view.viewId,
-                )
-                val alloc = CatalogRepo.allocateSnapshot(h, cat.catalogId)
-                SnapshotRepo.insert(h, cat.catalogId, alloc.snapshotId, alloc.schemaVersion, author, message)
-                SnapshotRepo.insertChange(
-                    h,
-                    cat.catalogId,
-                    alloc.snapshotId,
-                    ChangeKind.VIEW_DROPPED,
-                    view.viewId,
-                )
-                ViewRepo.endLive(h, cat.catalogId, view.viewId, alloc.snapshotId)
-                val newViewId = ViewRepo.allocateViewId(h, cat.catalogId)
-                SnapshotRepo.insertChange(
-                    h,
-                    cat.catalogId,
-                    alloc.snapshotId,
-                    ChangeKind.VIEW_CREATED,
-                    newViewId,
-                )
-                val newViewUuid =
-                    ViewRepo.insert(
-                        h,
-                        cat.catalogId,
-                        newViewId,
-                        ns.namespaceId,
-                        newName,
-                        view.dialect,
-                        view.sql,
-                        alloc.snapshotId,
-                    )
-                ViewInfo(
-                    viewId = newViewId,
-                    viewUuid = newViewUuid,
-                    namespace = ns.name,
-                    name = newName,
-                    dialect = view.dialect,
-                    sql = view.sql,
-                )
-            }
-        }
-
-    private fun requireCatalog(
-        h: Handle,
-        name: String,
-    ) = CatalogRepo.findByName(h, name)
-        ?: throw HoglakeException.NotFound("catalog '$name'")
-
-    private fun requireNamespace(
-        h: Handle,
-        catalogId: Long,
-        catalog: String,
-        name: String,
-    ): NamespaceInfo =
-        NamespaceRepo.findLiveByName(h, catalogId, name)
-            ?: throw HoglakeException.NotFound("namespace '$name' in catalog '$catalog'")
+        namespaceFence: NamespaceFence?,
+        maxResponseBytes: Int?,
+    ): ViewInfo = delegate.rename(catalog, namespace, name, newName, author, message, namespaceFence, maxResponseBytes)
 }

@@ -788,4 +788,45 @@ class TableCreationIntegrationTest {
         }
         assertThat(catalogs.tableWithExactTotals(catalog, "test", "target").recordCount).isEqualTo(7)
     }
+
+    @Test
+    fun `publish records durable rejection before deeper path containment check when target exists`() {
+        val catalog = catalog()
+        val prepared = creations.prepare(catalog, UUID.randomUUID(), definition)
+        catalogs.createTable(catalog, "test", "target", definition.columns)
+        val escapedPathFile =
+            FileRegistration(
+                path = "${prepared.writePath}../escape.parquet",
+                recordCount = 1,
+                fileSizeBytes = 100,
+                footerSize = 12,
+            )
+
+        val rejected = creations.publish(catalog, prepared.operationId, listOf(escapedPathFile))
+
+        assertThat(rejected.state).isEqualTo("rejected")
+        assertThat(rejected.reason).isEqualTo("target_exists")
+        assertThat(creations.status(catalog, prepared.operationId).state).isEqualTo("rejected")
+    }
+
+    @Test
+    fun `publish refuses traversal path escaping write_path when no conflicting target exists`() {
+        val catalog = catalog()
+        val prepared = creations.prepare(catalog, UUID.randomUUID(), definition)
+        val escapedPathFile =
+            FileRegistration(
+                path = "${prepared.writePath}../other-table/part.parquet",
+                recordCount = 1,
+                fileSizeBytes = 100,
+                footerSize = 12,
+            )
+
+        assertThatThrownBy {
+            creations.publish(catalog, prepared.operationId, listOf(escapedPathFile))
+        }.isInstanceOf(HoglakeException.Validation::class.java)
+            .hasMessageContaining(prepared.writePath)
+
+        assertThat(catalogs.listTables(catalog, "test")).isEmpty()
+        assertThat(creations.status(catalog, prepared.operationId).state).isEqualTo("prepared")
+    }
 }

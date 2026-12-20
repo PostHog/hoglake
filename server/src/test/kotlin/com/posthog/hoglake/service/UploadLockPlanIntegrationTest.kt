@@ -16,10 +16,11 @@ import java.util.UUID
 
 /**
  * The plans of the statements that lock claim rows in `upload_id` order
- * ([UploadService.LOCK_OWNER_CLAIMS_SQL], [UploadService.LOCK_OWNER_PATHS_SQL]
- * and [UploadService.REGISTER_CLAIMS_SQL]) and of the UPDATEs that then
- * change the locked rows ([UploadService.RENEW_SQL] and
- * [UploadService.ABANDON_SQL]).
+ * ([MetadataDbUploadBackend.PG_LOCK_OWNER_CLAIMS_SQL],
+ * [MetadataDbUploadBackend.PG_LOCK_OWNER_PATHS_SQL] and
+ * [UploadService.REGISTER_CLAIMS_SQL]) and of the UPDATEs that then change
+ * the locked rows ([MetadataDbUploadBackend.PG_RENEW_SQL] and
+ * [MetadataDbUploadBackend.PG_ABANDON_SQL]).
  *
  * The fixture is a `hog_upload` shaped like a long-lived catalog's, whose
  * claims are never deleted: the registered claims of finished operations,
@@ -166,7 +167,10 @@ class UploadLockPlanIntegrationTest {
 
     @Test
     fun `renew locks the claims of its owner through the owner index`() {
-        val plan = plan(UploadService.LOCK_OWNER_CLAIMS_SQL) { it.bind("catalog", catalogId).bind("owner", owner) }
+        val plan =
+            plan(MetadataDbUploadBackend.PG_LOCK_OWNER_CLAIMS_SQL) {
+                it.bind("catalog", catalogId).bind("owner", owner)
+            }
         assertLocksInIdOrder(plan)
         assertBuffers(plan, "Index Scan using hog_upload_owner", BUFFERS_OWNER_SCAN)
         assertBuffers(plan, "LockRows", BUFFERS_LOCK)
@@ -175,7 +179,7 @@ class UploadLockPlanIntegrationTest {
     @Test
     fun `abandon locks the claims of its paths through an index`() {
         val plan =
-            plan(UploadService.LOCK_OWNER_PATHS_SQL) {
+            plan(MetadataDbUploadBackend.PG_LOCK_OWNER_PATHS_SQL) {
                 it.bind("catalog", catalogId).bind("owner", owner).bindArray("paths", String::class.java, paths)
             }
         assertLocksInIdOrder(plan)
@@ -196,7 +200,7 @@ class UploadLockPlanIntegrationTest {
 
     @Test
     fun `renew and abandon update the locked claims through the primary key`() {
-        for (sql in listOf(UploadService.RENEW_SQL, UploadService.ABANDON_SQL)) {
+        for (sql in listOf(MetadataDbUploadBackend.PG_RENEW_SQL, MetadataDbUploadBackend.PG_ABANDON_SQL)) {
             val plan = plan(sql) { it.bind("catalog", catalogId).bindArray("ids", UUID::class.java, ids) }
             assertReadsOnlyItsRows(plan)
             assertThat(plan).describedAs(plan).containsPattern("""Index Cond: \(.*upload_id = ANY""")

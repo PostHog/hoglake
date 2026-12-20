@@ -8,6 +8,10 @@ import com.posthog.hoglake.model.HoglakeException
 import com.posthog.hoglake.model.MAX_COLUMN_NESTING_DEPTH
 import com.posthog.hoglake.model.PartitionFieldDef
 import com.posthog.hoglake.model.Transform
+import com.posthog.hoglake.persistence.CatalogRepo
+import com.posthog.hoglake.persistence.CommitLockPath
+import com.posthog.hoglake.persistence.Locks
+import com.posthog.hoglake.persistence.NamespaceRepo
 import com.posthog.hoglake.testing.PgTestSupport
 import org.assertj.core.api.Assertions.assertThat
 import org.assertj.core.api.Assertions.assertThatThrownBy
@@ -17,6 +21,9 @@ import org.junit.jupiter.api.AfterAll
 import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.TestInstance
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
@@ -1480,5 +1487,99 @@ class AlterServiceIntegrationTest {
         assertThat(snap.changes).hasSize(1)
         assertThat(snap.changes.single().kind).isEqualTo(ChangeKind.TABLE_ALTERED)
         assertThat(snap.changes.single().objectId).isEqualTo(info.tableId)
+    }
+
+    @Test
+    fun `concurrent alters on the same table serialize cleanly under the commit lock`() {
+        val (cat, ns) = fixture()
+        val before = catalogs.getCatalog(cat)
+        val initialMaxFieldId = catalogs.getTable(cat, ns, "t").columns.maxOf { it.fieldId }
+        val n = 6
+        val ready = CountDownLatch(n)
+        val go = CountDownLatch(1)
+        val pool = Executors.newFixedThreadPool(n)
+        try {
+            val futures =
+                (0 until n).map { i ->
+                    pool.submit<Long> {
+                        ready.countDown()
+                        assertThat(go.await(10, TimeUnit.SECONDS)).isTrue()
+                        alter.alterTable(
+                            cat,
+                            ns,
+                            "t",
+                            listOf(AlterOp.AddColumn(ColumnDef("c_$i", ColType.STRING))),
+                        ).readSnapshotId
+                    }
+                }
+            assertThat(ready.await(10, TimeUnit.SECONDS)).isTrue()
+            go.countDown()
+            val snapIds = futures.map { it.get(30, TimeUnit.SECONDS) }
+            assertThat(snapIds.distinct()).hasSize(n)
+        } finally {
+            pool.shutdownNow()
+        }
+
+        val after = catalogs.getCatalog(cat)
+        assertThat(after.headSnapshotId).isEqualTo(before.headSnapshotId + n)
+        assertThat(after.schemaVersion).isEqualTo(before.schemaVersion + n)
+        val info = catalogs.getTable(cat, ns, "t")
+        val added = info.columns.filter { it.def.name.startsWith("c_") }
+        assertThat(added.map { it.def.name }).containsExactlyInAnyOrderElementsOf((0 until n).map { "c_$it" })
+        assertThat(added.map { it.fieldId }.sorted())
+            .containsExactlyElementsOf((1L..n.toLong()).map { initialMaxFieldId + it })
+    }
+
+    @Test
+    fun `alter queued behind catalog drop and recreate fails with 404`() {
+        val raceCat = "alter-drop-recreate"
+        catalogs.createCatalog(raceCat, "s3://bucket/$raceCat")
+        catalogs.createNamespace(raceCat, "ns")
+        catalogs.createTable(raceCat, "ns", "t", listOf(idCol, nameCol))
+        val oldCatId = catalogs.getCatalog(raceCat).catalogId
+        val executor = Executors.newSingleThreadExecutor()
+        try {
+            db.jdbi.open().use { holder ->
+                holder.begin()
+                Locks.acquireCatalogCommitLock(holder, oldCatId, raceCat, CommitLockPath.DROP)
+                val queued =
+                    executor.submit<com.posthog.hoglake.model.TableInfo> {
+                        alter.alterTable(
+                            raceCat,
+                            "ns",
+                            "t",
+                            listOf(AlterOp.AddColumn(ColumnDef("extra", ColType.STRING))),
+                        )
+                    }
+                val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+                var queuedOnLock = false
+                while (System.nanoTime() < deadline) {
+                    val waiting =
+                        db.jdbi.withHandleUnchecked { h ->
+                            h.createQuery(
+                                "SELECT COUNT(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted",
+                            ).mapTo(Int::class.java).one()
+                        }
+                    if (waiting > 0) {
+                        queuedOnLock = true
+                        break
+                    }
+                    Thread.sleep(10)
+                }
+                assertThat(queuedOnLock).isTrue()
+
+                holder.createUpdate("DELETE FROM hog_catalog WHERE catalog_id = :cid")
+                    .bind("cid", oldCatId).execute()
+                val newCat = CatalogRepo.insert(holder, raceCat, "s3://bucket/$raceCat-new")
+                NamespaceRepo.insert(holder, newCat.catalogId, 1L, "ns")
+                holder.commit()
+
+                assertThat(newCat.catalogId).isNotEqualTo(oldCatId)
+                assertThatThrownBy { queued.get(10, TimeUnit.SECONDS) }
+                    .hasCauseInstanceOf(HoglakeException.NotFound::class.java)
+            }
+        } finally {
+            executor.shutdownNow()
+        }
     }
 }

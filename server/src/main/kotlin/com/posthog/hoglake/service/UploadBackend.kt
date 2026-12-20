@@ -1,5 +1,6 @@
 package com.posthog.hoglake.service
 
+import com.posthog.hoglake.store.NamespaceFence
 import java.util.UUID
 
 /**
@@ -18,6 +19,7 @@ interface UploadBackend {
         owner: UUID,
         prefix: String,
         kind: String,
+        namespaceFence: NamespaceFence? = null,
     ): UploadClaim
 
     fun renew(

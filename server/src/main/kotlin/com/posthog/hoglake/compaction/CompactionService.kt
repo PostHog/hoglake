@@ -1062,10 +1062,10 @@ data class CompactionPlan(
      * [bucketsAvailable] the sample offered.
      *
      * Read the pair together: `considered` well under `available` on
-     * every sweep means the candidate budget is the binding constraint
-     * and the table's other buckets wait their turn (which is correct,
-     * and is why the sample is ordered by debt), while `considered` ==
-     * `available` means the plan saw the whole table.
+     * every sweep means a fetch budget (`candidateBudget`, `bucketLimit`,
+     * or `groupBudget`) is the binding constraint and the table's other
+     * buckets wait their turn across sweeps or sibling pods, while
+     * `considered` == `available` means the plan saw the whole table.
      */
     val bucketsConsidered: Long = 0,
     /**
@@ -1377,6 +1377,10 @@ class CompactionService(
             executor.appendFloorBytes = value
         }
 
+    /** Test seam for phase (a)'s per-bucket and cumulative in-tx packing caps. */
+    internal var maxInTxPackBucketRows: Int = MAX_IN_TX_PACK_BUCKET_ROWS
+    internal var maxInTxPackRows: Int = MAX_IN_TX_PACK_ROWS
+
     /** Public metadata-only planning for one table (also the test surface). */
     fun planTable(
         catalog: String,
@@ -1572,6 +1576,7 @@ class CompactionService(
         namespace: String,
         table: String,
         cfg: CompactionConfig,
+        maxGroups: Int? = null,
     ): CandidateFetch {
         val ctx = tableContext(h, catalog, namespace, table, cfg)
         // THE TARGET, FOR EVERY TABLE. A sorted table's candidates used to
@@ -1617,15 +1622,61 @@ class CompactionService(
         // N rows cannot be spent by more than N/minInputFiles useful
         // buckets.
         val bucketLimit = maxOf(1, candidateBudget / cfg.minInputFiles)
+        // For execution sweeps (`maxGroups != null`), stop probing once this
+        // pod's rotated slice has yielded enough FREE, ADMISSIBLE groups to
+        // fill the run's headroom (`candidateHeadroom * maxGroups`). Without a
+        // group bound, a table with thousands of small-file-count buckets
+        // (e.g. ~8 files/bucket across 2,100 buckets -> ~14k files < 50k
+        // maxCandidates) makes every pod probe every unclaimed bucket in the
+        // table, nullifying `rotated()`'s per-pod slice spread, resetting the
+        // cursor back to its start, and sending all replicas after the same
+        // top groups in `pack()`. Metadata previews (`planTable`, `maxGroups ==
+        // null`) stay unbounded by group count so debt-parity callers still see
+        // the full candidate budget even when `maxGroupsPerRun` is small.
+        val minRunGroups = maxGroups?.let { maxOf(1, it).toLong() }
+        val groupBudget = minRunGroups?.let { cfg.candidateHeadroom.toLong() * it }
+        val minFollowUpBatch =
+            if (minRunGroups != null && groupBudget != null) {
+                minOf(minRunGroups, maxOf(1L, groupBudget / 4))
+            } else {
+                1L
+            }
+        val bucketPacker = groupBudget?.let { executor.BucketPacker(ctx, cfg, budget, recordRefusals = false) }
         val held = liveBucketClaims(h, ctx, cfg)
         val byBucket = LinkedHashMap<Bucket, List<CompactionCandidate>>()
         val markable = HashSet<Bucket>()
         var fetched = 0L
         var considered = 0L
         var skipped = 0L
+        var freeGroupsFound = 0L
+        var inTxPackedRows = 0
+        var packCapReached = false
+        val uncheckedGroups = mutableListOf<CompactionGroup>()
         var truncated = false
+
+        fun flushUncheckedGroups() {
+            if (uncheckedGroups.isEmpty()) return
+            val claimedIds =
+                if (!cfg.claimsEnabled) {
+                    emptySet()
+                } else {
+                    val fileIds = uncheckedGroups.flatMapTo(LinkedHashSet()) { g -> g.files.map { it.dataFileId } }
+                    liveClaimedFileIdsIn(h, ctx, cfg, fileIds.toList())
+                }
+            freeGroupsFound +=
+                if (claimedIds.isEmpty()) {
+                    uncheckedGroups.size
+                } else {
+                    uncheckedGroups.count { g -> g.files.none { it.dataFileId in claimedIds } }
+                }
+            uncheckedGroups.clear()
+        }
+
         for (bucket in rotated(ctx, sampled)) {
-            if (fetched >= candidateBudget || considered >= bucketLimit) {
+            if (fetched >= candidateBudget ||
+                considered >= bucketLimit ||
+                (groupBudget != null && (freeGroupsFound >= groupBudget || packCapReached))
+            ) {
                 truncated = true
                 break
             }
@@ -1649,7 +1700,47 @@ class CompactionService(
             if (rows.size > room) truncated = true else markable += bucket.bucket
             val taken = if (rows.size > room) rows.subList(0, room) else rows
             fetched += taken.size
-            if (taken.isNotEmpty()) byBucket[bucket.bucket] = taken
+            if (taken.isNotEmpty()) {
+                byBucket[bucket.bucket] = taken
+                // Bound in-transaction JVM packing work strictly so an
+                // expensive bucket (e.g. one just below `candidateBudget`, or
+                // with variant layout borrowing) cannot stall an open
+                // PostgreSQL snapshot against `idle_in_transaction_session_timeout`.
+                // Claim overlap is checked in batches via a scoped SQL
+                // intersection only once enough unchecked groups accumulate
+                // (at least `max(minFollowUpBatch, remaining)` so a stretch of
+                // claimed buckets cannot degrade to one claim scan per bucket),
+                // and sweeps that skip every bucket via markers decode zero
+                // claimed file ids.
+                if (minRunGroups != null &&
+                    groupBudget != null &&
+                    bucketPacker != null &&
+                    fetched < candidateBudget &&
+                    considered < bucketLimit
+                ) {
+                    if (taken.size > maxInTxPackBucketRows) {
+                        // Single oversized bucket: defer its packing to phase
+                        // (b) without exhausting the cumulative cap or cutting
+                        // short a sweep whose verified work is still below
+                        // `minRunGroups`.
+                    } else if (inTxPackedRows + taken.size <= maxInTxPackRows) {
+                        inTxPackedRows += taken.size
+                        uncheckedGroups += bucketPacker.packBucket(bucket.bucket, taken)
+                        val needed = maxOf(minFollowUpBatch, groupBudget - freeGroupsFound)
+                        if (uncheckedGroups.size >= needed) {
+                            flushUncheckedGroups()
+                        }
+                    } else {
+                        // Cumulative packing cap reached: flush what we packed
+                        // and stop probing only once verified free work can
+                        // fill the run (`freeGroupsFound >= minRunGroups`),
+                        // preserving rotated slices without under-filling a
+                        // sweep when earlier buckets were claimed or refused.
+                        flushUncheckedGroups()
+                        if (freeGroupsFound >= minRunGroups) packCapReached = true
+                    }
+                }
+            }
             rememberCursor(ctx, bucket)
         }
         return CandidateFetch(
@@ -1696,26 +1787,45 @@ class CompactionService(
      * a marker, and a sibling configured differently is a mixed fleet the
      * README tells operators not to run.
      */
-    private fun liveBucketClaims(
+    private fun <T> runClaimRead(
         h: Handle,
         ctx: TableContext,
         cfg: CompactionConfig,
-    ): Set<String> {
-        if (!cfg.claimsEnabled) return emptySet()
+        empty: T,
+        read: () -> T,
+    ): T {
+        if (!cfg.claimsEnabled) return empty
         h.savepoint(BUCKET_CLAIM_SAVEPOINT)
         return try {
-            CompactionClaimRepo.liveBucketKeys(h, ctx.catalogId, ctx.tableId).also {
-                h.releaseSavepoint(BUCKET_CLAIM_SAVEPOINT)
-            }
+            read().also { h.releaseSavepoint(BUCKET_CLAIM_SAVEPOINT) }
         } catch (e: Exception) {
             h.rollbackToSavepoint(BUCKET_CLAIM_SAVEPOINT)
             log.warn(e) {
                 "compaction bucket-claim read failed for ${ctx.namespace}.${ctx.table}; " +
                     "probing every bucket (a claim is an optimization)"
             }
-            emptySet()
+            empty
         }
     }
+
+    private fun liveBucketClaims(
+        h: Handle,
+        ctx: TableContext,
+        cfg: CompactionConfig,
+    ): Set<String> =
+        runClaimRead(h, ctx, cfg, emptySet()) {
+            CompactionClaimRepo.liveBucketKeys(h, ctx.catalogId, ctx.tableId)
+        }
+
+    private fun liveClaimedFileIdsIn(
+        h: Handle,
+        ctx: TableContext,
+        cfg: CompactionConfig,
+        fileIds: List<Long>,
+    ): Set<Long> =
+        runClaimRead(h, ctx, cfg, emptySet()) {
+            CompactionClaimRepo.liveClaimedFileIdsIn(h, ctx.catalogId, ctx.tableId, fileIds)
+        }
 
     /** One sampled bucket and the debt the sample credits it with. */
     private data class SampledBucket(
@@ -3696,12 +3806,20 @@ class CompactionService(
                             namespace: String,
                             table: String,
                             cfg: CompactionConfig,
+                        ): CandidateFetch = fetch(catalog, namespace, table, cfg, maxGroups = null)
+
+                        override fun fetch(
+                            catalog: String,
+                            namespace: String,
+                            table: String,
+                            cfg: CompactionConfig,
+                            maxGroups: Int?,
                         ): CandidateFetch =
                             h.inTransaction<CandidateFetch, Exception> {
                                 h.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
                                 h.execute("SET LOCAL statement_timeout = '${cfg.planStatementTimeoutMs}ms'")
                                 beforeFetch(h)
-                                fetchCandidates(h, catalog, namespace, table, cfg)
+                                fetchCandidates(h, catalog, namespace, table, cfg, maxGroups)
                             }
 
                         override fun liveClaimedFileIds(ctx: TableContext): Set<Long> =
@@ -3865,6 +3983,21 @@ class CompactionService(
          * toward its 200,000 ceiling.
          */
         const val MAX_NEW_BUCKETS = 50_000
+
+        /**
+         * Maximum candidate rows in ONE bucket that phase (a) will pack inside
+         * the read transaction to update `freeGroupsFound`. Larger buckets are
+         * deferred to phase (b) outside the transaction so a single expensive
+         * bucket cannot hold the PostgreSQL snapshot open past
+         * `idle_in_transaction_session_timeout`.
+         */
+        internal const val MAX_IN_TX_PACK_BUCKET_ROWS = 2_048
+
+        /**
+         * Cumulative candidate rows phase (a) may pack inside one table plan's
+         * read transaction before deferring remaining buckets to phase (b).
+         */
+        internal const val MAX_IN_TX_PACK_ROWS = 8_192
 
         /**
          * [candidateSql]'s `verifiedOnly` fragment: the per-value mount

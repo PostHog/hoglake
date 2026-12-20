@@ -1,5 +1,9 @@
 package com.posthog.hoglake.hoglite
 
+import com.posthog.hoglake.db.HogliteMetadataDb
+import com.posthog.hoglake.model.CatalogInfo
+import com.posthog.hoglake.service.CollidingNames
+import com.posthog.hoglake.store.MetadataDbCatalogStore
 import com.posthog.hoglake.testing.TestImages
 import org.junit.jupiter.api.Assumptions.assumeTrue
 import org.testcontainers.containers.MinIOContainer
@@ -33,9 +37,12 @@ internal class HogliteConformanceEngine(private val authArgs: List<String> = emp
     private var process: Process? = null
     private lateinit var builder: ProcessBuilder
     private var port: Int = 0
+    val baseUrl: String get() = "http://127.0.0.1:$port"
     lateinit var client: HogliteClient
         private set
-    lateinit var store: HogliteCatalogStore
+    lateinit var db: HogliteMetadataDb
+        private set
+    lateinit var store: MetadataDbCatalogStore
         private set
 
     init {
@@ -74,7 +81,8 @@ internal class HogliteConformanceEngine(private val authArgs: List<String> = emp
         process = builder.start()
         awaitStarted(log)
         client = HogliteClient(standardUrl = url(), sleeper = {})
-        store = HogliteCatalogStore(client, TENANTS)
+        db = HogliteMetadataDb(client, TENANTS)
+        store = createStore(client, TENANTS, dataPathTemplate = DATA_PATH_TEMPLATE)
     }
 
     /** Abrupt owner loss and a fresh local directory: recovery must read durable S3 state. */
@@ -88,7 +96,8 @@ internal class HogliteConformanceEngine(private val authArgs: List<String> = emp
         builder.command(args).redirectOutput(log)
         process = builder.start()
         awaitStarted(log)
-        store = HogliteCatalogStore(client, TENANTS)
+        db = HogliteMetadataDb(client, TENANTS)
+        store = createStore(client, TENANTS, dataPathTemplate = DATA_PATH_TEMPLATE)
     }
 
     private fun awaitStarted(log: File) {
@@ -145,9 +154,53 @@ internal class HogliteConformanceEngine(private val authArgs: List<String> = emp
     companion object {
         const val ENGINE_BUCKET = "hoglite-it"
         const val DATA_BUCKET = "hoglake-it"
+        const val DATA_PATH_TEMPLATE = "s3://$DATA_BUCKET/{catalog}"
 
         /** One tenant per catalog name. The live tests use unique names. */
         val TENANTS = HogliteTenantResolver { catalog -> "it-$catalog" }
+
+        /** Build a converged [MetadataDbCatalogStore] backed by [client]. */
+        fun createStore(
+            client: HogliteClient,
+            tenants: HogliteTenantResolver = TENANTS,
+            dataPathTemplate: String? = null,
+            peerCatalogs: () -> List<CatalogInfo> = { emptyList() },
+            collidingNames: CollidingNames = CollidingNames(),
+            operatorAuthority: Boolean = true,
+            autoMigrate: Boolean = true,
+            refuseBlindPartitionedAppends: Boolean = false,
+        ): MetadataDbCatalogStore {
+            val db =
+                if (autoMigrate) {
+                    HogliteMetadataDb(client, tenants)
+                } else {
+                    HogliteMetadataDb(client, tenants, migratedTenants = null)
+                }
+            val resolver: ((String, com.posthog.hoglake.persistence.MetadataDbCatalogReader.CatalogRow) -> String)? =
+                dataPathTemplate?.let { tmpl ->
+                    { catalog, row ->
+                        HogliteDataPath.resolveForSurface(
+                            catalog = catalog,
+                            cat = row,
+                            template = tmpl,
+                            surface = "test",
+                        )
+                    }
+                }
+            return MetadataDbCatalogStore(
+                db = db,
+                lifecycle =
+                    HogliteCatalogLifecycle(
+                        db = db,
+                        peerCatalogs = peerCatalogs,
+                        operatorAuthority = operatorAuthority,
+                        dataPathTemplate = dataPathTemplate,
+                    ),
+                collidingNames = collidingNames,
+                refuseBlindPartitionedAppends = refuseBlindPartitionedAppends,
+                resolveExpectedDataPath = resolver,
+            )
+        }
 
         /** A catalog name that no other test in the run uses. */
         fun uniqueName(prefix: String): String = prefix + UUID.randomUUID().toString().replace("-", "")

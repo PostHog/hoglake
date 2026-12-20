@@ -1217,25 +1217,27 @@ The drain checks live and historical file references and active uploads.
 It uses the server's object-store configuration, as PostgreSQL cleanup does.
 Per-call AWS identity remains separate work. Hoglite has no cleanup loop,
 catalog registry, or loop lease.
-Cleanup acts only on the catalog's trusted `data_path` (the tenant manifest's,
-served in `X-Hoglite-Data-Path`; see the top-level README). A legacy catalog,
-one whose tenant was created before hoglite held the field, answers 409
-`data_path_unverified` to it, so its removal queue never drains and a drop
-with removals queued is refused as `removals_pending` for good (the refusal
-says so). Such catalogs exist in dev only, none in prod; the procedure is to
-drop and recreate them (below). A legacy catalog with nothing queued drops as
-any other. Until then its reads and commits are bounded by its writable
-`meta.data_path` row alone: a tenant writer who rewrites the row can register
-another catalog's objects as this catalog's live files, and its scans and
-listings serve those paths; nothing deletes or rewrites them (cleanup and
-compaction refuse the catalog).
-With `HOGLAKE_HOGLITE_DATA_PATH_TEMPLATE` set, cleanup, compaction and the
-hydrator also require the trusted `data_path` to be the catalog's placement
-under the template: both must agree. A catalog whose manifest holds another
-prefix (created before the template) is refused by each, audited
-(`data_path_placement_mismatch`) and counted
-(`hoglake_hoglite_data_path_placement_mismatch_total{catalog,surface}`); a
-legacy catalog is still 409 `data_path_unverified`, template or not.
+Cleanup acts only on the catalog's trusted `data_path`. New catalog creation
+sends `data_path` in the tenant PUT body: legacy engines persist it in the
+tenant manifest, enforce cross-tenant prefix overlap, and echo it in
+`X-Hoglite-Data-Path`, whereas dumb-DB engines ignore the field and rely on
+`HOGLAKE_HOGLITE_DATA_PATH_TEMPLATE` to anchor placement without storing it in
+Hoglite's manifest. When neither a placement template nor an engine-served
+`X-Hoglite-Data-Path` is available, creation is refused (`503`) before
+bootstrapping. Legacy tenants whose manifests still carry `data_path`
+serve it in `X-Hoglite-Data-Path`, which takes precedence over `meta.data_path`
+and must still match the template placement when a template is configured.
+Without `HOGLAKE_HOGLITE_DATA_PATH_TEMPLATE`, a tenant that serves no
+`X-Hoglite-Data-Path` header answers 409 `data_path_unverified`, so its removal
+queue does not drain and a drop with removals queued is refused as
+`removals_pending` until a placement template is configured or the queued
+removals are cleared. Until trusted placement is established, reads and commits
+rely on `meta.data_path` alone while cleanup and compaction refuse the catalog.
+With `HOGLAKE_HOGLITE_DATA_PATH_TEMPLATE` set, cleanup, compaction, and the
+hydrator require the effective `data_path` (the served legacy header if present,
+else `meta.data_path`) to match the catalog's template placement; a mismatch is
+refused, audited (`data_path_placement_mismatch`), and counted
+(`hoglake_hoglite_data_path_placement_mismatch_total{catalog,surface}`).
 
 **Hoglite cleanup: what an operator removes by hand.** The API never deletes
 what it cannot prove safe, so three shapes need an operator with raw access to
@@ -3402,8 +3404,8 @@ transaction (`observability/`):
   and is never read from its own manifest for them.
   The six EXTENDED groups — the gauges that replaced the DuckLake
   catalog-metrics cron's (millpond `tools/ducklake_metrics.py`) — run
-  ONLY where `HOGLAKE_MAINTENANCE_SUMMARY_INTERVAL_MS > 0`, i.e. on the
-  maintenance pod, so API replicas do not each publish the same
+  on the dedicated `metrics` worker or, in combined mode, where
+  `HOGLAKE_MAINTENANCE_SUMMARY_INTERVAL_MS > 0`, so API replicas do not each publish the same
   instance-wide series (a `sum by (table)` would otherwise multiply by
   the replica count):
   - Per table, `{catalog, namespace, table}` (separate labels, as on
@@ -3652,6 +3654,59 @@ running), and structured, bounded shutdown (cancel + join, 5s cap).
 `Main.kt` = migrate (under an advisory lock, so replicas don't race
 DDL) → assemble → start loops → start the metrics listener (when
 `HOGLAKE_METRICS_PORT` > 0) → serve.
+
+#### One maintenance service per Deployment
+
+Run the same server image once per role. For example, set
+`HOGLAKE_MAINTENANCE_SERVICE=cleanup` and `HOGLAKE_CLEANUP_INTERVAL_MS=60000`.
+The process starts one loop, with the usual immediate first tick, and exposes
+only probes and metrics. It masks every other PostgreSQL loop interval **before**
+pool sizing and constructs the selected service before readiness. Other config
+validation still applies. Leave the selector **unset** for existing servers,
+including API replicas. A blank, unknown or comma-separated selector fails boot,
+as do a nonpositive selected interval, `HOGLAKE_API_ENABLED=true`, a public
+listener or `HOGLAKE_DEFAULT_BACKEND=none`. These workers drive PostgreSQL;
+Hoglite has no background maintenance driver here. Its health sampler stays
+on the existing servers, as do manual maintenance endpoints.
+
+| Selector | Interval variable (prefix `HOGLAKE_`) | Initial scaling policy |
+|---|---|---|
+| `compaction` | `COMPACTION_INTERVAL_MS` (required) | Scale on sustained small-file growth. Require `HOGLAKE_COMPACTION_CLAIMS_ENABLED=true` before scaling beyond one replica, or replicas can rewrite the same inputs. Use unique pod names and private spill volumes. |
+| `cleanup` | `CLEANUP_INTERVAL_MS` | Scale on undrained paths. Replicas and `CLEANUP_WORKERS` multiply concurrent claims. |
+| `hydrator` | `HYDRATOR_INTERVAL_MS` | Scale on pending files. Watch database and object-store saturation. |
+| `expiry` | `EXPIRY_INTERVAL_MS` | Start with one. Extra sweeps contend for each catalog's commit lock. |
+| `retirement` | `RETIREMENT_INTERVAL_MS` (required) | Start with one. Single-flight per catalog; cleanup throughput limits progress. |
+| `reindex` | `REINDEX_INTERVAL_MS` (required) | One per database. The hourly gate remains. Bloat gauges refresh after each poll, so a long rebuild delays refresh. |
+| `maintenance_summary` | `MAINTENANCE_SUMMARY_INTERVAL_MS` | Start with one. Extra replicas can work on different catalogs. Keep compaction policy identical to the API and compactor. |
+| `metrics` | `METRICS_INTERVAL_MS` | Keep one running independently of the workers it measures. Publishes core and extended groups. |
+
+Change the Deployments and KEDA ScaledObjects in `PostHog/charts`. Disable each
+moved interval on the old maintenance Deployment before enabling its replacement.
+Keep core metrics on API replicas for `/v1/info` and catalog totals. Stop the old
+extended publisher when switching to `metrics`. Roll back by stopping the new
+worker before restoring its old interval. Never roll a dedicated Deployment
+back to an image that ignores the selector: it can run every inherited loop.
+
+For KEDA's Prometheus scaler, scope to one database and the dedicated metrics
+Deployment. For example, with `job="hoglake-metrics"` unique to that Deployment,
+use `sum(max by (catalog) (hoglake_removal_queue_depth{job="hoglake-metrics"}))`
+with `AverageValue` and a threshold in paths per replica. Account for fresh
+`compaction_staging` tickets when setting that threshold. The gauge counts all
+undrained paths, but cleanup cannot claim those tickets until
+`HOGLAKE_CLEANUP_STAGING_GRACE_SECONDS` elapses (one hour by default). A burst
+of compaction can therefore trigger scale-up with nothing to drain.
+
+Use the same query pattern for `hoglake_stats_pending_files`. Deduplicate
+before summing during rollouts.
+`hoglake_table_small_files` is sampled, capped per catalog and includes files
+that cannot yet form a group. Track `hoglake_table_series_truncated` and
+`hoglake_live_totals_age_seconds` before using it as a compaction signal.
+Alert on stale `hoglake_metrics_last_sample_epoch` and absent scrapes. Start
+with at least one replica per enabled service: cleanup also purges receipts
+and ledgers when the path queue is empty. Set scale-down stabilization to
+cover a sweep and cap replicas against the database connection budget:
+sum `(HOGLAKE_DB_POOL_SIZE + 1 probe) × peak replicas` across workers and API,
+including rollout surge. The existing four-connection reserve still applies.
 
 **Every route handler's blocking work runs off the Netty event loop**
 (`api/BlockingDispatch.kt`, #218): one interceptor in its own phase,

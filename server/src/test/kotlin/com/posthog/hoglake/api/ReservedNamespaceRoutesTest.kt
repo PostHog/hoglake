@@ -246,6 +246,8 @@ class ReservedNamespaceRoutesTest {
             "com/posthog/hoglake/api/Routes.kt",
             // A request's view of a store: it passes the route's call on to the store it wraps.
             "com/posthog/hoglake/store/BoundCatalogStore.kt",
+            // Dedicated local-only namespace creation enforces isReservedLocalNamespace before calling store.createNamespace.
+            "com/posthog/hoglake/store/LocalOnlyMetadataService.kt",
             "com/posthog/hoglake/store/PostgresCatalogStore.kt",
         )
         // The row writers: PostgreSQL's from CatalogService.createNamespace only, hoglite's in its store only.
@@ -253,8 +255,8 @@ class ReservedNamespaceRoutesTest {
             "com/posthog/hoglake/service/CatalogService.kt",
         )
         assertThat(filesMatching("""(?i)INSERT\s+INTO\s+(hog_namespace|namespaces)\b""")).containsExactly(
-            "com/posthog/hoglake/hoglite/HogliteCatalogStore.kt",
             "com/posthog/hoglake/persistence/NamespaceRepo.kt",
+            "com/posthog/hoglake/store/MetadataDbCatalogStore.kt",
         )
         val routes = main.resolve("com/posthog/hoglake/api/Routes.kt").readText()
         assertThat(Regex("""\.createNamespace\(""").findAll(routes).count()).isEqualTo(1)

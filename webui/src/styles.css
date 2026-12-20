@@ -931,6 +931,41 @@ button.ghost:hover:not(:disabled) {
   color: var(--text-dim);
 }
 
+/* -- tables and views: kind mark, view definition -------------------------- */
+
+/* The grid or glasses in front of a table's or a view's name. Dim, in
+   the text token, so it classifies the name without competing with it;
+   currentColor carries it through every theme. */
+.kind-icon {
+  display: inline-block;
+  margin-right: 6px;
+  color: var(--text-dim);
+  line-height: 1;
+  vertical-align: -2px;
+}
+
+.view-definition {
+  margin-top: 20px;
+}
+/* A definition has no length limit and may be one unbroken line, so it
+   wraps, breaks inside a word when it has to, and scrolls in its own box
+   past a screenful instead of lengthening the page by its whole size. */
+.view-definition-text {
+  margin: 0;
+  padding: 10px 14px;
+  max-height: 32rem;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  line-height: 1.5;
+  background: var(--bg-raised);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+.view-definition-text:focus-visible {
+  outline: 1px solid var(--accent);
+}
+
 /* -- metrics page --------------------------------------------------------- */
 
 .metrics-toolbar {

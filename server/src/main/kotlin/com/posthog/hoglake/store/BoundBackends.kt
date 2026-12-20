@@ -40,6 +40,7 @@ import com.posthog.hoglake.service.TableCreationDefinition
 import com.posthog.hoglake.service.UploadBackend
 import com.posthog.hoglake.service.UploadClaim
 import com.posthog.hoglake.service.ViewBackend
+import com.posthog.hoglake.service.ViewPage
 import java.util.UUID
 
 /*
@@ -58,9 +59,11 @@ internal class BoundUploads(
         owner: UUID,
         prefix: String,
         kind: String,
+        namespaceFence: NamespaceFence?,
     ): UploadClaim {
-        grant.claim(catalog, prefix)
-        return inner.claim(catalog, id, owner, prefix, kind)
+        val grantFence = grant.claim(catalog, prefix)
+        val fence = namespaceFence ?: grantFence
+        return inner.claim(catalog, id, owner, prefix, kind, fence)
     }
 
     /** Keyed by the claim owner, an id the writer chose: open to a scoped caller (AuthPolicy.SCOPED_ROUTES). */
@@ -99,10 +102,12 @@ internal class BoundTableCreations(
         catalog: String,
         operationId: UUID,
         definition: TableCreationDefinition,
+        namespaceFence: NamespaceFence?,
     ): TableCreation {
         // The definition is stored and resolved again at publish, so it names the namespace that was authorized.
-        val stored = grant.write(catalog, definition.namespace)
-        return inner.prepare(catalog, operationId, definition.copy(namespace = stored))
+        val (stored, grantFence) = grant.writeWithFence(catalog, definition.namespace)
+        val fence = namespaceFence ?: grantFence
+        return inner.prepare(catalog, operationId, definition.copy(namespace = stored), fence)
     }
 
     /** The namespace is the creation's own, known only once it is read: read, then checked, then answered. */
@@ -129,9 +134,12 @@ internal class BoundTableCreations(
         catalog: String,
         operationId: UUID,
         files: List<FileRegistration>,
+        namespaceFence: NamespaceFence?,
     ): TableCreation {
-        grant.write(catalog, operationId) { inner.status(catalog, operationId).definition.namespace }
-        return inner.publish(catalog, operationId, files)
+        val grantFence =
+            grant.writeWithFence(catalog, operationId) { inner.status(catalog, operationId).definition.namespace }
+        val fence = namespaceFence ?: grantFence
+        return inner.publish(catalog, operationId, files, fence)
     }
 }
 
@@ -148,9 +156,23 @@ internal class BoundAlters(
         readSnapshot: Long?,
         author: String?,
         message: String?,
+        namespaceFence: NamespaceFence?,
+        maxResponseBytes: Int?,
     ): TableInfo {
-        val stored = grant.write(catalog, namespace)
-        return inner.alterTable(catalog, stored, table, ops, expectedTableUuid, readSnapshot, author, message)
+        val (stored, grantFence) = grant.writeWithFence(catalog, namespace)
+        val fence = namespaceFence ?: grantFence
+        return inner.alterTable(
+            catalog,
+            stored,
+            table,
+            ops,
+            expectedTableUuid,
+            readSnapshot,
+            author,
+            message,
+            fence,
+            maxResponseBytes,
+        )
     }
 }
 
@@ -169,8 +191,10 @@ internal class BoundViews(
         replace: Boolean,
         expectedViewUuid: UUID?,
         expectedDialect: String?,
+        namespaceFence: NamespaceFence?,
     ): ViewInfo {
-        val stored = grant.write(catalog, namespace)
+        val (stored, grantFence) = grant.writeWithFence(catalog, namespace)
+        val fence = namespaceFence ?: grantFence
         return inner.create(
             catalog,
             stored,
@@ -182,6 +206,7 @@ internal class BoundViews(
             replace,
             expectedViewUuid,
             expectedDialect,
+            fence,
         )
     }
 
@@ -189,17 +214,35 @@ internal class BoundViews(
         catalog: String,
         namespace: String,
         name: String,
+        namespaceFence: NamespaceFence?,
+        maxResponseBytes: Int?,
     ): ViewInfo {
-        val stored = grant.read(catalog, namespace)
-        return inner.get(catalog, stored, name)
+        val (stored, grantFence) = grant.readWithFence(catalog, namespace)
+        val fence = namespaceFence ?: grantFence
+        return inner.get(catalog, stored, name, fence, maxResponseBytes)
     }
 
     override fun list(
         catalog: String,
         namespace: String,
+        namespaceFence: NamespaceFence?,
     ): List<ViewInfo> {
-        val stored = grant.read(catalog, namespace)
-        return inner.list(catalog, stored)
+        val (stored, grantFence) = grant.readWithFence(catalog, namespace)
+        val fence = namespaceFence ?: grantFence
+        return inner.list(catalog, stored, fence)
+    }
+
+    override fun listPage(
+        catalog: String,
+        namespace: String,
+        after: String?,
+        limit: Int,
+        namespaceFence: NamespaceFence?,
+        maxResponseBytes: Int?,
+    ): ViewPage {
+        val (stored, grantFence) = grant.readWithFence(catalog, namespace)
+        val fence = namespaceFence ?: grantFence
+        return inner.listPage(catalog, stored, after, limit, fence, maxResponseBytes)
     }
 
     override fun drop(
@@ -208,9 +251,12 @@ internal class BoundViews(
         name: String,
         author: String?,
         message: String?,
+        expectedViewUuid: UUID?,
+        namespaceFence: NamespaceFence?,
     ): CommitResult {
-        val stored = grant.write(catalog, namespace)
-        return inner.drop(catalog, stored, name, author, message)
+        val (stored, grantFence) = grant.writeWithFence(catalog, namespace)
+        val fence = namespaceFence ?: grantFence
+        return inner.drop(catalog, stored, name, author, message, expectedViewUuid, fence)
     }
 
     override fun rename(
@@ -220,9 +266,12 @@ internal class BoundViews(
         newName: String,
         author: String?,
         message: String?,
+        namespaceFence: NamespaceFence?,
+        maxResponseBytes: Int?,
     ): ViewInfo {
-        val stored = grant.write(catalog, namespace)
-        return inner.rename(catalog, stored, name, newName, author, message)
+        val (stored, grantFence) = grant.writeWithFence(catalog, namespace)
+        val fence = namespaceFence ?: grantFence
+        return inner.rename(catalog, stored, name, newName, author, message, fence, maxResponseBytes)
     }
 }
 
@@ -236,9 +285,17 @@ internal class BoundPartitionStats(
         namespace: String?,
         table: String?,
         limit: Int,
+        namespaceFence: NamespaceFence?,
     ): PartitionStatsReport {
-        val stored = if (namespace == null) null.also { grant.closed(catalog) } else grant.read(catalog, namespace)
-        return inner.partitionStats(catalog, stored, table, limit)
+        val (stored, grantFence) =
+            if (namespace == null) {
+                grant.closed(catalog)
+                null to null
+            } else {
+                grant.readWithFence(catalog, namespace)
+            }
+        val fence = namespaceFence ?: grantFence
+        return inner.partitionStats(catalog, stored, table, limit, fence)
     }
 }
 
@@ -256,9 +313,13 @@ internal class BoundPartitionListing(
         offset: Int,
         filters: List<PartitionListingService.Filter>,
         allowedTableUuids: Set<String>?,
+        namespaceFence: NamespaceFence?,
     ): PartitionListing {
-        val stored = grant.read(catalog, namespace)
-        return inner.listPartitions(catalog, stored, table, sort, desc, limit, offset, filters, allowedTableUuids)
+        val (stored, grantFence) = grant.readWithFence(catalog, namespace)
+        val fence = namespaceFence ?: grantFence
+        return inner.listPartitions(
+            catalog, stored, table, sort, desc, limit, offset, filters, allowedTableUuids, fence,
+        )
     }
 }
 
@@ -276,6 +337,7 @@ internal class BoundPartitionLookup(
         limit: Int?,
         cursor: String?,
         allowedTableUuids: Set<String>?,
+        namespaceFence: NamespaceFence?,
     ): PartitionLookup {
         // A continuation without `snapshot` is still pinned: the backend resolves the stored name at the
         // cursor's snapshot, so that is the pin the grant checks. The cursor is unsigned, so its pin is the
@@ -289,8 +351,9 @@ internal class BoundPartitionLookup(
                     null
                 }
             }
-        val stored = grant.readAt(catalog, namespace, pin, null)
-        return inner.lookup(catalog, stored, table, specId, values, snapshot, limit, cursor, allowedTableUuids)
+        val (stored, grantFence) = grant.readAtWithFence(catalog, namespace, pin, null)
+        val fence = namespaceFence ?: grantFence
+        return inner.lookup(catalog, stored, table, specId, values, snapshot, limit, cursor, allowedTableUuids, fence)
     }
 }
 

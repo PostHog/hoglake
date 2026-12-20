@@ -1,11 +1,23 @@
+import org.gradle.api.tasks.StopExecutionException
+import java.lang.reflect.Modifier
+import java.net.URLClassLoader
+
 plugins {
-    kotlin("jvm") version "2.4.21"
+    kotlin("jvm") version "2.5.0"
     application
-    id("org.jlleitschuh.gradle.ktlint") version "12.1.2"
+    id("org.jlleitschuh.gradle.ktlint") version "15.0.0"
 }
 
 group = "com.posthog.hoglake"
 version = "1.4.12"
+
+// Pin the ktlint ENGINE separately from the Gradle plugin: plugin 15
+// defaults to a newer ktlint whose style flags ~11k existing lines
+// (chain wrapping, one-parameter-per-line). Moving the engine, and
+// reformatting the tree, is its own change.
+ktlint {
+    version.set("1.0.1")
+}
 
 repositories {
     mavenCentral()
@@ -28,7 +40,7 @@ val jdbiVersion = "3.55.0"
 val flywayVersion = "13.13.0"
 // >= 1.21.1: older versions pin Docker API 1.32, which OrbStack's Docker 29 rejects.
 val testcontainersVersion = "1.21.4"
-val awsSdkVersion = "2.59.11"
+val awsSdkVersion = "2.60.0"
 
 dependencies {
     // Background loops (BackgroundLoops.kt): explicit pin of the
@@ -100,7 +112,7 @@ dependencies {
     // Compaction applies DVs at rewrite time (PuffinDeletionVector.kt), and
     // the Java RoaringBitmap serialize/deserialize format IS the portable
     // interoperable format the spec requires.
-    implementation("org.roaringbitmap:RoaringBitmap:1.6.30")
+    implementation("org.roaringbitmap:RoaringBitmap:1.6.31")
 
     // Logging + observability
     implementation("ch.qos.logback:logback-classic:1.6.8")
@@ -112,7 +124,7 @@ dependencies {
     // Tests
     testImplementation(kotlin("test"))
     testImplementation("org.junit.jupiter:junit-jupiter:6.1.3")
-    testRuntimeOnly("org.junit.platform:junit-platform-launcher")
+    testImplementation("org.junit.platform:junit-platform-launcher")
     testImplementation("org.assertj:assertj-core:3.27.7")
     testImplementation("org.testcontainers:testcontainers:$testcontainersVersion")
     testImplementation("org.testcontainers:postgresql:$testcontainersVersion")
@@ -122,6 +134,8 @@ dependencies {
     testImplementation("io.ktor:ktor-client-content-negotiation:$ktorVersion")
     testImplementation("org.awaitility:awaitility:4.4.0")
     testImplementation("io.kotest:kotest-property:6.2.7")
+    // OpenAPI 3.0 response validation (testing/OpenApiResponseAssertions.kt).
+    testImplementation("com.networknt:json-schema-validator:2.0.8")
 
     // Coverage-guided fuzzing (docs/fuzzing.md layer 4): jazzer-junit @FuzzTest
     // targets in src/test/kotlin/com/posthog/hoglake/fuzz. Inside the normal
@@ -193,6 +207,227 @@ application {
         )
 }
 
+val isUnitOnly = project.hasProperty("unitOnly")
+val isIntegrationOnly = project.hasProperty("integrationOnly")
+if (isUnitOnly && isIntegrationOnly) {
+    throw GradleException("Cannot combine -PunitOnly and -PintegrationOnly")
+}
+
+val testShardSpec: Pair<Int, Int>? =
+    if (project.hasProperty("testShard")) {
+        val raw = (project.findProperty("testShard") as String?).orEmpty()
+        val match =
+            Regex("""^([1-9][0-9]*)/([1-9][0-9]*)$""").matchEntire(raw)
+                ?: throw GradleException(
+                    "Invalid -PtestShard='$raw': expected '<index>/<total>' " +
+                        "with 1 <= index <= total (e.g. -PtestShard=1/4)",
+                )
+        val index = match.groupValues[1].toInt()
+        val total = match.groupValues[2].toInt()
+        if (index > total) {
+            throw GradleException("Invalid -PtestShard='$raw': shard index $index exceeds total shards $total")
+        }
+        index to total
+    } else {
+        null
+    }
+
+val testShardDryRunPath: String? =
+    (project.findProperty("testShardDryRun") as String?)?.takeIf { it.isNotBlank() }
+
+fun isJunitTestableAnnotation(
+    annotation: Annotation,
+    visited: MutableSet<Class<*>> = mutableSetOf(),
+): Boolean {
+    val type = annotation.annotationClass.java
+    if (!visited.add(type)) return false
+    if (type.name == "org.junit.platform.commons.annotation.Testable") return true
+    return type.annotations.any { isJunitTestableAnnotation(it, visited) }
+}
+
+fun extractJunitTags(annotations: Array<Annotation>): Set<String> {
+    val tags = linkedSetOf<String>()
+    for (ann in annotations) {
+        val type = ann.annotationClass.java
+        when (type.name) {
+            "org.junit.jupiter.api.Tag" -> {
+                tags.add(type.getMethod("value").invoke(ann) as String)
+            }
+            "org.junit.jupiter.api.Tags" -> {
+                @Suppress("UNCHECKED_CAST")
+                val nested = type.getMethod("value").invoke(ann) as Array<Annotation>
+                tags.addAll(extractJunitTags(nested))
+            }
+        }
+    }
+    return tags
+}
+
+fun countTestableMethodsAndTags(cls: Class<*>): Pair<Int, Set<String>> {
+    var count = 0
+    val methodTags = linkedSetOf<String>()
+    var cur: Class<*>? = cls
+    while (cur != null && cur != Any::class.java) {
+        for (method in cur.declaredMethods) {
+            val annotations = method.annotations
+            if (annotations.any { isJunitTestableAnnotation(it) }) {
+                count++
+                methodTags.addAll(extractJunitTags(annotations))
+            }
+        }
+        for (nested in cur.declaredClasses) {
+            val isNested = nested.annotations.any { it.annotationClass.java.name == "org.junit.jupiter.api.Nested" }
+            if (isNested) {
+                val (nestedCount, nestedTags) = countTestableMethodsAndTags(nested)
+                count += nestedCount
+                methodTags.addAll(nestedTags)
+                methodTags.addAll(extractJunitTags(nested.annotations))
+            }
+        }
+        cur = cur.superclass
+    }
+    return count to methodTags
+}
+
+fun collectClassHierarchyTags(cls: Class<*>): Set<String> {
+    val tags = linkedSetOf<String>()
+    var cur: Class<*>? = cls
+    while (cur != null && cur != Any::class.java) {
+        tags.addAll(extractJunitTags(cur.declaredAnnotations))
+        cur = cur.superclass
+    }
+    return tags
+}
+
+fun globMatches(
+    pattern: String,
+    value: String,
+): Boolean {
+    val regex = "^" + pattern.split('*').joinToString(".*") { Regex.escape(it) } + "$"
+    return Regex(regex).matches(value)
+}
+
+fun matchesGradleTestPattern(
+    fqcn: String,
+    pattern: String,
+): Boolean {
+    if (globMatches(pattern, fqcn)) return true
+    val simpleName = fqcn.substringAfterLast('.')
+    if ('.' !in pattern) {
+        return globMatches(pattern, simpleName) || globMatches(pattern.substringBefore('$'), simpleName)
+    }
+    // Strip a trailing method segment (e.g. `com.example.FooTest.bar` or
+    // Gradle's simple-name `FooTest.*accepted*` / `Outer$Inner.bar`).
+    val classPart = pattern.substringBeforeLast('.')
+    if (globMatches(classPart, fqcn)) return true
+    if ('.' !in classPart) {
+        if (globMatches(classPart, simpleName)) return true
+        if ('$' in classPart && globMatches(classPart.substringBefore('$'), simpleName)) return true
+    }
+    // Handle nested class + method patterns:
+    // - Simple name: `OuterTest.InnerNested.*` (first char uppercase)
+    // - FQN: `com.example.OuterTest.InnerNested.*` (segment before method starts uppercase)
+    if (pattern.firstOrNull()?.isUpperCase() == true) {
+        val leading = pattern.substringBefore('.').substringBefore('$')
+        if (globMatches(leading, simpleName)) return true
+    }
+    if ('.' in classPart) {
+        val lastClassSegment = classPart.substringAfterLast('.')
+        if (lastClassSegment.firstOrNull()?.isUpperCase() == true) {
+            if (globMatches(classPart.substringBeforeLast('.'), fqcn)) return true
+        }
+    }
+    return false
+}
+
+fun extractCliTestPatterns(requests: List<TaskExecutionRequest>): List<String> {
+    val patterns = mutableListOf<String>()
+    for (req in requests) {
+        val args = req.args
+        var i = 0
+        while (i < args.size) {
+            val arg = args[i]
+            when {
+                arg == "--tests" && i + 1 < args.size -> {
+                    patterns.add(args[i + 1])
+                    i += 2
+                }
+                arg.startsWith("--tests=") -> {
+                    patterns.add(arg.removePrefix("--tests="))
+                    i += 1
+                }
+                else -> i += 1
+            }
+        }
+    }
+    return patterns
+}
+
+data class TestShardCandidate(
+    val fqcn: String,
+    val weight: Int,
+)
+
+fun computeShardWeight(
+    fqcn: String,
+    testCount: Int,
+    hogliteBinarySet: Boolean,
+): Int {
+    val simpleName = fqcn.substringAfterLast('.')
+    if (!hogliteBinarySet && fqcn.startsWith("com.posthog.hoglake.hoglite.")) {
+        // Without HOGLITE_BINARY, Hoglite-only classes skip immediately and
+        // dual-backend parity classes run only their Postgres half. Down-weight
+        // them so skipped methods do not skew LPT across server-integration shards.
+        return if ("Parity" in simpleName) maxOf(1, testCount / 2) else 1
+    }
+    val isHeavyIntegration =
+        simpleName.endsWith("Measurement") ||
+            simpleName.endsWith("ScaleIntegrationTest") ||
+            simpleName.endsWith("CostIntegrationTest") ||
+            simpleName.endsWith("PropertyTest") ||
+            simpleName.endsWith("TortureTest")
+    return if (isHeavyIntegration) maxOf(testCount, 60) else testCount
+}
+
+fun partitionTestShard(
+    candidates: List<TestShardCandidate>,
+    shardIndex: Int,
+    shardTotal: Int,
+): List<TestShardCandidate> {
+    // Reject impossible shard totals before allocating shard arrays/buckets
+    // (e.g. a typo like `-PtestShard=1/1000000000` must fail fast, not OOM).
+    if (candidates.isEmpty() || shardTotal > candidates.size) {
+        throw GradleException(
+            "testShard $shardIndex/$shardTotal cannot partition ${candidates.size} candidate test classes " +
+                "(total shards $shardTotal exceeds candidate count ${candidates.size})",
+        )
+    }
+    // Deterministic Longest Processing Time first (LPT) partition keyed on
+    // compiler-independent testable method count, tie-broken by FQCN. Every
+    // runner on the same commit produces the exact same disjoint partition.
+    val ordered =
+        candidates.sortedWith(
+            compareByDescending<TestShardCandidate> { it.weight }.thenBy { it.fqcn },
+        )
+    val weights = IntArray(shardTotal)
+    val counts = IntArray(shardTotal)
+    val buckets = Array(shardTotal) { mutableListOf<TestShardCandidate>() }
+    for (candidate in ordered) {
+        var target = 0
+        for (i in 1 until shardTotal) {
+            if (weights[i] < weights[target] ||
+                (weights[i] == weights[target] && counts[i] < counts[target])
+            ) {
+                target = i
+            }
+        }
+        buckets[target].add(candidate)
+        weights[target] += candidate.weight
+        counts[target] += 1
+    }
+    return buckets[shardIndex - 1]
+}
+
 tasks.test {
     // Integration tests need Docker (Testcontainers). `gradle :test
     // -PunitOnly` excludes them by TAG, through the JUnit Platform's own
@@ -202,9 +437,17 @@ tasks.test {
     // form set a `junit.jupiter.tags.exclude` system property, which is
     // not a JUnit configuration parameter; it filtered nothing, and
     // -PunitOnly ran every tagged class that lacked the name, #181.)
+    //
+    // `-PintegrationOnly` is the exact complement (`includeTags("integration")`).
+    // TestShardingGateTest verifies on the compiled test classpath that
+    // `unitOnly ∪ integrationOnly == all tests` and `unitOnly ∩ integrationOnly == ∅`.
     useJUnitPlatform {
-        if (project.hasProperty("unitOnly")) excludeTags("integration")
+        if (isUnitOnly) excludeTags("integration")
+        if (isIntegrationOnly) includeTags("integration")
     }
+    inputs.property("unitOnly", isUnitOnly)
+    inputs.property("integrationOnly", isIntegrationOnly)
+    inputs.property("testShard", testShardSpec?.let { "${it.first}/${it.second}" } ?: "")
     // Rehearse a Postgres major-version move against the whole suite:
     // `./gradlew :test -PpgImage=postgres:19`. Unset, the harness pins
     // the version production runs.
@@ -212,8 +455,103 @@ tasks.test {
     // `just server contract-vectors`: regenerate oauth/contract-vectors.json
     // (ContractVectorsGenerator), which every other run only checks.
     if (project.hasProperty("updateContractVectors")) systemProperty("hoglake.updateContractVectors", "true")
-    if (project.hasProperty("unitOnly")) {
+    val hogliteBinary = providers.environmentVariable("HOGLITE_BINARY").orNull.orEmpty()
+    val hogliteBinarySet = hogliteBinary.isNotEmpty()
+    if (isUnitOnly) {
         exclude("**/*IntegrationTest*")
+    }
+    if (testShardDryRunPath != null) {
+        // Redirect task outputs outside `build/` so nested dry-run checks inside
+        // TestShardingGateTest never wipe the outer `:test` run's results/reports.
+        val dryRunDir = file(testShardDryRunPath).parentFile.resolve("gradle-dry-run-outputs")
+        binaryResultsDirectory.set(dryRunDir.resolve("binary"))
+        reports.junitXml.outputLocation.set(dryRunDir.resolve("xml"))
+        reports.html.outputLocation.set(dryRunDir.resolve("html"))
+        outputs.upToDateWhen { false }
+    }
+    if (testShardSpec != null) {
+        val (shardIndex, shardTotal) = testShardSpec
+        val cliPatterns = extractCliTestPatterns(gradle.startParameter.taskRequests)
+        doFirst {
+            val activePatterns = (cliPatterns + filter.includePatterns).distinct()
+            val urls = classpath.files.map { it.toURI().toURL() }.toTypedArray()
+            val candidates =
+                URLClassLoader(urls, ClassLoader.getPlatformClassLoader()).use { loader ->
+                    val found = mutableListOf<TestShardCandidate>()
+                    val seen = mutableSetOf<String>()
+                    for (rootDir in testClassesDirs.files) {
+                        if (!rootDir.isDirectory) continue
+                        val rootPath = rootDir.toPath()
+                        rootDir.walkTopDown()
+                            .filter { it.isFile && it.name.endsWith(".class") && '$' !in it.name }
+                            .sortedBy { rootPath.relativize(it.toPath()).toString() }
+                            .forEach { classFile ->
+                                val rel = rootPath.relativize(classFile.toPath()).toString()
+                                val fqcn = rel.removeSuffix(".class").replace(File.separatorChar, '.')
+                                if (!seen.add(fqcn)) return@forEach
+                                val cls = Class.forName(fqcn, false, loader)
+                                if (cls.isInterface || cls.isEnum || cls.isAnnotation ||
+                                    Modifier.isAbstract(cls.modifiers)
+                                ) {
+                                    return@forEach
+                                }
+                                val (testCount, methodTags) = countTestableMethodsAndTags(cls)
+                                if (testCount == 0) return@forEach
+                                val classTags = collectClassHierarchyTags(cls)
+                                val hasIntegrationTag = "integration" in classTags || "integration" in methodTags
+                                val isPureIntegrationClass = "integration" in classTags
+                                if (isUnitOnly && (isPureIntegrationClass || "IntegrationTest" in fqcn)) {
+                                    return@forEach
+                                }
+                                if (isIntegrationOnly && !hasIntegrationTag) {
+                                    return@forEach
+                                }
+                                if (activePatterns.isNotEmpty() &&
+                                    activePatterns.none { matchesGradleTestPattern(fqcn, it) }
+                                ) {
+                                    return@forEach
+                                }
+                                found.add(
+                                    TestShardCandidate(
+                                        fqcn = fqcn,
+                                        weight = computeShardWeight(fqcn, testCount, hogliteBinarySet),
+                                    ),
+                                )
+                            }
+                    }
+                    found
+                }
+            val selected = partitionTestShard(candidates, shardIndex, shardTotal)
+            if (selected.isEmpty()) {
+                throw GradleException(
+                    "testShard $shardIndex/$shardTotal resolved to 0 test classes " +
+                        "(candidates=${candidates.size}, unitOnly=$isUnitOnly, " +
+                        "integrationOnly=$isIntegrationOnly, patterns=$activePatterns)",
+                )
+            }
+            val selectedWeight = selected.sumOf { it.weight }
+            val totalWeight = candidates.sumOf { it.weight }
+            logger.lifecycle(
+                "testShard {}/{}: selected {}/{} test classes (weight {}/{})",
+                shardIndex,
+                shardTotal,
+                selected.size,
+                candidates.size,
+                selectedWeight,
+                totalWeight,
+            )
+            for (candidate in selected) {
+                val basePath = candidate.fqcn.replace('.', '/')
+                include("$basePath.class")
+                include("$basePath\$*.class")
+            }
+            if (testShardDryRunPath != null) {
+                val outFile = file(testShardDryRunPath)
+                outFile.parentFile?.mkdirs()
+                outFile.writeText(includes.sorted().joinToString("\n") + "\n")
+                throw StopExecutionException("Dry-run wrote test shard includes to $testShardDryRunPath")
+            }
+        }
     }
     // The cross-language vector files the parity tests read from the
     // Python tree (QeBoundsVectorsTest, VariantShreddingVectorFileTest).
@@ -229,8 +567,7 @@ tasks.test {
     // since hoglited ships for Linux only). Both are inputs,
     // so a change of engine, or of the switch, re-runs :test instead of
     // leaving UP-TO-DATE reports from another engine (or from none).
-    val hogliteBinary = providers.environmentVariable("HOGLITE_BINARY").orNull.orEmpty()
-    inputs.property("hogliteBinarySet", hogliteBinary.isNotEmpty())
+    inputs.property("hogliteBinarySet", hogliteBinarySet)
     inputs.property("hogliteRequired", providers.environmentVariable("HOGLITE_REQUIRED").orNull.orEmpty())
     if (hogliteBinary.isNotEmpty()) {
         inputs
@@ -250,12 +587,23 @@ tasks.test {
     // NPE otherwise arrives with no stack and no message, which makes a
     // failure report useless and any frame-based assertion unreliable.
     jvmArgs("-XX:+EnableDynamicAgentLoading", "-XX:-OmitStackTraceInFastThrow")
-    // One worker JVM runs the whole suite, and jazzer-junit's agent
+    // A worker JVM runs a whole share of the suite (all of it by default,
+    // one of -PtestForks' shares otherwise), and jazzer-junit's agent
     // scans the entire test classpath with ClassGraph when a @FuzzTest
     // class initializes. On Gradle's default worker heap that scan, late
     // in a full run, ran the JVM out of memory and killed the executor
     // partway through (#738). 3g completes the full suite with headroom.
     maxHeapSize = "3g"
+    // Parallel test JVMs, one test class at a time in each: `-PtestForks=N`
+    // (CI's server-test sets it; unset runs one JVM, as before). Each fork is a separate JVM with its own 3g heap and its own
+    // Testcontainers (Postgres, Silo), so N forks need roughly N x (3g +
+    // containers) of memory. Test classes may not share fixed ports, files
+    // or other machine-wide state; the suite binds ephemeral ports. Not the
+    // hoglite live tests: HogliteConformanceEngine picks a port with
+    // ServerSocket(0) and closes it before hoglited binds, so two forks
+    // can race for it; hoglite-live stays at one fork until the engine
+    // binds its own port and reports it.
+    maxParallelForks = providers.gradleProperty("testForks").map { it.toInt() }.getOrElse(1)
     testLogging {
         events("failed", "skipped")
         showStackTraces = true

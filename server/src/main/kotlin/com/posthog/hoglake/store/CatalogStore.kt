@@ -9,6 +9,7 @@ import com.posthog.hoglake.model.ConsumerOffset
 import com.posthog.hoglake.model.ConsumerTableOffset
 import com.posthog.hoglake.model.DataFile
 import com.posthog.hoglake.model.DroppedCatalog
+import com.posthog.hoglake.model.FileRegistration
 import com.posthog.hoglake.model.FileStats
 import com.posthog.hoglake.model.NamespaceContainment
 import com.posthog.hoglake.model.NamespaceInfo
@@ -27,6 +28,60 @@ import java.time.Instant
 import java.util.UUID
 
 /**
+ * Transactional namespace authorization fence checked inside a mutating
+ * transaction so a concurrent drop+recreate or containment mark change
+ * between pre-flight authorization and commit cannot slip past authorization.
+ */
+data class NamespaceFence(
+    val expectedNamespaceId: Long,
+    val expectedContainment: NamespaceContainment?,
+) {
+    fun check(ns: NamespaceInfo) {
+        if (ns.containment != expectedContainment) {
+            throw com.posthog.hoglake.model.HoglakeException.Forbidden("access denied")
+        }
+        if (ns.namespaceId != expectedNamespaceId) {
+            throw com.posthog.hoglake.model.HoglakeException.CommitConflict(
+                "namespace '${ns.name}' no longer has the expected identity",
+            )
+        }
+    }
+
+    fun checkRead(
+        ns: NamespaceInfo,
+        missing: () -> com.posthog.hoglake.model.HoglakeException,
+    ) {
+        if (ns.namespaceId != expectedNamespaceId || ns.containment != expectedContainment) {
+            throw missing()
+        }
+    }
+}
+
+/**
+ * Optional backend-side containment predicate for [CatalogStore.listNamespacesPage].
+ * Matches namespaces whose containment is either absent (when [includeUncontained] is true)
+ * or has `contained_org IS NULL`, `contained_value > 0`, and either `contained_field` in
+ * [allowedAllValueFields] or `(contained_field, contained_value)` in [allowedFieldValues].
+ */
+data class NamespaceContainmentFilter(
+    val includeUncontained: Boolean,
+    val allowedAllValueFields: Set<String> = emptySet(),
+    val allowedFieldValues: Map<String, Set<Long>> = emptyMap(),
+) {
+    fun matches(containment: NamespaceContainment?): Boolean {
+        if (containment == null) return includeUncontained
+        if (containment.org != null || containment.value <= 0L) return false
+        if (containment.field in allowedAllValueFields) return true
+        return allowedFieldValues[containment.field]?.contains(containment.value) == true
+    }
+
+    fun isEmpty(): Boolean =
+        !includeUncontained &&
+            allowedAllValueFields.isEmpty() &&
+            allowedFieldValues.values.all { it.isEmpty() }
+}
+
+/**
  * The catalog persistence seam. The core `/v1` catalog routes and the
  * scan route call these operations and nothing else.
  *
@@ -37,16 +92,12 @@ import java.util.UUID
  * Implementations:
  *
  *  - [PostgresCatalogStore] delegates to CatalogService, CommitService and
- *    ScanService. The server uses only this implementation.
- *  - The hoglite adapter implements the same surface against the hoglite
- *    engine. Nothing constructs it in the server yet.
+ *    ScanService.
+ *  - [com.posthog.hoglake.hoglite.HogliteCatalogStore] implements the same
+ *    surface against a multi-tenant SQLite backend.
  *
  * The parameter defaults are the defaults of the PostgreSQL services. A
  * route that leaves out an argument thus gets the same value as before.
- *
- * The surface contains only operations that both implementations have.
- * Routes for backend-specific features (alters, uploads, table creations,
- * views, maintenance) keep their own services.
  */
 interface CatalogStore {
     // ---- catalogs -------------------------------------------------------
@@ -87,6 +138,7 @@ interface CatalogStore {
         author: String? = null,
         message: String? = null,
         containment: NamespaceContainment? = null,
+        maxLiveForContainment: Int? = null,
     ): NamespaceInfo
 
     fun listNamespaces(
@@ -95,9 +147,29 @@ interface CatalogStore {
         atTimestamp: Instant? = null,
     ): List<NamespaceInfo>
 
+    /** Keyset-paginated live namespaces ordered by name, plus whether more rows exist. */
+    fun listNamespacesPage(
+        catalog: String,
+        after: String? = null,
+        limit: Int = 100,
+        containmentFilter: NamespaceContainmentFilter? = null,
+    ): Pair<List<NamespaceInfo>, Boolean> {
+        if (containmentFilter != null && containmentFilter.isEmpty()) return emptyList<NamespaceInfo>() to false
+        val filtered =
+            listNamespaces(catalog)
+                .sortedBy { it.name }
+                .let { list -> if (after != null) list.filter { it.name > after } else list }
+                .let { list ->
+                    if (containmentFilter != null) list.filter { containmentFilter.matches(it.containment) } else list
+                }
+        val hasMore = filtered.size > limit
+        return filtered.take(limit) to hasMore
+    }
+
     fun getNamespace(
         catalog: String,
         namespace: String,
+        namespaceFence: NamespaceFence? = null,
     ): NamespaceInfo
 
     /** [mayDropContained] is false for a non-operator caller. A contained namespace is then refused. */
@@ -108,6 +180,7 @@ interface CatalogStore {
         author: String? = null,
         message: String? = null,
         mayDropContained: Boolean = true,
+        namespaceFence: NamespaceFence? = null,
     ): CommitResult
 
     /**
@@ -187,7 +260,35 @@ interface CatalogStore {
         columns: List<ColumnDef>,
         author: String? = null,
         message: String? = null,
+        namespaceFence: NamespaceFence? = null,
     ): TableInfo
+
+    /**
+     * Atomically create or replace a table — with optional comment and initial
+     * CTAS files — inside a single backend transaction.
+     */
+    fun createOrReplaceTable(
+        catalog: String,
+        namespace: String,
+        name: String,
+        columns: List<ColumnDef>,
+        comment: String? = null,
+        replace: Boolean = false,
+        expectedTableUuid: UUID? = null,
+        initialFiles: List<FileRegistration> = emptyList(),
+        author: String? = null,
+        message: String? = null,
+        namespaceFence: NamespaceFence? = null,
+    ): TableInfo =
+        createTable(
+            catalog = catalog,
+            namespace = namespace,
+            name = name,
+            columns = columns,
+            author = author,
+            message = message,
+            namespaceFence = namespaceFence,
+        )
 
     fun getTable(
         catalog: String,
@@ -196,6 +297,8 @@ interface CatalogStore {
         snapshot: Long? = null,
         atTimestamp: Instant? = null,
         totals: Boolean = true,
+        namespaceFence: NamespaceFence? = null,
+        maxMetadataBytes: Int? = null,
     ): TableInfo
 
     fun listTables(
@@ -203,7 +306,24 @@ interface CatalogStore {
         namespace: String,
         snapshot: Long? = null,
         atTimestamp: Instant? = null,
+        namespaceFence: NamespaceFence? = null,
     ): List<TableSummaryInfo>
+
+    /** Keyset-paginated live tables in [namespace] ordered by name, plus whether more rows exist. */
+    fun listTablesPage(
+        catalog: String,
+        namespace: String,
+        after: String? = null,
+        limit: Int = 100,
+        namespaceFence: NamespaceFence? = null,
+    ): Pair<List<TableSummaryInfo>, Boolean> {
+        val filtered =
+            listTables(catalog, namespace)
+                .sortedBy { it.name }
+                .let { list -> if (after != null) list.filter { it.name > after } else list }
+        val hasMore = filtered.size > limit
+        return filtered.take(limit) to hasMore
+    }
 
     fun dropTable(
         catalog: String,
@@ -212,6 +332,7 @@ interface CatalogStore {
         expectedTableUuid: UUID? = null,
         author: String? = null,
         message: String? = null,
+        namespaceFence: NamespaceFence? = null,
     ): CommitResult
 
     fun truncateTable(
@@ -221,6 +342,7 @@ interface CatalogStore {
         expectedTableUuid: UUID,
         author: String? = null,
         message: String? = null,
+        namespaceFence: NamespaceFence? = null,
     ): CommitResult
 
     // ---- files and changefeed --------------------------------------------
@@ -236,6 +358,7 @@ interface CatalogStore {
         limit: Int? = null,
         offset: Int = 0,
         partitionFilter: Map<Int, String> = emptyMap(),
+        namespaceFence: NamespaceFence? = null,
     ): List<DataFile>
 
     fun partitionValues(
@@ -244,6 +367,7 @@ interface CatalogStore {
         table: String,
         snapshot: Long? = null,
         atTimestamp: Instant? = null,
+        namespaceFence: NamespaceFence? = null,
     ): PartitionValues
 
     fun fileStats(
@@ -253,6 +377,7 @@ interface CatalogStore {
         fileId: Long,
         snapshot: Long? = null,
         atTimestamp: Instant? = null,
+        namespaceFence: NamespaceFence? = null,
     ): FileStats
 
     fun changes(
@@ -261,6 +386,7 @@ interface CatalogStore {
         table: String,
         fromSnapshot: Long,
         toSnapshot: Long? = null,
+        namespaceFence: NamespaceFence? = null,
     ): ChangesPlan
 
     // ---- snapshots -------------------------------------------------------
@@ -290,6 +416,8 @@ interface CatalogStore {
         request: CommitRequest,
         userAgent: String? = null,
         allowedAppendTableUuids: Set<String>? = null,
+        namespaceFence: NamespaceFence? = null,
+        namespaceFences: Map<String, NamespaceFence> = emptyMap(),
     ): CommitResult
 
     fun receipt(
@@ -310,6 +438,10 @@ interface CatalogStore {
         validateFiles: ((List<ScanFile>) -> Unit)? = null,
         pageable: Boolean = true,
         expectedTableUuid: UUID? = null,
+        maxFiles: Int? = null,
+        maxBytes: Long? = null,
+        failOnOffPrefix: Boolean = false,
+        namespaceFence: NamespaceFence? = null,
     ): List<ScanFile>
 
     /**
@@ -328,6 +460,7 @@ interface CatalogStore {
         columnStats: ScanService.ColumnStatsRequest?,
         splitOffsets: Boolean,
         paging: ScanPaging,
+        namespaceFence: NamespaceFence? = null,
     ): ScanPage
 
     // ---- consumer offsets ------------------------------------------------
