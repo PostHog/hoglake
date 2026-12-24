@@ -1984,6 +1984,11 @@ the auth plugin, a 503 shed by admission, and a relay error. The probes
 it is unknown:
 
 - `request_id`, `listener`, `method`, `status`, `catalog`, `namespace`.
+- `server_request_id`: a fresh UUID this server gives each request, never read
+  from a header. `request_id` is the caller's `X-Request-Id` when it sends one,
+  so retries can share it. `pod_uid` is `HOGLAKE_POD_UID`. The two together join
+  the line to the request's `hoglake.operation` and `hoglake.audit` lines
+  ([server/README.md](../server/README.md) §Observability, "Request trace").
 - `route`: the `AuthPolicy` rule's pattern, or `unmatched`. Never the raw path
   or the query string.
 - `duration_ms`, and `queue_wait_ms`: the wait for a request thread. It is

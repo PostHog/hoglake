@@ -282,6 +282,9 @@ class AccessLogIntegrationTest {
             for (field in listOf("kind", "org", "jti", "usr", "client")) {
                 assertThat(line.has(field)).describedAs(field).isFalse()
             }
+            // This fixture sets no HOGLAKE_POD_UID, so the line claims no pod.
+            assertThat(line.has("pod_uid")).isFalse()
+            assertThat(line["server_request_id"].asText()).isNotEqualTo(line["request_id"].asText())
             // From the namespace, not from a caller.
             assertThat(line["team"].asLong()).isEqualTo(42)
         }

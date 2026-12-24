@@ -85,6 +85,8 @@ internal fun emitAccessLine(call: ApplicationCall) {
             if (value != null) args += kv(key, value)
         }
         put("request_id", call.requestId)
+        put("server_request_id", call.serverRequestId)
+        put("pod_uid", call.podUid)
         put("listener", service?.listener)
         put("method", method.value)
         put("status", status)

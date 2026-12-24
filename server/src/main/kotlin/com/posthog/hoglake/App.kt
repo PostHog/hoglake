@@ -31,7 +31,9 @@ import com.posthog.hoglake.observability.Audit
 import com.posthog.hoglake.observability.CatalogMetrics
 import com.posthog.hoglake.observability.Metrics
 import com.posthog.hoglake.observability.RequestId
+import com.posthog.hoglake.observability.podUid
 import com.posthog.hoglake.observability.requestId
+import com.posthog.hoglake.observability.serverRequestId
 import com.posthog.hoglake.service.AlterService
 import com.posthog.hoglake.service.CatalogService
 import com.posthog.hoglake.service.CleanupService
@@ -527,11 +529,13 @@ class App private constructor(
         // its request_id) exactly when somebody is trying to correlate a
         // refusal with a server record. Both are cheap and neither touches the
         // database, so both belong on the outside.
-        app.install(RequestId)
+        app.install(RequestId) { podUid = cfg.podUid }
         app.install(CallLogging) {
-            // Coroutine-safe MDC propagation of the request id, so audit
-            // lines emitted inside request handling carry request_id.
+            // Coroutine-safe MDC propagation of the request's ids, so audit
+            // and operation lines emitted inside request handling carry them.
             mdc(Audit.REQUEST_ID_MDC) { call -> call.requestId }
+            mdc(Audit.SERVER_REQUEST_ID_MDC) { call -> call.serverRequestId }
+            mdc(Audit.POD_UID_MDC) { call -> call.podUid }
             // Kept for the MDC alone: the access log writes the request line.
             filter { false }
         }
