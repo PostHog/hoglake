@@ -333,10 +333,9 @@ object FileRepo {
      * parameter per file, and the protocol caps a statement at 65535.
      * The field narrowing is ONE array parameter however many ids.
      *
-     * The `stats_state = 'provided'` filter is part of the STATEMENT and
-     * not only of the caller's guard: this function is the one place a
-     * `pending` file's half-written rows could reach a plan, and a
-     * reader that prunes on them prunes on bounds no writer vouched for.
+     * Scan reads recheck `stats_state = 'provided'` in SQL: a
+     * `pending` file can already have stats rows, and a reader that
+     * prunes on them prunes on bounds no writer vouched for.
      * `FileColumnStatsRepoIntegrationTest` calls it directly, against a
      * pending file that HAS rows, for exactly that reason.
      *
@@ -370,14 +369,13 @@ object FileRepo {
     }
 
     /**
-     * [providedColumnStatsSql] for a plan that is a SUBSET of the table's
-     * files: a mount's scoped scan (store/MountReadService.kt). The
+     * [providedColumnStatsSql] for a scan page's subset of the table's files. The
      * statistics table is entered on its primary key from the plan's own
      * file ids, so the work is the plan's rows and never the table's,
      * which holds every org's files. One array parameter holds the ids,
      * however many; the scan's file budget bounds how many there can be.
-     * `stats_state = 'provided'` stays in the statement, for the reason
-     * [providedColumnStatsAt] gives.
+     * Table ownership and `stats_state = 'provided'` are checked in the
+     * statement because the page can read its file rows in autocommit.
      */
     internal fun scopedColumnStatsSql(
         filtered: Boolean,
@@ -397,13 +395,10 @@ object FileRepo {
          ORDER BY s.data_file_id, s.field_id
         """
 
-    internal fun directColumnStatsSql(
-        filtered: Boolean,
-        sizes: Boolean = false,
-    ): String =
+    internal fun directColumnStatsSql(filtered: Boolean): String =
         """
         SELECT s.data_file_id, s.field_id, s.value_count, s.null_count, s.nan_count,
-               ${if (sizes) "octet_length(s.lower_bound) AS lower_bytes, octet_length(s.upper_bound) AS upper_bytes" else "s.lower_bound, s.upper_bound"}
+               s.lower_bound, s.upper_bound
           FROM hog_file_column_stats s
          WHERE s.catalog_id = :catalogId AND s.data_file_id = ANY(:fileIds)
            ${if (filtered) "AND s.field_id = ANY(:fieldIds)" else ""}
@@ -433,9 +428,9 @@ object FileRepo {
         )
 
     /**
-     * Direct `hog_file_column_stats` read for callers that already proved
-     * `table_id` and `stats_state = 'provided'` on visible files
-     * ([directColumnStatsSql]). Avoids re-joining `hog_data_file`.
+     * Direct stats read for the mount scan. The caller must have read
+     * these visible, provided files from the scoped table in the same
+     * scan transaction.
      */
     fun columnStatsOf(
         handle: Handle,
@@ -495,52 +490,13 @@ object FileRepo {
         tableId: Long,
         dataFileIds: Collection<Long>,
         fieldIds: Set<Long>,
-    ): Map<Long, List<ColumnStatsSize>> =
-        queryColumnStatsSizesOf(
-            handle,
-            scopedColumnStatsSql(filtered = true, sizes = true),
-            catalogId,
-            dataFileIds,
-            fieldIds,
-            tableId = tableId,
-        )
-
-    /**
-     * Direct `hog_file_column_stats` size read for callers that already proved
-     * `table_id` and `stats_state = 'provided'` on visible files
-     * ([directColumnStatsSql] with `sizes`). Avoids re-joining `hog_data_file`.
-     */
-    fun columnStatsSizesOf(
-        handle: Handle,
-        catalogId: Long,
-        dataFileIds: Collection<Long>,
-        fieldIds: Set<Long>,
-    ): Map<Long, List<ColumnStatsSize>> =
-        queryColumnStatsSizesOf(
-            handle,
-            directColumnStatsSql(filtered = true, sizes = true),
-            catalogId,
-            dataFileIds,
-            fieldIds,
-            tableId = null,
-        )
-
-    private fun queryColumnStatsSizesOf(
-        handle: Handle,
-        sql: String,
-        catalogId: Long,
-        dataFileIds: Collection<Long>,
-        fieldIds: Set<Long>,
-        tableId: Long?,
     ): Map<Long, List<ColumnStatsSize>> {
         if (dataFileIds.isEmpty() || fieldIds.isEmpty()) return emptyMap()
-        val query =
-            handle.createQuery(sql)
-                .bind("catalogId", catalogId)
-                .bindArray("fileIds", Long::class.javaObjectType, dataFileIds.toList())
-                .bindArray("fieldIds", Long::class.javaObjectType, fieldIds.toList())
-        if (tableId != null) query.bind("tableId", tableId)
-        return query
+        return handle.createQuery(scopedColumnStatsSql(filtered = true, sizes = true))
+            .bind("catalogId", catalogId)
+            .bind("tableId", tableId)
+            .bindArray("fileIds", Long::class.javaObjectType, dataFileIds.toList())
+            .bindArray("fieldIds", Long::class.javaObjectType, fieldIds.toList())
             .map { rs, _ ->
                 rs.getLong("data_file_id") to
                     ColumnStatsSize(

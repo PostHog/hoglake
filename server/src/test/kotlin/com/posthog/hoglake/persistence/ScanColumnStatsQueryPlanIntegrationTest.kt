@@ -532,7 +532,7 @@ class ScanColumnStatsQueryPlanIntegrationTest {
 
     @Test
     fun `the scoped statement reads the named files' rows and no other file's`() {
-        // A mount's scoped plan names a few of a table's files. Its statement
+        // A scan page names a few of a table's files. Its statement
         // (FileRepo.providedColumnStatsOf) must cost those files' rows, not the
         // 1.8M rows of the relation nor the planned table's 600,000.
         val named = listOf(1L, 1L + TABLES, 1L + 1_000 * TABLES, FILES.toLong() - TABLES + 1)
@@ -576,23 +576,8 @@ class ScanColumnStatsQueryPlanIntegrationTest {
     @Test
     fun `the direct stats statement reads only the named files without joining hog_data_file`() {
         val named = listOf(1L, 1L + TABLES, 1L + 1_000 * TABLES, FILES.toLong() - TABLES + 1)
-        val issued = CopyOnWriteArrayList<String>()
-        val instrumented = Database.jdbi(db.dataSource)
-        instrumented.setSqlLogger(
-            object : SqlLogger {
-                override fun logAfterExecution(context: StatementContext) {
-                    issued += context.renderedSql
-                }
-            },
-        )
-        val rows =
-            instrumented.withHandleUnchecked { h ->
-                FileRepo.columnStatsOf(h, catalogId, named, null)
-            }
-        assertThat(rows.keys).containsExactlyInAnyOrderElementsOf(named)
-        assertThat(rows.values).allSatisfy { assertThat(it).hasSize(COLUMNS) }
-
-        val sql = issued.single { it.contains("hog_file_column_stats") }
+        // ServedStreamIntegrationTest pins this SQL to the mount scan.
+        val sql = FileRepo.directColumnStatsSql(filtered = false)
         assertThat(sql).doesNotContain("hog_data_file")
         val text =
             db.jdbi.inTransactionUnchecked { h ->
