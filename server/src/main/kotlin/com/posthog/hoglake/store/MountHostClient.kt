@@ -231,7 +231,10 @@ class MountHostClient(
             val inflated =
                 if (isGzip) GzipInflated(maxResponseBytes, { tooLarge(mounts) }, { invalid(mounts, it) }) else null
             try {
-                if (inflated != null) withContext(io) { inflated.feed(head) }
+                if (inflated != null) {
+                    withContext(io) { inflated.feed(head) }
+                    if (head.size <= prebufferBytes) inflated.end()
+                }
                 if (isGzip) {
                     call.response.headers.append(HttpHeaders.ContentEncoding, "gzip")
                     call.response.headers.append(HttpHeaders.Vary, HttpHeaders.AcceptEncoding)
@@ -269,6 +272,7 @@ class MountHostClient(
                                     if (chunk == null) out.writeFully(buffer, 0, n) else out.writeFully(chunk)
                                     out.flush()
                                 }
+                                inflated?.end()
                                 rewrite?.let { out.writeFully(it.end()) }
                             }
                         } catch (cause: Throwable) {
@@ -573,8 +577,9 @@ class MountHostClient(
     /**
      * Counts what a gzip body inflates to, and throws once that is over [cap]
      * or once the body cannot be measured: the header must be valid and whole
-     * in the first chunk, the deflate stream must inflate, and nothing may
-     * follow the first member's trailer.
+     * in the first chunk, the deflate stream must inflate and finish, and
+     * the first member's trailer must arrive whole with nothing after it.
+     * [end] is called once the whole body has been fed.
      */
     internal class GzipInflated(
         private val cap: Long,
@@ -617,6 +622,12 @@ class MountHostClient(
                 throw invalid("a gzip body that cannot be inflated")
             }
             afterMember(inflater.remaining)
+        }
+
+        fun end() {
+            if (!inflater.finished() || trailer < TRAILER_BYTES) {
+                throw invalid("a gzip body that ends before its member does")
+            }
         }
 
         private fun afterMember(bytes: Int) {
