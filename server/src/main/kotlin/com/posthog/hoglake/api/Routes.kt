@@ -29,6 +29,7 @@ import com.posthog.hoglake.model.NamespaceContainment
 import com.posthog.hoglake.observability.CatalogTotals
 import com.posthog.hoglake.observability.InstanceTotals
 import com.posthog.hoglake.observability.Metrics
+import com.posthog.hoglake.observability.OperationLog
 import com.posthog.hoglake.observability.instanceTotalsFor
 import com.posthog.hoglake.persistence.FileRepo
 import com.posthog.hoglake.service.ColumnTrees
@@ -569,6 +570,7 @@ fun Application.installApiRoutes(
                                                     )
                                             }
                                         }
+                                        recordTableGet(call.catalog(), served)
                                         call.respond(served)
                                     }
                                     is CatalogBinding.Local -> {
@@ -623,7 +625,9 @@ fun Application.installApiRoutes(
                                                 }
                                             }
                                         call.requireAppendTableUuid(catalog, namespace, table, info.tableUuid)
-                                        call.respond(info.toDto())
+                                        val dto = info.toDto()
+                                        recordTableGet(catalog, dto)
+                                        call.respond(dto)
                                     }
                                 }
                             }
@@ -1885,8 +1889,15 @@ private suspend fun handleScopedTableGet(
             throw failure
         }
     recordScopedSuccess(call)
+    recordTableGet(target.catalog, table)
     call.respond(table)
 }
+
+/** The operation line of a table GET this server answered itself, just before the answer. */
+private fun recordTableGet(
+    catalog: String,
+    table: TableDto,
+) = OperationLog.tableGet(catalog, table.namespace, table.name, table.tableUuid, table.readSnapshotId)
 
 private suspend fun handleScopedScanGet(
     call: ApplicationCall,
