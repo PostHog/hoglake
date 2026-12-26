@@ -85,7 +85,7 @@ class CatalogListingBackendTotalsTest {
                         check(method.name == "listCatalogs") { "unexpected PostgreSQL operation: ${method.name}" }
                         listOf(postgresCatalog)
                     } as CatalogStore
-                val sampled = CatalogTotals(13, 1234, 5678, Instant.parse("2026-10-01T00:00:00Z"))
+                val sampled = CatalogTotals(13, 3, 1234, 5678, Instant.parse("2026-10-01T00:00:00Z"))
                 val samplesRead = AtomicInteger()
                 application {
                     installAuth(
@@ -118,6 +118,7 @@ class CatalogListingBackendTotalsTest {
                     val pg = json.readTree(pgResponse.bodyAsText()).single()
                     assertThat(pg["data_path"].asText()).isEqualTo(postgresCatalog.dataPath)
                     assertThat(pg["table_count"].asLong()).isEqualTo(sampled.tableCount)
+                    assertThat(pg["namespace_count"].asLong()).isEqualTo(sampled.namespaceCount)
                     assertThat(pg["live_rows"].asLong()).isEqualTo(sampled.liveRows)
                     assertThat(pg["live_size_bytes"].asLong()).isEqualTo(sampled.liveBytes)
                     assertThat(pg["oldest_snapshot_time"].asText()).isEqualTo(sampled.oldestSnapshotTime.toString())
@@ -132,7 +133,15 @@ class CatalogListingBackendTotalsTest {
                 val hoglite = json.readTree(hogliteResponse.bodyAsText()).single()
                 assertThat(hoglite["name"].asText()).isEqualTo(postgresCatalog.name)
                 assertThat(hoglite["data_path"].asText()).isEqualTo("s3://bucket/hoglite")
-                for (field in listOf("table_count", "live_rows", "live_size_bytes", "oldest_snapshot_time")) {
+                val omittedFields =
+                    listOf(
+                        "table_count",
+                        "namespace_count",
+                        "live_rows",
+                        "live_size_bytes",
+                        "oldest_snapshot_time",
+                    )
+                for (field in omittedFields) {
                     assertThat(hoglite.has(field)).describedAs("hoglite must omit PostgreSQL $field").isFalse()
                 }
                 assertThat(samplesRead.get()).isEqualTo(2)

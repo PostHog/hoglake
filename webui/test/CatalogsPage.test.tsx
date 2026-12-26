@@ -67,6 +67,54 @@ describe("catalog totals", () => {
     expect(screen.getByText("5.0 GiB")).toBeInTheDocument();
   });
 
+  it("shows and sorts namespace_count next to tables, with em dash when unsampled", async () => {
+    mockFetch((url) =>
+      url === "/v1/catalogs"
+        ? jsonResponse([
+            {
+              name: "small",
+              data_path: "s3://hog-lake/small",
+              head_snapshot_id: "3",
+              schema_version: "1",
+              namespace_count: "2",
+              table_count: "10",
+            },
+            {
+              name: "large",
+              data_path: "s3://hog-lake/large",
+              head_snapshot_id: "4",
+              schema_version: "1",
+              namespace_count: "15",
+              table_count: "412",
+            },
+            {
+              name: "unsampled",
+              data_path: "s3://hog-lake/unsampled",
+              head_snapshot_id: "1",
+              schema_version: "1",
+            },
+          ])
+        : undefined,
+    );
+    renderApp("/");
+    const user = userEvent.setup();
+
+    const largeRow = (await screen.findByText("large")).closest("tr")!;
+    expect(largeRow.textContent).toContain("15");
+    const unsampledRow = screen.getByText("unsampled").closest("tr")!;
+    expect(unsampledRow.textContent).toContain("—");
+
+    const nsButton = screen.getByRole("button", { name: /^namespaces/ });
+    await user.click(nsButton);
+    const names = () =>
+      screen
+        .getAllByRole("row")
+        .slice(1)
+        .map((r) => r.querySelector("td:first-child")?.textContent ?? "")
+        .filter((t) => t !== "");
+    expect(names()).toEqual(["large", "small", "unsampled"]);
+  });
+
   it("renders a row count above 2^53 exactly", async () => {
     // Fed as RAW WIRE TEXT with an unquoted number, because the
     // precision is lost (or kept) in the JSON parse: a fixture holding
