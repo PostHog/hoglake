@@ -48,10 +48,17 @@ class CatalogListingAuthModesTest {
     private val theirs = CatalogInfo(2, "theirs", "s3://bucket/theirs", 5, 1)
     private val totals =
         mapOf(
-            lake.name to CatalogTotals(13, 1234, 5678, Instant.parse("2026-10-01T00:00:00Z")),
-            theirs.name to CatalogTotals(2, 10, 20, Instant.parse("2026-10-02T00:00:00Z")),
+            lake.name to CatalogTotals(13, 3, 1234, 5678, Instant.parse("2026-10-01T00:00:00Z")),
+            theirs.name to CatalogTotals(2, 1, 10, 20, Instant.parse("2026-10-02T00:00:00Z")),
         )
-    private val totalFields = listOf("table_count", "live_rows", "live_size_bytes", "oldest_snapshot_time")
+    private val totalFields =
+        listOf(
+            "table_count",
+            "namespace_count",
+            "live_rows",
+            "live_size_bytes",
+            "oldest_snapshot_time",
+        )
 
     /** The `visible` argument of every listing the store was asked for. */
     private val listings = CopyOnWriteArrayList<Set<String>?>()

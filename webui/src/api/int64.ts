@@ -43,6 +43,7 @@ const INT64_FIELDS = new Set([
   "live_rows",
   "live_size_bytes",
   "table_count",
+  "namespace_count",
   "footer_size",
   "row_id_start",
   "delete_count",
