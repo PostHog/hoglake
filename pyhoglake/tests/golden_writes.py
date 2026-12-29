@@ -279,7 +279,9 @@ def replay(pyhoglake) -> dict[str, Any]:
                     files = []
                     for index, (rows, partition) in enumerate(groups):
                         path = os.path.join(tmp, f"g{index}.parquet")
-                        pq.write_table(rows, path)
+                        # Version 1 pages, pyarrow's default when the
+                        # fixture was recorded (26.0.0); 2.0 from 27.0.0.
+                        pq.write_table(rows, path, data_page_version="1.0")
                         files.append((path, partition))
                     payload = table.prepare_append_files(
                         files, idempotency_key=IDEMPOTENCY_KEY, deferred_stats=deferred

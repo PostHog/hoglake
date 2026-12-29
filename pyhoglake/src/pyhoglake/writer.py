@@ -20,6 +20,7 @@ from ._memo import Memo
 from .errors import ValidationError, VariantEncodingError
 from .models import Column
 from .parquet_schema import (
+    DATA_PAGE_VERSION,
     VariantParquet,
     _footer_size,
     _RefusedTable,
@@ -257,7 +258,7 @@ def write_part(
         with pq.ParquetFile(pa.BufferReader(body)) as parquet:
             found = parquet.schema_arrow
     else:
-        options = dict(write_options)
+        options = {**write_options, "data_page_version": DATA_PAGE_VERSION}
         if row_group_size is not None:
             options["row_group_size"] = row_group_size
         sink = pa.BufferOutputStream()
