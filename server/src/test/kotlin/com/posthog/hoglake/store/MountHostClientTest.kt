@@ -1002,6 +1002,9 @@ class MountHostClientTest {
                 "two members, over the cap together" to
                     small + gzipBytes(("[" + "1,".repeat(2_000) + "1]").toByteArray()),
                 "bytes after the trailer" to small + byteArrayOf(0),
+                "deflate stream cut short" to small.copyOf(small.size - 12),
+                "trailer missing" to small.copyOf(small.size - 8),
+                "trailer half present" to small.copyOf(small.size - 4),
             )
         for ((name, gz) in bodies) {
             assertThat(gz.size).describedAs(name).isLessThanOrEqualTo(1_000)
@@ -1028,6 +1031,41 @@ class MountHostClientTest {
                             raw.toString(Charsets.UTF_8)
                         }
                     assertThat(error(text)).describedAs(name).isEqualTo("mount_host_invalid_response")
+                }
+                val errors = registry.find("hoglake_mount_proxy_upstream_errors_total").counters()
+                assertThat(errors.map { it.id.getTag("reason") }).describedAs(name).containsExactly("invalid_response")
+                Metrics.clear()
+            }
+        }
+    }
+
+    /** Past the prebuffer the status is already sent, so the refusal is a cut connection. */
+    @Test
+    fun `a streamed gzip body the relay cannot measure cuts the connection`() {
+        val prebufferBytes = 1_024
+        val gz = gzipBytes(("[" + (1..2_000).joinToString(",") + "]").toByteArray())
+        assertThat(gz.size).isGreaterThan(prebufferBytes + 12)
+        val bodies =
+            mapOf(
+                "deflate stream cut short" to gz.copyOf(gz.size - 12),
+                "trailer missing" to gz.copyOf(gz.size - 8),
+                "trailer half present" to gz.copyOf(gz.size - 4),
+                "second member in a later chunk" to gz + gzipBytes("[1]".toByteArray()),
+            )
+        for ((name, body) in bodies) {
+            StubHost().use { host ->
+                val registry = SimpleMeterRegistry().also { Metrics.bind(it) }
+                host.answer = { exchange ->
+                    exchange.responseHeaders.add("Content-Type", "application/json")
+                    exchange.responseHeaders.add("Content-Encoding", "gzip")
+                    exchange.sendResponseHeaders(200, 0)
+                    exchange.responseBody.use { it.write(body) }
+                }
+                val proxy = hostClient(host.origin, prebufferBytes = prebufferBytes)
+                onNetty(proxy) { port ->
+                    assertThatThrownBy { fetch(port, scan, scoped(), acceptEncoding = "gzip") }
+                        .describedAs(name)
+                        .isInstanceOf(java.io.IOException::class.java)
                 }
                 val errors = registry.find("hoglake_mount_proxy_upstream_errors_total").counters()
                 assertThat(errors.map { it.id.getTag("reason") }).describedAs(name).containsExactly("invalid_response")
