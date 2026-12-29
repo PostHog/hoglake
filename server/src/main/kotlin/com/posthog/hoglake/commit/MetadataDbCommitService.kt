@@ -57,6 +57,11 @@ class MetadataDbCommitService(
 ) {
     private val reader = MetadataDbCatalogReader(db)
 
+    /**
+     * Commit entry point. The audit and operation lines are written HERE, after
+     * the write batch has resolved, and are [CommitService.commit]'s own
+     * ([CommitRecords]): a publication and a replay read the same on either path.
+     */
     fun commit(
         catalog: String,
         request: CommitRequest,
@@ -65,6 +70,32 @@ class MetadataDbCommitService(
         namespaceFence: NamespaceFence? = null,
         namespaceFences: Map<String, NamespaceFence> = emptyMap(),
     ): CommitResult {
+        val outcome =
+            try {
+                publishOrReplay(
+                    catalog,
+                    request,
+                    userAgent,
+                    allowedAppendTableUuids,
+                    namespaceFence,
+                    namespaceFences,
+                )
+            } catch (e: Throwable) {
+                CommitRecords.failed(catalog, request, e)
+                throw e
+            }
+        CommitRecords.succeeded(catalog, request, outcome)
+        return outcome.result
+    }
+
+    private fun publishOrReplay(
+        catalog: String,
+        request: CommitRequest,
+        userAgent: String?,
+        allowedAppendTableUuids: Set<String>?,
+        namespaceFence: NamespaceFence?,
+        namespaceFences: Map<String, NamespaceFence>,
+    ): CommitOutcome {
         CommitProtocol.validateAdmission(request)
         if (request.appends.isEmpty() && request.deletes.isEmpty() && request.fileEnds.isNullOrEmpty()) {
             throw HoglakeException.Validation("at least one of appends/deletes must be non-empty")
@@ -142,7 +173,7 @@ class MetadataDbCommitService(
         allowedAppendTableUuids: Set<String>?,
         namespaceFence: NamespaceFence?,
         namespaceFences: Map<String, NamespaceFence>,
-    ): CommitResult {
+    ): CommitOutcome {
         val d = db.dialect
         val cid = db.resolveCatalogId(catalog)
         val appendTableRestricted = allowedAppendTableUuids != null
@@ -277,7 +308,7 @@ class MetadataDbCommitService(
         if (request.idempotencyKey != null) {
             val existing = resolveBatch[receiptIdx!!].firstRow()
             if (existing != null) {
-                return replayedReceipt(catalog, request.idempotencyKey, fingerprintBytes!!, existing)
+                return replayedReceipt(catalog, request, request.idempotencyKey, fingerprintBytes!!, existing)
             }
         }
 
@@ -2139,7 +2170,7 @@ class MetadataDbCommitService(
                         mapOf("cid" to cid, "key" to d.bindUuid(key)),
                     ).firstRow()
                 if (existing != null) {
-                    return replayedReceipt(catalog, key, fingerprintBytes!!, existing)
+                    return replayedReceipt(catalog, request, key, fingerprintBytes!!, existing)
                 }
                 throw e
             }
@@ -2153,19 +2184,26 @@ class MetadataDbCommitService(
             } else {
                 endedCountIndices.sumOf { results[it].firstRow()!!.long(0) }
             }
-        return CommitResult(
-            snapshotId = rb.long("last_snapshot_id"),
-            schemaVersion = rb.long("schema_version"),
-            endedFiles = endedFiles,
+        return CommitOutcome.published(
+            CommitResult(
+                snapshotId = rb.long("last_snapshot_id"),
+                schemaVersion = rb.long("schema_version"),
+                endedFiles = endedFiles,
+            ),
+            appends.map {
+                val row = resolvedByStoredName.getValue(it.namespace to it.table)
+                AppendedTable(it.namespace, it.table, row.tableUuid, it.expectedTableUuid, it.files.size)
+            },
         )
     }
 
     private fun replayedReceipt(
         catalog: String,
+        request: CommitRequest,
         key: UUID,
         fingerprint: ByteArray,
         row: MetadataRow,
-    ): CommitResult {
+    ): CommitOutcome {
         val digest = row.bytesOrNull("fingerprint")
         if (digest == null || digest.size != COMMIT_FINGERPRINT_LENGTH) {
             throw HoglakeException.Validation("idempotency_key $key has an invalid stored receipt")
@@ -2177,10 +2215,13 @@ class MetadataDbCommitService(
         } else {
             Metrics.commitReceiptUnknownDigestVersion(catalog)
         }
-        return CommitResult(
-            snapshotId = row.long("snapshot_id"),
-            schemaVersion = row.long("schema_version"),
-            endedFiles = row.longOrNull("ended_files"),
+        return CommitOutcome.replayed(
+            CommitResult(
+                snapshotId = row.long("snapshot_id"),
+                schemaVersion = row.long("schema_version"),
+                endedFiles = row.longOrNull("ended_files"),
+            ),
+            request,
         )
     }
 

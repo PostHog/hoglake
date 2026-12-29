@@ -1,12 +1,18 @@
 package com.posthog.hoglake.persistence
 
+import com.posthog.hoglake.Database
 import com.posthog.hoglake.model.ColType
 import com.posthog.hoglake.model.ColumnDef
+import com.posthog.hoglake.model.StatsState
 import com.posthog.hoglake.service.CatalogService
+import com.posthog.hoglake.service.ScanPaging
+import com.posthog.hoglake.service.ScanService
 import com.posthog.hoglake.testing.PgTestSupport
 import org.assertj.core.api.Assertions.assertThat
 import org.jdbi.v3.core.kotlin.useHandleUnchecked
 import org.jdbi.v3.core.kotlin.withHandleUnchecked
+import org.jdbi.v3.core.statement.SqlLogger
+import org.jdbi.v3.core.statement.StatementContext
 import org.junit.jupiter.api.AfterAll
 import org.junit.jupiter.api.BeforeAll
 import org.junit.jupiter.api.Tag
@@ -163,6 +169,57 @@ class FileColumnStatsRepoIntegrationTest {
         // ...and narrowing must not become a way around it either.
         assertThat(statsAt(lateSnapshot, setOf(1L)).keys)
             .containsExactlyInAnyOrder(earlyFileId, lateFileId)
+    }
+
+    @Test
+    fun `paged stats recheck a file that became pending after the page rows were read`() {
+        fun setEarlyState(state: String) =
+            db.jdbi.useHandleUnchecked { h ->
+                h.createUpdate(
+                    "UPDATE hog_data_file SET stats_state = :state WHERE catalog_id = :c AND data_file_id = :f",
+                )
+                    .bind("state", state).bind("c", catalogId).bind("f", earlyFileId).execute()
+            }
+
+        val statsSql = mutableListOf<String>()
+        val instrumented = Database.jdbi(db.dataSource)
+        instrumented.setSqlLogger(
+            object : SqlLogger {
+                override fun logAfterExecution(context: StatementContext) {
+                    val sql = context.renderedSql
+                    if (sql == ScanService.pageSql()) {
+                        // Keep the existing bounds while changing the state seen by the next statements.
+                        setEarlyState("pending")
+                    }
+                    if ("hog_file_column_stats" in sql) statsSql += sql
+                }
+            },
+        )
+
+        val page =
+            try {
+                ScanService(instrumented).planScanPage(
+                    "statsrepo",
+                    "ns",
+                    "t",
+                    lateSnapshot,
+                    null,
+                    ScanService.ColumnStatsRequest(),
+                    false,
+                    ScanPaging(null, null),
+                )
+            } finally {
+                setEarlyState("provided")
+            }
+        val files = page.files.map { it.dataFile }
+        assertThat(files.map { it.dataFileId }).containsExactly(earlyFileId, lateFileId, pendingFileId)
+        assertThat(files[0].statsState).isEqualTo(StatsState.PROVIDED)
+        assertThat(files[0].columnStats).isEmpty()
+        assertThat(files[1].columnStats).hasSize(1)
+        assertThat(files[2].columnStats).isNull()
+        assertThat(statsSql).hasSize(2).allSatisfy {
+            assertThat(it).contains("df.table_id = :tableId", "df.stats_state = 'provided'")
+        }
     }
 
     @Test

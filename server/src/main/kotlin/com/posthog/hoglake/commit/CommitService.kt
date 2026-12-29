@@ -18,7 +18,6 @@ import com.posthog.hoglake.model.Transform
 import com.posthog.hoglake.model.pathStaysUnder
 import com.posthog.hoglake.model.validateFooterSize
 import com.posthog.hoglake.model.validateSplitOffsets
-import com.posthog.hoglake.observability.Audit
 import com.posthog.hoglake.observability.Metrics
 import com.posthog.hoglake.persistence.CommitLockPath
 import com.posthog.hoglake.persistence.Locks
@@ -237,9 +236,7 @@ class CommitService(
         namespaceFence: NamespaceFence? = null,
         namespaceFences: Map<String, NamespaceFence> = emptyMap(),
     ): CommitResult {
-        val files = request.appends.sumOf { it.files.size }
-        val deletes = request.deletes.sumOf { it.files.size }
-        val result =
+        val outcome =
             try {
                 CommitProtocol.validateAdmission(request)
                 // Canonicalizing large registrations needs neither a connection nor
@@ -252,7 +249,7 @@ class CommitService(
                 // a pre-V24 receipt still has to be compared as a STRING —
                 // see the fallback in [doCommit].
                 val fingerprint = requestJson?.let { commitFingerprintDigest(it) }
-                jdbi.inTransaction<CommitResult, RuntimeException> { handle ->
+                jdbi.inTransaction<CommitOutcome, RuntimeException> { handle ->
                     doCommit(
                         handle,
                         catalog,
@@ -267,13 +264,7 @@ class CommitService(
                 }
             } catch (e: HoglakeException) {
                 Metrics.commitFailureResult(e)?.let { Metrics.commitRecorded(catalog, it) }
-                Audit.event(
-                    action = "commit",
-                    catalog = catalog,
-                    obj = null,
-                    outcome = Audit.failureOutcome(e),
-                    detail = e.message,
-                )
+                CommitRecords.failed(catalog, request, e)
                 throw e
             } catch (e: Throwable) {
                 // An unexpected failure mid-commit (bug, dead pool, broken
@@ -281,26 +272,12 @@ class CommitService(
                 // before it becomes the API's 500 — silence here was the
                 // adversarial-review finding.
                 Metrics.commitRecorded(catalog, "error")
-                Audit.event(
-                    action = "commit",
-                    catalog = catalog,
-                    obj = null,
-                    outcome = "error",
-                    detail = e.message,
-                )
+                CommitRecords.failed(catalog, request, e)
                 throw e
             }
         Metrics.commitRecorded(catalog, "committed")
-        Audit.event(
-            action = "commit",
-            catalog = catalog,
-            obj = null,
-            outcome = "committed",
-            detail =
-                "snapshot=${result.snapshotId} files=$files deletes=$deletes" +
-                    (result.endedFiles?.let { " ended=$it" } ?: ""),
-        )
-        return result
+        CommitRecords.succeeded(catalog, request, outcome)
+        return outcome.result
     }
 
     /** A missing receipt is not a fence: an in-flight commit may still publish. */
@@ -479,6 +456,9 @@ class CommitService(
         val spec: LiveSpec?,
         /** The table's object-prefix layout, or null when the option is off. */
         val layout: ResolvedLayout?,
+        /** For the append's operation line ([AppendedTable]), so unset for a creation's initial files. */
+        val tableUuid: UUID? = null,
+        val expectedTableUuid: UUID? = null,
     )
 
     /**
@@ -538,7 +518,7 @@ class CommitService(
         allowedAppendTableUuids: Set<String>? = null,
         namespaceFence: NamespaceFence? = null,
         namespaceFences: Map<String, NamespaceFence> = emptyMap(),
-    ): CommitResult {
+    ): CommitOutcome {
         // Resolve only the catalog before checking receipts. Replays must not
         // depend on current table, snapshot, or data-path validation.
         val (catalogId, dataPath) =
@@ -561,11 +541,14 @@ class CommitService(
         // names, and nothing here can refuse.
         val mergedAppends = LinkedHashMap<Pair<String, String>, MutableList<FileRegistration>>()
         val expectedUuids = HashMap<Pair<String, String>, MutableSet<UUID>>()
+        // The appends' own, for their operation lines: [expectedUuids] also holds the deletes'.
+        val appendExpectedUuids = HashMap<Pair<String, String>, UUID>()
         for (append in req.appends) {
             mergedAppends.getOrPut(append.namespace to append.table) { mutableListOf() }
                 .addAll(append.files)
             append.expectedTableUuid?.let {
                 expectedUuids.getOrPut(append.namespace to append.table) { mutableSetOf() } += it
+                appendExpectedUuids.putIfAbsent(append.namespace to append.table, it)
             }
         }
         val mergedDeletes = LinkedHashMap<Pair<String, String>, MutableList<DeleteFileRegistration>>()
@@ -875,16 +858,27 @@ class CommitService(
         val appendsById = LinkedHashMap<Long, ResolvedAppend>()
         for ((key, files) in mergedAppends) {
             val resolved = resolveGuarded(key)
+            val expected = appendExpectedUuids[key]
             val prior = appendsById[resolved.tableId]
             if (prior != null) {
-                appendsById[resolved.tableId] = prior.copy(files = prior.files + files)
+                appendsById[resolved.tableId] =
+                    prior.copy(files = prior.files + files, expectedTableUuid = prior.expectedTableUuid ?: expected)
                 continue
             }
             val live = resolved.rows.first()
             nextRowIds[live.tableId] = live.nextRowId
             val layout = layoutOf(live)?.let { ResolvedLayout(it, live.prefixKeyIndexes?.singleOrNull()) }
             appendsById[resolved.tableId] =
-                ResolvedAppend(resolved.namespace, resolved.table, live.tableId, files, liveSpec(resolved.rows), layout)
+                ResolvedAppend(
+                    resolved.namespace,
+                    resolved.table,
+                    live.tableId,
+                    files,
+                    liveSpec(resolved.rows),
+                    layout,
+                    live.tableUuid,
+                    expected,
+                )
         }
         val resolvedAppends = appendsById.values.toList()
         val deletesById = LinkedHashMap<Long, ResolvedDeletes>()
@@ -1325,11 +1319,17 @@ class CommitService(
                 fingerprint = fingerprint,
             ),
         )
+        val appended =
+            resolvedAppends.map {
+                AppendedTable(it.namespace, it.table, it.tableUuid, it.expectedTableUuid, it.files.size)
+            }
         // The ends run after the write so the snapshot row exists, and skip
         // everything that began in it: the files this commit appended are
         // not the ones it replaces. One transaction, under the lock, so no
         // reader sees a day without its replacement.
-        if (resolvedEnds.isEmpty()) return CommitResult(snapshotId, schemaVersion, null)
+        if (resolvedEnds.isEmpty()) {
+            return CommitOutcome.published(CommitResult(snapshotId, schemaVersion, null), appended)
+        }
         var ended = 0L
         for (end in resolvedEnds) {
             val count = endFiles(h, catalogId, end, snapshotId)
@@ -1352,7 +1352,7 @@ class CommitService(
                     "AND idempotency_key = :key",
             ).bind("ended", ended).bind("catalogId", catalogId).bind("key", req.idempotencyKey).execute()
         }
-        return CommitResult(snapshotId, schemaVersion, ended)
+        return CommitOutcome.published(CommitResult(snapshotId, schemaVersion, ended), appended)
     }
 
     private class ResolvedEnds(
@@ -1561,7 +1561,7 @@ class CommitService(
         fingerprint: ByteArray?,
         req: CommitRequest,
         appendTableRestricted: Boolean = false,
-    ): CommitResult {
+    ): CommitOutcome {
         val stored = receipt.fingerprint
         val same =
             when {
@@ -1644,7 +1644,7 @@ class CommitService(
                 ).bind("catalogId", catalogId).bind("key", req.idempotencyKey)
                     .map { rs, _ -> rs.getObject("ended_files") as Long? }.findOne().orElse(null)
             }
-        return CommitResult(receipt.snapshotId, receipt.schemaVersion, ended)
+        return CommitOutcome.replayed(CommitResult(receipt.snapshotId, receipt.schemaVersion, ended), req)
     }
 
     /** The namespace names a commit must know the containment of: its targets' and its paths' segments. */

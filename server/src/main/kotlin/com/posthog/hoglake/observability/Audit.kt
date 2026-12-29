@@ -20,12 +20,19 @@ import org.slf4j.MDC
  * actor is the caller-supplied author, or "anonymous" when absent. request_id comes from
  * the caller or, when in a request context, from the MDC entry the
  * RequestId plugin + CallLogging maintain; background jobs carry none.
+ * server_request_id and pod_uid come from the MDC only, on the same terms:
+ * together they name the ONE HTTP request the line belongs to
+ * (observability/RequestId.kt).
  */
 object Audit {
     const val LOGGER_NAME = "hoglake.audit"
 
     /** MDC key the RequestId plugin populates (CallLogging mdc). */
     const val REQUEST_ID_MDC = "request_id"
+
+    /** MDC keys of the server's own identity for a request, and the names of the fields they become. */
+    const val SERVER_REQUEST_ID_MDC = "server_request_id"
+    const val POD_UID_MDC = "pod_uid"
 
     // slf4j directly (not a KLogger wrapper): StructuredArguments must
     // reach the LogstashEncoder as event arguments.
@@ -38,6 +45,7 @@ object Audit {
      * Emit one audit event. [obj] is the acted-on object (namespace,
      * namespace.table, consumer/table pair, ...); null for catalog-level
      * actions. [requestId] defaults to the request MDC when present.
+     * [fields] are extra structured fields, null values left out.
      *
      * NEVER propagates: audit emission is telemetry, and a broken
      * appender/encoder must not fail the (already-finished) action it
@@ -53,6 +61,7 @@ object Audit {
         actor: String? = null,
         message: String? = null,
         tenant: String? = null,
+        fields: Map<String, Any?> = emptyMap(),
     ) {
         try {
             val args =
@@ -73,12 +82,21 @@ object Audit {
             obj?.let { args += kv("object", it) }
             detail?.let { args += kv("detail", it) }
             message?.let { args += kv("operation_message", it) }
-            (requestId ?: MDC.get(REQUEST_ID_MDC))?.let { args += kv("request_id", it) }
+            fields.forEach { (key, value) -> value?.let { args += kv(key, it) } }
+            args += requestKeys(requestId)
             log.info("$action $outcome", *args.toTypedArray())
         } catch (t: Throwable) {
             appLog.error("audit event emission failed for action '{}'", action, t)
         }
     }
+
+    /** The request's ids from the MDC, as structured arguments: what every line of one request is joined on. */
+    internal fun requestKeys(requestId: String? = null): List<StructuredArgument> =
+        listOfNotNull(
+            (requestId ?: MDC.get(REQUEST_ID_MDC))?.let { kv("request_id", it) },
+            MDC.get(SERVER_REQUEST_ID_MDC)?.let { kv("server_request_id", it) },
+            MDC.get(POD_UID_MDC)?.let { kv("pod_uid", it) },
+        )
 
     /** [audited]'s success-path escape hatch; @PublishedApi so the inline body can call it. */
     @PublishedApi

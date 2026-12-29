@@ -524,7 +524,7 @@ class ScanService(
                 if (byFieldId == null || wanted == null) {
                     readBack.associate { it.dataFileId to it.file!! }
                 } else {
-                    withPageStats(h, cat.catalogId, readBack, wanted, byFieldId, ::extra, budget)
+                    withPageStats(h, cat.catalogId, t.tableId, readBack, wanted, byFieldId, ::extra, budget)
                 }
             // A visible row this statement did not read back: the next statement starts at it.
             var readOn = false
@@ -599,17 +599,21 @@ class ScanService(
     private fun withPageStats(
         h: Handle,
         catalogId: Long,
+        tableId: Long,
         readBack: List<PageRow>,
         wanted: Set<Long>,
         byFieldId: Map<Long, Pair<String, Column>>,
         extra: (PageRow) -> Long,
         budget: ScanPageBudget,
     ): Map<Long, ScanFile> {
+        // The page rows can come from an earlier autocommit statement. Both
+        // stats reads recheck table ownership and provided state in SQL.
         fun provided(row: PageRow) = row.file!!.dataFile.statsState == StatsState.PROVIDED
         val sizes =
-            FileRepo.columnStatsSizesOf(
+            FileRepo.providedColumnStatsSizesOf(
                 h,
                 catalogId,
+                tableId,
                 readBack.filter(::provided).map { it.dataFileId },
                 wanted,
             )
@@ -630,9 +634,10 @@ class ScanService(
             if (wanted.isEmpty()) {
                 emptyMap()
             } else {
-                FileRepo.columnStatsOf(
+                FileRepo.providedColumnStatsOf(
                     h,
                     catalogId,
+                    tableId,
                     candidates.filter(::provided).map { it.dataFileId },
                     wanted,
                 )

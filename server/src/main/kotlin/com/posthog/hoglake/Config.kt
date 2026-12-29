@@ -260,6 +260,14 @@ data class Config(
      * Empty = unnamed.
      */
     val instanceName: String = env("HOGLAKE_INSTANCE_NAME", ""),
+    /**
+     * The UID of the pod this process runs in (`metadata.uid`, from the
+     * downward API), written as `pod_uid` beside `server_request_id` on the
+     * access, operation and audit lines of a request. The pair is the key a
+     * log query joins them on. Unset = the field is left out: nothing in the
+     * process can derive it, and a made-up value would look like a pod.
+     */
+    val podUid: String? = env("HOGLAKE_POD_UID", "").trim().ifEmpty { null },
     /** Color theme for the webui. Empty keeps the default palette. */
     val uiTheme: String = env("HOGLAKE_UI_THEME", ""),
     val jdbcUrl: String =
@@ -2173,6 +2181,12 @@ data class Config(
                 "$MIN_HEALTH_PROBE_TIMEOUT_MS ms connectionTimeout floor, which Hikari would " +
                 "silently replace with its own default — set at least $MIN_HEALTH_PROBE_TIMEOUT_MS"
         }
+        // Catches a downward-API reference that was never expanded: a literal
+        // `$(POD_UID)` would be the same key part on every pod.
+        require(podUid == null || POD_UID_SHAPE.matches(podUid)) {
+            "HOGLAKE_POD_UID='$podUid' is not a pod UID (letters, digits and '-', at most 128); set it from " +
+                "the downward API's metadata.uid, or leave it unset"
+        }
         require(metricsPort == 0 || (metricsPort in 1..65535 && metricsPort != port)) {
             "HOGLAKE_METRICS_PORT=$metricsPort must be 0 (off) or a port other than HOGLAKE_PORT=$port"
         }
@@ -2387,6 +2401,9 @@ data class Config(
          * health-probe bound is checked against at boot.
          */
         const val MIN_HEALTH_PROBE_TIMEOUT_MS = 250L
+
+        /** What [podUid] may hold: a Kubernetes UID is a UUID, or a hash for a static pod. */
+        private val POD_UID_SHAPE = Regex("^[A-Za-z0-9-]{1,128}$")
 
         /**
          * Floor on a POSITIVE [receiptRetentionSeconds]; see the boot

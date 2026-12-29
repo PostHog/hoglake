@@ -14,18 +14,26 @@ import com.posthog.hoglake.model.TableAppend
 import com.posthog.hoglake.model.TableDeletes
 import com.posthog.hoglake.model.TableFileEnds
 import com.posthog.hoglake.model.Transform
+import com.posthog.hoglake.observability.Audit
+import com.posthog.hoglake.observability.OPERATION_LOGGER_NAME
 import com.posthog.hoglake.service.MetadataDbAlterBackend
 import com.posthog.hoglake.service.MetadataDbScanService
 import com.posthog.hoglake.service.MetadataDbTableCreationBackend
 import com.posthog.hoglake.service.MetadataDbUploadBackend
 import com.posthog.hoglake.service.ScanService
 import com.posthog.hoglake.service.TableCreationDefinition
+import com.posthog.hoglake.testing.JsonLogCapture
 import org.assertj.core.api.Assertions.assertThat
 import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.junit.jupiter.api.Test
+import org.slf4j.MDC
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.UUID
+import java.util.concurrent.Callable
+import java.util.concurrent.CyclicBarrier
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 /**
  * Shared behavioral parity contract for [MetadataDbCommitService] covering
@@ -426,6 +434,139 @@ abstract class MetadataDbCommitContractIntegrationTest {
         }.isInstanceOf(HoglakeException.NotFound::class.java)
     }
 
+    /** [block] under the MDC the request plugin sets, as one HTTP request would run it. */
+    private fun <T> asRequest(
+        serverRequestId: String,
+        block: () -> T,
+    ): T {
+        val ids = mapOf(Audit.SERVER_REQUEST_ID_MDC to serverRequestId, Audit.POD_UID_MDC to "pod-1")
+        ids.forEach { (key, value) -> MDC.put(key, value) }
+        try {
+            return block()
+        } finally {
+            ids.keys.forEach(MDC::remove)
+        }
+    }
+
+    @Test
+    fun `a publication, its replay and a refusal each write their own record`() {
+        val (catalog, dataPath) = freshCatalog("commit-records")
+        seedNamespace(catalog, "analytics")
+        val creations = MetadataDbTableCreationBackend(db)
+        val createOp = UUID.randomUUID()
+        val definition = TableCreationDefinition("analytics", "events", listOf(ColumnDef("id", ColType.LONG)))
+        val tableUuid = creations.prepare(catalog, createOp, definition).tableUuid
+        creations.publish(catalog, createOp, emptyList())
+        val commits = MetadataDbCommitService(db)
+        val path = "$dataPath/data/analytics/events/records"
+        val outside = "s3://another-bucket/records"
+
+        fun append(
+            file: String,
+            expected: UUID?,
+        ) = TableAppend("analytics", "events", listOf(FileRegistration("$path-$file", 1, 100)), expected)
+        val key = UUID.randomUUID()
+        // Two entries for one table, the guard on the second only: one operation line, guarded.
+        val request =
+            CommitRequest(appends = listOf(append("a", null), append("b", tableUuid)), idempotencyKey = key)
+
+        JsonLogCapture(Audit.LOGGER_NAME).use { audit ->
+            JsonLogCapture(OPERATION_LOGGER_NAME).use { operations ->
+                val published = asRequest("first") { commits.commit(catalog, request) }
+                assertThat(asRequest("retry") { commits.commit(catalog, request) }).isEqualTo(published)
+                assertThatThrownBy {
+                    asRequest("reused") { commits.commit(catalog, request.copy(message = "another")) }
+                }.isInstanceOf(HoglakeException.Validation::class.java)
+                val elsewhere = TableAppend("analytics", "events", listOf(FileRegistration("$outside/x", 1, 100)))
+                assertThatThrownBy {
+                    asRequest("outside") { commits.commit(catalog, CommitRequest(appends = listOf(elsewhere))) }
+                }.isInstanceOf(HoglakeException.Validation::class.java).hasMessageContaining(outside)
+
+                fun of(
+                    log: JsonLogCapture,
+                    id: String,
+                ) = log.lines().filter { it["server_request_id"].asText() == id && it["pod_uid"].asText() == "pod-1" }
+
+                val publication = of(audit, "first").single()
+                assertThat(publication["action"].asText()).isEqualTo("commit")
+                assertThat(publication["outcome"].asText()).isEqualTo("committed")
+                assertThat(publication["snapshot_id"].asLong()).isEqualTo(published.snapshotId)
+                assertThat(publication["files_added"].asInt()).isEqualTo(2)
+                val append = of(operations, "first").single()
+                assertThat(append["outcome"].asText()).isEqualTo("committed")
+                assertThat(append["namespace"].asText()).isEqualTo("analytics")
+                assertThat(append["table"].asText()).isEqualTo("events")
+                assertThat(append["table_uuid"].asText()).isEqualTo("$tableUuid")
+                assertThat(append["expected_table_uuid"].asText()).isEqualTo("$tableUuid")
+                assertThat(append["snapshot_id"].asLong()).isEqualTo(published.snapshotId)
+                assertThat(append["files_added"].asInt()).isEqualTo(2)
+
+                val replay = of(audit, "retry").single()
+                assertThat(replay["outcome"].asText()).isEqualTo("replayed")
+                assertThat(replay["snapshot_id"].asLong()).isEqualTo(published.snapshotId)
+                assertThat(replay["files_added"].asInt()).isZero()
+                val replayed = of(operations, "retry").single()
+                assertThat(replayed["outcome"].asText()).isEqualTo("replayed")
+                assertThat(replayed["expected_table_uuid"].asText()).isEqualTo("$tableUuid")
+                assertThat(replayed["files_added"].asInt()).isZero()
+                assertThat(replayed.has("table_uuid")).isFalse()
+
+                val refusal = of(audit, "reused").single()
+                assertThat(refusal["outcome"].asText()).isEqualTo("validation")
+                assertThat(refusal["detail"].asText()).contains("<idempotency_key>")
+                assertThat(of(operations, "reused")).isEmpty()
+                assertThat(of(audit, "outside").single()["detail"].asText()).contains("<path>")
+
+                assertThat(audit.lines()).hasSize(4)
+                assertThat(audit.raw() + operations.raw())
+                    .noneMatch { "$key" in it || path in it || outside in it }
+            }
+        }
+    }
+
+    @Test
+    fun `concurrent requests under one key are one publication and replays of it`() {
+        val (catalog, dataPath) = freshCatalog("commit-race")
+        seedNamespace(catalog, "analytics")
+        val creations = MetadataDbTableCreationBackend(db)
+        val createOp = UUID.randomUUID()
+        val definition = TableCreationDefinition("analytics", "events", listOf(ColumnDef("id", ColType.LONG)))
+        creations.prepare(catalog, createOp, definition)
+        creations.publish(catalog, createOp, emptyList())
+        val commits = MetadataDbCommitService(db)
+
+        JsonLogCapture(Audit.LOGGER_NAME).use { audit ->
+            repeat(RACES) { race ->
+                audit.clear()
+                val file = FileRegistration("$dataPath/data/analytics/events/race-$race", 1, 100)
+                val request =
+                    CommitRequest(
+                        appends = listOf(TableAppend("analytics", "events", listOf(file))),
+                        idempotencyKey = UUID.randomUUID(),
+                    )
+                val start = CyclicBarrier(RACERS)
+                val pool = Executors.newFixedThreadPool(RACERS)
+                val results =
+                    try {
+                        (1..RACERS).map {
+                            pool.submit(
+                                Callable {
+                                    start.await(10, TimeUnit.SECONDS)
+                                    commits.commit(catalog, request)
+                                },
+                            )
+                        }.map { it.get(30, TimeUnit.SECONDS) }
+                    } finally {
+                        pool.shutdownNow()
+                    }
+                assertThat(results.distinct()).hasSize(1)
+                assertThat(audit.lines().map { it["outcome"].asText() })
+                    .containsExactlyInAnyOrder("committed", *Array(RACERS - 1) { "replayed" })
+                assertThat(audit.lines().map { it["snapshot_id"].asLong() }).containsOnly(results.first().snapshotId)
+            }
+        }
+    }
+
     @Test
     fun `file_ends partition tuple matching with NULLs, tuple conflicts, and DDL conflicts match across engines`() {
         val (catalog, dataPath) = freshCatalog("commit-ends")
@@ -626,5 +767,10 @@ abstract class MetadataDbCommitContractIntegrationTest {
                 ),
             )
         }.isInstanceOf(HoglakeException.DdlSinceReadSnapshot::class.java)
+    }
+
+    private companion object {
+        const val RACERS = 4
+        const val RACES = 5
     }
 }

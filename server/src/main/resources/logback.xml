@@ -1,5 +1,5 @@
 <!--
-  Logging assembly. Three streams to stdout:
+  Logging assembly. Four streams to stdout:
    - CONSOLE: the app's human-readable log. Root at INFO (2026-09-12:
      DEBUG-by-default made parquet-java log every cell of a compaction
      rewrite — minutes of log formatting per group); DEBUG stays
@@ -11,6 +11,9 @@
    - ACCESS: one JSON line per request with its caller
      (observability/AccessLog.kt), on "hoglake.access", built the same
      way as AUDIT.
+   - OPERATION: one JSON line per table a request read or appended to
+     (observability/OperationLog.kt), on "hoglake.operation", likewise.
+  A request's lines on the last three join on (pod_uid, server_request_id).
 -->
 <configuration>
     <appender name="CONSOLE" class="ch.qos.logback.core.ConsoleAppender">
@@ -21,8 +24,8 @@
 
     <appender name="AUDIT" class="ch.qos.logback.core.ConsoleAppender">
         <encoder class="net.logstash.logback.encoder.LogstashEncoder">
-            <!-- request_id is emitted as a structured argument by
-                 Audit.kt; MDC inclusion would duplicate the key. -->
+            <!-- The request's ids are emitted as structured arguments by
+                 Audit.kt; MDC inclusion would duplicate the keys. -->
             <includeMdc>false</includeMdc>
         </encoder>
     </appender>
@@ -33,13 +36,24 @@
 
     <appender name="ACCESS" class="ch.qos.logback.core.ConsoleAppender">
         <encoder class="net.logstash.logback.encoder.LogstashEncoder">
-            <!-- request_id is a structured argument, as on AUDIT. -->
+            <!-- The ids are structured arguments, as on AUDIT. -->
             <includeMdc>false</includeMdc>
         </encoder>
     </appender>
 
     <logger name="hoglake.access" level="INFO" additivity="false">
         <appender-ref ref="ACCESS"/>
+    </logger>
+
+    <appender name="OPERATION" class="ch.qos.logback.core.ConsoleAppender">
+        <encoder class="net.logstash.logback.encoder.LogstashEncoder">
+            <!-- The ids are structured arguments, as on AUDIT. -->
+            <includeMdc>false</includeMdc>
+        </encoder>
+    </appender>
+
+    <logger name="hoglake.operation" level="INFO" additivity="false">
+        <appender-ref ref="OPERATION"/>
     </logger>
 
     <root level="INFO">

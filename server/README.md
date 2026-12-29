@@ -3574,6 +3574,41 @@ transaction (`observability/`):
   one structured JSON line on the `hoglake.audit` logger — actor,
   action, object, outcome, request id — strictly *after* its
   transaction resolves. Request ids ride `X-Request-Id` in and out.
+  A commit's line is `committed` when the request created the snapshot
+  and `replayed` when it was answered from the receipt of an earlier
+  request; `snapshot_id`, `files_added` and `deletes_added` are fields,
+  and the counts are what THIS request published, so 0 on a replay.
+- **Request trace**: the server gives every HTTP request a fresh UUID,
+  `server_request_id`, whatever headers it carries. `request_id` is the
+  caller's to choose and retries usually share it, so it correlates but
+  does not identify. Set `HOGLAKE_POD_UID` from the downward API
+  (`metadata.uid`) and `pod_uid` is written beside it; unset, the field
+  is left out, and a value that is not a UID (an unexpanded `$(POD_UID)`)
+  is refused at boot. `(pod_uid, server_request_id)` joins, unsampled:
+  - the access line (`hoglake.access`, [auth-tenancy.md](../docs/auth-tenancy.md)
+    §13), exactly one per request except the probes;
+  - the operation lines (`hoglake.operation`): one per table a request
+    resolved, `operation=table_get` for `GET .../tables/{table}` and
+    `operation=append` for each appended table of a commit, with
+    `catalog`, `namespace`, `table`, `table_uuid` and `snapshot_id`. An
+    append adds `expected_table_uuid`, `files_added` and the commit's
+    `outcome`. A replay resolves no table, so its line has the request's
+    names and no `table_uuid`. A relayed GET has its line on the server
+    that answered it. Other table reads (scans, file and change
+    listings) write none;
+  - the audit lines: a refusal (`auth_refused`, or `commit` with the
+    typed outcome), a publication or a replay.
+
+  A replay whose snapshot has no `committed` line is a publication whose
+  own request never learned its outcome: look for its `error` or
+  `commit_outcome_unknown` line. The access and operation lines carry no
+  body, token, object path or idempotency key. A refused commit's `detail`
+  is the message the caller was given, with the request's object paths,
+  `file_ends` values and idempotency key replaced by placeholders; an
+  `object_prefix_violation` names its table only. A commit that failed in
+  the database or the backend logs the failure's type and SQLSTATE, since
+  such a message quotes bound values and rows; a 500's exception is in the
+  application log.
 - **`GET /v1/database/health`** (`persistence/DatabaseHealthRepo.kt`,
   `service/DatabaseHealthService.kt`): the health of the Postgres
   INSTANCE behind the catalog, read from the statistics views, plus
