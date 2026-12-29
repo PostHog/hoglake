@@ -372,6 +372,25 @@ def test_write_part_writes_the_golden_bytes_from_a_cold_start(case):
     )
 
 
+@pytest.mark.parametrize("case", ["append-default-codec", "prepare-variant-zstd"])
+def test_the_data_page_version_is_the_writers_not_the_callers(case):
+    """Both write paths set the page format themselves: an option asking
+    for version 2 pages, which is also pyarrow's default from 27.0.0,
+    still gets the golden bytes."""
+    _, kwargs, kind = GOLDEN_CASES[case]
+    rows, columns, _ = _golden_case_table(kind)
+    kwargs = dict(kwargs)
+    options = parquet_write_options(
+        kwargs.pop("compression", None), kwargs.pop("compression_level", None)
+    )
+    options["data_page_version"] = "2.0"
+    part = write_part(rows, columns, write_options=options, **kwargs)
+    golden = _golden()
+    assert _recorded(part.body.to_pybytes(), golden) == base64.b64decode(
+        golden["cases"][case]["body"]
+    )
+
+
 def _shapes() -> list[tuple[pa.Table, tuple[Column, ...]]]:
     """One declaration under every field id and nullability the writer
     tells apart, and other declarations beside it: more schemas than a
