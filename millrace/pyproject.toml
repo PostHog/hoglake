@@ -26,7 +26,7 @@ dependencies = [
     "slatedb==0.18.*",
     "confluent-kafka>=2.16.0",
     "prometheus-client>=0.20",
-    "httpx>=0.27",
+    "httpx>=0.29.0",
 ]
 
 [project.scripts]

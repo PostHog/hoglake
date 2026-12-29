@@ -14,7 +14,7 @@ classifiers = [
     "Typing :: Typed",
 ]
 dependencies = [
-    "httpx>=0.27",
+    "httpx>=0.29.0",
     # The floor moves with the lock: Dependabot raises it on each bump
     # (#405 took it from 21.0 to 26.0.0), so it is above what pyhoglake
     # needs, which is 23.0. pyarrow 21 refuses to open any Parquet file
