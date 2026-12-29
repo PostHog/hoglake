@@ -61,6 +61,274 @@ The native connector lives in `PostHog/trino` (`plugin/trino-hoglake`);
   NULL. `renameColumnEvadesTheFieldIdGuardViaInlineStats` in the Trino
   harness is that blind spot end to end.
 
+### Verified record counts
+
+**Status: PROPOSED, not implemented.** Nothing below exists on the wire
+or in either catalog store yet.
+
+**Problem.** A reader that answers an aggregate from metadata trusts
+each scan file's `record_count`, and for `MIN`/`MAX` its column
+bounds. The scan response does not say whether the server ever checked
+that count against the object, and today it often has not:
+
+- A commit registers a file `provided` when the writer ships column
+  stats and `pending` when it does not (`CommitService`). The hydrator
+  compares the footer's row count with `record_count` only for
+  `pending` files and marks a mismatch `failed` (`FooterHydration`).
+- A file registered with client-shipped stats is never claimed and
+  never checked (#445). Its `record_count` is the writer's claim.
+- Scans return live files in every `stats_state`, `pending` and
+  `failed` included.
+
+So `provided` means "footer-checked" for one file and "never read" for
+another, and a reader cannot tell which. A metadata answer over such a
+file can be wrong, and it is given without opening the object, so a
+reader that checks storage access per object would skip that check
+too. The connector's unfiltered `count(*)` above has this gap today.
+
+**Proposal.**
+
+- `DataFile` in every scan response (`.../scan`, `.../scan/pages`, the
+  served read-session scan, and the scans a mount relays) gains
+  `record_count_verified: boolean`. It is true only when the server
+  itself established that the object holds `record_count` rows: it read
+  the Parquet footer and the counts matched, or it wrote the object.
+  Absent means false, so a reader that sees an older server falls back
+  to reading the files.
+- A footer read verifies only under two conditions that today's
+  hydration does not check. The row-group counts are each non-negative
+  and summed with overflow detection; `FooterHydration` sums them with
+  an unchecked `sumOf`, so huge row groups can wrap to a small total
+  that matches `record_count`. And the object's actual length, taken
+  from the same read's response, equals the registered
+  `file_size_bytes`; `FooterFetch` hands the parser the registered
+  length on the ranged path, so an understated registration can land on
+  a parseable earlier footer inside a longer object. Either check
+  failing leaves the flag false even when the hydration itself
+  succeeds: the `provided` flip writes the flag as the result of these
+  checks, so a file can be `provided` with `record_count_verified:
+  false`.
+- A footer read proves that the registration agrees with the object's
+  Parquet metadata, not that its data pages decode. The writer supplies
+  both, so a matching footer over unreadable pages still verifies. The
+  reader rule therefore assumes trustworthy Parquet metadata: a
+  metadata answer can report rows that a full read would fail on.
+  Compaction outputs carry the same caveat: `ParquetRewriter` and
+  `ExternalMergeSort` can append an input's row groups byte for byte
+  without decoding them, counting those rows from the input footers. So
+  the flag certifies the count, never readable rows; a reader that needs
+  readable rows must validate the pages itself.
+- The server sets it in statements that already record those facts.
+  The hydrator's flip to `provided`, on PostgreSQL and on Hoglite,
+  writes it true only when the footer checks above pass, and false
+  otherwise. A compaction output also gets true, because
+  `CompactionExecutor` refuses to commit unless the rows it wrote equal
+  the survivor count it registers, and both backends use that executor.
+  That count must itself be overflow-checked: the unsorted
+  `ParquetRewriter` path adds appended row groups' counts with an
+  unchecked `sumOf`, so a wrapped sum could equal the survivor count.
+  An output gets true only when every count that `rowsWritten` adds is
+  non-negative and summed with overflow detection.
+  The compaction insert sets it true only when the output registers
+  `provided`. An output that registers `pending` (the writer returned
+  no footer) starts false, and only a hydration that passes the footer
+  checks sets it true, in the same update that flips the row to
+  `provided`. `markFailed` writes it false.
+  So the stored flag is true only on `provided` rows. Those rows never
+  go back to `pending` or `failed` (only `/maintenance/rehydrate`
+  moves a row back, and only from `failed` to `pending`), and older
+  hosts never set the flag. So no rollout order, older
+  hydrator, or requeue can expose a stale `true`. Scans still report
+  the field as the stored flag and `stats_state = 'provided'`, so a
+  row in any other state never scans `true`. The field is false on a writer's registration,
+  with or without stats, after any `failed` outcome, and on every row
+  that exists before the column does.
+- Storage is one `NOT NULL DEFAULT false` column on `hog_data_file`,
+  added by a migration with no backfill, so every existing file starts
+  unverified until something reads its footer (see the open questions).
+- Hoglite has no tenant migrations (`HogliteSchema`: the first schema
+  change after release must upgrade existing tenants first). Hoglite
+  therefore omits the field, which readers treat as false, until that
+  upgrade path exists; then its `files` table gains the same column
+  through it.
+- Neither the commit routes nor any request body changes. A writer
+  cannot set the field; only the server's own footer read or its own
+  compaction write sets it.
+
+**Reader rule** (for a connector that adopts it): answer an unfiltered
+`count(*)` from metadata only when every file in the pinned scan has
+`record_count_verified: true`, and keep the refusals it already has
+(any deletion vector it has not validated, any predicate, staged files
+or deletes). Otherwise read the files. Validating a deletion vector
+includes checking that every position it marks lies in
+`[0, record_count)`: the catalog checks only the declared
+`delete_count`, never the bitmap, so subtracting the cardinality of a
+vector with an out-of-range position would count a row that does not
+exist. That bound uses the verified `record_count` and applies to the
+metadata shortcut only. On the file-read fallback the reader bounds
+positions by the file's physical row count, not the catalog value: an
+unverified file with 10 rows registered as 8 can carry a valid
+one-entry vector deleting position 8, and the catalog bound would
+reject it.
+The fallback is the existing file-read path, and this proposal does
+not change it. That path has known gaps of its own, which exist
+whether or not the flag ships and need separate work: a reader that
+uses the registered `file_size_bytes` to locate the footer can reach a
+parseable earlier footer when the length is understated; split
+planning that ends the last range at the registered length can miss a
+row group past it; and on replaceable, unversioned paths a reader that
+skips cache validation (the DuckDB client sets
+`validate_external_file_cache = false` for these paths) can reuse a
+stale footer after a same-length replacement.
+
+- The flag covers the row count only. It says nothing about column
+  bounds: a hydrated file under the size floor is `provided` with no
+  stats rows, and a deletion vector can remove the row that supplied an
+  extremum. `MIN` and `MAX` stay on the file read until a separate
+  proof of exact bounds for the surviving rows exists.
+- The flag describes the object the server read or wrote. Scans name
+  objects by path, without a version, so a reader may use the flag only
+  where storage guarantees that the path keeps resolving to the
+  verified object for the life of the snapshot (no writer can put a new
+  version or a delete marker at that key), or where the scan pins the
+  exact object version the server verified and storage retains that
+  version for the life of the snapshot (no lifecycle rule can expire
+  it while a snapshot references it). Locking the verified
+  version alone is not enough: on a versioned bucket a new version or a
+  delete marker can still become current at the same key. Where neither
+  holds, such as writers that hold their own storage credentials and
+  can replace a key, the reader keeps reading the files.
+- The same storage guarantee must also cover direct retrieval: for the
+  life of the snapshot, a plain read of each object must succeed without
+  a restore step. A lifecycle rule can move a retained object to an
+  archive class such as S3 Glacier Flexible Retrieval without changing
+  its bytes or version, and a normal `GetObject` then fails with
+  `InvalidObjectState` until someone restores it. A count answered from
+  metadata would succeed where the file read fails. Where storage allows
+  such transitions for objects a snapshot references, the reader keeps
+  reading the files.
+- The server establishes the count with its own storage access, not
+  the caller's. A reader that relies on opening each object to enforce
+  the caller's storage permissions must apply an equivalent check to
+  every file and deletion vector in the scan before it answers from
+  metadata; otherwise skipping the read would answer for objects the
+  caller may not open. The served read-session scan already checks
+  each returned path against the caller's verified grants.
+
+**Hoglite.** No field until the tenant upgrade path exists (above).
+After that, the same column and rule apply. Hoglite has no background
+hydrator loop, so its files are verified only by the bounded sweep that
+`/maintenance/rehydrate` runs and by compaction outputs; most Hoglite
+files stay unverified and readers keep reading them.
+
+**Scale.** The field is written inside statements that already update
+the file row: no extra statement, lock, or object read on the commit
+path. Scans read one more column from rows they already fetch.
+On the reader, nothing gets faster at first. With no backfill, every
+existing file is unverified, and the rule needs every file in a scan
+to be verified, so one fresh client-stats registration sends an
+otherwise verified scan back to opening every file. Before the
+connector gate is turned on, measure object opens for a representative
+mixed scan.
+
+**Checklist.**
+
+- [ ] Migration on PostgreSQL, with `server/schema.sql` and the
+  `hog_data_file` entry in `HogSchemaColumns` updated to match (CI
+  compares the live schema with both); the column in its scan queries,
+  including the served stream scan (`MountReadService.scopedScan`),
+  which has its own projection and mapper. The
+  mount relay needs no change: `MountHostClient` streams scan responses
+  and rewrites no field of them, so the new field passes through (the
+  wire test below checks it).
+- [ ] Hoglite: a tenant upgrade path first, then the column through it.
+- [ ] Footer verification: overflow-checked, non-negative row-group sum;
+  that sum equals the footer's file-level `FileMetaData.num_rows`; the
+  object's actual length from the read response equals
+  `file_size_bytes`.
+- [ ] Set it in the hydrator's `provided` flip from the footer checks'
+  result and in the compaction output's insert; clear it in
+  `markFailed`.
+- [ ] `DataFile.record_count_verified` in `openapi/hoglake.yaml`, the
+  pyhoglake model, and the DuckDB client's wire struct. Only scan
+  responses carry it. Other responses that reuse the `DataFile` schema
+  (change plans, manifest exports, partition file lookups) omit it, so
+  no mapper that skips the column can report a default `false` for a
+  verified file.
+- [ ] The Trino connector: decode the field from scan responses and
+  gate its metadata count path on the reader rule. Until a connector
+  image carries both, the server field alone leaves the connector's
+  current catalog-count path in place. Run the reader tests against a
+  connector image that includes the change.
+- [ ] Stored-value tests: a client-stats registration scans `false`;
+  a hydrated `pending` file scans `true`; a footer-count mismatch scans
+  `false` (`failed`); a compaction output that registers `provided` scans `true`;
+  one that registers `pending` scans `false` until a hydration that
+  passes the footer checks flips it, then `true`; a requeued `failed`
+  row scans `false` while `pending` and until such a hydration; an older row
+  scans `false`; a pending compaction output whose hydration fails
+  scans `false`; an understated `file_size_bytes` that lands on a
+  parseable earlier footer scans `false`;
+  a footer whose row-group sum matches `record_count` but whose
+  `FileMetaData.num_rows` differs scans `false`; row groups whose counts
+  overflow to `record_count` scan `false`; a negative row-group count
+  that cancels part of a positive one, so the sum matches
+  `record_count` without overflowing, scans `false`; for both the
+  overflow and the negative row-group count, a hydration that otherwise
+  succeeds scans `provided` with the flag `false`; a row whose stored flag is `true` scans `false` in any state but `provided`; a compaction whose appended row-group counts overflow to the
+  survivor count does not mark its output `true`.
+- [ ] Reader tests: a scan with one `true` file and one explicit
+  `false` file whose registered count differs from its Parquet row
+  count reads the files, and `count(*)` returns the physical total;
+  the same check where the `true` and `false` files are two live
+  registrations of one Parquet object, with a wrong registered count on
+  the `false` copy, reads the files and counts the physical rows once
+  per registration; an
+  all-`true` scan over a file whose physical row count equals its
+  verified `record_count`, with an otherwise valid deletion vector
+  whose largest position equals `record_count`, reads the files and
+  `count(*)` fails with an invalid deletion-vector error; an unverified file
+  with 10 Parquet rows registered as 8, with a one-entry deletion vector
+  at position 8, reads the file and `count(*)` returns 9; an all-`true`
+  scan answers from
+  metadata; an all-`true` scan with a valid, nonempty deletion vector
+  returns the survivor count, reads the vector, and opens no Parquet
+  file; an all-`true` scan with an in-range deletion vector whose
+  cardinality differs from its declared `delete_count` makes `count(*)`
+  fail with a cardinality mismatch; an all-`true` scan over replaceable, unversioned paths
+  reads the files; an all-`true` scan where storage may move referenced
+  objects to an archive class that needs a restore reads the files; an
+  all-`true` scan with one object the caller cannot open fails with an
+  access error.
+- [ ] Wire tests: the field on `.../scan`, `.../scan/pages` and the
+  served read-session scan, for both an imported table and a published
+  stream table (a verified stream file scans `true`); a mount relaying to a new host passes it
+  through, and a relay to an old host omits it. A reader given the
+  omitted field reads the files. A verified file scans `true`, and the
+  same file omits the field in a partition file lookup, since both
+  responses go through the shared `DataFile` mapper.
+
+**Open questions.**
+
+- How do files registered with client-shipped stats become verified:
+  never, the hydrator also claims them (a footer read per file on a
+  path that today reads none), or a footer read on commit? The first
+  keeps today's cost and leaves those files on the scan path.
+- What proves exact bounds for `MIN`/`MAX`? Footer-derived stats are
+  per-file and ignore deletion vectors, so a bounds flag alone is not
+  enough; a reader would also need survivor-exact bounds or no live
+  deletion vector on the files that supply the extremum.
+- Should a `failed` file that `/maintenance/rehydrate` requeues keep
+  `false` until its next successful read? This proposal says yes.
+- Should the server record the object version ID it verified and
+  return it with the flag, so a reader on versioned storage can pin the
+  read to the verified object instead of falling back? A version ID
+  selects that object even after the key is replaced. An ETag cannot:
+  it only lets a conditional request detect that the key's current
+  object differs, so a reader that answers from metadata without any
+  storage request cannot use a returned ETag to meet the object
+  identity rule.
+
 ## 1. Reads: everything rides the Iceberg connector
 
 Today the native connector (§0) is the read path. Once the facade
