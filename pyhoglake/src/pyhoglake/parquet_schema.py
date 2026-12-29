@@ -50,6 +50,11 @@ Source: TypeAlias = str | os.PathLike[str] | bytes | bytearray | memoryview | pa
 #: bytes are read whole before any of them is checked.
 _MAX_FOOTER = 64 * 1024 * 1024
 
+#: The data page format of every file pyhoglake writes. Set here, not left
+#: to pyarrow: its default moved from "1.0" to "2.0" in 27.0.0, and a
+#: pyarrow upgrade must not change the page layout of the files.
+DATA_PAGE_VERSION = "1.0"
+
 # parquet.thrift's SchemaElement field ids, and the Type values the stamps
 # check, by name where the code below reads them.
 _TYPE, _NAME, _CHILDREN = 1, 4, 5
@@ -960,8 +965,13 @@ def write_variant_parquet(
     # the footer and appended to where they lie, so the stamps cost the
     # footer, not a copy of a file of hundreds of MiB.
     sink = io.BytesIO()
-    # store_schema last, so no option can put the Arrow schema back.
-    options = {**(write_options or {}), "store_schema": False}
+    # store_schema and the page version last, so no option can put the
+    # Arrow schema back or change the page format.
+    options = {
+        **(write_options or {}),
+        "store_schema": False,
+        "data_page_version": DATA_PAGE_VERSION,
+    }
     # A writer of our own, not write_table's metadata_collector: after a
     # failed write, write_table's close would ask the failed writer for its
     # metadata, and that RuntimeError would hide the write's own error.
