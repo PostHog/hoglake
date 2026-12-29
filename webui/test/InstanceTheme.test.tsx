@@ -9,6 +9,8 @@ beforeEach(() => {
   document.cookie = "hoglake-color-theme=; path=/; max-age=0";
   delete document.documentElement.dataset.theme;
   delete document.documentElement.dataset.colorTheme;
+  // jsdom's own matchMedia reports a light preference; start from a dark OS.
+  vi.stubGlobal("matchMedia", () => ({ matches: false }));
 });
 
 function instance(theme?: string, status = 200) {
