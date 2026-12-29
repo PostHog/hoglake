@@ -5,7 +5,7 @@ import java.net.URLClassLoader
 plugins {
     kotlin("jvm") version "2.5.0"
     application
-    id("org.jlleitschuh.gradle.ktlint") version "15.0.0"
+    id("org.jlleitschuh.gradle.ktlint") version "15.0.1"
 }
 
 group = "com.posthog.hoglake"
@@ -23,7 +23,7 @@ repositories {
     mavenCentral()
 }
 
-val ktorVersion = "3.6.2"
+val ktorVersion = "3.6.3"
 val jdbiVersion = "3.55.0"
 // Current stable, looked up on Maven Central rather than recalled (the
 // 11.8.2 this replaced was 16 months old). Anything before ~11.10 warns
@@ -37,10 +37,10 @@ val jdbiVersion = "3.55.0"
 // the transactional lock through the typed configuration extension. See
 // the comment there — losing that setting HANGS every migration rather
 // than failing it.
-val flywayVersion = "13.13.0"
+val flywayVersion = "13.15.0"
 // >= 1.21.1: older versions pin Docker API 1.32, which OrbStack's Docker 29 rejects.
 val testcontainersVersion = "1.21.4"
-val awsSdkVersion = "2.60.0"
+val awsSdkVersion = "2.61.4"
 
 dependencies {
     // Background loops (BackgroundLoops.kt): explicit pin of the
@@ -55,8 +55,8 @@ dependencies {
     implementation("io.ktor:ktor-server-status-pages:$ktorVersion")
     implementation("io.ktor:ktor-server-call-logging:$ktorVersion")
     implementation("io.ktor:ktor-server-compression:$ktorVersion")
-    implementation("com.fasterxml.jackson.module:jackson-module-kotlin:2.23.0")
-    implementation("com.fasterxml.jackson.datatype:jackson-datatype-jsr310:2.23.0")
+    implementation("com.fasterxml.jackson.module:jackson-module-kotlin:2.23.1")
+    implementation("com.fasterxml.jackson.datatype:jackson-datatype-jsr310:2.23.1")
 
     // Persistence
     implementation("org.postgresql:postgresql:42.7.15")
@@ -112,14 +112,14 @@ dependencies {
     // Compaction applies DVs at rewrite time (PuffinDeletionVector.kt), and
     // the Java RoaringBitmap serialize/deserialize format IS the portable
     // interoperable format the spec requires.
-    implementation("org.roaringbitmap:RoaringBitmap:1.6.31")
+    implementation("org.roaringbitmap:RoaringBitmap:1.6.32")
 
     // Logging + observability
-    implementation("ch.qos.logback:logback-classic:1.6.8")
+    implementation("ch.qos.logback:logback-classic:1.6.10")
     implementation("io.github.oshai:kotlin-logging-jvm:8.0.7")
     implementation("net.logstash.logback:logstash-logback-encoder:8.1")
     implementation("io.ktor:ktor-server-metrics-micrometer:$ktorVersion")
-    implementation("io.micrometer:micrometer-registry-prometheus:1.18.0")
+    implementation("io.micrometer:micrometer-registry-prometheus:1.18.1")
 
     // Tests
     testImplementation(kotlin("test"))
@@ -132,8 +132,8 @@ dependencies {
     testImplementation("org.testcontainers:junit-jupiter:$testcontainersVersion")
     testImplementation("io.ktor:ktor-server-test-host:$ktorVersion")
     testImplementation("io.ktor:ktor-client-content-negotiation:$ktorVersion")
-    testImplementation("org.awaitility:awaitility:4.4.0")
-    testImplementation("io.kotest:kotest-property:6.2.7")
+    testImplementation("org.awaitility:awaitility:4.4.1")
+    testImplementation("io.kotest:kotest-property:6.3.0")
     // OpenAPI 3.0 response validation (testing/OpenApiResponseAssertions.kt).
     testImplementation("com.networknt:json-schema-validator:2.0.8")
 
