@@ -292,8 +292,7 @@ def _collect_keys(
                 "nesting_too_deep", f"nested more than {MAX_VARIANT_DEPTH} levels deep"
             )
         for index, item in enumerate(container):
-            kind = type(item)
-            if kind is dict or kind is list:
+            if type(item) is dict or type(item) is list:
                 try:
                     _collect_keys(item, keys, depth + 1)
                 except _Invalid as exc:
