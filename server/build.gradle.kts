@@ -135,7 +135,9 @@ dependencies {
     testImplementation("org.awaitility:awaitility:4.4.1")
     testImplementation("io.kotest:kotest-property:6.3.0")
     // OpenAPI 3.0 response validation (testing/OpenApiResponseAssertions.kt).
-    testImplementation("com.networknt:json-schema-validator:2.0.8")
+    testImplementation("com.networknt:json-schema-validator:3.0.9")
+    // The spec is read with Jackson 2, as the server is; the validator brings only Jackson 3's YAML.
+    testImplementation("com.fasterxml.jackson.dataformat:jackson-dataformat-yaml:2.23.1")
 
     // Coverage-guided fuzzing (docs/fuzzing.md layer 4): jazzer-junit @FuzzTest
     // targets in src/test/kotlin/com/posthog/hoglake/fuzz. Inside the normal

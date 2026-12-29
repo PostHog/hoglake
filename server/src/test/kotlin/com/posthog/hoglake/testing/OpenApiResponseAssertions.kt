@@ -1,7 +1,5 @@
 package com.posthog.hoglake.testing
 
-import com.fasterxml.jackson.core.JacksonException
-import com.fasterxml.jackson.databind.DeserializationFeature
 import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.databind.ObjectMapper
 import com.fasterxml.jackson.databind.node.ArrayNode
@@ -21,10 +19,14 @@ import com.networknt.schema.keyword.KeywordType
 import io.ktor.client.statement.HttpResponse
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.contentType
+import tools.jackson.core.JacksonException
+import tools.jackson.databind.DeserializationFeature
+import tools.jackson.databind.json.JsonMapper
 import java.math.BigInteger
 import java.util.Base64
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
+import tools.jackson.databind.JsonNode as ValidatedNode
 
 /**
  * Validates response bodies against the packaged OpenAPI 3.0 contract
@@ -100,8 +102,9 @@ object OpenApiResponseAssertions {
  * LIBRARY. The JSON Schema work is networknt json-schema-validator's OpenAPI
  * 3.0 dialect: `$ref`, `required`, `type`, `enum`, `nullable` (on the value or
  * on a composing ancestor), array and string bounds, and the formats it knows
- * (`uuid`, `date-time`, ...). Its 2.x line is used because it is on Jackson 2,
- * as the server is.
+ * (`uuid`, `date-time`, ...). It is on Jackson 3 and the server on Jackson 2:
+ * the spec is read and prepared with Jackson 2 and handed to the library as
+ * text, and only the body is parsed with Jackson 3.
  *
  * SCOPE. Each (operationId, status, media type) is prepared on first use and
  * cached: its response schema and the component schemas reachable from it are
@@ -214,8 +217,10 @@ internal class OpenApiResponseValidator(
          */
         private val KNOWN_KEYWORDS: Set<String> = dialect.keywords.keys + setOf("exclusiveMinimum", "exclusiveMaximum")
 
+        private val mapper = ObjectMapper()
+
         // Trailing tokens fail: a body followed by more JSON is not one JSON document.
-        private val mapper = ObjectMapper().enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+        private val bodyMapper = JsonMapper.builder().enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS).build()
         private val documents = AtomicInteger()
 
         fun fromClasspath(resource: String): OpenApiResponseValidator {
@@ -377,7 +382,7 @@ internal class OpenApiResponseValidator(
         // Parsed once, strictly, and that tree is what is validated.
         val tree =
             try {
-                mapper.readTree(body)
+                bodyMapper.readTree(body)
             } catch (e: JacksonException) {
                 return listOf("body is not JSON: ${e.originalMessage}")
             }
@@ -689,21 +694,21 @@ private class IntegerRangeFormat(
     override fun matches(
         executionContext: ExecutionContext,
         schemaContext: SchemaContext,
-        value: JsonNode,
+        value: ValidatedNode,
     ): Boolean = !value.isNumber || (value.isIntegralNumber && value.bigIntegerValue() in min..max)
 }
 
 /** `float`/`double`: a number that is finite at that width. */
 private class FiniteFormat(
     private val name: String,
-    private val finite: (JsonNode) -> Boolean,
+    private val finite: (ValidatedNode) -> Boolean,
 ) : Format {
     override fun getName(): String = name
 
     override fun matches(
         executionContext: ExecutionContext,
         schemaContext: SchemaContext,
-        value: JsonNode,
+        value: ValidatedNode,
     ): Boolean = !value.isNumber || finite(value)
 }
 

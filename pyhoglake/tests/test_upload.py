@@ -36,6 +36,7 @@ from pyhoglake import (
 from pyhoglake import client as client_module
 from pyhoglake import upload as upload_module
 from pyhoglake.client import Namespace
+from pyhoglake.parquet_schema import DATA_PAGE_VERSION
 from pyhoglake.stats import extract_column_stats
 from pyhoglake.types import columns_to_arrow_schema
 from pyhoglake.upload import (
@@ -226,7 +227,7 @@ def test_prepare_tables_registrations_match_prepare_files(
     schema = columns_to_arrow_schema(prepared.columns)
     data = _rows(7, schema)
     path = tmp_path / "group.parquet"
-    pq.write_table(data, path)
+    pq.write_table(data, path, data_page_version=DATA_PAGE_VERSION)
 
     from_files = prepared.prepare_append_files(
         [(str(path), None)], idempotency_key=str(uuid.uuid4())
@@ -309,7 +310,7 @@ def test_map_columns_prepare_through_both_paths(httpx_mock, recording_s3, tmp_pa
         schema=schema,
     )
     path = tmp_path / "maps.parquet"
-    pq.write_table(data, path)
+    pq.write_table(data, path, data_page_version=DATA_PAGE_VERSION)
 
     from_files = table.prepare_append_files(
         [(str(path), None)], idempotency_key=str(uuid.uuid4())
@@ -1017,7 +1018,13 @@ def test_prepare_tables_applies_the_level(prepared, recording_s3, level):
 
     def encode(at: int) -> bytes:
         sink = pa.BufferOutputStream()
-        pq.write_table(data, sink, compression="zstd", compression_level=at)
+        pq.write_table(
+            data,
+            sink,
+            compression="zstd",
+            compression_level=at,
+            data_page_version=DATA_PAGE_VERSION,
+        )
         return sink.getvalue().to_pybytes()
 
     assert encode(1) != encode(9)
@@ -1045,7 +1052,7 @@ def test_registrations_match_prepare_files_for_every_codec(
     data = _compressible(prepared, 50)
     options = parquet_write_options(compression, level)
     path = tmp_path / "group.parquet"
-    pq.write_table(data, path, **options)
+    pq.write_table(data, path, data_page_version=DATA_PAGE_VERSION, **options)
 
     from_files = prepared.prepare_append_files(
         [(str(path), None)], idempotency_key=str(uuid.uuid4())
