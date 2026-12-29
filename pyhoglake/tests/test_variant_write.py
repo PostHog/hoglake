@@ -36,7 +36,11 @@ from pyhoglake import writer as writer_module
 from pyhoglake.client import Namespace
 from pyhoglake.errors import UnsupportedTypeError
 from pyhoglake.models import Column
-from pyhoglake.parquet_schema import _schema_elements, _top_level
+from pyhoglake.parquet_schema import (
+    DATA_PAGE_VERSION,
+    _schema_elements,
+    _top_level,
+)
 from pyhoglake.types import columns_to_arrow_schema
 
 DECL = {
@@ -891,7 +895,13 @@ def test_append_without_variant_columns_is_byte_identical(
     table.append(_plain_table(), read_snapshot=5, compression="zstd", row_group_size=2)
     (raw,) = store.files.values()
     sink = io.BytesIO()
-    pq.write_table(_plain_table(), sink, compression="zstd", row_group_size=2)
+    pq.write_table(
+        _plain_table(),
+        sink,
+        compression="zstd",
+        row_group_size=2,
+        data_page_version=DATA_PAGE_VERSION,
+    )
     assert raw == sink.getvalue()
 
 
@@ -906,7 +916,9 @@ def test_prepare_tables_without_variant_columns_is_byte_identical(
     )
     (reg,) = request["appends"][0]["files"]
     sink = pa.BufferOutputStream()
-    pq.write_table(_plain_table(), sink, compression="zstd")
+    pq.write_table(
+        _plain_table(), sink, compression="zstd", data_page_version=DATA_PAGE_VERSION
+    )
     assert (
         store.files[reg["path"].removeprefix("s3://")] == sink.getvalue().to_pybytes()
     )
