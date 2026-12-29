@@ -184,5 +184,6 @@ export const bigIntCatalogsWireBody =
   '"head_snapshot_id":4211,' +
   '"schema_version":7,' +
   '"table_count":42,' +
+  '"namespace_count":6,' +
   '"live_rows":9007199254740993,' +
   '"live_size_bytes":5368709120}]';

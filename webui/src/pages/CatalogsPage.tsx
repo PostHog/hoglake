@@ -16,6 +16,7 @@ import { SortableTh } from "../components/SortableTh";
 type SortKey =
   | "name"
   | "path"
+  | "namespaces"
   | "tables"
   | "rows"
   | "size"
@@ -26,9 +27,10 @@ type SortKey =
 const COMPARATORS: Record<SortKey, ColumnSort<Catalog>> = {
   name: textColumn((c) => c.name),
   path: textColumn((c) => c.data_path),
-  // The three sampler totals are absent — not zero — on a catalog the
+  // The sampler totals are absent — not zero — on a catalog the
   // sampler has not reached, so int64Column keeps those rows off the top
   // of a largest-first sort.
+  namespaces: int64Column((c) => c.namespace_count),
   tables: int64Column((c) => c.table_count),
   rows: int64Column((c) => c.live_rows),
   size: int64Column((c) => c.live_size_bytes),
@@ -117,6 +119,13 @@ export function CatalogsPage() {
                 onSort={onSort}
               />
               <SortableTh
+                label="namespaces"
+                sortKey="namespaces"
+                sort={sort}
+                onSort={onSort}
+                numeric
+              />
+              <SortableTh
                 label="tables"
                 sortKey="tables"
                 sort={sort}
@@ -162,12 +171,12 @@ export function CatalogsPage() {
             </tr>
           </thead>
           {isPending ? (
-            <SkeletonRows rows={4} cols={8} />
+            <SkeletonRows rows={4} cols={9} />
           ) : (
             <tbody>
               {rows.length === 0 && (
                 <tr>
-                  <td colSpan={8} className="empty">
+                  <td colSpan={9} className="empty">
                     No catalogs yet.
                   </td>
                 </tr>
@@ -182,6 +191,9 @@ export function CatalogsPage() {
                   <PathCell path={c.data_path} label={`${c.name} data_path`} />
                   {/* An em dash where the sampler has not reached this
                       catalog yet: zero would claim it is empty. */}
+                  <td className="num mono">
+                    {c.namespace_count === undefined ? "—" : formatCount(c.namespace_count)}
+                  </td>
                   <td className="num mono">
                     {c.table_count === undefined ? "—" : formatCount(c.table_count)}
                   </td>

@@ -25,6 +25,7 @@ export interface Catalog {
   // zero — for a catalog it has not covered yet, so the page can tell
   // "not sampled" from "empty".
   table_count?: Int64;
+  namespace_count?: Int64;
   live_rows?: Int64;
   live_size_bytes?: Int64;
   // Commit time of the oldest retained snapshot, from the same sample as

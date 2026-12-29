@@ -252,7 +252,7 @@ paths:
       summary: List catalogs
       description: >
         Sampler totals describe PostgreSQL catalogs only. Hoglite-routed catalogs
-        omit table_count, live_rows, live_size_bytes, and oldest_snapshot_time.
+        omit namespace_count, table_count, live_rows, live_size_bytes, and oldest_snapshot_time.
       responses:
         "200":
           description: Catalogs
@@ -5097,6 +5097,12 @@ components:
           format: int64
           description: >
             Live (undropped) tables, from the metrics sampler's last
+            pass. Display number, not a consistency primitive.
+        namespace_count:
+          type: integer
+          format: int64
+          description: >
+            Live (undropped) namespaces, from the metrics sampler's last
             pass. Display number, not a consistency primitive.
         live_rows:
           type: integer

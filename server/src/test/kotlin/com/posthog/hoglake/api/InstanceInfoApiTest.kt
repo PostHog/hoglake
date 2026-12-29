@@ -206,17 +206,19 @@ class InstanceInfoApiTest {
             // rows.
             val before = body(client.get("/v1/catalogs")).single { it["name"].asText() == cat }
             assertThat(before.has("table_count")).isFalse()
+            assertThat(before.has("namespace_count")).isFalse()
             assertThat(before.has("live_rows")).isFalse()
             assertThat(before.has("live_size_bytes")).isFalse()
 
             app.catalogMetrics.sampleOnce()
 
-            // Sampled, no published generation: the table count is live
-            // metadata and present; the two file totals are as of a
+            // Sampled, no published generation: the table and namespace counts
+            // are live metadata and present; the two file totals are as of a
             // generation the catalog does not have, so they stay ABSENT
             // — the sampler does not read the manifest in their place.
             val unsampled = body(client.get("/v1/catalogs")).single { it["name"].asText() == cat }
             assertThat(unsampled["table_count"].asLong()).isEqualTo(1)
+            assertThat(unsampled["namespace_count"].asLong()).isEqualTo(1)
             assertThat(unsampled.has("live_rows")).isFalse()
             assertThat(unsampled.has("live_size_bytes")).isFalse()
 
@@ -225,6 +227,7 @@ class InstanceInfoApiTest {
 
             val after = body(client.get("/v1/catalogs")).single { it["name"].asText() == cat }
             assertThat(after["table_count"].asLong()).isEqualTo(1)
+            assertThat(after["namespace_count"].asLong()).isEqualTo(1)
             assertThat(after["live_rows"].asLong()).isEqualTo(15)
             assertThat(after["live_size_bytes"].asLong()).isEqualTo(1_050_624)
             // The oldest-snapshot time rides the SAME sample: absent
@@ -286,6 +289,7 @@ class InstanceInfoApiTest {
             assertThat(fresh["live_rows"].asLong()).isZero()
             assertThat(fresh["live_size_bytes"].asLong()).isZero()
             assertThat(fresh["table_count"].asLong()).isZero()
+            assertThat(fresh["namespace_count"].asLong()).isEqualTo(1)
         }
 
     @Test

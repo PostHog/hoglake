@@ -140,6 +140,7 @@ data class CatalogDto(
      * also omitted while the generation did not measure rows.
      */
     val tableCount: Long? = null,
+    val namespaceCount: Long? = null,
     val liveRows: Long? = null,
     val liveSizeBytes: Long? = null,
     /**
@@ -175,6 +176,7 @@ fun CatalogInfo.toDto(totals: CatalogTotals? = null) =
         capabilities =
             CatalogDto("", "", 0, 0).capabilities.filter { orgMarkedContainment || it != ORG_MARKED_CONTAINMENT },
         tableCount = totals?.tableCount,
+        namespaceCount = totals?.namespaceCount,
         liveRows = totals?.liveRows,
         liveSizeBytes = totals?.liveBytes,
         oldestSnapshotTime = totals?.oldestSnapshotTime,

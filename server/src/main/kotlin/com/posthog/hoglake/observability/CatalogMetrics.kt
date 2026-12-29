@@ -531,6 +531,7 @@ object IndexBloatGauges {
  */
 data class CatalogTotals(
     val tableCount: Long,
+    val namespaceCount: Long,
     /**
      * As of the maintenance summary's published generation; null while
      * the catalog has no stamped generation (SAMPLE_SQL's KDoc), and
@@ -932,6 +933,7 @@ class CatalogMetrics(
         val missingFieldIds: Long,
         val prefixQuarantined: Long,
         val tables: Long,
+        val namespaces: Long,
         /** Whether the maintenance summary has stamped this catalog's live totals (V27). */
         val liveSampled: Boolean,
         /** Seconds since the generation the totals are as of was published; null when unsampled. */
@@ -1085,7 +1087,7 @@ class CatalogMetrics(
         latestByCatalog =
             rows.associate {
                 it.name to
-                    CatalogTotals(it.tables, it.liveRows, it.liveBytes, it.oldestSnapshotTime)
+                    CatalogTotals(it.tables, it.namespaces, it.liveRows, it.liveBytes, it.oldestSnapshotTime)
             }
 
         val headByCatalog = rows.associate { it.name to it.head }
@@ -1363,6 +1365,7 @@ class CatalogMetrics(
                             missingFieldIds = rs.getLong("missing_field_ids"),
                             prefixQuarantined = rs.getLong("prefix_quarantined"),
                             tables = rs.getLong("table_count"),
+                            namespaces = rs.getLong("namespace_count"),
                             liveSampled = rs.getBoolean("live_sampled"),
                             liveTotalsAgeSeconds =
                                 rs.getObject("live_totals_age_seconds")?.let {
@@ -1653,6 +1656,9 @@ class CatalogMetrics(
                    (SELECT count(*) FROM hog_table t
                      WHERE t.catalog_id = c.catalog_id
                        AND t.dropped_snapshot IS NULL) AS table_count,
+                   (SELECT count(*) FROM hog_namespace n
+                     WHERE n.catalog_id = c.catalog_id
+                       AND NOT n.dropped) AS namespace_count,
                    -- Each count: the index range GROUPED BY table_id first,
                    -- then the hog_table join per distinct table. The
                    -- aggregate is a fence the planner cannot move the join

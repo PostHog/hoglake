@@ -34,6 +34,7 @@ export const catalogsFixture: Catalog[] = [
     // Sampled. live_rows is past 2^53 deliberately: it must survive as
     // an exact string, which is why these keys are in INT64_FIELDS.
     table_count: "42",
+    namespace_count: "6",
     live_rows: "9007199254740993",
     live_size_bytes: "5368709120",
     // Oldest retained snapshot, from the same sample. An instant, not a
