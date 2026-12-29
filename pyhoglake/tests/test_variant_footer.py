@@ -34,6 +34,7 @@ from pyhoglake._variant_codec import compile_plan
 from pyhoglake.errors import ValidationError
 from pyhoglake.models import Column
 from pyhoglake.parquet_schema import (
+    DATA_PAGE_VERSION,
     FooterStamp,
     _footer_bytes,
     _positioned_elements,
@@ -144,7 +145,11 @@ def _pyarrow_bytes(table, **options):
         data.append(pa.chunked_array([chunk.view(kind) for chunk in chunks], kind))
     sink = pa.BufferOutputStream()
     pq.write_table(
-        pa.table(data, schema=pa.schema(fields)), sink, store_schema=False, **options
+        pa.table(data, schema=pa.schema(fields)),
+        sink,
+        store_schema=False,
+        data_page_version=DATA_PAGE_VERSION,
+        **options,
     )
     return sink.getvalue().to_pybytes()
 
