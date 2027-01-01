@@ -28,7 +28,7 @@ dependencies {
     testImplementation("io.ktor:ktor-server-core:$ktorVersion")
     testImplementation("io.ktor:ktor-server-netty:$ktorVersion")
     testImplementation("com.zaxxer:HikariCP:7.1.0")
-    testImplementation("org.jdbi:jdbi3-core:3.55.0")
+    testImplementation("org.jdbi:jdbi3-core:3.56.0")
     testImplementation("org.testcontainers:testcontainers:$testcontainersVersion")
     testImplementation("org.testcontainers:junit-jupiter:$testcontainersVersion")
     testImplementation("org.testcontainers:postgresql:$testcontainersVersion")
@@ -41,12 +41,12 @@ dependencies {
     // root hydrator tests use).
     testImplementation("dev.hardwood:hardwood-core:1.1.0.CR1")
     // Bucket creation + parquet/deletion-vector upload to MinIO.
-    testImplementation("software.amazon.awssdk:s3:2.61.4")
+    testImplementation("software.amazon.awssdk:s3:2.61.7")
     // Real puffin deletion vectors for the DV read tests: the portable
     // 64-bit roaring serialization IS the Java library's format, so the
     // harness writes the same bytes the server and DuckDB client do.
     // Keep in step with the root project's pin.
-    testImplementation("org.roaringbitmap:RoaringBitmap:1.6.32")
+    testImplementation("org.roaringbitmap:RoaringBitmap:1.7.2")
 }
 
 kotlin {
